@@ -1,0 +1,219 @@
+<resources>
+    <string name="app_name">BootFI</string>
+    <string name="tile_label">BootFI</string>
+    <string name="notif_channel_name">Состояние защиты BootFI</string>
+    <string name="notif_starting">Подготовка маршрутизации…</string>
+    <string name="notif_running">BootFI активен</string>
+    <string name="notif_running_flows_fmt">Активных потоков: %1$d</string>
+    <string name="notif_degraded_fmt">Часть потоков ограничена (%1$d заблок.)</string>
+
+    <string name="tab_home">Главная</string>
+    <string name="tab_apps">Приложения</string>
+    <string name="tab_connections">Узлы</string>
+    <string name="tab_protection">Защита</string>
+    <string name="tab_diagnostics">Журнал</string>
+    <string name="tab_advanced">Прочее</string>
+
+    <string name="status_running">Работает</string>
+    <string name="status_degraded">Часть потоков заблокирована</string>
+    <string name="status_starting">Запуск…</string>
+    <string name="status_error">Ошибка запуска</string>
+    <string name="status_stopped">Остановлен</string>
+
+    <string name="action_start">Включить BootFI</string>
+    <string name="action_stop">Остановить</string>
+    <string name="action_stop_anyway">Остановить всё равно</string>
+    <string name="action_cancel">Отмена</string>
+    <string name="action_next">Далее</string>
+    <string name="action_back">Назад</string>
+    <string name="action_enable_bootfi">Запустить BootFI</string>
+    <string name="action_add_node">Добавить подключение</string>
+    <string name="action_edit">Изменить</string>
+    <string name="action_nodes">Узлы</string>
+    <string name="action_diagnostics">Диагностика</string>
+    <string name="action_probe">Проверить</string>
+    <string name="action_probe_all">Проверить все узлы</string>
+    <string name="action_delete">Удалить</string>
+    <string name="action_save">Сохранить</string>
+    <string name="action_apply">Применить</string>
+    <string name="action_copy">Копировать</string>
+    <string name="action_share">Поделиться</string>
+    <string name="action_export_file">В файл…</string>
+    <string name="action_import_file">Из файла…</string>
+    <string name="action_import_uri">Импорт .conf / URI</string>
+    <string name="action_dismiss">Скрыть</string>
+    <string name="action_check_updates">Проверить обновления</string>
+    <string name="action_download_install">Скачать и установить</string>
+    <string name="action_open_release">Открыть в браузере</string>
+    <string name="action_create_profile">Новый профиль</string>
+
+    <string name="yes">Да</string>
+    <string name="no">Нет</string>
+    <string name="enabled">Вкл</string>
+    <string name="disabled">Выкл</string>
+    <string name="probing">Проверка…</string>
+    <string name="probe_failed">Недоступен</string>
+
+    <string name="health_healthy">Исправен</string>
+    <string name="health_cooldown">Пауза</string>
+    <string name="health_needs_fix">Нужна правка</string>
+    <string name="health_unknown">Не проверен</string>
+
+    <string name="onb_step1_title">Зачем нужен VPN-интерфейс</string>
+    <string name="onb_step1_body">BootFI использует локальный системный VPN-интерфейс Android без root. Внешний узел видит только направленный туда трафик. Секреты хранятся в Android Keystore.</string>
+    <string name="onb_step2_title">Область действия</string>
+    <string name="onb_step2_body">Приложения, исключённые на уровне Android, не управляются правилами BootFI и могут потерять сеть при системной блокировке.</string>
+    <string name="onb_step3_title">Локальная работа или узел</string>
+    <string name="onb_step3_body">Локальная совместимость сохраняет исходный IP (TCP/UDP, без шифрования на внешний узел). Для удалённого выхода добавьте свой WireGuard, SOCKS5 или HTTP(S)-узел.</string>
+    <string name="onb_mode_local">Начать с локального профиля</string>
+    <string name="onb_mode_node">Добавить свой узел сейчас</string>
+    <string name="onb_step4_title">Правила защиты и Kill Switch</string>
+    <string name="onb_strict_need_node">Для строгого режима нужен хотя бы один внешний узел (WireGuard, SOCKS5 или HTTP(S)).</string>
+    <string name="onb_step5_title">Готово к запуску</string>
+    <string name="onb_step5_body">Android запросит разрешение на создание VPN-соединения. Признак VPN остаётся видимым системе и другим приложениям.</string>
+
+    <string name="scope_all_apps">Все приложения (рекомендуется для системной блокировки)</string>
+    <string name="scope_allow_list">Только выбранные приложения (AllowList)</string>
+    <string name="scope_deny_list">Исключить выбранные приложения (DenyList)</string>
+    <string name="scope_all_short">Все</string>
+    <string name="scope_allow_short">Выбранные</string>
+    <string name="scope_deny_short">Исключения</string>
+
+    <string name="ks_auto">Автоматический (прямой выход разрешён)</string>
+    <string name="ks_selective">Выборочный (по правилам приложений)</string>
+    <string name="ks_strict">Строгий (только внешние узлы, без прямого)</string>
+
+    <string name="home_service_card">Состояние BootFI</string>
+    <string name="home_flows_summary">Активных потоков: %1$d · Заблокировано: %2$d</string>
+    <string name="home_lockdown_line">Always-on VPN: %1$s · Блокировка без VPN: %2$s</string>
+    <string name="home_scope_line">Область перехвата: %1$s</string>
+    <string name="home_degraded_reason">Причина ограничения: %1$s</string>
+    <string name="home_nodes_card">Маршруты и узлы</string>
+    <string name="node_stats_line">Успешно: %1$d · Отказов: %2$d</string>
+    <string name="node_disabled">Отключён</string>
+
+    <string name="other_vpn_title">Активен другой VPN</string>
+    <string name="other_vpn_body">Система сообщает об активном VPN-подключении. В Android без root одновременно работает только один активный VPN; запуск BootFI отключит предыдущий.</string>
+
+    <string name="lockdown_stop_title">Включена системная блокировка Android</string>
+    <string name="lockdown_stop_body">При остановке BootFI Android заблокирует доступ к интернету для приложений без VPN, пока вы не выключите «Блокировку без VPN» в настройках системы.</string>
+
+    <string name="banner_validation_title">Ошибка конфигурации</string>
+    <string name="captive_title">Требуется авторизация Wi-Fi (Captive Portal)</string>
+    <string name="captive_body">Сеть требует входа через портал. Kill Switch не отключается автоматически. Вы можете разрешить временный вход на 5 минут.</string>
+    <string name="captive_bypass_active">Временный вход в портал активен (осталось %1$d с)</string>
+    <string name="captive_temp_allow">Разрешить вход на 5 мин</string>
+    <string name="captive_restore_block">Вернуть строгую защиту</string>
+
+    <string name="pdns_conflict_title">Активен системный Private DNS (%1$s)</string>
+    <string name="pdns_conflict_body">Строгий режим Private DNS Android может обходить DNS-настройки туннеля и вызывать сбои разрешения имён.</string>
+
+    <string name="apps_scope_title">Область перехвата</string>
+    <string name="apps_show_system">Показывать системные</string>
+    <string name="apps_lockdown_warn_title">Исключения и системная блокировка</string>
+    <string name="apps_lockdown_warn_body">Исключённые приложения потеряют сеть, пока в Android включена блокировка подключений без VPN.</string>
+    <string name="apps_search_hint">Поиск по названию или пакету</string>
+    <string name="apps_empty">Приложения не найдены</string>
+    <string name="apps_scope_checked">В списке перехвата/исключения</string>
+    <string name="rule_default">Авто</string>
+    <string name="rule_direct">Прямой</string>
+    <string name="rule_tunnel">Туннель</string>
+    <string name="rule_pin_node">Узел</string>
+    <string name="rule_block">Блок</string>
+    <string name="quality_label">Профиль качества: %1$s</string>
+
+    <string name="field_name">Название</string>
+    <string name="field_priority">Приоритет (меньше = выше)</string>
+    <string name="field_host">Хост / IP</string>
+    <string name="field_port">Порт</string>
+    <string name="field_wg_peer_pub">Публичный ключ узла (base64)</string>
+    <string name="field_wg_priv">Приватный ключ (base64)</string>
+    <string name="field_wg_psk">Pre-shared ключ (опционально)</string>
+    <string name="field_wg_local_v4">Локальный IPv4 CIDR</string>
+    <string name="field_wg_local_v6">Локальный IPv6 CIDR (опционально)</string>
+    <string name="field_wg_allowed_ips">AllowedIPs (через запятую)</string>
+    <string name="field_wg_keepalive">Keepalive (сек)</string>
+    <string name="field_wg_mtu">MTU WireGuard</string>
+    <string name="field_sni_override">SNI Override (опционально)</string>
+    <string name="field_username_opt">Логин (необязательно)</string>
+    <string name="field_password_opt">Пароль (необязательно)</string>
+    <string name="field_allow_ipv6">Разрешить IPv6 через узел</string>
+    <string name="field_udp_associate">Поддержка UDP ASSOCIATE</string>
+    <string name="field_remote_dns">Удалённое разрешение DNS (ATYP Domain)</string>
+    <string name="field_plaintext_auth">Разрешить открытый пароль без TLS (RFC 1929)</string>
+    <string name="field_classical_curves">Откат на классические кривые TLS</string>
+    <string name="import_node_title">Импорт WireGuard .conf или URI прокси</string>
+    <string name="import_node_hint">Вставьте содержимое WireGuard .conf или socks5:// / http:// / https://</string>
+    <string name="caps_declared">Заявлено: %1$s</string>
+    <string name="caps_verified">Проверено: %1$s</string>
+
+    <string name="prot_kill_switch_title">Kill Switch и системная блокировка</string>
+    <string name="always_on_active">Always-on вкл</string>
+    <string name="always_on_inactive">Always-on выкл</string>
+    <string name="lockdown_active">Lockdown активен</string>
+    <string name="lockdown_inactive">Lockdown выкл</string>
+    <string name="prot_lan_lockdown_warn">При строгом Kill Switch или Lockdown локальные подсети блокируются.</string>
+    <string name="prot_mandatory_tunnel_default">Обязательный туннель по умолчанию</string>
+    <string name="prot_open_android_vpn_settings">Открыть настройки VPN Android</string>
+    <string name="prot_dns_title">Политика DNS</string>
+    <string name="field_doh_url">DoH URL (https://…)</string>
+    <string name="field_dot_host">DoT Хост</string>
+    <string name="field_dot_port">DoT Порт</string>
+    <string name="field_bootstrap_ips">Bootstrap IP (через запятую)</string>
+    <string name="field_plain_dns_ips">UDP DNS серверы (через запятую)</string>
+    <string name="prot_open_network_settings">Настройки сети</string>
+    <string name="prot_network_options">Сеть и автозапуск</string>
+    <string name="prot_ipv6">Поддержка IPv6</string>
+    <string name="prot_lan">Разрешить локальную сеть (LAN)</string>
+    <string name="prot_autostart">Автозапуск после перезагрузки</string>
+    <string name="prot_privacy_note">BootFI не ведёт историю сайтов и не хранит SSID/BSSID.</string>
+
+    <string name="diag_summary_title">Сводка и обезличенный отчёт</string>
+    <string name="diag_counters">Сеть gen %1$d · Правила v%2$d · Отправлено %3$d Б · Получено %4$d Б</string>
+    <string name="diag_net_identity">Транспорт: %1$s · ID сети: %2$s · Private DNS: %3$s</string>
+    <string name="diag_generate_preview">Собрать предпросмотр</string>
+    <string name="diag_preview_title">Предпросмотр отчёта (без секретов)</string>
+    <string name="diag_events_title">Последние события маршрутизации</string>
+    <string name="diag_events_empty">Событий пока нет</string>
+
+    <string name="adv_routing_mtu_title">Маршрутизация и MTU</string>
+    <string name="adv_auto_routing">Автоматический выбор лучшего пути</string>
+    <string name="adv_tun_mtu">TUN MTU</string>
+    <string name="adv_wg_mtu">WireGuard MTU</string>
+    <string name="adv_local_compat_title">Локальная совместимость (без root)</string>
+    <string name="adv_local_compat_enable">Включить профиль локальной совместимости</string>
+    <string name="adv_local_compat_note">В userspace доступны нарезка TCP/TLS-записей и UDP/QUIC-приёмы. Сырые фейки пакетов уровня WinDivert на Android без root невозможны.</string>
+    <string name="adv_tls_record_split">Разбиение TLS ClientHello (tlsrec)</string>
+    <string name="adv_quic_upgrade">QUIC v2 заголовок-приманка (UDP)</string>
+    <string name="adv_tcp_split_pos">Позиция разреза TCP (байт)</string>
+    <string name="adv_udp_decoy_count">UDP-приманки (QUIC Initial)</string>
+    <string name="adv_udplen_pad">Дополнение размера UDP (байт)</string>
+    <string name="adv_prefer_ipv4">Предпочитать IPv4 для DNS</string>
+    <string name="adv_profile_mgmt_title">Профили и откат</string>
+    <string name="adv_named_profiles">Сохранённые профили</string>
+    <string name="adv_new_profile_hint">Имя нового профиля</string>
+    <string name="adv_export_profile">Копировать JSON</string>
+    <string name="adv_rollback">Откатить к рабочему</string>
+    <string name="adv_import_json_hint">Вставьте JSON профиля для предпросмотра</string>
+    <string name="adv_preview_import">Проверить импорт</string>
+    <string name="adv_import_valid">Профиль корректен (%1$d узлов)</string>
+    <string name="adv_import_diff">Режим Kill Switch: %1$s · DNS: %2$s · Правил приложений: %3$d</string>
+
+    <string name="adv_updates_title">Обновления (GitHub Releases)</string>
+    <string name="adv_auto_check_updates">Автопроверка при запуске (opt-in)</string>
+    <string name="adv_current_version">Установлена версия: %1$s (%2$s)</string>
+    <string name="adv_update_available">Доступна версия %1$s</string>
+    <string name="adv_update_latest">У вас установлена актуальная версия</string>
+    <string name="adv_update_verified">SHA-256 проверен, открыт установщик Android</string>
+    <string name="adv_update_perm_needed">Разрешите установку из этого источника в настройках Android и нажмите снова</string>
+    <string name="adv_about_title">О приложении и лицензии</string>
+    <string name="adv_about_body">BootFI распространяется по двойной лицензии MIT OR Apache-2.0. Основные компоненты: Rust Core (smoltcp, boringtun, rustls, tokio) и Kotlin + Jetpack Compose.</string>
+
+    <string name="feedback_copied">Скопировано в буфер обмена</string>
+    <string name="feedback_saved">Сохранено</string>
+    <string name="feedback_rollback_ok">Восстановлен последний рабочий профиль</string>
+    <string name="feedback_rollback_none">Сохранённый рабочий снимок не найден</string>
+
+    <string name="error_tun_establish">Не удалось создать TUN-интерфейс (нет разрешения VPN)</string>
+    <string name="error_tun_dup">Не удалось передать дескриптор TUN в ядро</string>
+</resources>

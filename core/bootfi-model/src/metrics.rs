@@ -1,0 +1,112 @@
+use crate::config::NodeId;
+use crate::net::NetworkIdentity;
+use crate::reason::{CapabilityState, DecisionAction, DecisionReason, FailureClass};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, VecDeque};
+
+pub type SessionId = u64;
+pub type NetworkGeneration = u64;
+pub type PolicyVersion = u64;
+
+/// Compact sanitized runtime event emitted to UI/diagnostics (never contains secrets or URLs).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EngineEvent {
+    pub timestamp_ms: u64,
+    pub session_id: SessionId,
+    pub network_generation: NetworkGeneration,
+    pub policy_version: PolicyVersion,
+    pub kind: EngineEventKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum EngineEventKind {
+    Ready,
+    Stopped,
+    RouteDecision {
+        app_id: String,
+        action: DecisionAction,
+        reason: DecisionReason,
+    },
+    NodeHealthChanged {
+        node_id: NodeId,
+        health: NodeHealthState,
+        failure_class: Option<FailureClass>,
+    },
+    PolicyUpdated {
+        policy_version: PolicyVersion,
+    },
+    NetworkChanged {
+        network_generation: NetworkGeneration,
+        captive_portal: bool,
+    },
+    IngressStormSuppressed {
+        reason: DecisionReason,
+        total_count: u64,
+    },
+}
+
+/// Bounded in-memory event ring buffer.
+#[derive(Debug, Clone)]
+pub struct EventRingBuffer {
+    capacity: usize,
+    items: VecDeque<EngineEvent>,
+}
+
+impl EventRingBuffer {
+    pub fn new(capacity: usize) -> Self {
+        Self {
+            capacity: capacity.max(1),
+            items: VecDeque::with_capacity(capacity.max(1)),
+        }
+    }
+
+    pub fn push(&mut self, event: EngineEvent) {
+        if self.items.len() == self.capacity {
+            self.items.pop_front();
+        }
+        self.items.push_back(event);
+    }
+
+    pub fn snapshot(&self) -> Vec<EngineEvent> {
+        self.items.iter().cloned().collect()
+    }
+}
+
+/// Health classification of a configured node.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NodeHealthState {
+    Unknown,
+    Healthy,
+    Cooldown { until_ms: u64 },
+    NeedsFix { reason: FailureClass },
+}
+
+/// Sanitized status snapshot of a single node for UI and diagnostics.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeStatusSnapshot {
+    pub node_id: NodeId,
+    pub health: NodeHealthState,
+    pub capabilities: CapabilityState,
+    pub consecutive_failures: u32,
+    pub success_count: u64,
+    pub failure_count: u64,
+    pub last_rtt_ms: Option<u32>,
+}
+
+/// Aggregate sanitized diagnostic report safe to preview and export.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiagnosticSnapshot {
+    pub session_id: SessionId,
+    pub active: bool,
+    pub network_generation: NetworkGeneration,
+    pub policy_version: PolicyVersion,
+    pub network_identity: NetworkIdentity,
+    pub active_flows: u64,
+    pub blocked_flows: u64,
+    pub total_up_bytes: u64,
+    pub total_down_bytes: u64,
+    pub nodes: BTreeMap<NodeId, NodeStatusSnapshot>,
+    pub recent_events: Vec<EngineEvent>,
+}

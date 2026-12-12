@@ -1,0 +1,2644 @@
+use crate::ip_parse::{
+    build_icmp_ptb, build_ipv4_udp_packet, build_ipv6_udp_packet, build_tcp_rst_reply,
+    is_ip_in_cidrs, parse_ip_packet, rewrite_packet_ip, L4Proto,
+};
+use crate::netstack::TcpUserspaceStack;
+use crate::tun_io::TunHandle;
+use bootfi_model::{
+    AppOwner, CaptivePortalPolicy, DecisionAction, DecisionReason, DiagnosticSnapshot, DnsConfig,
+    EngineEvent, EngineEventKind, EventRingBuffer, FailureClass, FlowKey, IpFamily, LanPolicy,
+    NetworkGeneration, NetworkState, NodeConfig, NodeHealthState, NodeId, NodeKind, PolicyVersion,
+    ProfileConfig, QualityProfile, SecretBundle, SessionId, TransportProto,
+};
+use bootfi_policy::{
+    evaluate_policy, Clock, FlowContext, FlowTransferStats, IngressStormSampler, PolicyDecision,
+    RouteEngine, RouteOutcome, RouteQuery, RouteSample, SystemClock,
+};
+use bootfi_transport::{
+    bind_udp_protected, build_dns_error_response, connect_tcp_protected, dns_response_rcode,
+    has_dns_rebinding_answer, http_connect, https_connect, parse_dns_question, resolve_dns_doh,
+    resolve_dns_doh_over_stream, resolve_dns_dot, resolve_dns_dot_over_stream,
+    resolve_dns_tcp_over_stream, resolve_dns_udp, send_udp_with_compat, socks5_connect,
+    socks5_udp_associate, write_tcp_initial_with_compat, DnsCacheKey, IsolatedDnsCache, ProxyAuth,
+    ProxyTarget, SharedProtector, TlsClientProfile, TlsStream, TransportError, WireGuardTunnel,
+};
+use parking_lot::Mutex;
+use std::collections::{HashMap, HashSet};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tokio::sync::{mpsc, oneshot};
+
+const TCP_READ_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+const TCP_HALF_CLOSE_TIMEOUT: Duration = Duration::from_secs(15);
+const BLACKHOLE_WATCHDOG_BYTES: u64 = 16_384;
+const BLACKHOLE_WATCHDOG_SECS: u64 = 10;
+const WG_FLOW_IDLE_MS: u64 = 180_000;
+const WG_DNS_NAT_TTL_MS: u64 = 15_000;
+
+/// Resolves the Android app UID/package owning a flow from TUN.
+pub trait OwnerResolver: Send + Sync {
+    fn resolve_owner(&self, proto: TransportProto, src: SocketAddr, dst: SocketAddr) -> AppOwner;
+}
+
+/// Callback sink for sanitized engine lifecycle and route events.
+pub trait EventSink: Send + Sync {
+    fn on_event(&self, event: EngineEvent);
+}
+
+#[derive(Debug, Default)]
+pub struct NoopEventSink;
+
+impl EventSink for NoopEventSink {
+    fn on_event(&self, _event: EngineEvent) {}
+}
+
+#[derive(Debug, Clone)]
+pub struct BootfiSessionConfig {
+    pub session_id: SessionId,
+    pub own_package_name: String,
+    pub profile: ProfileConfig,
+    pub secrets: SecretBundle,
+    pub network: NetworkState,
+    pub tun_dns_ip: IpAddr,
+    pub tun_dns_ipv6: Option<IpAddr>,
+    pub direct_dns_server: Option<SocketAddr>,
+    pub wg_dns_server: Option<SocketAddr>,
+    pub max_flows: usize,
+    pub max_total_queue_bytes: usize,
+    pub connect_timeout: Duration,
+    pub tls_extra_roots_pem: Vec<Vec<u8>>,
+    /// Optional test/bench IP mapping (e.g. RFC 5737 TEST-NET IP -> loopback) for isolated bench runs.
+    pub connect_addr_map: HashMap<IpAddr, IpAddr>,
+}
+
+impl Default for BootfiSessionConfig {
+    fn default() -> Self {
+        Self {
+            session_id: 1,
+            own_package_name: "org.bootfi.android".to_string(),
+            profile: ProfileConfig::default(),
+            secrets: SecretBundle::default(),
+            network: NetworkState::default(),
+            tun_dns_ip: IpAddr::V4(Ipv4Addr::new(10, 88, 0, 2)),
+            tun_dns_ipv6: Some(IpAddr::V6(Ipv6Addr::new(0xfd00, 0xb007, 0, 0, 0, 0, 0, 2))),
+            direct_dns_server: None,
+            wg_dns_server: None,
+            max_flows: 256,
+            max_total_queue_bytes: 16 * 1024 * 1024,
+            connect_timeout: Duration::from_secs(5),
+            tls_extra_roots_pem: Vec::new(),
+            connect_addr_map: HashMap::new(),
+        }
+    }
+}
+
+enum SessionCmd {
+    UpdatePolicy {
+        profile: Box<ProfileConfig>,
+        secrets: Box<SecretBundle>,
+        reply: oneshot::Sender<Result<PolicyVersion, String>>,
+    },
+    NotifyNetworkChange {
+        network: NetworkState,
+        reply: oneshot::Sender<()>,
+    },
+    GetStatus(oneshot::Sender<DiagnosticSnapshot>),
+    Stop(oneshot::Sender<()>),
+}
+
+enum TelemetryMsg {
+    FlowOutcome {
+        node_id: NodeId,
+        session_id: SessionId,
+        net_gen: NetworkGeneration,
+        policy_ver: PolicyVersion,
+        proto: TransportProto,
+        family: IpFamily,
+        quality: QualityProfile,
+        rtt_ms: Option<u32>,
+        up_bytes: u64,
+        down_bytes: u64,
+        is_one_way: bool,
+        failure: Option<FailureClass>,
+    },
+    UdpNatClosed(FlowKey),
+    WgDecapsulatedPacket {
+        node_id: NodeId,
+        packet: Vec<u8>,
+    },
+    WgTunnelFailure {
+        node_id: NodeId,
+        session_id: SessionId,
+        net_gen: NetworkGeneration,
+        policy_ver: PolicyVersion,
+        failure: FailureClass,
+        fatal: bool,
+    },
+}
+
+/// Thread-safe handle to control a running `BootfiSession`.
+#[derive(Clone)]
+pub struct BootfiSessionHandle {
+    cmd_tx: mpsc::Sender<SessionCmd>,
+}
+
+impl BootfiSessionHandle {
+    pub async fn update_policy(
+        &self,
+        profile: ProfileConfig,
+        secrets: SecretBundle,
+    ) -> Result<PolicyVersion, String> {
+        let (tx, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(SessionCmd::UpdatePolicy {
+                profile: Box::new(profile),
+                secrets: Box::new(secrets),
+                reply: tx,
+            })
+            .await
+            .map_err(|_| "session command channel closed".to_string())?;
+        rx.await
+            .map_err(|_| "session dropped before policy reply".to_string())?
+    }
+
+    pub async fn notify_network_change(&self, network: NetworkState) -> Result<(), String> {
+        let (tx, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(SessionCmd::NotifyNetworkChange { network, reply: tx })
+            .await
+            .map_err(|_| "session command channel closed".to_string())?;
+        rx.await
+            .map_err(|_| "session dropped before network reply".to_string())
+    }
+
+    pub async fn status(&self) -> Result<DiagnosticSnapshot, String> {
+        let (tx, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(SessionCmd::GetStatus(tx))
+            .await
+            .map_err(|_| "session command channel closed".to_string())?;
+        rx.await
+            .map_err(|_| "session dropped before status reply".to_string())
+    }
+
+    /// Idempotent bounded shutdown waiting for the TUN loop and sockets to terminate.
+    pub async fn stop(&self, timeout: Duration) {
+        let (tx, rx) = oneshot::channel();
+        if self.cmd_tx.send(SessionCmd::Stop(tx)).await.is_ok() {
+            let _ = tokio::time::timeout(timeout, rx).await;
+        }
+    }
+}
+
+struct ActiveWgEntry {
+    tunnel: Arc<WireGuardTunnel>,
+    tx: mpsc::Sender<Vec<u8>>,
+    tx_task: tokio::task::JoinHandle<()>,
+    rx_task: tokio::task::JoinHandle<()>,
+    local_ipv4: Option<IpAddr>,
+    local_ipv6: Option<IpAddr>,
+    allowed_ips: Vec<String>,
+    default_tun_v4: IpAddr,
+    default_tun_v6: IpAddr,
+}
+
+impl ActiveWgEntry {
+    fn shutdown(self) {
+        self.tx_task.abort();
+        self.rx_task.abort();
+    }
+
+    fn local_ip_for(&self, family_ip: IpAddr) -> Option<IpAddr> {
+        match family_ip {
+            IpAddr::V4(_) => self.local_ipv4,
+            IpAddr::V6(_) => self.local_ipv6,
+        }
+    }
+
+    fn default_tun_ip_for(&self, family_ip: IpAddr) -> IpAddr {
+        match family_ip {
+            IpAddr::V4(_) => self.default_tun_v4,
+            IpAddr::V6(_) => self.default_tun_v6,
+        }
+    }
+}
+
+struct WgFlowMeta {
+    node_id: NodeId,
+    app_pkg: String,
+    tun_client_ip: IpAddr,
+    last_active_ms: u64,
+    is_bypass: bool,
+}
+
+struct UdpNatEntry {
+    node_id: NodeId,
+    app_pkg: String,
+    tx: mpsc::Sender<Vec<u8>>,
+    task: tokio::task::JoinHandle<()>,
+    is_bypass: bool,
+}
+
+#[derive(Clone)]
+struct TcpFlowMeta {
+    app_pkg: String,
+    is_bypass: bool,
+}
+
+#[derive(Clone)]
+struct WgDnsNatEntry {
+    orig_dns_ip: IpAddr,
+    orig_dns_port: u16,
+    orig_client_ip: IpAddr,
+    created_ms: u64,
+}
+
+/// Core BootFI packet/session engine.
+pub struct BootfiSession;
+
+impl BootfiSession {
+    /// Starts the session loop; emits `EngineEventKind::Ready` only after TUN and rules are active.
+    pub fn start(
+        cfg: BootfiSessionConfig,
+        tun: TunHandle,
+        protector: SharedProtector,
+        owner_resolver: Arc<dyn OwnerResolver>,
+        event_sink: Arc<dyn EventSink>,
+        clock: Arc<dyn Clock>,
+    ) -> BootfiSessionHandle {
+        let (cmd_tx, cmd_rx) = mpsc::channel(64);
+        tokio::spawn(async move {
+            run_session_loop(
+                cfg,
+                tun,
+                protector,
+                owner_resolver,
+                event_sink,
+                clock,
+                cmd_rx,
+            )
+            .await;
+        });
+        BootfiSessionHandle { cmd_tx }
+    }
+
+    pub fn start_with_system_clock(
+        cfg: BootfiSessionConfig,
+        tun: TunHandle,
+        protector: SharedProtector,
+        owner_resolver: Arc<dyn OwnerResolver>,
+        event_sink: Arc<dyn EventSink>,
+    ) -> BootfiSessionHandle {
+        Self::start(
+            cfg,
+            tun,
+            protector,
+            owner_resolver,
+            event_sink,
+            Arc::new(SystemClock),
+        )
+    }
+}
+
+type WgDnsNatMap = Arc<Mutex<HashMap<(IpAddr, u16), WgDnsNatEntry>>>;
+
+struct SessionState {
+    session_id: SessionId,
+    own_package_name: String,
+    profile: ProfileConfig,
+    secrets: SecretBundle,
+    network: NetworkState,
+    tun_dns_ip: IpAddr,
+    tun_dns_ipv6: Option<IpAddr>,
+    direct_dns_server: Option<SocketAddr>,
+    wg_dns_server: Option<SocketAddr>,
+    max_flows: usize,
+    connect_timeout: Duration,
+    tls_extra_roots_pem: Vec<Vec<u8>>,
+    connect_addr_map: HashMap<IpAddr, IpAddr>,
+    policy_version: PolicyVersion,
+    route_engine: RouteEngine,
+    netstack: TcpUserspaceStack,
+    tcp_flow_meta: HashMap<FlowKey, TcpFlowMeta>,
+    wg_tunnels: HashMap<NodeId, ActiveWgEntry>,
+    wg_flows: HashMap<FlowKey, WgFlowMeta>,
+    wg_dns_nat: WgDnsNatMap,
+    udp_nat: HashMap<FlowKey, UdpNatEntry>,
+    dns_cache: Arc<IsolatedDnsCache>,
+    storm_sampler: IngressStormSampler<DecisionReason>,
+    events: EventRingBuffer,
+    blocked_flows: u64,
+    total_up_bytes: u64,
+    total_down_bytes: u64,
+    protector: SharedProtector,
+    owner_resolver: Arc<dyn OwnerResolver>,
+    event_sink: Arc<dyn EventSink>,
+    clock: Arc<dyn Clock>,
+    telemetry_tx: mpsc::Sender<TelemetryMsg>,
+    tun_out_tx: mpsc::Sender<Vec<u8>>,
+}
+
+impl SessionState {
+    fn emit_event(&mut self, kind: EngineEventKind) {
+        let ev = EngineEvent {
+            timestamp_ms: self.clock.now_ms(),
+            session_id: self.session_id,
+            network_generation: self.network.generation,
+            policy_version: self.policy_version,
+            kind,
+        };
+        self.events.push(ev.clone());
+        self.event_sink.on_event(ev);
+    }
+
+    fn node_by_id(&self, id: &str) -> Option<&NodeConfig> {
+        self.profile.nodes.iter().find(|n| n.id == id && n.enabled)
+    }
+
+    fn is_tun_dns_ip(&self, ip: IpAddr) -> bool {
+        ip == self.tun_dns_ip || self.tun_dns_ipv6 == Some(ip)
+    }
+
+    fn active_direct_dns(&self, family_ip: IpAddr) -> SocketAddr {
+        if let Some(s) = self.direct_dns_server {
+            return s;
+        }
+        if let Some(ip) = self
+            .network
+            .dns_servers
+            .iter()
+            .find(|ip| IpFamily::from_ip(**ip) == IpFamily::from_ip(family_ip))
+            .or_else(|| self.network.dns_servers.first())
+        {
+            return SocketAddr::new(*ip, 53);
+        }
+        match family_ip {
+            IpAddr::V4(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 53),
+            IpAddr::V6(_) => SocketAddr::new(
+                IpAddr::V6(Ipv6Addr::new(0x2606, 0x4700, 0x4700, 0, 0, 0, 0, 0x1111)),
+                53,
+            ),
+        }
+    }
+
+    fn record_block_event(&mut self, app_id: &str, reason: DecisionReason, pkt: &[u8]) {
+        self.blocked_flows = self.blocked_flows.saturating_add(1);
+        let (should_log, count) = self.storm_sampler.record(reason);
+        if should_log {
+            if count > 2 {
+                self.emit_event(EngineEventKind::IngressStormSuppressed {
+                    reason,
+                    total_count: count,
+                });
+            } else {
+                self.emit_event(EngineEventKind::RouteDecision {
+                    app_id: app_id.to_string(),
+                    action: DecisionAction::Block,
+                    reason,
+                });
+            }
+        }
+        if let Some(rst) = build_tcp_rst_reply(pkt) {
+            let _ = self.tun_out_tx.try_send(rst);
+        } else if let Some(parsed) = parse_ip_packet(pkt) {
+            if parsed.proto == L4Proto::Udp && parsed.dst_port == 53 {
+                if let Some(err_dns) =
+                    build_dns_error_response(&pkt[parsed.payload_offset..parsed.total_len], 5)
+                {
+                    self.send_udp_reply_to_tun(
+                        SocketAddr::new(parsed.dst_ip, parsed.dst_port),
+                        SocketAddr::new(parsed.src_ip, parsed.src_port),
+                        &err_dns,
+                    );
+                }
+            }
+        }
+    }
+
+    fn send_udp_reply_to_tun(&self, src: SocketAddr, dst: SocketAddr, payload: &[u8]) {
+        let pkt = match (src, dst) {
+            (SocketAddr::V4(s), SocketAddr::V4(d)) => build_ipv4_udp_packet(s, d, payload),
+            (SocketAddr::V6(s), SocketAddr::V6(d)) => build_ipv6_udp_packet(s, d, payload),
+            _ => return,
+        };
+        let _ = self.tun_out_tx.try_send(pkt);
+    }
+
+    fn snapshot(&self) -> DiagnosticSnapshot {
+        DiagnosticSnapshot {
+            session_id: self.session_id,
+            active: true,
+            network_generation: self.network.generation,
+            policy_version: self.policy_version,
+            network_identity: self.network.identity.clone(),
+            active_flows: (self.netstack.active_flow_count()
+                + self.udp_nat.len()
+                + self.wg_flows.len()) as u64,
+            blocked_flows: self.blocked_flows,
+            total_up_bytes: self.total_up_bytes,
+            total_down_bytes: self.total_down_bytes,
+            nodes: self.route_engine.snapshot(),
+            recent_events: self.events.snapshot(),
+        }
+    }
+
+    fn cleanup_finished_tcp_meta(&mut self) {
+        self.tcp_flow_meta.retain(|k, _| self.netstack.has_flow(k));
+    }
+
+    async fn handle_tun_packet(&mut self, mut pkt: Vec<u8>) {
+        let now_ms = self.clock.now_ms();
+        if pkt.len() > usize::from(self.profile.mtu.tun_mtu) {
+            if let Some(ptb) = build_icmp_ptb(&pkt, self.profile.mtu.tun_mtu) {
+                let _ = self.tun_out_tx.try_send(ptb);
+            }
+            return;
+        }
+
+        let Some(parsed) = parse_ip_packet(&pkt) else {
+            return;
+        };
+        let Some(flow_key) = parsed.flow_key() else {
+            return;
+        };
+
+        // 1. Existing WireGuard IP flow: enforce health, AllowedIPs & NAT before sending.
+        if let Some(meta) = self.wg_flows.get_mut(&flow_key) {
+            let wg_node_id = meta.node_id.clone();
+            meta.last_active_ms = now_ms;
+            let is_healthy = !matches!(
+                self.route_engine.node_health(&wg_node_id),
+                Some(NodeHealthState::Cooldown { .. } | NodeHealthState::NeedsFix { .. })
+            );
+            if is_healthy {
+                if let Some(wg_entry) = self.wg_tunnels.get(&wg_node_id) {
+                    if !is_ip_in_cidrs(parsed.dst_ip, &wg_entry.allowed_ips) {
+                        self.wg_flows.remove(&flow_key);
+                        self.record_block_event(
+                            "active_wg",
+                            DecisionReason::MandatoryNodeUnavailable,
+                            &pkt,
+                        );
+                        return;
+                    }
+                    if pkt.len() > usize::from(wg_entry.tunnel.mtu()) {
+                        if let Some(ptb) = build_icmp_ptb(&pkt, wg_entry.tunnel.mtu()) {
+                            let _ = self.tun_out_tx.try_send(ptb);
+                        }
+                        return;
+                    }
+                    let Some(wg_local_ip) = wg_entry.local_ip_for(parsed.src_ip) else {
+                        self.wg_flows.remove(&flow_key);
+                        self.record_block_event(
+                            "active_wg",
+                            DecisionReason::NoIpv6SupportOnRoute,
+                            &pkt,
+                        );
+                        return;
+                    };
+                    if wg_local_ip != parsed.src_ip
+                        && !rewrite_packet_ip(&mut pkt, Some(wg_local_ip), None)
+                    {
+                        return;
+                    }
+                    let pkt_len = pkt.len() as u64;
+                    if wg_entry.tx.try_send(pkt).is_ok() {
+                        self.total_up_bytes = self.total_up_bytes.saturating_add(pkt_len);
+                    }
+                    if parsed.tcp.is_some_and(|t| t.rst) {
+                        self.wg_flows.remove(&flow_key);
+                    }
+                    return;
+                }
+            }
+            self.wg_flows.remove(&flow_key);
+            self.record_block_event("active_wg", DecisionReason::MandatoryNodeUnavailable, &pkt);
+            return;
+        }
+
+        // 2. Existing smoltcp TCP stream flow (allow clean 5-tuple reuse when old flow is in TimeWait/Closed).
+        if parsed.proto == L4Proto::Tcp && self.netstack.has_flow(&flow_key) {
+            let is_fresh_syn = parsed.tcp.is_some_and(|t| t.syn && !t.ack);
+            if !(is_fresh_syn && self.netstack.evict_if_finished(&flow_key)) {
+                let out_pkts = self.netstack.process_packet(Some(pkt), now_ms);
+                for out in out_pkts {
+                    let _ = self.tun_out_tx.try_send(out);
+                }
+                self.cleanup_finished_tcp_meta();
+                return;
+            }
+            self.tcp_flow_meta.remove(&flow_key);
+        }
+
+        // 3. Existing UDP NAT flow (non-WireGuard).
+        if parsed.proto == L4Proto::Udp {
+            if let Some(nat) = self.udp_nat.get(&flow_key) {
+                let payload = pkt[parsed.payload_offset..parsed.total_len].to_vec();
+                self.total_up_bytes = self.total_up_bytes.saturating_add(payload.len() as u64);
+                let _ = nat.tx.try_send(payload);
+                return;
+            }
+        }
+
+        // 4. New flow (or DNS datagram): resolve owner, evaluate policy, select route.
+        let src_sa = SocketAddr::new(parsed.src_ip, parsed.src_port);
+        let dst_sa = SocketAddr::new(parsed.dst_ip, parsed.dst_port);
+        let owner = self
+            .owner_resolver
+            .resolve_owner(flow_key.proto, src_sa, dst_sa);
+        let app_label = match &owner {
+            AppOwner::Known { package_name, .. } => package_name.clone(),
+            AppOwner::Unknown => "unknown".to_string(),
+            AppOwner::LocalProxy { client_id } => client_id.clone(),
+        };
+
+        let ctx = FlowContext {
+            is_tun_dns: flow_key.is_dns_port() && self.is_tun_dns_ip(flow_key.dst_ip),
+        };
+        let decision =
+            evaluate_policy(&self.profile, &flow_key, &owner, &self.network, ctx, now_ms);
+
+        let (candidates, quality, policy_reason) = match decision {
+            PolicyDecision::Block { reason } => {
+                self.record_block_event(&app_label, reason, &pkt);
+                return;
+            }
+            PolicyDecision::AllowCandidates {
+                candidates,
+                quality,
+                primary_reason,
+                private_dns_conflict: _,
+            } => (candidates, quality, primary_reason),
+        };
+        let is_bypass = policy_reason == DecisionReason::CaptivePortalBypass;
+
+        // Never retry TCP non-SYN packets if they didn't match an existing flow.
+        if let Some(tcp) = parsed.tcp {
+            if !tcp.syn || tcp.ack {
+                return;
+            }
+        }
+
+        let (sel, ordered_candidates) =
+            self.route_engine.select_route_with_fallbacks(&RouteQuery {
+                candidates: &candidates,
+                proto: flow_key.proto,
+                requested_family: flow_key.ip_family(),
+                quality,
+                auto_routing: self.profile.auto_routing,
+                allow_v6_to_v4_fallback: true,
+                now_ms,
+            });
+
+        let node_id = match sel.action {
+            DecisionAction::Allow { node_id } => node_id,
+            DecisionAction::Block => {
+                self.record_block_event(&app_label, sel.reason, &pkt);
+                return;
+            }
+        };
+
+        let Some(node_cfg) = self.node_by_id(&node_id).cloned() else {
+            self.record_block_event(&app_label, DecisionReason::MandatoryNodeUnavailable, &pkt);
+            return;
+        };
+
+        let decision_reason = match (&node_cfg.kind, policy_reason) {
+            (NodeKind::LocalCompat(_), r) if r != DecisionReason::CaptivePortalBypass => {
+                DecisionReason::LocalCompatSelected
+            }
+            (_, r) => r,
+        };
+        self.emit_event(EngineEventKind::RouteDecision {
+            app_id: app_label.clone(),
+            action: DecisionAction::Allow {
+                node_id: node_id.clone(),
+            },
+            reason: decision_reason,
+        });
+
+        // 4a. Intercept UDP DNS queries on port 53 strictly over the permitted node.
+        if flow_key.is_dns_port() && flow_key.proto == TransportProto::Udp {
+            let query_bytes = pkt[parsed.payload_offset..parsed.total_len].to_vec();
+            self.spawn_udp_dns_handler(node_cfg, src_sa, dst_sa, query_bytes, now_ms)
+                .await;
+            return;
+        }
+
+        // 4a-bis. Intercept TCP DNS queries on port 53 targeting TUN DNS sinks.
+        if flow_key.is_dns_port() && flow_key.proto == TransportProto::Tcp && ctx.is_tun_dns {
+            let Some((to_up_rx, from_up_tx)) =
+                self.netstack.open_flow(flow_key.clone(), node_id.clone())
+            else {
+                self.record_block_event(&app_label, DecisionReason::ResourceLimitExceeded, &pkt);
+                return;
+            };
+            self.tcp_flow_meta.insert(
+                flow_key.clone(),
+                TcpFlowMeta {
+                    app_pkg: app_label,
+                    is_bypass,
+                },
+            );
+            let out_pkts = self.netstack.process_packet(Some(pkt), now_ms);
+            for out in out_pkts {
+                let _ = self.tun_out_tx.try_send(out);
+            }
+            self.spawn_tcp_dns_bridge(node_cfg, dst_sa, to_up_rx, from_up_tx, now_ms);
+            return;
+        }
+
+        // 4b. WireGuard IP-tunnel fast path (bypasses smoltcp TCP reassembly).
+        if let NodeKind::WireGuard(_) = &node_cfg.kind {
+            if self.wg_flows.len() >= self.max_flows {
+                self.evict_stale_wg_flows(now_ms);
+            }
+            if self.wg_flows.len() >= self.max_flows {
+                self.record_block_event(&app_label, DecisionReason::ResourceLimitExceeded, &pkt);
+                return;
+            }
+            if let Err(reason) = self.ensure_wg_tunnel(&node_cfg).await {
+                self.record_block_event(&app_label, reason, &pkt);
+                return;
+            }
+            let Some(wg_entry) = self.wg_tunnels.get(&node_id) else {
+                self.record_block_event(&app_label, DecisionReason::MandatoryNodeUnavailable, &pkt);
+                return;
+            };
+            if !is_ip_in_cidrs(parsed.dst_ip, &wg_entry.allowed_ips) {
+                self.record_block_event(&app_label, DecisionReason::MandatoryNodeUnavailable, &pkt);
+                return;
+            }
+            if pkt.len() > usize::from(wg_entry.tunnel.mtu()) {
+                if let Some(ptb) = build_icmp_ptb(&pkt, wg_entry.tunnel.mtu()) {
+                    let _ = self.tun_out_tx.try_send(ptb);
+                }
+                return;
+            }
+            let Some(wg_local_ip) = wg_entry.local_ip_for(parsed.src_ip) else {
+                self.record_block_event(&app_label, DecisionReason::NoIpv6SupportOnRoute, &pkt);
+                return;
+            };
+            if wg_local_ip != parsed.src_ip && !rewrite_packet_ip(&mut pkt, Some(wg_local_ip), None)
+            {
+                return;
+            }
+            self.wg_flows.insert(
+                flow_key,
+                WgFlowMeta {
+                    node_id: node_id.clone(),
+                    app_pkg: app_label,
+                    tun_client_ip: parsed.src_ip,
+                    last_active_ms: now_ms,
+                    is_bypass,
+                },
+            );
+            let pkt_len = pkt.len() as u64;
+            if wg_entry.tx.try_send(pkt).is_ok() {
+                self.total_up_bytes = self.total_up_bytes.saturating_add(pkt_len);
+            }
+            return;
+        }
+
+        // 4c. UDP via Direct / LocalCompat / SOCKS5 UDP ASSOCIATE.
+        if flow_key.proto == TransportProto::Udp {
+            let payload = pkt[parsed.payload_offset..parsed.total_len].to_vec();
+            self.open_udp_nat(
+                flow_key, node_cfg, app_label, is_bypass, src_sa, dst_sa, payload, quality,
+            )
+            .await;
+            return;
+        }
+
+        // 4d. TCP via smoltcp -> Direct / LocalCompat / SOCKS5 / HTTP / HTTPS CONNECT (up to 2-candidate pre-data failover).
+        let Some((to_up_rx, from_up_tx)) =
+            self.netstack.open_flow(flow_key.clone(), node_id.clone())
+        else {
+            self.record_block_event(&app_label, DecisionReason::ResourceLimitExceeded, &pkt);
+            return;
+        };
+        self.tcp_flow_meta.insert(
+            flow_key.clone(),
+            TcpFlowMeta {
+                app_pkg: app_label,
+                is_bypass,
+            },
+        );
+
+        let out_pkts = self.netstack.process_packet(Some(pkt), now_ms);
+        for out in out_pkts {
+            let _ = self.tun_out_tx.try_send(out);
+        }
+
+        let mut candidate_configs = Vec::with_capacity(2);
+        for (cid, eff_fam) in ordered_candidates.into_iter().take(2) {
+            if let Some(cfg) = self.node_by_id(&cid).cloned() {
+                if !matches!(cfg.kind, NodeKind::WireGuard(_)) {
+                    candidate_configs.push((cfg, eff_fam));
+                }
+            }
+        }
+        if candidate_configs.is_empty() {
+            candidate_configs.push((node_cfg, sel.effective_family));
+        }
+
+        self.spawn_tcp_upstream_bridge(flow_key, candidate_configs, quality, to_up_rx, from_up_tx);
+    }
+
+    fn evict_stale_wg_flows(&mut self, now_ms: u64) {
+        self.wg_flows
+            .retain(|_, meta| now_ms.saturating_sub(meta.last_active_ms) < WG_FLOW_IDLE_MS);
+    }
+
+    async fn ensure_wg_tunnel(&mut self, node: &NodeConfig) -> Result<(), DecisionReason> {
+        if self.wg_tunnels.contains_key(&node.id) {
+            return Ok(());
+        }
+        let NodeKind::WireGuard(ref wg_cfg) = node.kind else {
+            return Err(DecisionReason::MandatoryNodeUnavailable);
+        };
+        let endpoint = resolve_host_port(
+            &wg_cfg.endpoint_host,
+            wg_cfg.endpoint_port,
+            wg_cfg.local_ipv6.is_some(),
+            false,
+            self.connect_timeout,
+        )
+        .await
+        .ok_or(DecisionReason::MandatoryNodeUnavailable)?;
+
+        let tunnel = WireGuardTunnel::new(wg_cfg, &self.secrets, endpoint, self.protector.as_ref())
+            .map_err(|_| DecisionReason::MandatoryNodeUnavailable)?;
+
+        let tun_arc = Arc::new(tunnel);
+        let _ = tun_arc.send_handshake_initiation().await;
+
+        let (wg_tx, mut wg_rx) = mpsc::channel::<Vec<u8>>(512);
+        let tun_tx_arc = Arc::clone(&tun_arc);
+        let tx_tel_tx = self.telemetry_tx.clone();
+        let nid_tx = node.id.clone();
+        let sid = self.session_id;
+        let ngen = self.network.generation;
+        let pver = self.policy_version;
+        let tx_task = tokio::spawn(async move {
+            while let Some(ip_pkt) = wg_rx.recv().await {
+                if let Err(err) = tun_tx_arc.send_ip_packet(&ip_pkt).await {
+                    let fatal = matches!(
+                        err,
+                        TransportError::Io(_) | TransportError::ProtectFailed(_)
+                    );
+                    let _ = tx_tel_tx
+                        .send(TelemetryMsg::WgTunnelFailure {
+                            node_id: nid_tx.clone(),
+                            session_id: sid,
+                            net_gen: ngen,
+                            policy_ver: pver,
+                            failure: err.failure_class(),
+                            fatal,
+                        })
+                        .await;
+                    if fatal {
+                        break;
+                    }
+                }
+            }
+        });
+
+        let tun_rx = Arc::clone(&tun_arc);
+        let tx_tel = self.telemetry_tx.clone();
+        let nid_rx = node.id.clone();
+        let rx_task = tokio::spawn(async move {
+            let mut consecutive_proto_errs = 0u32;
+            loop {
+                match tun_rx.recv_and_decapsulate(Duration::from_secs(2)).await {
+                    Ok(Some(ip_pkt)) => {
+                        consecutive_proto_errs = 0;
+                        if tx_tel
+                            .send(TelemetryMsg::WgDecapsulatedPacket {
+                                node_id: nid_rx.clone(),
+                                packet: ip_pkt,
+                            })
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Ok(None) => {
+                        consecutive_proto_errs = 0;
+                    }
+                    Err(TransportError::Timeout(_)) => {
+                        consecutive_proto_errs = 0;
+                    }
+                    Err(TransportError::Protocol(_)) => {
+                        consecutive_proto_errs = consecutive_proto_errs.saturating_add(1);
+                        if consecutive_proto_errs >= 8 {
+                            let _ = tx_tel
+                                .send(TelemetryMsg::WgTunnelFailure {
+                                    node_id: nid_rx.clone(),
+                                    session_id: sid,
+                                    net_gen: ngen,
+                                    policy_ver: pver,
+                                    failure: FailureClass::NodeUnavailable,
+                                    fatal: true,
+                                })
+                                .await;
+                            break;
+                        }
+                    }
+                    Err(err) => {
+                        let _ = tx_tel
+                            .send(TelemetryMsg::WgTunnelFailure {
+                                node_id: nid_rx.clone(),
+                                session_id: sid,
+                                net_gen: ngen,
+                                policy_ver: pver,
+                                failure: err.failure_class(),
+                                fatal: true,
+                            })
+                            .await;
+                        break;
+                    }
+                }
+            }
+        });
+
+        self.wg_tunnels.insert(
+            node.id.clone(),
+            ActiveWgEntry {
+                tunnel: tun_arc,
+                tx: wg_tx,
+                tx_task,
+                rx_task,
+                local_ipv4: wg_cfg.local_ipv4.as_deref().and_then(parse_cidr_ip),
+                local_ipv6: wg_cfg.local_ipv6.as_deref().and_then(parse_cidr_ip),
+                allowed_ips: wg_cfg.allowed_ips.clone(),
+                default_tun_v4: IpAddr::V4(Ipv4Addr::new(10, 88, 0, 1)),
+                default_tun_v6: IpAddr::V6(Ipv6Addr::new(0xfd00, 0xb007, 0, 0, 0, 0, 0, 1)),
+            },
+        );
+        Ok(())
+    }
+
+    async fn spawn_udp_dns_handler(
+        &mut self,
+        node: NodeConfig,
+        client_src: SocketAddr,
+        dns_dst: SocketAddr,
+        query: Vec<u8>,
+        now_ms: u64,
+    ) {
+        let Some((qid, qname, qtype)) = parse_dns_question(&query) else {
+            return;
+        };
+        let cache_key = DnsCacheKey::for_node(
+            self.network.generation,
+            self.policy_version,
+            &node.id,
+            &qname,
+            qtype,
+        );
+        if let Some(cached) = self.dns_cache.get(&cache_key, now_ms, qid) {
+            self.send_udp_reply_to_tun(dns_dst, client_src, &cached);
+            return;
+        }
+
+        // WireGuard DNS traverses inside the encrypted WireGuard tunnel directly.
+        if let NodeKind::WireGuard(_) = &node.kind {
+            if self.ensure_wg_tunnel(&node).await.is_err() {
+                if let Some(err_pkt) = build_dns_error_response(&query, 2) {
+                    self.send_udp_reply_to_tun(dns_dst, client_src, &err_pkt);
+                }
+                return;
+            }
+            let target_dns = self
+                .wg_dns_server
+                .unwrap_or_else(|| self.active_direct_dns(client_src.ip()));
+            let Some(wg) = self.wg_tunnels.get(&node.id) else {
+                return;
+            };
+            let Some(wg_src_ip) = wg.local_ip_for(client_src.ip()) else {
+                if let Some(err_pkt) = build_dns_error_response(&query, 5) {
+                    self.send_udp_reply_to_tun(dns_dst, client_src, &err_pkt);
+                }
+                return;
+            };
+            {
+                let mut nat = self.wg_dns_nat.lock();
+                nat.retain(|_, v| now_ms.saturating_sub(v.created_ms) < WG_DNS_NAT_TTL_MS);
+                nat.insert(
+                    (wg_src_ip, client_src.port()),
+                    WgDnsNatEntry {
+                        orig_dns_ip: dns_dst.ip(),
+                        orig_dns_port: dns_dst.port(),
+                        orig_client_ip: client_src.ip(),
+                        created_ms: now_ms,
+                    },
+                );
+            }
+            let wg_src = SocketAddr::new(wg_src_ip, client_src.port());
+            let raw_pkt = match (wg_src, target_dns) {
+                (SocketAddr::V4(s), SocketAddr::V4(d)) => build_ipv4_udp_packet(s, d, &query),
+                (SocketAddr::V6(s), SocketAddr::V6(d)) => build_ipv6_udp_packet(s, d, &query),
+                _ => return,
+            };
+            let _ = wg.tx.try_send(raw_pkt);
+            return;
+        }
+
+        let protector = Arc::clone(&self.protector);
+        let dns_cfg = self.profile.dns.clone();
+        let fallback_dns = self.active_direct_dns(client_src.ip());
+        let secrets = self.secrets.clone();
+        let timeout = self.connect_timeout;
+        let extra_roots = self.tls_extra_roots_pem.clone();
+        let cache = Arc::clone(&self.dns_cache);
+        let tun_out = self.tun_out_tx.clone();
+        let block_rebinding = self.profile.lan_policy == LanPolicy::Block;
+
+        tokio::spawn(async move {
+            let res = resolve_dns_over_node(
+                &node,
+                &dns_cfg,
+                &query,
+                fallback_dns,
+                &secrets,
+                timeout,
+                &extra_roots,
+                protector.as_ref(),
+            )
+            .await;
+
+            let reply_bytes = finalize_dns_reply(
+                &query,
+                &qname,
+                res,
+                cache_key,
+                cache.as_ref(),
+                block_rebinding,
+                now_ms,
+            );
+            if reply_bytes.is_empty() {
+                return;
+            }
+            let pkt = match (dns_dst, client_src) {
+                (SocketAddr::V4(s), SocketAddr::V4(d)) => build_ipv4_udp_packet(s, d, &reply_bytes),
+                (SocketAddr::V6(s), SocketAddr::V6(d)) => build_ipv6_udp_packet(s, d, &reply_bytes),
+                _ => return,
+            };
+            let _ = tun_out.send(pkt).await;
+        });
+    }
+
+    fn spawn_tcp_dns_bridge(
+        &self,
+        node: NodeConfig,
+        dns_dst: SocketAddr,
+        mut to_upstream_rx: mpsc::Receiver<Vec<u8>>,
+        from_upstream_tx: mpsc::Sender<Vec<u8>>,
+        now_ms: u64,
+    ) {
+        let protector = Arc::clone(&self.protector);
+        let dns_cfg = self.profile.dns.clone();
+        let fallback_dns = self.active_direct_dns(dns_dst.ip());
+        let secrets = self.secrets.clone();
+        let timeout = self.connect_timeout;
+        let extra_roots = self.tls_extra_roots_pem.clone();
+        let cache = Arc::clone(&self.dns_cache);
+        let net_gen = self.network.generation;
+        let policy_ver = self.policy_version;
+        let block_rebinding = self.profile.lan_policy == LanPolicy::Block;
+
+        tokio::spawn(async move {
+            let mut buf = Vec::with_capacity(512);
+            loop {
+                let Ok(Some(chunk)) = tokio::time::timeout(timeout, to_upstream_rx.recv()).await
+                else {
+                    break;
+                };
+                if chunk.is_empty() {
+                    break;
+                }
+                buf.extend_from_slice(&chunk);
+                while buf.len() >= 2 {
+                    let msg_len = u16::from_be_bytes([buf[0], buf[1]]) as usize;
+                    if buf.len() < 2 + msg_len {
+                        break;
+                    }
+                    let query: Vec<u8> = buf.drain(..2 + msg_len).skip(2).collect();
+                    let Some((qid, qname, qtype)) = parse_dns_question(&query) else {
+                        break;
+                    };
+                    let key = DnsCacheKey::for_node(net_gen, policy_ver, &node.id, &qname, qtype);
+                    let reply = if let Some(hit) = cache.get(&key, now_ms, qid) {
+                        hit
+                    } else {
+                        let res = resolve_dns_over_node(
+                            &node,
+                            &dns_cfg,
+                            &query,
+                            fallback_dns,
+                            &secrets,
+                            timeout,
+                            &extra_roots,
+                            protector.as_ref(),
+                        )
+                        .await;
+                        finalize_dns_reply(
+                            &query,
+                            &qname,
+                            res,
+                            key,
+                            cache.as_ref(),
+                            block_rebinding,
+                            now_ms,
+                        )
+                    };
+                    if !reply.is_empty() {
+                        let mut framed = Vec::with_capacity(2 + reply.len());
+                        framed.extend_from_slice(&(reply.len() as u16).to_be_bytes());
+                        framed.extend_from_slice(&reply);
+                        if from_upstream_tx.send(framed).await.is_err() {
+                            return;
+                        }
+                    }
+                }
+            }
+            let _ = from_upstream_tx.send(Vec::new()).await;
+        });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn open_udp_nat(
+        &mut self,
+        flow_key: FlowKey,
+        node: NodeConfig,
+        app_pkg: String,
+        is_bypass: bool,
+        client_src: SocketAddr,
+        tun_dst_sa: SocketAddr,
+        initial_payload: Vec<u8>,
+        quality: QualityProfile,
+    ) {
+        if self.udp_nat.len() >= self.max_flows {
+            self.record_block_event(&app_pkg, DecisionReason::ResourceLimitExceeded, &[]);
+            return;
+        }
+        let mapped_dst_ip = self
+            .connect_addr_map
+            .get(&tun_dst_sa.ip())
+            .copied()
+            .unwrap_or(tun_dst_sa.ip());
+        let outbound_dst_sa = SocketAddr::new(mapped_dst_ip, tun_dst_sa.port());
+        let (tx, mut rx) = mpsc::channel::<Vec<u8>>(64);
+        let init_len = initial_payload.len() as u64;
+        self.total_up_bytes = self.total_up_bytes.saturating_add(init_len);
+        let _ = tx.try_send(initial_payload);
+        let protector = Arc::clone(&self.protector);
+        let secrets = self.secrets.clone();
+        let timeout = self.connect_timeout;
+        let tun_out = self.tun_out_tx.clone();
+        let tel_tx = self.telemetry_tx.clone();
+        let sid = self.session_id;
+        let ngen = self.network.generation;
+        let pver = self.policy_version;
+        let node_id = node.id.clone();
+        let key_for_cleanup = flow_key.clone();
+
+        let task = tokio::spawn(async move {
+            let family = IpFamily::from_ip(tun_dst_sa.ip());
+            let mut up_bytes = 0u64;
+            let mut down_bytes = 0u64;
+            let mut failure = None;
+
+            match &node.kind {
+                NodeKind::Direct | NodeKind::LocalCompat(_) => {
+                    let bind_ip = if outbound_dst_sa.is_ipv4() {
+                        IpAddr::V4(Ipv4Addr::UNSPECIFIED)
+                    } else {
+                        IpAddr::V6(Ipv6Addr::UNSPECIFIED)
+                    };
+                    match bind_udp_protected(SocketAddr::new(bind_ip, 0), protector.as_ref()) {
+                        Err(_) => {
+                            failure = Some(FailureClass::PolicyDenied);
+                        }
+                        Ok(sock) => {
+                            let compat_opt = if let NodeKind::LocalCompat(ref c) = node.kind {
+                                Some(c.clone())
+                            } else {
+                                None
+                            };
+                            let mut buf = vec![0u8; 4096];
+                            loop {
+                                tokio::select! {
+                                    Some(data) = rx.recv() => {
+                                        up_bytes = up_bytes.saturating_add(data.len() as u64);
+                                        let send_res = if let Some(ref c) = compat_opt {
+                                            send_udp_with_compat(&sock, outbound_dst_sa, &data, c).await
+                                        } else {
+                                            sock.send_to(&data, outbound_dst_sa).await
+                                        };
+                                        if send_res.is_err() {
+                                            failure = Some(FailureClass::Network);
+                                            break;
+                                        }
+                                    }
+                                    res = tokio::time::timeout(Duration::from_secs(30), sock.recv_from(&mut buf)) => {
+                                        match res {
+                                            Ok(Ok((n, _))) => {
+                                                down_bytes = down_bytes.saturating_add(n as u64);
+                                                let pkt = match (tun_dst_sa, client_src) {
+                                                    (SocketAddr::V4(s), SocketAddr::V4(d)) => build_ipv4_udp_packet(s, d, &buf[..n]),
+                                                    (SocketAddr::V6(s), SocketAddr::V6(d)) => build_ipv6_udp_packet(s, d, &buf[..n]),
+                                                    _ => continue,
+                                                };
+                                                let _ = tun_out.send(pkt).await;
+                                            }
+                                            Ok(Err(_)) => {
+                                                failure = Some(FailureClass::Network);
+                                                break;
+                                            }
+                                            Err(_) => break,
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                NodeKind::Socks5(s5) if s5.udp_associate => {
+                    let Some(proxy_sa) =
+                        resolve_host_port(&s5.host, s5.port, s5.allow_ipv6, false, timeout).await
+                    else {
+                        let _ = tel_tx
+                            .send(TelemetryMsg::FlowOutcome {
+                                node_id,
+                                session_id: sid,
+                                net_gen: ngen,
+                                policy_ver: pver,
+                                proto: TransportProto::Udp,
+                                family,
+                                quality,
+                                rtt_ms: None,
+                                up_bytes: init_len,
+                                down_bytes: 0,
+                                is_one_way: true,
+                                failure: Some(FailureClass::NodeUnavailable),
+                            })
+                            .await;
+                        let _ = tel_tx
+                            .send(TelemetryMsg::UdpNatClosed(key_for_cleanup))
+                            .await;
+                        return;
+                    };
+                    let auth = s5.username.as_deref().map(|u| ProxyAuth {
+                        username: u,
+                        password: s5
+                            .password_ref
+                            .as_deref()
+                            .and_then(|r| secrets.get(r))
+                            .map(|v| v.expose())
+                            .unwrap_or(""),
+                        allow_plaintext_auth: s5.allow_insecure_plaintext_auth,
+                    });
+                    match socks5_udp_associate(proxy_sa, auth, timeout, protector.as_ref()).await {
+                        Err(e) => {
+                            failure = Some(e.failure_class());
+                        }
+                        Ok(sess) => {
+                            let mut buf = vec![0u8; 4096];
+                            loop {
+                                tokio::select! {
+                                    Some(data) = rx.recv() => {
+                                        if !sess.is_control_alive() {
+                                            failure = Some(FailureClass::Network);
+                                            break;
+                                        }
+                                        up_bytes = up_bytes.saturating_add(data.len() as u64);
+                                        if let Err(e) = sess.send_to(&ProxyTarget::SocketAddr(outbound_dst_sa), &data).await {
+                                            failure = Some(e.failure_class());
+                                            break;
+                                        }
+                                    }
+                                    res = tokio::time::timeout(Duration::from_secs(30), sess.recv_from(&mut buf)) => {
+                                        match res {
+                                            Ok(Ok((_, n))) => {
+                                                down_bytes = down_bytes.saturating_add(n as u64);
+                                                let pkt = match (tun_dst_sa, client_src) {
+                                                    (SocketAddr::V4(s), SocketAddr::V4(d)) => build_ipv4_udp_packet(s, d, &buf[..n]),
+                                                    (SocketAddr::V6(s), SocketAddr::V6(d)) => build_ipv6_udp_packet(s, d, &buf[..n]),
+                                                    _ => continue,
+                                                };
+                                                let _ = tun_out.send(pkt).await;
+                                            }
+                                            Ok(Err(e)) => {
+                                                failure = Some(e.failure_class());
+                                                break;
+                                            }
+                                            Err(_) => break,
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {
+                    failure = Some(FailureClass::UdpUnsupported);
+                }
+            }
+
+            let _ = tel_tx
+                .send(TelemetryMsg::FlowOutcome {
+                    node_id,
+                    session_id: sid,
+                    net_gen: ngen,
+                    policy_ver: pver,
+                    proto: TransportProto::Udp,
+                    family,
+                    quality,
+                    rtt_ms: None,
+                    up_bytes: up_bytes.saturating_sub(init_len),
+                    down_bytes,
+                    is_one_way: down_bytes == 0 && up_bytes < BLACKHOLE_WATCHDOG_BYTES,
+                    failure,
+                })
+                .await;
+            let _ = tel_tx
+                .send(TelemetryMsg::UdpNatClosed(key_for_cleanup))
+                .await;
+        });
+
+        self.udp_nat.insert(
+            flow_key,
+            UdpNatEntry {
+                node_id: node.id,
+                app_pkg,
+                tx,
+                task,
+                is_bypass,
+            },
+        );
+    }
+
+    fn spawn_tcp_upstream_bridge(
+        &self,
+        flow_key: FlowKey,
+        candidates: Vec<(NodeConfig, IpFamily)>,
+        quality: QualityProfile,
+        mut to_upstream_rx: mpsc::Receiver<Vec<u8>>,
+        from_upstream_tx: mpsc::Sender<Vec<u8>>,
+    ) {
+        let protector = Arc::clone(&self.protector);
+        let secrets = self.secrets.clone();
+        let timeout = self.connect_timeout;
+        let extra_roots = self.tls_extra_roots_pem.clone();
+        let tel_tx = self.telemetry_tx.clone();
+        let sid = self.session_id;
+        let ngen = self.network.generation;
+        let pver = self.policy_version;
+        let mapped_ip = self
+            .connect_addr_map
+            .get(&flow_key.dst_ip)
+            .copied()
+            .unwrap_or(flow_key.dst_ip);
+        let dst_sa = SocketAddr::new(mapped_ip, flow_key.dst_port);
+
+        tokio::spawn(async move {
+            let mut last_failure = Some(FailureClass::NodeUnavailable);
+            let mut last_node_id = candidates
+                .first()
+                .map(|(n, _)| n.id.clone())
+                .unwrap_or_default();
+            let mut last_family = candidates
+                .first()
+                .map(|(_, f)| *f)
+                .unwrap_or_else(|| flow_key.ip_family());
+
+            let total_attempts = candidates.len();
+            let attempt_timeout = if total_attempts > 1 {
+                timeout.min(Duration::from_secs(4))
+            } else {
+                timeout
+            };
+
+            for (idx, (node, eff_family)) in candidates.into_iter().enumerate() {
+                let started = Instant::now();
+                last_node_id = node.id.clone();
+                last_family = eff_family;
+
+                enum UpstreamConn {
+                    Tcp(TcpStream, Option<bootfi_model::LocalCompatProfile>),
+                    TlsTcp(Box<TlsStream<TcpStream>>),
+                }
+
+                let conn_res: Result<UpstreamConn, TransportError> = match &node.kind {
+                    NodeKind::Direct => {
+                        connect_tcp_protected(dst_sa, attempt_timeout, protector.as_ref(), true)
+                            .await
+                            .map(|s| UpstreamConn::Tcp(s, None))
+                    }
+                    NodeKind::LocalCompat(c) => {
+                        connect_tcp_protected(dst_sa, attempt_timeout, protector.as_ref(), true)
+                            .await
+                            .map(|s| UpstreamConn::Tcp(s, Some(c.clone())))
+                    }
+                    NodeKind::Socks5(s5) => {
+                        match resolve_host_port(
+                            &s5.host,
+                            s5.port,
+                            eff_family == IpFamily::V6 && s5.allow_ipv6,
+                            false,
+                            attempt_timeout,
+                        )
+                        .await
+                        {
+                            Some(proxy_sa) => {
+                                let auth = s5.username.as_deref().map(|u| ProxyAuth {
+                                    username: u,
+                                    password: s5
+                                        .password_ref
+                                        .as_deref()
+                                        .and_then(|r| secrets.get(r))
+                                        .map(|v| v.expose())
+                                        .unwrap_or(""),
+                                    allow_plaintext_auth: s5.allow_insecure_plaintext_auth,
+                                });
+                                socks5_connect(
+                                    proxy_sa,
+                                    &ProxyTarget::SocketAddr(dst_sa),
+                                    auth,
+                                    attempt_timeout,
+                                    protector.as_ref(),
+                                )
+                                .await
+                                .map(|s| UpstreamConn::Tcp(s, None))
+                            }
+                            None => Err(TransportError::node_unavailable_stub()),
+                        }
+                    }
+                    NodeKind::HttpProxy(hp) => {
+                        match resolve_host_port(
+                            &hp.host,
+                            hp.port,
+                            eff_family == IpFamily::V6 && hp.allow_ipv6,
+                            false,
+                            attempt_timeout,
+                        )
+                        .await
+                        {
+                            Some(proxy_sa) => {
+                                let auth = hp.username.as_deref().map(|u| ProxyAuth {
+                                    username: u,
+                                    password: hp
+                                        .password_ref
+                                        .as_deref()
+                                        .and_then(|r| secrets.get(r))
+                                        .map(|v| v.expose())
+                                        .unwrap_or(""),
+                                    allow_plaintext_auth: hp.allow_insecure_plaintext_auth,
+                                });
+                                http_connect(
+                                    proxy_sa,
+                                    &ProxyTarget::SocketAddr(dst_sa),
+                                    auth,
+                                    attempt_timeout,
+                                    protector.as_ref(),
+                                )
+                                .await
+                                .map(|s| UpstreamConn::Tcp(s, None))
+                            }
+                            None => Err(TransportError::node_unavailable_stub()),
+                        }
+                    }
+                    NodeKind::HttpsProxy(hsp) => {
+                        match resolve_host_port(
+                            &hsp.host,
+                            hsp.port,
+                            eff_family == IpFamily::V6 && hsp.allow_ipv6,
+                            false,
+                            attempt_timeout,
+                        )
+                        .await
+                        {
+                            Some(proxy_sa) => {
+                                let sni = hsp.sni_override.as_deref().unwrap_or(&hsp.host);
+                                let auth_pair = hsp.username.as_deref().map(|u| {
+                                    let pw = hsp
+                                        .password_ref
+                                        .as_deref()
+                                        .and_then(|r| secrets.get(r))
+                                        .map(|v| v.expose())
+                                        .unwrap_or("");
+                                    (u, pw)
+                                });
+                                let tls = TlsClientProfile {
+                                    classical_curves_only: false,
+                                    extra_roots_pem: extra_roots.clone(),
+                                };
+                                let first = https_connect(
+                                    proxy_sa,
+                                    sni,
+                                    &ProxyTarget::SocketAddr(dst_sa),
+                                    auth_pair,
+                                    &tls,
+                                    attempt_timeout,
+                                    protector.as_ref(),
+                                )
+                                .await;
+                                match first {
+                                    Ok(s) => Ok(UpstreamConn::TlsTcp(Box::new(s))),
+                                    Err(err)
+                                        if hsp.allow_classical_curves_fallback
+                                            && !matches!(
+                                                err,
+                                                TransportError::TlsCert(_)
+                                                    | TransportError::Auth(_)
+                                            ) =>
+                                    {
+                                        let fallback_tls = TlsClientProfile {
+                                            classical_curves_only: true,
+                                            extra_roots_pem: extra_roots.clone(),
+                                        };
+                                        https_connect(
+                                            proxy_sa,
+                                            sni,
+                                            &ProxyTarget::SocketAddr(dst_sa),
+                                            auth_pair,
+                                            &fallback_tls,
+                                            attempt_timeout,
+                                            protector.as_ref(),
+                                        )
+                                        .await
+                                        .map(|s| UpstreamConn::TlsTcp(Box::new(s)))
+                                    }
+                                    Err(err) => Err(err),
+                                }
+                            }
+                            None => Err(TransportError::node_unavailable_stub()),
+                        }
+                    }
+                    NodeKind::WireGuard(_) => Err(TransportError::node_unavailable_stub()),
+                };
+
+                match conn_res {
+                    Ok(conn) => {
+                        let rtt = started.elapsed().as_millis() as u32;
+                        let (up_bytes, down_bytes, failure) = match conn {
+                            UpstreamConn::Tcp(mut s, compat) => {
+                                pump_tcp_stream(
+                                    &mut s,
+                                    &mut to_upstream_rx,
+                                    &from_upstream_tx,
+                                    compat.as_ref(),
+                                )
+                                .await
+                            }
+                            UpstreamConn::TlsTcp(mut s) => {
+                                pump_generic_stream(
+                                    s.as_mut(),
+                                    &mut to_upstream_rx,
+                                    &from_upstream_tx,
+                                )
+                                .await
+                            }
+                        };
+                        let _ = tel_tx
+                            .send(TelemetryMsg::FlowOutcome {
+                                node_id: node.id,
+                                session_id: sid,
+                                net_gen: ngen,
+                                policy_ver: pver,
+                                proto: TransportProto::Tcp,
+                                family: eff_family,
+                                quality,
+                                rtt_ms: Some(rtt),
+                                up_bytes,
+                                down_bytes,
+                                is_one_way: false,
+                                failure,
+                            })
+                            .await;
+                        return;
+                    }
+                    Err(e) => {
+                        let fc = e.failure_class();
+                        last_failure = Some(fc);
+                        if idx + 1 < total_attempts && !fc.is_neutral_to_node() {
+                            let _ = tel_tx
+                                .send(TelemetryMsg::FlowOutcome {
+                                    node_id: node.id,
+                                    session_id: sid,
+                                    net_gen: ngen,
+                                    policy_ver: pver,
+                                    proto: TransportProto::Tcp,
+                                    family: eff_family,
+                                    quality,
+                                    rtt_ms: None,
+                                    up_bytes: 0,
+                                    down_bytes: 0,
+                                    is_one_way: false,
+                                    failure: Some(fc),
+                                })
+                                .await;
+                            continue;
+                        }
+                        break;
+                    }
+                }
+            }
+
+            let _ = from_upstream_tx.send(Vec::new()).await;
+            let _ = tel_tx
+                .send(TelemetryMsg::FlowOutcome {
+                    node_id: last_node_id,
+                    session_id: sid,
+                    net_gen: ngen,
+                    policy_ver: pver,
+                    proto: TransportProto::Tcp,
+                    family: last_family,
+                    quality,
+                    rtt_ms: None,
+                    up_bytes: 0,
+                    down_bytes: 0,
+                    is_one_way: false,
+                    failure: last_failure,
+                })
+                .await;
+        });
+    }
+}
+
+trait TransportErrExt {
+    fn node_unavailable_stub() -> Self;
+}
+
+impl TransportErrExt for TransportError {
+    fn node_unavailable_stub() -> Self {
+        Self::Protocol("unable to resolve node/DNS endpoint".to_string())
+    }
+}
+
+fn parse_cidr_ip(raw: &str) -> Option<IpAddr> {
+    if let Ok(net) = raw.trim().parse::<ipnet::IpNet>() {
+        return Some(net.addr());
+    }
+    raw.trim().parse::<IpAddr>().ok()
+}
+
+fn parse_doh_url(url: &str) -> (&str, &str) {
+    let trimmed = url.strip_prefix("https://").unwrap_or(url);
+    let host = trimmed.split('/').next().unwrap_or("dns.google");
+    let path = trimmed
+        .find('/')
+        .map(|i| &trimmed[i..])
+        .unwrap_or("/dns-query");
+    (host, path)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn resolve_dns_over_node(
+    node: &NodeConfig,
+    dns_cfg: &DnsConfig,
+    query: &[u8],
+    fallback_dns: SocketAddr,
+    secrets: &SecretBundle,
+    timeout: Duration,
+    extra_roots: &[Vec<u8>],
+    protector: &dyn bootfi_transport::SocketProtector,
+) -> Result<Vec<u8>, TransportError> {
+    let tls = TlsClientProfile {
+        classical_curves_only: false,
+        extra_roots_pem: extra_roots.to_vec(),
+    };
+    match &node.kind {
+        NodeKind::Direct | NodeKind::LocalCompat(_) => {
+            let prefer_v4 = matches!(node.kind, NodeKind::LocalCompat(ref c) if c.prefer_ipv4);
+            match dns_cfg {
+                DnsConfig::DoH { url, bootstrap_ips } => {
+                    let (host, path) = parse_doh_url(url);
+                    let addr =
+                        resolve_bootstrap_or_host(host, 443, bootstrap_ips, prefer_v4, timeout)
+                            .await
+                            .ok_or_else(TransportError::node_unavailable_stub)?;
+                    resolve_dns_doh(addr, host, path, query, &tls, timeout, protector).await
+                }
+                DnsConfig::DoT {
+                    host,
+                    port,
+                    bootstrap_ips,
+                } => {
+                    let addr =
+                        resolve_bootstrap_or_host(host, *port, bootstrap_ips, prefer_v4, timeout)
+                            .await
+                            .ok_or_else(TransportError::node_unavailable_stub)?;
+                    resolve_dns_dot(addr, host, query, &tls, timeout, protector).await
+                }
+                DnsConfig::PlainUdp { servers } => {
+                    let sa = servers
+                        .first()
+                        .and_then(|ip| ip.parse::<IpAddr>().ok())
+                        .map(|ip| SocketAddr::new(ip, 53))
+                        .unwrap_or(fallback_dns);
+                    resolve_dns_udp(sa, query, timeout, protector).await
+                }
+                DnsConfig::SystemTunnel => {
+                    resolve_dns_udp(fallback_dns, query, timeout, protector).await
+                }
+            }
+        }
+        NodeKind::Socks5(s5) => {
+            let proxy_sa = resolve_host_port(&s5.host, s5.port, s5.allow_ipv6, false, timeout)
+                .await
+                .ok_or_else(TransportError::node_unavailable_stub)?;
+            let auth = s5.username.as_deref().map(|u| ProxyAuth {
+                username: u,
+                password: s5
+                    .password_ref
+                    .as_deref()
+                    .and_then(|r| secrets.get(r))
+                    .map(|v| v.expose())
+                    .unwrap_or(""),
+                allow_plaintext_auth: s5.allow_insecure_plaintext_auth,
+            });
+            match dns_cfg {
+                DnsConfig::DoH { url, bootstrap_ips } => {
+                    let (host, path) = parse_doh_url(url);
+                    let target =
+                        dns_proxy_target(host, 443, bootstrap_ips, s5.remote_dns, timeout).await?;
+                    let tcp = socks5_connect(proxy_sa, &target, auth, timeout, protector).await?;
+                    resolve_dns_doh_over_stream(tcp, host, path, query, &tls, timeout).await
+                }
+                DnsConfig::DoT {
+                    host,
+                    port,
+                    bootstrap_ips,
+                } => {
+                    let target =
+                        dns_proxy_target(host, *port, bootstrap_ips, s5.remote_dns, timeout)
+                            .await?;
+                    let tcp = socks5_connect(proxy_sa, &target, auth, timeout, protector).await?;
+                    resolve_dns_dot_over_stream(tcp, host, query, &tls, timeout).await
+                }
+                DnsConfig::PlainUdp { servers } => {
+                    let target_ip = servers
+                        .first()
+                        .and_then(|ip| ip.parse::<IpAddr>().ok())
+                        .unwrap_or_else(|| fallback_dns.ip());
+                    let target_sa = SocketAddr::new(target_ip, 53);
+                    if s5.udp_associate {
+                        let sess = socks5_udp_associate(proxy_sa, auth, timeout, protector).await?;
+                        sess.send_to(&ProxyTarget::SocketAddr(target_sa), query)
+                            .await?;
+                        let mut buf = vec![0u8; 4096];
+                        match tokio::time::timeout(timeout, sess.recv_from(&mut buf)).await {
+                            Ok(Ok((_, n))) => Ok(buf[..n].to_vec()),
+                            _ => Err(TransportError::Timeout("SOCKS5 DNS timeout".into())),
+                        }
+                    } else {
+                        let mut tcp = socks5_connect(
+                            proxy_sa,
+                            &ProxyTarget::SocketAddr(target_sa),
+                            auth,
+                            timeout,
+                            protector,
+                        )
+                        .await?;
+                        resolve_dns_tcp_over_stream(&mut tcp, query, timeout).await
+                    }
+                }
+                DnsConfig::SystemTunnel => {
+                    if s5.udp_associate {
+                        let sess = socks5_udp_associate(proxy_sa, auth, timeout, protector).await?;
+                        sess.send_to(&ProxyTarget::SocketAddr(fallback_dns), query)
+                            .await?;
+                        let mut buf = vec![0u8; 4096];
+                        match tokio::time::timeout(timeout, sess.recv_from(&mut buf)).await {
+                            Ok(Ok((_, n))) => Ok(buf[..n].to_vec()),
+                            _ => Err(TransportError::Timeout("SOCKS5 DNS timeout".into())),
+                        }
+                    } else {
+                        let mut tcp = socks5_connect(
+                            proxy_sa,
+                            &ProxyTarget::SocketAddr(fallback_dns),
+                            auth,
+                            timeout,
+                            protector,
+                        )
+                        .await?;
+                        resolve_dns_tcp_over_stream(&mut tcp, query, timeout).await
+                    }
+                }
+            }
+        }
+        NodeKind::HttpProxy(hp) => {
+            let proxy_sa = resolve_host_port(&hp.host, hp.port, hp.allow_ipv6, false, timeout)
+                .await
+                .ok_or_else(TransportError::node_unavailable_stub)?;
+            let auth = hp.username.as_deref().map(|u| ProxyAuth {
+                username: u,
+                password: hp
+                    .password_ref
+                    .as_deref()
+                    .and_then(|r| secrets.get(r))
+                    .map(|v| v.expose())
+                    .unwrap_or(""),
+                allow_plaintext_auth: hp.allow_insecure_plaintext_auth,
+            });
+            resolve_dns_via_connect_proxy(
+                proxy_sa,
+                None,
+                auth,
+                dns_cfg,
+                query,
+                fallback_dns,
+                &tls,
+                timeout,
+                protector,
+            )
+            .await
+        }
+        NodeKind::HttpsProxy(hsp) => {
+            let proxy_sa = resolve_host_port(&hsp.host, hsp.port, hsp.allow_ipv6, false, timeout)
+                .await
+                .ok_or_else(TransportError::node_unavailable_stub)?;
+            let sni = hsp.sni_override.as_deref().unwrap_or(&hsp.host);
+            let pw = hsp
+                .password_ref
+                .as_deref()
+                .and_then(|r| secrets.get(r))
+                .map(|v| v.expose())
+                .unwrap_or("");
+            let auth = hsp.username.as_deref().map(|u| ProxyAuth {
+                username: u,
+                password: pw,
+                allow_plaintext_auth: true,
+            });
+            resolve_dns_via_connect_proxy(
+                proxy_sa,
+                Some((sni, &tls)),
+                auth,
+                dns_cfg,
+                query,
+                fallback_dns,
+                &tls,
+                timeout,
+                protector,
+            )
+            .await
+        }
+        NodeKind::WireGuard(_) => Err(TransportError::UdpUnsupported),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn resolve_dns_via_connect_proxy(
+    proxy_sa: SocketAddr,
+    https_sni: Option<(&str, &TlsClientProfile)>,
+    auth: Option<ProxyAuth<'_>>,
+    dns_cfg: &DnsConfig,
+    query: &[u8],
+    fallback_dns: SocketAddr,
+    inner_tls: &TlsClientProfile,
+    timeout: Duration,
+    protector: &dyn bootfi_transport::SocketProtector,
+) -> Result<Vec<u8>, TransportError> {
+    async fn open_tunnel(
+        proxy_sa: SocketAddr,
+        https_sni: Option<(&str, &TlsClientProfile)>,
+        auth: Option<ProxyAuth<'_>>,
+        target: &ProxyTarget,
+        timeout: Duration,
+        protector: &dyn bootfi_transport::SocketProtector,
+    ) -> Result<Box<dyn AsyncReadWriteUnpin>, TransportError> {
+        match https_sni {
+            Some((sni, proxy_tls)) => {
+                let auth_pair = auth.map(|a| (a.username, a.password));
+                let stream = https_connect(
+                    proxy_sa, sni, target, auth_pair, proxy_tls, timeout, protector,
+                )
+                .await?;
+                Ok(Box::new(stream))
+            }
+            None => {
+                let stream = http_connect(proxy_sa, target, auth, timeout, protector).await?;
+                Ok(Box::new(stream))
+            }
+        }
+    }
+
+    match dns_cfg {
+        DnsConfig::DoH { url, bootstrap_ips } => {
+            let (host, path) = parse_doh_url(url);
+            let target = dns_proxy_target(host, 443, bootstrap_ips, true, timeout).await?;
+            let stream =
+                open_tunnel(proxy_sa, https_sni, auth, &target, timeout, protector).await?;
+            resolve_dns_doh_over_stream(stream, host, path, query, inner_tls, timeout).await
+        }
+        DnsConfig::DoT {
+            host,
+            port,
+            bootstrap_ips,
+        } => {
+            let target = dns_proxy_target(host, *port, bootstrap_ips, true, timeout).await?;
+            let stream =
+                open_tunnel(proxy_sa, https_sni, auth, &target, timeout, protector).await?;
+            resolve_dns_dot_over_stream(stream, host, query, inner_tls, timeout).await
+        }
+        DnsConfig::PlainUdp { servers } => {
+            let ip = servers
+                .first()
+                .and_then(|s| s.parse::<IpAddr>().ok())
+                .unwrap_or_else(|| fallback_dns.ip());
+            let target = ProxyTarget::SocketAddr(SocketAddr::new(ip, 53));
+            let mut stream =
+                open_tunnel(proxy_sa, https_sni, auth, &target, timeout, protector).await?;
+            resolve_dns_tcp_over_stream(&mut stream, query, timeout).await
+        }
+        DnsConfig::SystemTunnel => {
+            let target = ProxyTarget::SocketAddr(fallback_dns);
+            let mut stream =
+                open_tunnel(proxy_sa, https_sni, auth, &target, timeout, protector).await?;
+            resolve_dns_tcp_over_stream(&mut stream, query, timeout).await
+        }
+    }
+}
+
+trait AsyncReadWriteUnpin: AsyncRead + AsyncWrite + Unpin + Send {}
+impl<T: AsyncRead + AsyncWrite + Unpin + Send> AsyncReadWriteUnpin for T {}
+
+async fn dns_proxy_target(
+    host: &str,
+    port: u16,
+    bootstrap_ips: &[String],
+    remote_dns: bool,
+    timeout: Duration,
+) -> Result<ProxyTarget, TransportError> {
+    if let Some(ip) = bootstrap_ips.iter().find_map(|s| s.parse::<IpAddr>().ok()) {
+        return Ok(ProxyTarget::SocketAddr(SocketAddr::new(ip, port)));
+    }
+    if remote_dns {
+        return Ok(ProxyTarget::Domain {
+            host: host.to_string(),
+            port,
+        });
+    }
+    let sa = resolve_host_port(host, port, true, false, timeout)
+        .await
+        .ok_or_else(TransportError::node_unavailable_stub)?;
+    Ok(ProxyTarget::SocketAddr(sa))
+}
+
+fn finalize_dns_reply(
+    query: &[u8],
+    qname: &str,
+    res: Result<Vec<u8>, TransportError>,
+    cache_key: DnsCacheKey,
+    cache: &IsolatedDnsCache,
+    block_rebinding: bool,
+    now_ms: u64,
+) -> Vec<u8> {
+    match res {
+        Ok(resp) => {
+            if block_rebinding && has_dns_rebinding_answer(&resp, qname) {
+                return build_dns_error_response(query, 5).unwrap_or_default();
+            }
+            if dns_response_rcode(&resp) == Some(0) {
+                let ttl = bootfi_transport::extract_dns_answers(&resp)
+                    .map(|(_, ttl)| ttl)
+                    .unwrap_or(60);
+                cache.insert(cache_key, resp.clone(), ttl, now_ms);
+            }
+            resp
+        }
+        Err(_) => build_dns_error_response(query, 2).unwrap_or_default(),
+    }
+}
+
+async fn pump_tcp_stream(
+    stream: &mut TcpStream,
+    to_upstream: &mut mpsc::Receiver<Vec<u8>>,
+    from_upstream: &mpsc::Sender<Vec<u8>>,
+    compat: Option<&bootfi_model::LocalCompatProfile>,
+) -> (u64, u64, Option<FailureClass>) {
+    let mut up_bytes = 0u64;
+    let mut down_bytes = 0u64;
+    let mut first_write = true;
+    let mut client_done = false;
+    let mut rx_buf = vec![0u8; 16_384];
+    let mut last_down_at = Instant::now();
+    let mut last_activity_at = Instant::now();
+    let mut watchdog = tokio::time::interval(Duration::from_secs(2));
+
+    loop {
+        tokio::select! {
+            chunk = to_upstream.recv(), if !client_done => {
+                match chunk {
+                    Some(data) if data.is_empty() => {
+                        client_done = true;
+                        let _ = stream.shutdown().await;
+                    }
+                    Some(data) => {
+                        up_bytes = up_bytes.saturating_add(data.len() as u64);
+                        last_activity_at = Instant::now();
+                        let res = if first_write {
+                            first_write = false;
+                            if let Some(c) = compat {
+                                write_tcp_initial_with_compat(stream, &data, c).await
+                            } else {
+                                stream.write_all(&data).await
+                            }
+                        } else {
+                            stream.write_all(&data).await
+                        };
+                        if res.is_err() {
+                            let _ = from_upstream.send(Vec::new()).await;
+                            return (up_bytes, down_bytes, Some(FailureClass::Network));
+                        }
+                    }
+                    None => {
+                        client_done = true;
+                        let _ = stream.shutdown().await;
+                    }
+                }
+            }
+            read_res = stream.read(&mut rx_buf) => {
+                match read_res {
+                    Ok(0) => {
+                        let _ = from_upstream.send(Vec::new()).await;
+                        return (up_bytes, down_bytes, None);
+                    }
+                    Ok(n) => {
+                        down_bytes = down_bytes.saturating_add(n as u64);
+                        last_down_at = Instant::now();
+                        last_activity_at = Instant::now();
+                        if from_upstream.send(rx_buf[..n].to_vec()).await.is_err() {
+                            return (up_bytes, down_bytes, Some(FailureClass::ClientCancelled));
+                        }
+                    }
+                    Err(_) => {
+                        let _ = from_upstream.send(Vec::new()).await;
+                        return (up_bytes, down_bytes, Some(FailureClass::Network));
+                    }
+                }
+            }
+            _ = watchdog.tick() => {
+                if up_bytes >= BLACKHOLE_WATCHDOG_BYTES
+                    && down_bytes == 0
+                    && last_down_at.elapsed() >= Duration::from_secs(BLACKHOLE_WATCHDOG_SECS)
+                {
+                    let _ = from_upstream.send(Vec::new()).await;
+                    return (up_bytes, down_bytes, Some(FailureClass::BlackholeZeroDownstream));
+                }
+                let idle_limit = if client_done {
+                    TCP_HALF_CLOSE_TIMEOUT
+                } else {
+                    TCP_READ_IDLE_TIMEOUT
+                };
+                if last_activity_at.elapsed() >= idle_limit {
+                    let _ = from_upstream.send(Vec::new()).await;
+                    return (up_bytes, down_bytes, None);
+                }
+            }
+        }
+    }
+}
+
+async fn pump_generic_stream<S>(
+    stream: &mut S,
+    to_upstream: &mut mpsc::Receiver<Vec<u8>>,
+    from_upstream: &mpsc::Sender<Vec<u8>>,
+) -> (u64, u64, Option<FailureClass>)
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let mut up_bytes = 0u64;
+    let mut down_bytes = 0u64;
+    let mut client_done = false;
+    let mut rx_buf = vec![0u8; 16_384];
+    let mut last_down_at = Instant::now();
+    let mut last_activity_at = Instant::now();
+    let mut watchdog = tokio::time::interval(Duration::from_secs(2));
+
+    loop {
+        tokio::select! {
+            chunk = to_upstream.recv(), if !client_done => {
+                match chunk {
+                    Some(data) if data.is_empty() => {
+                        client_done = true;
+                        let _ = stream.shutdown().await;
+                    }
+                    Some(data) => {
+                        up_bytes = up_bytes.saturating_add(data.len() as u64);
+                        last_activity_at = Instant::now();
+                        if stream.write_all(&data).await.is_err() {
+                            let _ = from_upstream.send(Vec::new()).await;
+                            return (up_bytes, down_bytes, Some(FailureClass::Network));
+                        }
+                    }
+                    None => {
+                        client_done = true;
+                        let _ = stream.shutdown().await;
+                    }
+                }
+            }
+            read_res = stream.read(&mut rx_buf) => {
+                match read_res {
+                    Ok(0) => {
+                        let _ = from_upstream.send(Vec::new()).await;
+                        return (up_bytes, down_bytes, None);
+                    }
+                    Ok(n) => {
+                        down_bytes = down_bytes.saturating_add(n as u64);
+                        last_down_at = Instant::now();
+                        last_activity_at = Instant::now();
+                        if from_upstream.send(rx_buf[..n].to_vec()).await.is_err() {
+                            return (up_bytes, down_bytes, Some(FailureClass::ClientCancelled));
+                        }
+                    }
+                    Err(_) => {
+                        let _ = from_upstream.send(Vec::new()).await;
+                        return (up_bytes, down_bytes, Some(FailureClass::Network));
+                    }
+                }
+            }
+            _ = watchdog.tick() => {
+                if up_bytes >= BLACKHOLE_WATCHDOG_BYTES
+                    && down_bytes == 0
+                    && last_down_at.elapsed() >= Duration::from_secs(BLACKHOLE_WATCHDOG_SECS)
+                {
+                    let _ = from_upstream.send(Vec::new()).await;
+                    return (up_bytes, down_bytes, Some(FailureClass::BlackholeZeroDownstream));
+                }
+                let idle_limit = if client_done {
+                    TCP_HALF_CLOSE_TIMEOUT
+                } else {
+                    TCP_READ_IDLE_TIMEOUT
+                };
+                if last_activity_at.elapsed() >= idle_limit {
+                    let _ = from_upstream.send(Vec::new()).await;
+                    return (up_bytes, down_bytes, None);
+                }
+            }
+        }
+    }
+}
+
+async fn run_session_loop(
+    cfg: BootfiSessionConfig,
+    tun: TunHandle,
+    protector: SharedProtector,
+    owner_resolver: Arc<dyn OwnerResolver>,
+    event_sink: Arc<dyn EventSink>,
+    clock: Arc<dyn Clock>,
+    mut cmd_rx: mpsc::Receiver<SessionCmd>,
+) {
+    let tun = Arc::new(tun);
+    let (tun_out_tx, mut tun_out_rx) = mpsc::channel::<Vec<u8>>(1024);
+    let (telemetry_tx, mut telemetry_rx) = mpsc::channel::<TelemetryMsg>(512);
+
+    let tun_writer = Arc::clone(&tun);
+    let writer_task = tokio::spawn(async move {
+        while let Some(pkt) = tun_out_rx.recv().await {
+            if tun_writer.send_packet(pkt).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    let now_ms = clock.now_ms();
+    let route_engine = RouteEngine::new(
+        cfg.session_id,
+        cfg.network.generation,
+        1,
+        &cfg.profile.nodes,
+    );
+    let netstack = TcpUserspaceStack::new(
+        usize::from(cfg.profile.mtu.tun_mtu),
+        cfg.max_flows,
+        cfg.max_total_queue_bytes,
+        now_ms,
+    );
+
+    let mut state = SessionState {
+        session_id: cfg.session_id,
+        own_package_name: cfg.own_package_name,
+        profile: cfg.profile,
+        secrets: cfg.secrets,
+        network: cfg.network,
+        tun_dns_ip: cfg.tun_dns_ip,
+        tun_dns_ipv6: cfg.tun_dns_ipv6,
+        direct_dns_server: cfg.direct_dns_server,
+        wg_dns_server: cfg.wg_dns_server,
+        max_flows: cfg.max_flows,
+        connect_timeout: cfg.connect_timeout,
+        tls_extra_roots_pem: cfg.tls_extra_roots_pem,
+        connect_addr_map: cfg.connect_addr_map,
+        policy_version: 1,
+        route_engine,
+        netstack,
+        tcp_flow_meta: HashMap::new(),
+        wg_tunnels: HashMap::new(),
+        wg_flows: HashMap::new(),
+        wg_dns_nat: Arc::new(Mutex::new(HashMap::new())),
+        udp_nat: HashMap::new(),
+        dns_cache: Arc::new(IsolatedDnsCache::default()),
+        storm_sampler: IngressStormSampler::new(),
+        events: EventRingBuffer::new(128),
+        blocked_flows: 0,
+        total_up_bytes: 0,
+        total_down_bytes: 0,
+        protector,
+        owner_resolver,
+        event_sink,
+        clock: Arc::clone(&clock),
+        telemetry_tx,
+        tun_out_tx,
+    };
+
+    // Session is now listening on TUN with validated rules active.
+    state.emit_event(EngineEventKind::Ready);
+
+    let mut stack_tick = tokio::time::interval(Duration::from_millis(25));
+    let mut wg_tick = tokio::time::interval(Duration::from_secs(1));
+
+    loop {
+        tokio::select! {
+            maybe_pkt = tun.recv_packet() => {
+                match maybe_pkt {
+                    Some(pkt) => state.handle_tun_packet(pkt).await,
+                    None => break,
+                }
+            }
+            Some(cmd) = cmd_rx.recv() => {
+                match cmd {
+                    SessionCmd::UpdatePolicy { profile, secrets, reply } => {
+                        let clean = bootfi_model::strip_own_package_from_allow_list(
+                            &profile,
+                            &state.own_package_name,
+                        );
+                        let report = bootfi_model::validate_profile(&clean, &state.own_package_name);
+                        if !report.valid {
+                            let msg = report.errors.first().map(|e| e.message.clone()).unwrap_or_else(|| "invalid policy".into());
+                            let _ = reply.send(Err(msg));
+                            continue;
+                        }
+                        let new_ver = state.policy_version + 1;
+                        let now = state.clock.now_ms();
+                        let prev_profile = std::mem::replace(&mut state.profile, clean);
+                        let prev_secrets = std::mem::replace(&mut state.secrets, *secrets);
+                        state.policy_version = new_ver;
+                        state.route_engine.update_policy(new_ver, &state.profile.nodes);
+                        state.dns_cache.clear();
+
+                        // Identify changed/disabled nodes and apps whose effective rule changed.
+                        let still_enabled: HashSet<NodeId> = state
+                            .profile
+                            .nodes
+                            .iter()
+                            .filter(|n| n.enabled)
+                            .map(|n| n.id.clone())
+                            .collect();
+                        let mut changed_nodes: HashSet<NodeId> = HashSet::new();
+                        for new_node in &state.profile.nodes {
+                            if let Some(old_node) = prev_profile.nodes.iter().find(|o| o.id == new_node.id) {
+                                if old_node.kind != new_node.kind || !new_node.enabled {
+                                    changed_nodes.insert(new_node.id.clone());
+                                }
+                            }
+                        }
+                        let changed_secrets = state.secrets.diff_keys(&prev_secrets);
+                        for n in &state.profile.nodes {
+                            let uses_changed_secret = match &n.kind {
+                                NodeKind::WireGuard(wg) => {
+                                    changed_secrets.contains(&wg.private_key_ref)
+                                        || wg
+                                            .preshared_key_ref
+                                            .as_deref()
+                                            .is_some_and(|r| changed_secrets.contains(r))
+                                }
+                                NodeKind::Socks5(s5) => s5
+                                    .password_ref
+                                    .as_deref()
+                                    .is_some_and(|r| changed_secrets.contains(r)),
+                                NodeKind::HttpProxy(hp) => hp
+                                    .password_ref
+                                    .as_deref()
+                                    .is_some_and(|r| changed_secrets.contains(r)),
+                                NodeKind::HttpsProxy(hsp) => hsp
+                                    .password_ref
+                                    .as_deref()
+                                    .is_some_and(|r| changed_secrets.contains(r)),
+                                NodeKind::Direct | NodeKind::LocalCompat(_) => false,
+                            };
+                            if uses_changed_secret {
+                                changed_nodes.insert(n.id.clone());
+                            }
+                        }
+
+                        let global_tightened = state.profile.kill_switch != prev_profile.kill_switch
+                            || state.profile.default_rule != prev_profile.default_rule
+                            || state.profile.allow_ipv6 != prev_profile.allow_ipv6
+                            || state.profile.lan_policy != prev_profile.lan_policy
+                            || state.profile.scope != prev_profile.scope;
+
+                        let changed_apps: HashSet<String> = state
+                            .profile
+                            .app_rules
+                            .keys()
+                            .chain(prev_profile.app_rules.keys())
+                            .filter(|pkg| {
+                                state.profile.app_rules.get(*pkg) != prev_profile.app_rules.get(*pkg)
+                            })
+                            .cloned()
+                            .collect();
+
+                        let tcp_meta = &state.tcp_flow_meta;
+                        let abort_pkts = state.netstack.abort_flows_by_node(|k, node_id| {
+                            !still_enabled.contains(node_id)
+                                || changed_nodes.contains(node_id)
+                                || global_tightened
+                                || tcp_meta
+                                    .get(k)
+                                    .is_some_and(|m| changed_apps.contains(&m.app_pkg))
+                        }, now);
+                        for p in abort_pkts {
+                            let _ = state.tun_out_tx.try_send(p);
+                        }
+                        state.cleanup_finished_tcp_meta();
+
+                        state.wg_flows.retain(|_, meta| {
+                            still_enabled.contains(&meta.node_id)
+                                && !changed_nodes.contains(&meta.node_id)
+                                && !global_tightened
+                                && !changed_apps.contains(&meta.app_pkg)
+                        });
+                        state.udp_nat.retain(|_, u| {
+                            let keep = still_enabled.contains(&u.node_id)
+                                && !changed_nodes.contains(&u.node_id)
+                                && !global_tightened
+                                && !changed_apps.contains(&u.app_pkg);
+                            if !keep {
+                                u.task.abort();
+                            }
+                            keep
+                        });
+
+                        let removed_wg: Vec<NodeId> = state
+                            .wg_tunnels
+                            .keys()
+                            .filter(|id| !still_enabled.contains(*id) || changed_nodes.contains(*id))
+                            .cloned()
+                            .collect();
+                        for id in removed_wg {
+                            if let Some(entry) = state.wg_tunnels.remove(&id) {
+                                entry.shutdown();
+                            }
+                        }
+
+                        state.emit_event(EngineEventKind::PolicyUpdated { policy_version: new_ver });
+                        let _ = reply.send(Ok(new_ver));
+                    }
+                    SessionCmd::NotifyNetworkChange { network: net, reply } => {
+                        let portal = net.captive_portal;
+                        let ngen = net.generation;
+                        let now = state.clock.now_ms();
+                        state.network = net;
+                        state.route_engine.notify_network_change(ngen);
+                        state.dns_cache.clear();
+                        // Tear down WireGuard sockets/flows so endpoints re-resolve & rebind to new link.
+                        for (_, entry) in state.wg_tunnels.drain() {
+                            entry.shutdown();
+                        }
+                        state.wg_flows.clear();
+                        state.wg_dns_nat.lock().clear();
+                        let rst_pkts = state.netstack.abort_all(now);
+                        for p in rst_pkts {
+                            let _ = state.tun_out_tx.try_send(p);
+                        }
+                        state.cleanup_finished_tcp_meta();
+                        for (_, entry) in state.udp_nat.drain() {
+                            entry.task.abort();
+                        }
+                        state.emit_event(EngineEventKind::NetworkChanged {
+                            network_generation: ngen,
+                            captive_portal: portal,
+                        });
+                        let _ = reply.send(());
+                    }
+                    SessionCmd::GetStatus(reply) => {
+                        let _ = reply.send(state.snapshot());
+                    }
+                    SessionCmd::Stop(reply) => {
+                        let now = state.clock.now_ms();
+                        let _ = state.netstack.abort_all(now);
+                        state.tcp_flow_meta.clear();
+                        state.wg_flows.clear();
+                        for (_, entry) in state.wg_tunnels.drain() {
+                            entry.shutdown();
+                        }
+                        for (_, entry) in state.udp_nat.drain() {
+                            entry.task.abort();
+                        }
+                        state.emit_event(EngineEventKind::Stopped);
+                        let _ = reply.send(());
+                        break;
+                    }
+                }
+            }
+            Some(tel) = telemetry_rx.recv() => {
+                match tel {
+                    TelemetryMsg::FlowOutcome {
+                        node_id,
+                        session_id,
+                        net_gen,
+                        policy_ver,
+                        proto,
+                        family,
+                        quality,
+                        rtt_ms,
+                        up_bytes,
+                        down_bytes,
+                        is_one_way,
+                        failure,
+                    } => {
+                        state.total_up_bytes = state.total_up_bytes.saturating_add(up_bytes);
+                        state.total_down_bytes = state.total_down_bytes.saturating_add(down_bytes);
+                        let now = state.clock.now_ms();
+                        let (bh, bh_health) = state.route_engine.record_flow_transfer_with_health(&FlowTransferStats {
+                            node_id: &node_id,
+                            session_id,
+                            net_gen,
+                            policy_ver,
+                            up_bytes,
+                            down_bytes,
+                            is_one_way,
+                            now_ms: now,
+                        });
+                        if let Some(new_health) = bh_health {
+                            state.emit_event(EngineEventKind::NodeHealthChanged {
+                                node_id: node_id.clone(),
+                                health: new_health,
+                                failure_class: Some(FailureClass::BlackholeZeroDownstream),
+                            });
+                        }
+                        if !bh {
+                            let sample = if failure.is_none() {
+                                let lat = rtt_ms.unwrap_or(10).max(1);
+                                let approx_kbps = if down_bytes > 0 {
+                                    ((down_bytes * 8) / u64::from(lat)).clamp(64, 500_000) as u32
+                                } else {
+                                    1000
+                                };
+                                Some(RouteSample {
+                                    success: true,
+                                    latency_ms: lat,
+                                    jitter_ms: lat / 10,
+                                    throughput_kbps: approx_kbps,
+                                })
+                            } else {
+                                None
+                            };
+                            let (_, new_health_opt) = state.route_engine.record_outcome_with_health(&RouteOutcome {
+                                node_id: &node_id,
+                                session_id,
+                                net_gen,
+                                policy_ver,
+                                proto,
+                                family,
+                                quality,
+                                sample,
+                                failure,
+                                now_ms: now,
+                            });
+                            if let Some(new_health) = new_health_opt {
+                                state.emit_event(EngineEventKind::NodeHealthChanged {
+                                    node_id,
+                                    health: new_health,
+                                    failure_class: failure,
+                                });
+                            }
+                        }
+                    }
+                    TelemetryMsg::UdpNatClosed(key) => {
+                        state.udp_nat.remove(&key);
+                    }
+                    TelemetryMsg::WgDecapsulatedPacket { node_id, mut packet } => {
+                        state.total_down_bytes = state.total_down_bytes.saturating_add(packet.len() as u64);
+                        if let Some(parsed) = parse_ip_packet(&packet) {
+                            let allowed_src = state
+                                .wg_tunnels
+                                .get(&node_id)
+                                .is_some_and(|wg| is_ip_in_cidrs(parsed.src_ip, &wg.allowed_ips));
+                            if !allowed_src {
+                                continue;
+                            }
+
+                            if parsed.proto == L4Proto::Udp && parsed.src_port == 53 {
+                                if let Some(entry) = state
+                                    .wg_dns_nat
+                                    .lock()
+                                    .remove(&(parsed.dst_ip, parsed.dst_port))
+                                {
+                                    let payload = &packet[parsed.payload_offset..parsed.total_len];
+                                    let rewritten = match (
+                                        SocketAddr::new(entry.orig_dns_ip, entry.orig_dns_port),
+                                        SocketAddr::new(entry.orig_client_ip, parsed.dst_port),
+                                    ) {
+                                        (SocketAddr::V4(s), SocketAddr::V4(d)) => {
+                                            Some(build_ipv4_udp_packet(s, d, payload))
+                                        }
+                                        (SocketAddr::V6(s), SocketAddr::V6(d)) => {
+                                            Some(build_ipv6_udp_packet(s, d, payload))
+                                        }
+                                        _ => None,
+                                    };
+                                    if let Some(r) = rewritten {
+                                        packet = r;
+                                    }
+                                }
+                            } else if let Some(wg) = state.wg_tunnels.get(&node_id) {
+                                let rev_key = parsed.flow_key().map(|fk| FlowKey {
+                                    proto: fk.proto,
+                                    src_ip: wg.default_tun_ip_for(fk.dst_ip),
+                                    src_port: fk.dst_port,
+                                    dst_ip: fk.src_ip,
+                                    dst_port: fk.src_port,
+                                });
+                                let target_client_ip = rev_key
+                                    .and_then(|rk| {
+                                        state
+                                            .wg_flows
+                                            .iter()
+                                            .find(|(fk, meta)| {
+                                                meta.node_id == node_id
+                                                    && fk.proto == rk.proto
+                                                    && fk.dst_ip == rk.dst_ip
+                                                    && fk.dst_port == rk.dst_port
+                                                    && fk.src_port == rk.src_port
+                                            })
+                                            .map(|(_, m)| m.tun_client_ip)
+                                    })
+                                    .unwrap_or_else(|| wg.default_tun_ip_for(parsed.dst_ip));
+
+                                if target_client_ip != parsed.dst_ip {
+                                    let _ = rewrite_packet_ip(&mut packet, None, Some(target_client_ip));
+                                }
+                            }
+                        }
+                        let _ = state.tun_out_tx.try_send(packet);
+                    }
+                    TelemetryMsg::WgTunnelFailure {
+                        node_id,
+                        session_id,
+                        net_gen,
+                        policy_ver,
+                        failure,
+                        fatal,
+                    } => {
+                        let now = state.clock.now_ms();
+                        let (_, new_health_opt) = state.route_engine.record_outcome_with_health(&RouteOutcome {
+                            node_id: &node_id,
+                            session_id,
+                            net_gen,
+                            policy_ver,
+                            proto: TransportProto::Udp,
+                            family: IpFamily::V4,
+                            quality: QualityProfile::Default,
+                            sample: None,
+                            failure: Some(failure),
+                            now_ms: now,
+                        });
+                        if let Some(new_health) = new_health_opt {
+                            state.emit_event(EngineEventKind::NodeHealthChanged {
+                                node_id: node_id.clone(),
+                                health: new_health,
+                                failure_class: Some(failure),
+                            });
+                        }
+                        if fatal {
+                            if let Some(entry) = state.wg_tunnels.remove(&node_id) {
+                                entry.shutdown();
+                            }
+                            state.wg_flows.retain(|_, meta| meta.node_id != node_id);
+                        }
+                    }
+                }
+            }
+            _ = stack_tick.tick(), if state.netstack.active_flow_count() > 0 => {
+                let now = state.clock.now_ms();
+                let out = state.netstack.process_packet(None, now);
+                for p in out {
+                    let _ = state.tun_out_tx.try_send(p);
+                }
+                state.cleanup_finished_tcp_meta();
+            }
+            _ = wg_tick.tick(), if !state.wg_tunnels.is_empty() || matches!(state.profile.captive_portal_policy, CaptivePortalPolicy::TemporaryBypass { .. }) => {
+                let now = state.clock.now_ms();
+                if let CaptivePortalPolicy::TemporaryBypass { expires_at_ms } = state.profile.captive_portal_policy {
+                    if now >= expires_at_ms {
+                        let tcp_meta = &state.tcp_flow_meta;
+                        let abort_pkts = state.netstack.abort_flows_by_node(|k, _| {
+                            tcp_meta.get(k).is_some_and(|m| m.is_bypass)
+                        }, now);
+                        for p in abort_pkts {
+                            let _ = state.tun_out_tx.try_send(p);
+                        }
+                        state.cleanup_finished_tcp_meta();
+                        state.wg_flows.retain(|_, m| !m.is_bypass);
+                        state.udp_nat.retain(|_, u| {
+                            if u.is_bypass {
+                                u.task.abort();
+                                false
+                            } else {
+                                true
+                            }
+                        });
+                    }
+                }
+                state.evict_stale_wg_flows(now);
+
+                let sid = state.session_id;
+                let ngen = state.network.generation;
+                let pver = state.policy_version;
+                for (nid, entry) in &state.wg_tunnels {
+                    let tun = Arc::clone(&entry.tunnel);
+                    let tel_tx = state.telemetry_tx.clone();
+                    let node_id = nid.clone();
+                    tokio::spawn(async move {
+                        if let Err(err) = tun.tick_timers().await {
+                            let fatal = matches!(err, TransportError::Protocol(_) | TransportError::Io(_));
+                            let _ = tel_tx
+                                .send(TelemetryMsg::WgTunnelFailure {
+                                    node_id,
+                                    session_id: sid,
+                                    net_gen: ngen,
+                                    policy_ver: pver,
+                                    failure: err.failure_class(),
+                                    fatal,
+                                })
+                                .await;
+                        }
+                    });
+                }
+            }
+        }
+    }
+
+    drop(state);
+    if let Ok(t) = Arc::try_unwrap(tun) {
+        t.close();
+    }
+    let _ = writer_task.await;
+}
+
+async fn resolve_host_port(
+    host: &str,
+    port: u16,
+    allow_ipv6: bool,
+    prefer_ipv4: bool,
+    timeout: Duration,
+) -> Option<SocketAddr> {
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        if ip.is_ipv6() && !allow_ipv6 {
+            return None;
+        }
+        return Some(SocketAddr::new(ip, port));
+    }
+    let addrs = tokio::time::timeout(timeout, tokio::net::lookup_host((host, port)))
+        .await
+        .ok()?
+        .ok()?;
+    let mut first_v4 = None;
+    let mut first_v6 = None;
+    for sa in addrs {
+        if sa.is_ipv4() && first_v4.is_none() {
+            first_v4 = Some(sa);
+        } else if sa.is_ipv6() && allow_ipv6 && first_v6.is_none() {
+            first_v6 = Some(sa);
+        }
+    }
+    if prefer_ipv4 {
+        first_v4.or(first_v6)
+    } else {
+        first_v6.or(first_v4)
+    }
+}
+
+async fn resolve_bootstrap_or_host(
+    host: &str,
+    port: u16,
+    bootstrap_ips: &[String],
+    prefer_ipv4: bool,
+    timeout: Duration,
+) -> Option<SocketAddr> {
+    for raw in bootstrap_ips {
+        if let Ok(ip) = raw.parse::<IpAddr>() {
+            return Some(SocketAddr::new(ip, port));
+        }
+    }
+    resolve_host_port(host, port, true, prefer_ipv4, timeout).await
+}

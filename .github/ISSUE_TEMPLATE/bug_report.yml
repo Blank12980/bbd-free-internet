@@ -1,0 +1,31 @@
+name: Сообщение об ошибке / Bug Report
+description: Сообщить о сбое, утечке маршрутизации, проблеме UI или сборки BootFI
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: input
+    id: version
+    attributes:
+      label: Версия BootFI / тег релиза
+      placeholder: "v0.1.0"
+    validations:
+      required: true
+  - type: input
+    id: device
+    attributes:
+      label: Устройство и версия Android
+      placeholder: "Pixel / Android 14 / 15"
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Шаги воспроизведения
+      description: Подробно опишите режим Kill Switch, тип узла (WireGuard/SOCKS5/HTTP(S)/LocalCompat) и действия.
+    validations:
+      required: true
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Обезличенный диагностический отчёт (опционально)
+      description: Никогда не вставляйте приватные ключи или пароли. Используйте экспорт из вкладки «Журнал».

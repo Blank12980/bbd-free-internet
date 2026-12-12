@@ -1,0 +1,219 @@
+package org.bootfi.android.data
+
+import org.bootfi.android.model.NodeConfig
+import org.bootfi.android.model.NodeKind
+import java.net.URI
+import java.net.URLDecoder
+import java.util.UUID
+
+data class ParsedNodeImport(
+    val node: NodeConfig,
+    val secrets: Map<String, String>,
+)
+
+/**
+ * Pure parsers for WireGuard `.conf` files and `socks5://`, `http://`, `https://` proxy URIs.
+ */
+object ConfigParsers {
+    fun parseImportText(rawInput: String, defaultPriority: Int = 20): Result<ParsedNodeImport> {
+        val text = rawInput.trim()
+        if (text.isEmpty()) {
+            return Result.failure(IllegalArgumentException("Empty import text"))
+        }
+        return if (text.startsWith("[Interface]", ignoreCase = true) ||
+            text.contains("PrivateKey", ignoreCase = true)
+        ) {
+            parseWireGuardConf(text, defaultPriority)
+        } else {
+            parseProxyUri(text, defaultPriority)
+        }
+    }
+
+    fun parseWireGuardConf(confText: String, priority: Int = 20): Result<ParsedNodeImport> = runCatching {
+        var section = ""
+        val iface = linkedMapOf<String, String>()
+        val peer = linkedMapOf<String, String>()
+
+        for (rawLine in confText.lineSequence()) {
+            val line = rawLine.substringBefore('#').substringBefore(';').trim()
+            if (line.isEmpty()) continue
+            if (line.startsWith("[") && line.endsWith("]")) {
+                section = line.substring(1, line.length - 1).trim().lowercase()
+                continue
+            }
+            val eqIdx = line.indexOf('=')
+            if (eqIdx <= 0) continue
+            val key = line.substring(0, eqIdx).trim().lowercase()
+            val value = line.substring(eqIdx + 1).trim()
+            when (section) {
+                "interface" -> iface[key] = value
+                "peer" -> peer[key] = value
+            }
+        }
+
+        val privKey = iface["privatekey"]
+            ?: throw IllegalArgumentException("Missing [Interface] PrivateKey")
+        val peerPub = peer["publickey"]
+            ?: throw IllegalArgumentException("Missing [Peer] PublicKey")
+        val endpoint = peer["endpoint"]
+            ?: throw IllegalArgumentException("Missing [Peer] Endpoint")
+
+        val (host, port) = splitHostPort(endpoint)
+        val addresses = iface["address"].orEmpty()
+            .split(',')
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+        val localV4 = addresses.firstOrNull { !it.contains(':') }
+        val localV6 = addresses.firstOrNull { it.contains(':') }
+
+        val allowedIps = peer["allowedips"].orEmpty()
+            .split(',')
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .ifEmpty { listOf("0.0.0.0/0") }
+
+        val mtu = iface["mtu"]?.toIntOrNull()?.coerceIn(1280, 1500) ?: 1280
+        val keepalive = peer["persistentkeepalive"]?.toIntOrNull()?.takeIf { it > 0 } ?: 25
+        val psk = peer["presharedkey"]?.takeIf { it.isNotBlank() }
+
+        val id = "wg_" + UUID.randomUUID().toString().take(8)
+        val privRef = "${id}_priv"
+        val pskRef = if (psk != null) "${id}_psk" else null
+
+        val secrets = linkedMapOf(privRef to privKey)
+        if (psk != null && pskRef != null) {
+            secrets[pskRef] = psk
+        }
+
+        ParsedNodeImport(
+            node = NodeConfig(
+                id = id,
+                name = "WG $host",
+                enabled = true,
+                priority = priority,
+                kind = NodeKind.WireGuard(
+                    endpointHost = host,
+                    endpointPort = port,
+                    localIpv4 = localV4,
+                    localIpv6 = localV6,
+                    peerPublicKeyB64 = peerPub,
+                    privateKeyRef = privRef,
+                    presharedKeyRef = pskRef,
+                    allowedIps = allowedIps,
+                    keepaliveSecs = keepalive,
+                    mtu = mtu,
+                ),
+            ),
+            secrets = secrets,
+        )
+    }
+
+    fun parseProxyUri(uriText: String, priority: Int = 20): Result<ParsedNodeImport> = runCatching {
+        val uri = URI(uriText.trim())
+        val scheme = uri.scheme?.lowercase()
+            ?: throw IllegalArgumentException("Missing URI scheme")
+        val host = uri.host?.takeIf { it.isNotBlank() }
+            ?: throw IllegalArgumentException("Missing host in URI")
+        val port = when {
+            uri.port > 0 -> uri.port
+            scheme == "https" -> 443
+            scheme == "http" -> 8080
+            else -> 1080
+        }
+        val userInfo = uri.rawUserInfo?.let { raw ->
+            val colon = raw.indexOf(':')
+            if (colon >= 0) {
+                urlDecode(raw.substring(0, colon)) to urlDecode(raw.substring(colon + 1))
+            } else {
+                urlDecode(raw) to null
+            }
+        }
+        val username = userInfo?.first?.takeIf { it.isNotEmpty() }
+        val password = userInfo?.second?.takeIf { it.isNotEmpty() }
+        val queryParams = parseQueryParams(uri.rawQuery)
+        val label = uri.fragment?.let(::urlDecode)?.takeIf { it.isNotBlank() }
+
+        val id = "${scheme}_${UUID.randomUUID().toString().take(8)}"
+        val pwRef = if (password != null) "${id}_pw" else null
+        val secrets = if (password != null && pwRef != null) mapOf(pwRef to password) else emptyMap()
+        val allowPlaintext = queryParams["allow_plaintext"] == "true" || password != null
+
+        val kind = when (scheme) {
+            "socks5", "socks5h" -> NodeKind.Socks5(
+                host = host,
+                port = port,
+                username = username,
+                passwordRef = pwRef,
+                udpAssociate = queryParams["udp"] != "false",
+                remoteDns = scheme == "socks5h" || queryParams["remote_dns"] != "false",
+                allowIpv6 = queryParams["ipv6"] == "true",
+                allowInsecurePlaintextAuth = allowPlaintext,
+            )
+            "http" -> NodeKind.HttpProxy(
+                host = host,
+                port = port,
+                username = username,
+                passwordRef = pwRef,
+                allowIpv6 = queryParams["ipv6"] == "true",
+                allowInsecurePlaintextAuth = allowPlaintext,
+            )
+            "https" -> NodeKind.HttpsProxy(
+                host = host,
+                port = port,
+                sniOverride = queryParams["sni"]?.takeIf { it.isNotBlank() },
+                username = username,
+                passwordRef = pwRef,
+                allowIpv6 = queryParams["ipv6"] == "true",
+                allowClassicalCurvesFallback = queryParams["classical_fallback"] != "false",
+            )
+            else -> throw IllegalArgumentException("Unsupported URI scheme: $scheme")
+        }
+
+        ParsedNodeImport(
+            node = NodeConfig(
+                id = id,
+                name = label ?: "${scheme.uppercase()} $host:$port",
+                enabled = true,
+                priority = priority,
+                kind = kind,
+            ),
+            secrets = secrets,
+        )
+    }
+
+    private fun splitHostPort(endpoint: String): Pair<String, Int> {
+        val trimmed = endpoint.trim()
+        if (trimmed.startsWith("[")) {
+            val closeIdx = trimmed.indexOf(']')
+            if (closeIdx > 1 && closeIdx + 2 <= trimmed.length && trimmed[closeIdx + 1] == ':') {
+                val host = trimmed.substring(1, closeIdx)
+                val port = trimmed.substring(closeIdx + 2).toIntOrNull()
+                    ?: throw IllegalArgumentException("Invalid IPv6 endpoint port")
+                return host to port
+            }
+        }
+        val lastColon = trimmed.lastIndexOf(':')
+        if (lastColon <= 0 || lastColon == trimmed.lastIndex) {
+            throw IllegalArgumentException("Endpoint must be host:port")
+        }
+        val host = trimmed.substring(0, lastColon)
+        val port = trimmed.substring(lastColon + 1).toIntOrNull()
+            ?: throw IllegalArgumentException("Invalid endpoint port")
+        return host to port
+    }
+
+    private fun parseQueryParams(rawQuery: String?): Map<String, String> {
+        if (rawQuery.isNullOrBlank()) return emptyMap()
+        val out = linkedMapOf<String, String>()
+        for (pair in rawQuery.split('&')) {
+            val eq = pair.indexOf('=')
+            if (eq > 0) {
+                out[urlDecode(pair.substring(0, eq)).lowercase()] =
+                    urlDecode(pair.substring(eq + 1))
+            }
+        }
+        return out
+    }
+
+    private fun urlDecode(s: String): String = URLDecoder.decode(s, "UTF-8")
+}

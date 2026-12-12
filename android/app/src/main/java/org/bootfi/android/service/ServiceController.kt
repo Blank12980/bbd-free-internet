@@ -1,0 +1,32 @@
+package org.bootfi.android.service
+
+import android.content.Context
+import android.content.Intent
+import android.net.VpnService
+
+class ServiceController(private val context: Context) {
+    fun prepareVpnIntent(): Intent? = VpnService.prepare(context)
+
+    fun startVpn() {
+        context.startForegroundService(
+            Intent(context, BootfiVpnService::class.java)
+                .setAction(BootfiVpnService.ACTION_START),
+        )
+    }
+
+    fun stopVpn() {
+        context.startService(
+            Intent(context, BootfiVpnService::class.java)
+                .setAction(BootfiVpnService.ACTION_STOP),
+        )
+    }
+
+    fun reloadPolicy() {
+        if (BootfiVpnService.globalState.value.sessionId != null) {
+            context.startService(
+                Intent(context, BootfiVpnService::class.java)
+                    .setAction(BootfiVpnService.ACTION_RELOAD_POLICY),
+            )
+        }
+    }
+}

@@ -1,0 +1,92 @@
+name: BootFI CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  repo-hygiene:
+    name: Repository Hygiene
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python scripts/check-repo-hygiene.py
+
+  rust-checks:
+    name: Rust Format, Clippy, Tests & Bench
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo test --workspace
+      - run: cargo run -p bootfi-bench
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check advisories licenses bans sources
+
+  android-build:
+    name: Android Native ABIs, Unit Tests, Lint, Debug & Release Audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: android-actions/setup-android@v3
+      - name: Install Android NDK 27.2 and targets
+        run: |
+          sdkmanager "platforms;android-35" "build-tools;35.0.0" "ndk;27.2.12479018"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,x86_64-linux-android,armv7-linux-androideabi
+      - uses: Swatinem/rust-cache@v2
+      - name: Build Android native .so libraries
+        run: |
+          NDK="$ANDROID_HOME/ndk/27.2.12479018/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          export CC_aarch64_linux_android="$NDK/aarch64-linux-android29-clang"
+          export AR_aarch64_linux_android="$NDK/llvm-ar"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$CC_aarch64_linux_android"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_AR="$AR_aarch64_linux_android"
+          export CC_x86_64_linux_android="$NDK/x86_64-linux-android29-clang"
+          export AR_x86_64_linux_android="$NDK/llvm-ar"
+          export CARGO_TARGET_X86_64_LINUX_ANDROID_LINKER="$CC_x86_64_linux_android"
+          export CARGO_TARGET_X86_64_LINUX_ANDROID_AR="$AR_x86_64_linux_android"
+          export CC_armv7_linux_androideabi="$NDK/armv7a-linux-androideabi29-clang"
+          export AR_armv7_linux_androideabi="$NDK/llvm-ar"
+          export CARGO_TARGET_ARMV7_LINUX_ANDROIDEABI_LINKER="$CC_armv7_linux_androideabi"
+          export CARGO_TARGET_ARMV7_LINUX_ANDROIDEABI_AR="$AR_armv7_linux_androideabi"
+          cargo build --release -p bootfi-jni --target aarch64-linux-android
+          cargo build --release -p bootfi-jni --target x86_64-linux-android
+          cargo build --release -p bootfi-jni --target armv7-linux-androideabi
+          mkdir -p android/app/src/main/jniLibs/{arm64-v8a,x86_64,armeabi-v7a}
+          cp target/aarch64-linux-android/release/libbootfi_jni.so android/app/src/main/jniLibs/arm64-v8a/
+          cp target/x86_64-linux-android/release/libbootfi_jni.so android/app/src/main/jniLibs/x86_64/
+          cp target/armv7-linux-androideabi/release/libbootfi_jni.so android/app/src/main/jniLibs/armeabi-v7a/
+      - uses: gradle/actions/setup-gradle@v4
+      - name: Run unit tests, lint, assembleDebug and assembleRelease
+        run: |
+          chmod +x android/gradlew
+          ./android/gradlew -p android testDebugUnitTest lintDebug assembleDebug assembleRelease
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Audit Debug APK
+        run: python scripts/audit-apk.py android/app/build/outputs/apk/debug/app-debug.apk
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: android-reports-and-apks
+          path: |
+            android/app/build/reports/
+            android/app/build/outputs/apk/debug/app-debug.apk
+            android/app/build/outputs/apk/release/

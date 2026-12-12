@@ -1,0 +1,257 @@
+use std::io;
+use tokio::sync::{mpsc, Mutex};
+
+/// Bidirectional packet channel endpoint for testing and non-FD TUN pipelines.
+pub struct ChannelTunEndpoint {
+    tx: mpsc::Sender<Vec<u8>>,
+    rx: Mutex<mpsc::Receiver<Vec<u8>>>,
+}
+
+impl ChannelTunEndpoint {
+    pub async fn send(&self, packet: Vec<u8>) -> io::Result<()> {
+        self.tx
+            .send(packet)
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "TUN channel closed"))
+    }
+
+    pub async fn recv(&self) -> Option<Vec<u8>> {
+        self.rx.lock().await.recv().await
+    }
+}
+
+/// Creates a connected pair of bounded in-memory TUN endpoints `(engine_side, client_side)`.
+pub fn create_channel_tun_pair(capacity: usize) -> (ChannelTunEndpoint, ChannelTunEndpoint) {
+    let cap = capacity.max(16);
+    let (a_tx, a_rx) = mpsc::channel(cap);
+    let (b_tx, b_rx) = mpsc::channel(cap);
+    (
+        ChannelTunEndpoint {
+            tx: a_tx,
+            rx: Mutex::new(b_rx),
+        },
+        ChannelTunEndpoint {
+            tx: b_tx,
+            rx: Mutex::new(a_rx),
+        },
+    )
+}
+
+/// Unified TUN packet interface supporting both Android TUN file descriptors and in-memory test channels.
+pub enum TunHandle {
+    Channel(ChannelTunEndpoint),
+    #[cfg(unix)]
+    UnixFd(unix_tun::UnixFdTun),
+}
+
+impl TunHandle {
+    pub async fn recv_packet(&self) -> Option<Vec<u8>> {
+        match self {
+            Self::Channel(ch) => ch.recv().await,
+            #[cfg(unix)]
+            Self::UnixFd(u) => u.recv_packet().await,
+        }
+    }
+
+    pub async fn send_packet(&self, packet: Vec<u8>) -> io::Result<()> {
+        match self {
+            Self::Channel(ch) => ch.send(packet).await,
+            #[cfg(unix)]
+            Self::UnixFd(u) => u.send_packet(packet).await,
+        }
+    }
+
+    pub fn close(self) {
+        match self {
+            Self::Channel(_) => {}
+            #[cfg(unix)]
+            Self::UnixFd(u) => u.close(),
+        }
+    }
+}
+
+#[cfg(unix)]
+pub mod unix_tun {
+    use std::io;
+    use std::os::fd::RawFd;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::thread::JoinHandle;
+    use tokio::sync::{mpsc, Mutex};
+
+    /// Single-owner Android/Linux TUN file descriptor wrapper with pollable wakeup cancellation.
+    pub struct UnixFdTun {
+        tun_fd: RawFd,
+        wake_write_fd: RawFd,
+        closed: Arc<AtomicBool>,
+        rx: Mutex<mpsc::Receiver<Vec<u8>>>,
+        writer_tx: Option<mpsc::Sender<Vec<u8>>>,
+        reader_thread: Option<JoinHandle<()>>,
+        writer_thread: Option<JoinHandle<()>>,
+    }
+
+    impl UnixFdTun {
+        /// Takes sole ownership of `owned_tun_fd` (caller must pass a duplicated FD).
+        pub fn from_owned_fd(owned_tun_fd: RawFd) -> io::Result<Self> {
+            let mut pipe_fds = [0 as RawFd; 2];
+            // SAFETY: valid 2-element fd array passed to POSIX pipe(2).
+            let rc = unsafe { libc::pipe(pipe_fds.as_mut_ptr()) };
+            if rc != 0 {
+                // SAFETY: owned_tun_fd is owned by this constructor on error.
+                unsafe { libc::close(owned_tun_fd) };
+                return Err(io::Error::last_os_error());
+            }
+            let wake_read_fd = pipe_fds[0];
+            let wake_write_fd = pipe_fds[1];
+
+            let (tx, rx) = mpsc::channel::<Vec<u8>>(512);
+            let (writer_tx, mut writer_rx) = mpsc::channel::<Vec<u8>>(1024);
+            let closed = Arc::new(AtomicBool::new(false));
+            let closed_clone = Arc::clone(&closed);
+            let closed_tx = Arc::clone(&closed);
+
+            let reader_thread = std::thread::Builder::new()
+                .name("bootfi-tun-rx".to_string())
+                .spawn(move || {
+                    let mut buf = vec![0u8; 65_536];
+                    while !closed_clone.load(Ordering::Acquire) {
+                        let mut fds = [
+                            libc::pollfd {
+                                fd: owned_tun_fd,
+                                events: libc::POLLIN,
+                                revents: 0,
+                            },
+                            libc::pollfd {
+                                fd: wake_read_fd,
+                                events: libc::POLLIN,
+                                revents: 0,
+                            },
+                        ];
+                        // SAFETY: valid pollfd array of length 2.
+                        let ready = unsafe { libc::poll(fds.as_mut_ptr(), 2, 500) };
+                        if ready < 0 {
+                            let err = io::Error::last_os_error();
+                            if err.kind() == io::ErrorKind::Interrupted {
+                                continue;
+                            }
+                            break;
+                        }
+                        if (fds[1].revents & (libc::POLLIN | libc::POLLHUP)) != 0 {
+                            break;
+                        }
+                        if (fds[0].revents & libc::POLLIN) != 0 {
+                            // SAFETY: reading into valid mutable buffer from owned_tun_fd.
+                            let n = unsafe {
+                                libc::read(
+                                    owned_tun_fd,
+                                    buf.as_mut_ptr().cast::<libc::c_void>(),
+                                    buf.len(),
+                                )
+                            };
+                            if n <= 0 {
+                                break;
+                            }
+                            let pkt = buf[..(n as usize)].to_vec();
+                            if tx.blocking_send(pkt).is_err() {
+                                break;
+                            }
+                        } else if (fds[0].revents
+                            & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL))
+                            != 0
+                        {
+                            break;
+                        }
+                    }
+                    // SAFETY: wake_read_fd is owned exclusively by this reader thread.
+                    unsafe { libc::close(wake_read_fd) };
+                })?;
+
+            let writer_thread = std::thread::Builder::new()
+                .name("bootfi-tun-tx".to_string())
+                .spawn(move || {
+                    while let Some(data) = writer_rx.blocking_recv() {
+                        if closed_tx.load(Ordering::Acquire) {
+                            break;
+                        }
+                        // SAFETY: writing bounded byte slice to owned_tun_fd while writer_thread is joined before close.
+                        let n = unsafe {
+                            libc::write(
+                                owned_tun_fd,
+                                data.as_ptr().cast::<libc::c_void>(),
+                                data.len(),
+                            )
+                        };
+                        if n < 0 {
+                            let err = io::Error::last_os_error();
+                            if err.kind() == io::ErrorKind::Interrupted {
+                                continue;
+                            }
+                            if err.kind() == io::ErrorKind::BrokenPipe {
+                                break;
+                            }
+                        }
+                    }
+                })?;
+
+            Ok(Self {
+                tun_fd: owned_tun_fd,
+                wake_write_fd,
+                closed,
+                rx: Mutex::new(rx),
+                writer_tx: Some(writer_tx),
+                reader_thread: Some(reader_thread),
+                writer_thread: Some(writer_thread),
+            })
+        }
+
+        pub async fn recv_packet(&self) -> Option<Vec<u8>> {
+            self.rx.lock().await.recv().await
+        }
+
+        pub async fn send_packet(&self, packet: Vec<u8>) -> io::Result<()> {
+            if self.closed.load(Ordering::Acquire) {
+                return Err(io::Error::new(io::ErrorKind::BrokenPipe, "TUN closed"));
+            }
+            let Some(ref tx) = self.writer_tx else {
+                return Err(io::Error::new(io::ErrorKind::BrokenPipe, "TUN closed"));
+            };
+            tx.send(packet)
+                .await
+                .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "TUN writer closed"))
+        }
+
+        /// Stops reader/writer threads, waits for join, and closes the TUN FD cleanly once.
+        pub fn close(mut self) {
+            self.shutdown_internal();
+        }
+
+        fn shutdown_internal(&mut self) {
+            if !self.closed.swap(true, Ordering::AcqRel) {
+                let _ = self.writer_tx.take();
+                let byte = [1u8; 1];
+                // SAFETY: waking poll via pipe write end, then closing write end.
+                unsafe {
+                    let _ =
+                        libc::write(self.wake_write_fd, byte.as_ptr().cast::<libc::c_void>(), 1);
+                    libc::close(self.wake_write_fd);
+                }
+                if let Some(handle) = self.reader_thread.take() {
+                    let _ = handle.join();
+                }
+                if let Some(handle) = self.writer_thread.take() {
+                    let _ = handle.join();
+                }
+                // SAFETY: both I/O threads have joined; single owner closes tun_fd once.
+                unsafe {
+                    libc::close(self.tun_fd);
+                }
+            }
+        }
+    }
+
+    impl Drop for UnixFdTun {
+        fn drop(&mut self) {
+            self.shutdown_internal();
+        }
+    }
+}

@@ -1,0 +1,665 @@
+use bootfi_model::{
+    CapabilitySet, CapabilityState, DecisionAction, DecisionReason, FailureClass, IpFamily,
+    NetworkGeneration, NodeConfig, NodeHealthState, NodeId, NodeKind, NodeStatusSnapshot,
+    PolicyVersion, QualityProfile, SessionId, TransportProto,
+};
+use std::collections::{BTreeMap, VecDeque};
+
+const FAILURE_COALESCE_WINDOW_MS: u64 = 2_000;
+const COOLDOWN_SHORT_MS: u64 = 30_000;
+const COOLDOWN_LONG_MS: u64 = 300_000;
+const BLACKHOLE_THRESHOLD_BYTES: u64 = 16_384;
+const HYSTERESIS_WINDOW_LEN: usize = 5;
+const HYSTERESIS_IMPROVEMENT_NUM: u64 = 85; // 15% improvement threshold
+const HYSTERESIS_IMPROVEMENT_DEN: u64 = 100;
+const DEFAULT_CAPABILITY_TTL_MS: u64 = 600_000;
+
+#[derive(Debug, Clone, Copy)]
+pub struct RouteSample {
+    pub success: bool,
+    pub latency_ms: u32,
+    pub jitter_ms: u32,
+    pub throughput_kbps: u32,
+}
+
+#[derive(Debug, Clone)]
+struct NodeRuntime {
+    health: NodeHealthState,
+    capabilities: CapabilityState,
+    consecutive_failures: u32,
+    success_count: u64,
+    failure_count: u64,
+    last_rtt_ms: Option<u32>,
+    last_failure_window_start_ms: Option<u64>,
+    escalated_once: bool,
+    in_flight_probe: bool,
+    recent_samples: VecDeque<RouteSample>,
+}
+
+impl NodeRuntime {
+    fn from_config(cfg: &NodeConfig) -> Self {
+        let declared = match &cfg.kind {
+            NodeKind::Direct | NodeKind::LocalCompat(_) => CapabilitySet {
+                tcp: true,
+                udp: true,
+                ipv4: true,
+                ipv6: true,
+                encrypted_to_node: false,
+                remote_dns: false,
+            },
+            NodeKind::WireGuard(wg) => CapabilitySet {
+                tcp: true,
+                udp: true,
+                ipv4: wg.local_ipv4.is_some(),
+                ipv6: wg.local_ipv6.is_some(),
+                encrypted_to_node: true,
+                remote_dns: true,
+            },
+            NodeKind::Socks5(s5) => CapabilitySet {
+                tcp: true,
+                udp: s5.udp_associate,
+                ipv4: true,
+                ipv6: s5.allow_ipv6,
+                encrypted_to_node: false,
+                remote_dns: s5.remote_dns,
+            },
+            NodeKind::HttpProxy(hp) => CapabilitySet {
+                tcp: true,
+                udp: false,
+                ipv4: true,
+                ipv6: hp.allow_ipv6,
+                encrypted_to_node: false,
+                remote_dns: true,
+            },
+            NodeKind::HttpsProxy(hsp) => CapabilitySet {
+                tcp: true,
+                udp: false,
+                ipv4: true,
+                ipv6: hsp.allow_ipv6,
+                encrypted_to_node: true,
+                remote_dns: true,
+            },
+        };
+        Self {
+            health: NodeHealthState::Unknown,
+            capabilities: CapabilityState {
+                declared,
+                verified: None,
+                verified_at_ms: None,
+                ttl_ms: DEFAULT_CAPABILITY_TTL_MS,
+            },
+            consecutive_failures: 0,
+            success_count: 0,
+            failure_count: 0,
+            last_rtt_ms: None,
+            last_failure_window_start_ms: None,
+            escalated_once: false,
+            in_flight_probe: false,
+            recent_samples: VecDeque::with_capacity(HYSTERESIS_WINDOW_LEN * 2),
+        }
+    }
+
+    fn score_slice(slice: &[&RouteSample], quality: QualityProfile) -> u64 {
+        let n = slice.len().max(1) as u64;
+        let avg_latency: u64 = slice.iter().map(|s| u64::from(s.latency_ms)).sum::<u64>() / n;
+        let avg_jitter: u64 = slice.iter().map(|s| u64::from(s.jitter_ms)).sum::<u64>() / n;
+        let avg_tput: u64 = slice
+            .iter()
+            .map(|s| u64::from(s.throughput_kbps.max(1)))
+            .sum::<u64>()
+            / n;
+
+        // Lower score is always better.
+        match quality {
+            QualityProfile::Default | QualityProfile::Saver => avg_latency.max(1),
+            QualityProfile::Voice => (avg_jitter * 2 + avg_latency).max(1),
+            QualityProfile::Video | QualityProfile::Files => (1_000_000 / avg_tput.max(1)).max(1),
+        }
+    }
+
+    fn metric_for(&self, quality: QualityProfile) -> Option<u64> {
+        if self.recent_samples.len() < HYSTERESIS_WINDOW_LEN {
+            return None;
+        }
+        let all: Vec<&RouteSample> = self.recent_samples.iter().collect();
+        Some(Self::score_slice(&all, quality))
+    }
+
+    fn two_window_metrics(&self, quality: QualityProfile) -> Option<(u64, u64)> {
+        if self.recent_samples.len() < HYSTERESIS_WINDOW_LEN * 2 {
+            return None;
+        }
+        let all: Vec<&RouteSample> = self.recent_samples.iter().collect();
+        let w1 = Self::score_slice(&all[..HYSTERESIS_WINDOW_LEN], quality);
+        let w2 = Self::score_slice(
+            &all[HYSTERESIS_WINDOW_LEN..HYSTERESIS_WINDOW_LEN * 2],
+            quality,
+        );
+        Some((w1, w2))
+    }
+}
+
+/// Parameters for selecting a route for a flow.
+#[derive(Debug, Clone)]
+pub struct RouteQuery<'a> {
+    pub candidates: &'a [NodeId],
+    pub proto: TransportProto,
+    pub requested_family: IpFamily,
+    pub quality: QualityProfile,
+    pub auto_routing: bool,
+    pub allow_v6_to_v4_fallback: bool,
+    pub now_ms: u64,
+}
+
+/// Parameters for recording a connection or probe outcome.
+#[derive(Debug, Clone)]
+pub struct RouteOutcome<'a> {
+    pub node_id: &'a str,
+    pub session_id: SessionId,
+    pub net_gen: NetworkGeneration,
+    pub policy_ver: PolicyVersion,
+    pub proto: TransportProto,
+    pub family: IpFamily,
+    pub quality: QualityProfile,
+    pub sample: Option<RouteSample>,
+    pub failure: Option<FailureClass>,
+    pub now_ms: u64,
+}
+
+/// Parameters for zero-downstream blackhole tracking on a completed or stalled flow.
+#[derive(Debug, Clone)]
+pub struct FlowTransferStats<'a> {
+    pub node_id: &'a str,
+    pub session_id: SessionId,
+    pub net_gen: NetworkGeneration,
+    pub policy_ver: PolicyVersion,
+    pub up_bytes: u64,
+    pub down_bytes: u64,
+    pub is_one_way: bool,
+    pub now_ms: u64,
+}
+
+/// Result of route selection for an individual flow.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RouteSelection {
+    pub action: DecisionAction,
+    pub reason: DecisionReason,
+    pub effective_family: IpFamily,
+}
+
+/// Stateful route selector tracking health, cooldowns, singleflight probes, and blackholes.
+#[derive(Debug)]
+pub struct RouteEngine {
+    session_id: SessionId,
+    network_generation: NetworkGeneration,
+    policy_version: PolicyVersion,
+    nodes: BTreeMap<NodeId, NodeRuntime>,
+    last_good: BTreeMap<(QualityProfile, TransportProto, IpFamily), NodeId>,
+}
+
+impl RouteEngine {
+    pub fn new(
+        session_id: SessionId,
+        network_generation: NetworkGeneration,
+        policy_version: PolicyVersion,
+        configs: &[NodeConfig],
+    ) -> Self {
+        let mut nodes = BTreeMap::new();
+        for cfg in configs {
+            if cfg.enabled {
+                nodes.insert(cfg.id.clone(), NodeRuntime::from_config(cfg));
+            }
+        }
+        Self {
+            session_id,
+            network_generation,
+            policy_version,
+            nodes,
+            last_good: BTreeMap::new(),
+        }
+    }
+
+    pub fn session_id(&self) -> SessionId {
+        self.session_id
+    }
+
+    pub fn network_generation(&self) -> NetworkGeneration {
+        self.network_generation
+    }
+
+    pub fn policy_version(&self) -> PolicyVersion {
+        self.policy_version
+    }
+
+    /// Updates node map on policy change while preserving fresh health info for surviving nodes.
+    pub fn update_policy(&mut self, new_policy_version: PolicyVersion, configs: &[NodeConfig]) {
+        self.policy_version = new_policy_version;
+        let mut next = BTreeMap::new();
+        for cfg in configs {
+            if !cfg.enabled {
+                continue;
+            }
+            let mut runtime = NodeRuntime::from_config(cfg);
+            if let Some(prev) = self.nodes.get(&cfg.id) {
+                runtime.health = prev.health;
+                runtime.capabilities.verified = prev.capabilities.verified.clone();
+                runtime.capabilities.verified_at_ms = prev.capabilities.verified_at_ms;
+                runtime.consecutive_failures = prev.consecutive_failures;
+                runtime.success_count = prev.success_count;
+                runtime.failure_count = prev.failure_count;
+                runtime.last_rtt_ms = prev.last_rtt_ms;
+                runtime.recent_samples = prev.recent_samples.clone();
+            }
+            next.insert(cfg.id.clone(), runtime);
+        }
+        self.nodes = next;
+        self.last_good
+            .retain(|_, node_id| self.nodes.contains_key(node_id));
+    }
+
+    /// Resets transient network-dependent health on physical network change.
+    pub fn notify_network_change(&mut self, new_generation: NetworkGeneration) {
+        self.network_generation = new_generation;
+        self.last_good.clear();
+        for runtime in self.nodes.values_mut() {
+            runtime.in_flight_probe = false;
+            runtime.capabilities.verified = None;
+            runtime.capabilities.verified_at_ms = None;
+            runtime.recent_samples.clear();
+            runtime.last_failure_window_start_ms = None;
+            if !matches!(runtime.health, NodeHealthState::NeedsFix { .. }) {
+                runtime.health = NodeHealthState::Unknown;
+                runtime.consecutive_failures = 0;
+                runtime.escalated_once = false;
+            }
+        }
+    }
+
+    /// Singleflight probe reservation so concurrent requests share one check per node.
+    pub fn try_reserve_probe(
+        &mut self,
+        node_id: &str,
+        session_id: SessionId,
+        net_gen: NetworkGeneration,
+    ) -> bool {
+        if session_id != self.session_id || net_gen != self.network_generation {
+            return false;
+        }
+        let Some(rt) = self.nodes.get_mut(node_id) else {
+            return false;
+        };
+        if rt.in_flight_probe || matches!(rt.health, NodeHealthState::NeedsFix { .. }) {
+            return false;
+        }
+        rt.in_flight_probe = true;
+        true
+    }
+
+    pub fn release_probe(&mut self, node_id: &str) {
+        if let Some(rt) = self.nodes.get_mut(node_id) {
+            rt.in_flight_probe = false;
+        }
+    }
+
+    pub fn node_health(&self, node_id: &str) -> Option<NodeHealthState> {
+        self.nodes.get(node_id).map(|rt| rt.health)
+    }
+
+    /// Returns all currently eligible `(NodeId, effective IpFamily)` candidates ordered by priority,
+    /// with the selected primary candidate first so callers can perform bounded pre-data failover.
+    pub fn select_route_with_fallbacks(
+        &mut self,
+        query: &RouteQuery<'_>,
+    ) -> (RouteSelection, Vec<(NodeId, IpFamily)>) {
+        let primary = self.select_route(query);
+        let DecisionAction::Allow {
+            node_id: ref primary_id,
+        } = primary.action
+        else {
+            return (primary, Vec::new());
+        };
+        let mut ordered = vec![(primary_id.clone(), primary.effective_family)];
+        let candidates = query.candidates;
+        let proto = query.proto;
+        let requested_family = query.requested_family;
+        let allow_v6_to_v4_fallback = query.allow_v6_to_v4_fallback;
+        let now_ms = query.now_ms;
+
+        for id in candidates {
+            if id == primary_id {
+                continue;
+            }
+            let Some(rt) = self.nodes.get(id) else {
+                continue;
+            };
+            match rt.health {
+                NodeHealthState::NeedsFix { .. } => continue,
+                NodeHealthState::Cooldown { until_ms } if now_ms < until_ms => continue,
+                _ => {}
+            }
+            let caps = rt.capabilities.effective(now_ms);
+            if (proto == TransportProto::Tcp && !caps.tcp)
+                || (proto == TransportProto::Udp && !caps.udp)
+            {
+                continue;
+            }
+            let fam = match requested_family {
+                IpFamily::V4 if caps.ipv4 => IpFamily::V4,
+                IpFamily::V6 if caps.ipv6 => IpFamily::V6,
+                IpFamily::V6 if allow_v6_to_v4_fallback && caps.ipv4 => IpFamily::V4,
+                _ => continue,
+            };
+            ordered.push((id.clone(), fam));
+        }
+        (primary, ordered)
+    }
+
+    /// Selects the ordered route for `query.candidates`, checking protocol/family capabilities,
+    /// cooldowns, and hysteresis stability.
+    pub fn select_route(&mut self, query: &RouteQuery<'_>) -> RouteSelection {
+        let candidates = query.candidates;
+        let proto = query.proto;
+        let requested_family = query.requested_family;
+        let quality = query.quality;
+        let auto_routing = query.auto_routing;
+        let allow_v6_to_v4_fallback = query.allow_v6_to_v4_fallback;
+        let now_ms = query.now_ms;
+        let mut saw_udp_reject = false;
+        let mut saw_ipv6_reject = false;
+        let mut saw_needs_fix: Option<FailureClass> = None;
+
+        let mut eligible: Vec<(NodeId, IpFamily)> = Vec::new();
+        for id in candidates {
+            let Some(rt) = self.nodes.get(id) else {
+                continue;
+            };
+            match rt.health {
+                NodeHealthState::NeedsFix { reason } => {
+                    saw_needs_fix = Some(reason);
+                    continue;
+                }
+                NodeHealthState::Cooldown { until_ms } if now_ms < until_ms => {
+                    continue;
+                }
+                _ => {}
+            }
+
+            let caps = rt.capabilities.effective(now_ms);
+            if proto == TransportProto::Tcp && !caps.tcp {
+                continue;
+            }
+            if proto == TransportProto::Udp && !caps.udp {
+                saw_udp_reject = true;
+                continue;
+            }
+
+            let effective_family = match requested_family {
+                IpFamily::V4 if caps.ipv4 => IpFamily::V4,
+                IpFamily::V6 if caps.ipv6 => IpFamily::V6,
+                IpFamily::V6 if allow_v6_to_v4_fallback && caps.ipv4 => IpFamily::V4,
+                IpFamily::V6 => {
+                    saw_ipv6_reject = true;
+                    continue;
+                }
+                IpFamily::V4 => continue,
+            };
+
+            eligible.push((id.clone(), effective_family));
+        }
+
+        if eligible.is_empty() {
+            let reason = if let Some(fc) = saw_needs_fix {
+                match fc {
+                    FailureClass::TlsCert => DecisionReason::TlsCertError,
+                    _ => DecisionReason::AuthNeedsFix,
+                }
+            } else if saw_udp_reject {
+                DecisionReason::NoUdpSupportOnRoute
+            } else if saw_ipv6_reject {
+                DecisionReason::NoIpv6SupportOnRoute
+            } else {
+                DecisionReason::MandatoryNodeUnavailable
+            };
+            return RouteSelection {
+                action: DecisionAction::Block,
+                reason,
+                effective_family: requested_family,
+            };
+        }
+
+        if !auto_routing {
+            let (chosen, fam) = eligible[0].clone();
+            return RouteSelection {
+                action: DecisionAction::Allow { node_id: chosen },
+                reason: DecisionReason::ManualNodeSelected,
+                effective_family: fam,
+            };
+        }
+
+        // Prefer previously working route unless a challenger achieves >=15% improvement over two windows.
+        let key = (quality, proto, requested_family);
+        if let Some(prev_id) = self.last_good.get(&key) {
+            if let Some((_, prev_fam)) = eligible.iter().find(|(id, _)| id == prev_id) {
+                let prev_score = self
+                    .nodes
+                    .get(prev_id)
+                    .and_then(|rt| rt.metric_for(quality));
+
+                if let Some(base) = prev_score {
+                    let challenger = eligible.iter().find(|(id, _)| {
+                        if id == prev_id {
+                            return false;
+                        }
+                        if let Some((w1, w2)) = self
+                            .nodes
+                            .get(id)
+                            .and_then(|rt| rt.two_window_metrics(quality))
+                        {
+                            let thresh = base.saturating_mul(HYSTERESIS_IMPROVEMENT_NUM);
+                            w1.saturating_mul(HYSTERESIS_IMPROVEMENT_DEN) <= thresh
+                                && w2.saturating_mul(HYSTERESIS_IMPROVEMENT_DEN) <= thresh
+                        } else {
+                            false
+                        }
+                    });
+                    if let Some((better_id, better_fam)) = challenger {
+                        let better_id = better_id.clone();
+                        let better_fam = *better_fam;
+                        self.last_good.insert(key, better_id.clone());
+                        return RouteSelection {
+                            action: DecisionAction::Allow { node_id: better_id },
+                            reason: DecisionReason::AutoQualityWinner,
+                            effective_family: better_fam,
+                        };
+                    }
+                }
+
+                return RouteSelection {
+                    action: DecisionAction::Allow {
+                        node_id: prev_id.clone(),
+                    },
+                    reason: DecisionReason::AutoVerifiedPreferred,
+                    effective_family: *prev_fam,
+                };
+            }
+        }
+
+        // Prefer any healthy route before an Unknown route.
+        let best = eligible
+            .iter()
+            .find(|(id, _)| {
+                self.nodes
+                    .get(id)
+                    .is_some_and(|rt| rt.health == NodeHealthState::Healthy)
+            })
+            .cloned()
+            .unwrap_or_else(|| eligible[0].clone());
+
+        RouteSelection {
+            action: DecisionAction::Allow { node_id: best.0 },
+            reason: DecisionReason::AutoVerifiedPreferred,
+            effective_family: best.1,
+        }
+    }
+
+    /// Records a connection/probe outcome; ignores stale events from older sessions/generations.
+    pub fn record_outcome(&mut self, outcome: &RouteOutcome<'_>) -> bool {
+        self.record_outcome_with_health(outcome).0
+    }
+
+    /// Records a connection/probe outcome and returns `(applied, changed_health_state)`.
+    pub fn record_outcome_with_health(
+        &mut self,
+        outcome: &RouteOutcome<'_>,
+    ) -> (bool, Option<NodeHealthState>) {
+        let node_id = outcome.node_id;
+        let session_id = outcome.session_id;
+        let net_gen = outcome.net_gen;
+        let policy_ver = outcome.policy_ver;
+        let proto = outcome.proto;
+        let family = outcome.family;
+        let quality = outcome.quality;
+        let sample = outcome.sample;
+        let failure = outcome.failure;
+        let now_ms = outcome.now_ms;
+        if session_id != self.session_id
+            || net_gen != self.network_generation
+            || policy_ver != self.policy_version
+        {
+            return (false, None);
+        }
+        let Some(rt) = self.nodes.get_mut(node_id) else {
+            return (false, None);
+        };
+        let prev_health = rt.health;
+        rt.in_flight_probe = false;
+
+        match failure {
+            None => {
+                rt.health = NodeHealthState::Healthy;
+                rt.consecutive_failures = 0;
+                rt.escalated_once = false;
+                rt.last_failure_window_start_ms = None;
+                rt.success_count = rt.success_count.saturating_add(1);
+                if let Some(s) = sample {
+                    rt.last_rtt_ms = Some(s.latency_ms);
+                    if rt.recent_samples.len() == HYSTERESIS_WINDOW_LEN * 2 {
+                        rt.recent_samples.pop_front();
+                    }
+                    rt.recent_samples.push_back(s);
+                }
+                self.last_good
+                    .insert((quality, proto, family), node_id.to_string());
+            }
+            Some(fc) if fc.is_neutral_to_node() => {
+                // Client cancellation, policy block, or local network drop never penalizes a node.
+            }
+            Some(fc) if fc.requires_user_fix() => {
+                rt.failure_count = rt.failure_count.saturating_add(1);
+                rt.health = NodeHealthState::NeedsFix { reason: fc };
+            }
+            Some(_) => {
+                rt.failure_count = rt.failure_count.saturating_add(1);
+                let in_same_window = rt
+                    .last_failure_window_start_ms
+                    .is_some_and(|start| now_ms.saturating_sub(start) < FAILURE_COALESCE_WINDOW_MS);
+
+                if !in_same_window {
+                    rt.last_failure_window_start_ms = Some(now_ms);
+                    rt.consecutive_failures = rt.consecutive_failures.saturating_add(1);
+                }
+
+                if rt.consecutive_failures >= 3 {
+                    let duration = if rt.escalated_once {
+                        COOLDOWN_LONG_MS
+                    } else {
+                        rt.escalated_once = true;
+                        COOLDOWN_SHORT_MS
+                    };
+                    rt.health = NodeHealthState::Cooldown {
+                        until_ms: now_ms.saturating_add(duration),
+                    };
+                }
+            }
+        }
+        let changed = (rt.health != prev_health).then_some(rt.health);
+        (true, changed)
+    }
+
+    /// Records verified transport capabilities from an active probe or successful session.
+    pub fn record_verified_capabilities(
+        &mut self,
+        node_id: &str,
+        session_id: SessionId,
+        net_gen: NetworkGeneration,
+        caps: CapabilitySet,
+        now_ms: u64,
+    ) -> bool {
+        if session_id != self.session_id || net_gen != self.network_generation {
+            return false;
+        }
+        let Some(rt) = self.nodes.get_mut(node_id) else {
+            return false;
+        };
+        rt.capabilities.verified = Some(caps);
+        rt.capabilities.verified_at_ms = Some(now_ms);
+        true
+    }
+
+    /// Detects silent blackholes where outbound data flows (`>= 16 KiB`) with zero downstream bytes.
+    pub fn record_flow_transfer(&mut self, stats: &FlowTransferStats<'_>) -> bool {
+        self.record_flow_transfer_with_health(stats).0
+    }
+
+    pub fn record_flow_transfer_with_health(
+        &mut self,
+        stats: &FlowTransferStats<'_>,
+    ) -> (bool, Option<NodeHealthState>) {
+        let node_id = stats.node_id;
+        let session_id = stats.session_id;
+        let net_gen = stats.net_gen;
+        let policy_ver = stats.policy_ver;
+        let up_bytes = stats.up_bytes;
+        let down_bytes = stats.down_bytes;
+        let is_one_way = stats.is_one_way;
+        let now_ms = stats.now_ms;
+        if session_id != self.session_id
+            || net_gen != self.network_generation
+            || policy_ver != self.policy_version
+        {
+            return (false, None);
+        }
+        if !is_one_way && up_bytes >= BLACKHOLE_THRESHOLD_BYTES && down_bytes == 0 {
+            if let Some(rt) = self.nodes.get_mut(node_id) {
+                let prev = rt.health;
+                rt.failure_count = rt.failure_count.saturating_add(1);
+                rt.health = NodeHealthState::Cooldown {
+                    until_ms: now_ms.saturating_add(COOLDOWN_SHORT_MS),
+                };
+                let changed = (rt.health != prev).then_some(rt.health);
+                return (true, changed);
+            }
+        }
+        (false, None)
+    }
+
+    pub fn snapshot(&self) -> BTreeMap<NodeId, NodeStatusSnapshot> {
+        self.nodes
+            .iter()
+            .map(|(id, rt)| {
+                (
+                    id.clone(),
+                    NodeStatusSnapshot {
+                        node_id: id.clone(),
+                        health: rt.health,
+                        capabilities: rt.capabilities.clone(),
+                        consecutive_failures: rt.consecutive_failures,
+                        success_count: rt.success_count,
+                        failure_count: rt.failure_count,
+                        last_rtt_ms: rt.last_rtt_ms,
+                    },
+                )
+            })
+            .collect()
+    }
+}

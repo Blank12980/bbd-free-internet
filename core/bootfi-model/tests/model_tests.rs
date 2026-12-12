@@ -1,0 +1,151 @@
+use bootfi_model::*;
+use std::collections::BTreeSet;
+
+fn sample_wg_node(id: &str) -> NodeConfig {
+    NodeConfig {
+        id: id.to_string(),
+        name: "WG Primary".to_string(),
+        enabled: true,
+        priority: 10,
+        kind: NodeKind::WireGuard(WireGuardConfig {
+            endpoint_host: "vpn.example.com".to_string(),
+            endpoint_port: 51820,
+            local_ipv4: Some("10.0.0.2/32".to_string()),
+            local_ipv6: None,
+            peer_public_key_b64: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".to_string(),
+            private_key_ref: "wg_priv".to_string(),
+            preshared_key_ref: None,
+            allowed_ips: vec!["0.0.0.0/0".to_string()],
+            keepalive_secs: Some(25),
+            mtu: 1280,
+        }),
+    }
+}
+
+#[test]
+fn secret_value_redacts_debug_and_bundle_hides_contents() {
+    let secret = SecretValue::new("super-secret-private-key");
+    let dbg = format!("{secret:?}");
+    assert!(!dbg.contains("super-secret-private-key"));
+    assert!(dbg.contains("REDACTED"));
+
+    let mut bundle = SecretBundle::default();
+    bundle.insert("wg_priv", "super-secret-private-key");
+    let bundle_dbg = format!("{bundle:?}");
+    assert!(!bundle_dbg.contains("super-secret-private-key"));
+    assert!(bundle_dbg.contains("count: 1"));
+}
+
+#[test]
+fn validate_rejects_own_package_in_allow_list_and_strips_cleanly() {
+    let mut profile = ProfileConfig::default();
+    let mut pkgs = BTreeSet::new();
+    pkgs.insert("org.bootfi.android".to_string());
+    pkgs.insert("com.example.browser".to_string());
+    profile.scope = ScopeConfig::AllowList { packages: pkgs };
+
+    let report = validate_profile(&profile, "org.bootfi.android");
+    assert!(!report.valid);
+    assert!(report
+        .errors
+        .iter()
+        .any(|e| e.code == ValidationCode::OwnPackageInAllowList));
+
+    let sanitized = strip_own_package_from_allow_list(&profile, "org.bootfi.android");
+    let report2 = validate_profile(&sanitized, "org.bootfi.android");
+    assert!(report2.valid, "errors: {:?}", report2.errors);
+}
+
+#[test]
+fn validate_rejects_empty_allow_list_and_strict_without_external_node() {
+    let profile = ProfileConfig {
+        scope: ScopeConfig::AllowList {
+            packages: BTreeSet::new(),
+        },
+        kill_switch: KillSwitchMode::Strict,
+        ..Default::default()
+    };
+
+    let report = validate_profile(&profile, "org.bootfi.android");
+    assert!(!report.valid);
+    assert!(report
+        .errors
+        .iter()
+        .any(|e| e.code == ValidationCode::EmptyAllowList));
+    assert!(report
+        .errors
+        .iter()
+        .any(|e| e.code == ValidationCode::NoTunnelForStrictRule));
+}
+
+#[test]
+fn validate_enforces_rfc1929_plaintext_password_rule_on_socks5() {
+    let mut profile = ProfileConfig::default();
+    profile.nodes.push(NodeConfig {
+        id: "s5".to_string(),
+        name: "Socks5".to_string(),
+        enabled: true,
+        priority: 20,
+        kind: NodeKind::Socks5(Socks5Config {
+            host: "198.51.100.10".to_string(),
+            port: 1080,
+            username: Some("alice".to_string()),
+            password_ref: Some("s5_pw".to_string()),
+            udp_associate: true,
+            remote_dns: true,
+            allow_ipv6: false,
+            allow_insecure_plaintext_auth: false,
+        }),
+    });
+
+    let report = validate_profile(&profile, "org.bootfi.android");
+    assert!(!report.valid);
+    assert!(report
+        .errors
+        .iter()
+        .any(|e| e.code == ValidationCode::InsecurePlaintextAuth));
+
+    if let NodeKind::Socks5(ref mut s5) = profile.nodes[1].kind {
+        s5.allow_insecure_plaintext_auth = true;
+    }
+    assert!(validate_profile(&profile, "org.bootfi.android").valid);
+}
+
+#[test]
+fn validate_enforces_mtu_alignment_and_wg_key() {
+    let mut profile = ProfileConfig {
+        mtu: MtuConfig {
+            tun_mtu: 1400,
+            wireguard_mtu: 1450,
+        },
+        ..Default::default()
+    };
+    let mut wg = sample_wg_node("wg1");
+    if let NodeKind::WireGuard(ref mut inner) = wg.kind {
+        inner.peer_public_key_b64 = "not-base64!".to_string();
+        inner.mtu = 1450;
+    }
+    profile.nodes.push(wg);
+
+    let report = validate_profile(&profile, "org.bootfi.android");
+    assert!(!report.valid);
+    assert!(report
+        .errors
+        .iter()
+        .any(|e| e.code == ValidationCode::InvalidMtu));
+    assert!(report
+        .errors
+        .iter()
+        .any(|e| e.code == ValidationCode::InvalidKeyFormat));
+}
+
+#[test]
+fn network_identity_hashes_without_exposing_raw_parts() {
+    let id = NetworkIdentity::from_transient_parts(
+        NetworkTransportKind::Wifi,
+        "net-42",
+        "HomeSecretSSID",
+    );
+    assert_eq!(id.0.len(), 16);
+    assert!(!id.0.contains("HomeSecretSSID"));
+}

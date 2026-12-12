@@ -1,0 +1,256 @@
+use crate::error::TransportError;
+use crate::socket::{bind_udp_protected, SocketProtector};
+use base64::Engine as _;
+use bootfi_model::{SecretBundle, WireGuardConfig};
+use boringtun::noise::{Tunn, TunnResult};
+use boringtun::x25519::{PublicKey, StaticSecret};
+use parking_lot::Mutex;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+use tokio::net::UdpSocket;
+
+/// Result of feeding an inbound UDP datagram from the WireGuard peer into `decapsulate`.
+#[derive(Debug)]
+pub enum DecapsulateOutcome {
+    None,
+    WriteToPeer(Vec<u8>),
+    IpPacket(Vec<u8>),
+}
+
+/// Userspace WireGuard IP-level tunnel backed by `boringtun` and a protected UDP socket.
+pub struct WireGuardTunnel {
+    tunn: Mutex<Tunn>,
+    udp: UdpSocket,
+    peer_addr: Mutex<SocketAddr>,
+    mtu: u16,
+    connected: AtomicBool,
+}
+
+impl WireGuardTunnel {
+    /// Constructs a new WireGuard tunnel bound to a protected UDP socket.
+    pub fn new(
+        cfg: &WireGuardConfig,
+        secrets: &SecretBundle,
+        resolved_peer: SocketAddr,
+        protector: &dyn SocketProtector,
+    ) -> Result<Self, TransportError> {
+        let priv_b64 = secrets
+            .get(&cfg.private_key_ref)
+            .ok_or_else(|| {
+                TransportError::InvalidConfig(format!(
+                    "missing WireGuard private key '{}'",
+                    cfg.private_key_ref
+                ))
+            })?
+            .expose();
+        let priv_bytes = decode_key_32(priv_b64, "private_key")?;
+        let pub_bytes = decode_key_32(&cfg.peer_public_key_b64, "peer_public_key")?;
+
+        let psk_bytes = match &cfg.preshared_key_ref {
+            Some(psk_ref) => {
+                let psk_val = secrets.get(psk_ref).ok_or_else(|| {
+                    TransportError::InvalidConfig(format!(
+                        "missing WireGuard preshared key '{psk_ref}'"
+                    ))
+                })?;
+                Some(decode_key_32(psk_val.expose(), "preshared_key")?)
+            }
+            None => None,
+        };
+
+        let static_priv = StaticSecret::from(priv_bytes);
+        let peer_pub = PublicKey::from(pub_bytes);
+
+        let tunn = Tunn::new(
+            static_priv,
+            peer_pub,
+            psk_bytes,
+            cfg.keepalive_secs,
+            0,
+            None,
+        );
+
+        let bind_ip = if resolved_peer.is_ipv4() {
+            IpAddr::V4(Ipv4Addr::UNSPECIFIED)
+        } else {
+            IpAddr::V6(Ipv6Addr::UNSPECIFIED)
+        };
+        let udp = bind_udp_protected(SocketAddr::new(bind_ip, 0), protector)?;
+
+        Ok(Self {
+            tunn: Mutex::new(tunn),
+            udp,
+            peer_addr: Mutex::new(resolved_peer),
+            mtu: cfg.mtu,
+            connected: AtomicBool::new(false),
+        })
+    }
+
+    pub fn mtu(&self) -> u16 {
+        self.mtu
+    }
+
+    pub fn is_handshake_established(&self) -> bool {
+        self.connected.load(Ordering::Acquire)
+    }
+
+    /// Updates the peer UDP endpoint (e.g. after network change or NAT64 re-resolution).
+    pub fn set_peer_addr(&self, addr: SocketAddr) {
+        *self.peer_addr.lock() = addr;
+    }
+
+    pub fn peer_addr(&self) -> SocketAddr {
+        *self.peer_addr.lock()
+    }
+
+    /// Initiates a Noise IK handshake packet if not yet established.
+    pub async fn send_handshake_initiation(&self) -> Result<(), TransportError> {
+        let mut dst = vec![0u8; 2048];
+        let packet_to_send = {
+            let mut tunn = self.tunn.lock();
+            match tunn.format_handshake_initiation(&mut dst, false) {
+                TunnResult::WriteToNetwork(slice) => Some(slice.to_vec()),
+                _ => None,
+            }
+        };
+        if let Some(pkt) = packet_to_send {
+            let target = self.peer_addr();
+            self.udp.send_to(&pkt, target).await?;
+        }
+        Ok(())
+    }
+
+    /// Encapsulates a raw IP packet from TUN and transmits it to the WireGuard peer.
+    pub async fn send_ip_packet(&self, ip_packet: &[u8]) -> Result<(), TransportError> {
+        if ip_packet.len() > usize::from(self.mtu) {
+            return Err(TransportError::MtuExceeded {
+                size: ip_packet.len(),
+                mtu: self.mtu,
+            });
+        }
+        let mut dst = vec![0u8; ip_packet.len() + 148];
+        let to_send = {
+            let mut tunn = self.tunn.lock();
+            match tunn.encapsulate(ip_packet, &mut dst) {
+                TunnResult::WriteToNetwork(slice) => Some(slice.to_vec()),
+                TunnResult::Done => None,
+                TunnResult::Err(err) => {
+                    return Err(TransportError::Protocol(format!(
+                        "WireGuard encapsulate error: {err:?}"
+                    )));
+                }
+                _ => None,
+            }
+        };
+        if let Some(pkt) = to_send {
+            let target = self.peer_addr();
+            self.udp.send_to(&pkt, target).await?;
+        }
+        Ok(())
+    }
+
+    /// Receives one UDP datagram from the WireGuard peer and decapsulates it.
+    /// Automatically replies to handshake/keepalive control packets as required by `boringtun`.
+    pub async fn recv_and_decapsulate(
+        &self,
+        timeout: Duration,
+    ) -> Result<Option<Vec<u8>>, TransportError> {
+        let mut rx_buf = vec![0u8; 4096];
+        let (n, _from) = tokio::time::timeout(timeout, self.udp.recv_from(&mut rx_buf))
+            .await
+            .map_err(|_| TransportError::Timeout("WireGuard UDP recv timed out".to_string()))??;
+        let datagram = &rx_buf[..n];
+
+        let mut out_buf = vec![0u8; 4096];
+        enum Action {
+            Ip(Vec<u8>),
+            WriteThenDrain(Vec<u8>),
+            None,
+        }
+
+        let action = {
+            let mut tunn = self.tunn.lock();
+            match tunn.decapsulate(None, datagram, &mut out_buf) {
+                TunnResult::WriteToTunnelV4(slice, _) | TunnResult::WriteToTunnelV6(slice, _) => {
+                    self.connected.store(true, Ordering::Release);
+                    Action::Ip(slice.to_vec())
+                }
+                TunnResult::WriteToNetwork(slice) => {
+                    self.connected.store(true, Ordering::Release);
+                    Action::WriteThenDrain(slice.to_vec())
+                }
+                TunnResult::Done => Action::None,
+                TunnResult::Err(err) => {
+                    return Err(TransportError::Protocol(format!(
+                        "WireGuard decapsulate error: {err:?}"
+                    )));
+                }
+            }
+        };
+
+        match action {
+            Action::Ip(ip_pkt) => Ok(Some(ip_pkt)),
+            Action::WriteThenDrain(mut to_send) => {
+                let target = self.peer_addr();
+                self.udp.send_to(&to_send, target).await?;
+                // Drain any queued packets pending handshake completion.
+                loop {
+                    let mut drain_buf = vec![0u8; 4096];
+                    let next = {
+                        let mut tunn = self.tunn.lock();
+                        match tunn.decapsulate(None, &[], &mut drain_buf) {
+                            TunnResult::WriteToNetwork(slice) => Some(slice.to_vec()),
+                            _ => None,
+                        }
+                    };
+                    let Some(pkt) = next else {
+                        break;
+                    };
+                    to_send = pkt;
+                    self.udp.send_to(&to_send, target).await?;
+                }
+                Ok(None)
+            }
+            Action::None => Ok(None),
+        }
+    }
+
+    /// Drives WireGuard rekey/keepalive timers and sends any emitted packet.
+    pub async fn tick_timers(&self) -> Result<(), TransportError> {
+        let mut dst = vec![0u8; 2048];
+        let to_send = {
+            let mut tunn = self.tunn.lock();
+            match tunn.update_timers(&mut dst) {
+                TunnResult::WriteToNetwork(slice) => Some(slice.to_vec()),
+                TunnResult::Err(err) => {
+                    self.connected.store(false, Ordering::Release);
+                    return Err(TransportError::Protocol(format!(
+                        "WireGuard timer error: {err:?}"
+                    )));
+                }
+                _ => None,
+            }
+        };
+        if let Some(pkt) = to_send {
+            let target = self.peer_addr();
+            self.udp.send_to(&pkt, target).await?;
+        }
+        Ok(())
+    }
+
+    /// Returns the local UDP port bound by this tunnel (useful for tests).
+    pub fn local_addr(&self) -> Result<SocketAddr, TransportError> {
+        Ok(self.udp.local_addr()?)
+    }
+}
+
+fn decode_key_32(b64: &str, label: &str) -> Result<[u8; 32], TransportError> {
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(b64.trim())
+        .map_err(|_| TransportError::InvalidConfig(format!("invalid base64 for {label}")))?;
+    let arr: [u8; 32] = bytes
+        .try_into()
+        .map_err(|_| TransportError::InvalidConfig(format!("{label} must be 32 bytes")))?;
+    Ok(arr)
+}

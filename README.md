@@ -1,0 +1,69 @@
+# BootFI
+
+**Русский** | [English](README.en.md)
+
+[![BootFI CI](https://github.com/Blank12980/bbd-free-internet/actions/workflows/ci.yml/badge.svg)](https://github.com/Blank12980/bbd-free-internet/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/Blank12980/bbd-free-internet?label=Release)](https://github.com/Blank12980/bbd-free-internet/releases)
+[![License: MIT OR Apache-2.0](https://img.shields.io/badge/License-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE-MIT)
+[![Android](https://img.shields.io/badge/Android-10%2B%20(API%2029%E2%80%9335)-3DDC84.svg)](android/app/build.gradle.kts)
+[![Rust](https://img.shields.io/badge/Rust-1.82%2B-orange.svg)](Cargo.toml)
+
+**Единая система маршрутизации и защиты трафика для Android (без root).** BootFI позволяет точно задать, какой трафик обязан идти через ваш доверенный туннель или прокси, где разрешён прямой выход и как работает локальная совместимость — с жёсткой fail-closed изоляцией на уровне каждого потока и понятным объяснением каждого решения.
+
+## Основные возможности
+
+- **Политики по приложениям и Kill Switch (`Strict`, `Selective`, `AutoDirectAllowed`):** обязательные правила туннелирования никогда не откатываются «втихую» на прямой выход. Неизвестные UID блокируются по принципу fail-closed (`UnknownOwnerFailClosed`).
+- **Нативное Rust-ядро + Android `VpnService`:** userspace-стек TCP/IP (`smoltcp`), IP-туннель WireGuard с NAT и проверкой `AllowedIPs` (`boringtun` без пересборки TCP), SOCKS5 (`CONNECT` + `UDP ASSOCIATE`), HTTP/HTTPS `CONNECT`, а также локальная совместимость без root (разбиение TCP/TLS `tlsrec` по SNI, `QUIC v2` Initial decoy).
+- **Изоляция DNS и системные ограничения Android:** перехват UDP/TCP DNS (`:53`), маршрутизация DoH/DoT/UDP/TCP DNS через разрешённый узел (включая проброс DoH/DoT поверх прокси), кэш DNS с раздельными ключами по узлам и защитой от DNS-rebinding, обнаружение конфликта системного Private DNS и Captive Portal (с контролируемым временным входом).
+- **Секреты в Android Keystore и безопасная диагностика:** ключи WireGuard и пароли прокси шифруются `AES/GCM/NoPadding` в `AndroidKeyStore` и полностью отсутствуют в экспортируемых профилях и диагностических отчётах.
+- **Поддержка 16 KB страниц памяти и импорт конфигов:** `minSdk 29`, `targetSdk 35`, `foregroundServiceType="systemExempted"`, 16 KB ELF-выравненные `.so` для `arm64-v8a`, `x86_64`, `armeabi-v7a`, импорт WireGuard `.conf` и URI `socks5://`/`http://`/`https://`, несколько именованных профилей и проверка обновлений через GitHub Releases с верификацией SHA-256.
+
+## Установка и обновления (GitHub Releases)
+
+1. Откройте [GitHub Releases](https://github.com/Blank12980/bbd-free-internet/releases) и скачайте подписанный `bootfi-vX.Y.Z-universal-release.apk` вместе с `SHA256SUMS.txt`.
+2. Проверьте контрольную сумму:
+   ```powershell
+   certutil -hashfile bootfi-v0.1.0-universal-release.apk SHA256
+   ```
+3. Внутри уже установленного приложения проверка обновлений привязана к этому же репозиторию (`Прочее → Обновления (GitHub Releases)`): BootFI загружает релиз, сверяет SHA-256 с `SHA256SUMS.txt` и запускает системный установщик Android.
+
+## Требования для сборки из исходников
+
+- **Rust:** `1.82+` с целями `aarch64-linux-android`, `x86_64-linux-android`, `armv7-linux-androideabi`, компонентами `rustfmt`, `clippy`.
+- **Android SDK и NDK:** платформа `android-35`, Build-Tools `35.0.0`, NDK `27.2.12479018`.
+- **JDK:** JDK 17 или JDK 21 (переменная `JAVA_HOME`).
+- **Python:** `3.10+` для аудита APK и гигиены репозитория.
+
+## Быстрый старт (разработка)
+
+```powershell
+# 1. Проверка Rust-workspace (форматирование, clippy, тесты и E2E-стенд S01–S13)
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+cargo run -p bootfi-bench
+
+# 2. Кросс-компиляция Rust JNI-ядра для arm64-v8a, x86_64, armeabi-v7a
+powershell -ExecutionPolicy Bypass -File scripts\build-native-android.ps1
+
+# 3. Unit-тесты Android, Lint и сборка APK
+.\android\gradlew.bat -p android testDebugUnitTest lintDebug assembleDebug assembleRelease
+
+# 4. Аудит APK (ABI, 16 KB ELF/ZIP-выравнивание, без утечек секретов) и гигиена Git
+python scripts\audit-apk.py android\app\build\outputs\apk\debug\app-debug.apk
+python scripts\check-repo-hygiene.py
+```
+
+## Карта документации
+
+- [README.en.md](README.en.md) — обзор проекта на английском языке.
+- [PASSPORT.md](PASSPORT.md) — технический паспорт репозитория: стек, структура, точные команды и соглашения.
+- [ARCHITECTURE.md](ARCHITECTURE.md) — архитектура Rust-крейтов, JNI-моста, потока пакетов и инвариантов безопасности.
+- [DESIGN.md](DESIGN.md) — дизайн-система Material 3, семантическая палитра, состояния компонентов и экраны.
+- [DEPLOY.md](DEPLOY.md) — подпись релизов, 16 KB ELF/ZIP-аудит, GitHub Releases и откат конфигураций.
+- [CHANGELOG.md](CHANGELOG.md) — история версий и заметных изменений.
+- [CONTRIBUTING.md](CONTRIBUTING.md) и [SECURITY.md](SECURITY.md) — правила контрибуции и раскрытия уязвимостей.
+
+## Лицензия
+
+Двойная лицензия на ваш выбор: [MIT](LICENSE-MIT) или [Apache-2.0](LICENSE-APACHE).

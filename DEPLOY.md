@@ -1,0 +1,49 @@
+# BootFI · Сборка, релизы и эксплуатация
+
+## Модель распространения
+
+BootFI распространяется **напрямую** через [GitHub Releases](https://github.com/Blank12980/bbd-free-internet/releases) (и совместим с F-Droid / IzzyOnDroid / ручной установкой APK) с типом сервиса `foregroundServiceType="systemExempted"` (`PROPERTY_SYSTEM_EXEMPTED_FGS_SUBTYPE="vpn"`) и отключённым блоком `dependenciesInfo`.
+
+## Конвейер сборки и подписи
+
+### 1. Нативные библиотеки (`libbootfi_jni.so`)
+
+Релизная кросс-компиляция под `arm64-v8a`, `x86_64` и `armeabi-v7a` с помощью Android NDK `27.2.12479018`:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\build-native-android.ps1
+```
+
+Профиль `[profile.release]` в [Cargo.toml](Cargo.toml) включает `opt-level = "s"`, `lto = "thin"`, `codegen-units = 1` и `strip = "symbols"`, сохраняя раскрутку стека для `catch_unwind` в JNI. 64-битные цели линкуются с `-Wl,-z,max-page-size=16384`.
+
+### 2. Подпись релизных APK и секреты GitHub
+
+Ключи подписи **никогда не коммитятся в Git**.
+- Локально при сборке `assembleRelease` передаются `KEYSTORE_PATH`, `KEYSTORE_PASSWORD`, `KEY_ALIAS`, `KEY_PASSWORD` (через переменные окружения или Gradle properties).
+- В GitHub Actions (`.github/workflows/release.yml`) используются секреты репозитория:
+  - `ANDROID_KEYSTORE_BASE64`
+  - `ANDROID_KEYSTORE_PASSWORD`
+  - `ANDROID_KEY_ALIAS`
+  - `ANDROID_KEY_PASSWORD`
+
+### 3. Обязательные предрелизные проверки
+
+1. `cargo fmt --all -- --check`
+2. `cargo clippy --workspace --all-targets -- -D warnings`
+3. `cargo test --workspace` и `cargo run -p bootfi-bench`
+4. `.\android\gradlew.bat -p android testDebugUnitTest lintDebug assembleDebug assembleRelease`
+5. `python scripts\audit-apk.py --release android\app\build\outputs\apk\release\app-release.apk` — проверяет все 3 ABI, несжатый `STORED` и 16 KB выравнивание ZIP/ELF сегментов `PT_LOAD` (`0x4000`), отсутствие `.debug_*` секций, бюджет размера, отсутствие дублей и ключей/секретов в APK, а также наличие подписи.
+6. `apksigner verify --verbose android\app\build\outputs\apk\release\app-release.apk`
+7. `python scripts\check-repo-hygiene.py` — чистота индекса Git.
+
+## Автоматический выпуск релизов и обновления в приложении
+
+- Отправка тега формата `v*` (например, `git tag -a v0.1.0 -m "Release v0.1.0" && git push origin v0.1.0`) запускает [.github/workflows/release.yml](.github/workflows/release.yml), который собирает, подписывает, проверяет и публикует:
+  - `bootfi-<tag>-universal-release.apk`
+  - `SHA256SUMS.txt`
+- Встроенный модуль [GitHubUpdater.kt](android/app/src/main/java/org/bootfi/android/data/GitHubUpdater.kt) обращается к GitHub Releases API репозитория `Blank12980/bbd-free-internet`, сравнивает SemVer, скачивает релизный APK, **проверяет SHA-256 по `SHA256SUMS.txt`** и передаёт установку Android через `FileProvider`.
+
+## Откат и восстановление
+
+- `ProfileRepository` сохраняет последний подтверждённый рабочий профиль (`last_good_profile_v1`). Откат доступен в один тап на экране **Прочее**.
+- При сбое Keystore или повреждении шифротекста `SecretStore` очищает повреждённую запись без падения приложения.

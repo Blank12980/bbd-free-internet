@@ -1,0 +1,475 @@
+use crate::error::TransportError;
+use crate::socket::{bind_udp_protected, connect_tcp_protected, SocketProtector};
+use crate::tls::{connect_tls_stream, TlsClientProfile};
+use bootfi_model::{is_private_or_lan_ip, NetworkGeneration, PolicyVersion};
+use parking_lot::Mutex;
+use std::collections::HashMap;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::time::Duration;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+
+const MAX_DOH_RESPONSE_BYTES: u64 = 65_536;
+
+/// Parses the primary question `(qname, qtype)` from a raw RFC 1035 DNS query packet.
+pub fn parse_dns_question(packet: &[u8]) -> Option<(u16, String, u16)> {
+    if packet.len() < 12 {
+        return None;
+    }
+    let id = u16::from_be_bytes([packet[0], packet[1]]);
+    let qdcount = u16::from_be_bytes([packet[4], packet[5]]);
+    if qdcount == 0 {
+        return None;
+    }
+    let (qname, next) = decode_dns_name(packet, 12)?;
+    if next + 4 > packet.len() {
+        return None;
+    }
+    let qtype = u16::from_be_bytes([packet[next], packet[next + 1]]);
+    Some((id, qname, qtype))
+}
+
+fn decode_dns_name(packet: &[u8], mut offset: usize) -> Option<(String, usize)> {
+    let mut labels = Vec::new();
+    let mut jumped = false;
+    let mut end_offset = offset;
+    let mut steps = 0usize;
+
+    loop {
+        steps += 1;
+        if steps > 128 || offset >= packet.len() {
+            return None;
+        }
+        let len = packet[offset];
+        if (len & 0b1100_0000) == 0b1100_0000 {
+            if offset + 1 >= packet.len() {
+                return None;
+            }
+            let ptr = (((len & 0x3f) as usize) << 8) | (packet[offset + 1] as usize);
+            if !jumped {
+                end_offset = offset + 2;
+                jumped = true;
+            }
+            offset = ptr;
+            continue;
+        }
+        if len == 0 {
+            if !jumped {
+                end_offset = offset + 1;
+            }
+            break;
+        }
+        let l = len as usize;
+        if offset + 1 + l > packet.len() {
+            return None;
+        }
+        let label = std::str::from_utf8(&packet[offset + 1..offset + 1 + l]).ok()?;
+        labels.push(label.to_ascii_lowercase());
+        offset += 1 + l;
+    }
+
+    Some((labels.join("."), end_offset))
+}
+
+/// Builds a minimal RFC 1035 A (1) or AAAA (28) DNS query packet.
+pub fn build_dns_query(id: u16, host: &str, qtype: u16) -> Result<Vec<u8>, TransportError> {
+    let mut pkt = Vec::with_capacity(64);
+    pkt.extend_from_slice(&id.to_be_bytes());
+    pkt.extend_from_slice(&[0x01, 0x00]); // RD=1
+    pkt.extend_from_slice(&[0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
+    for label in host.trim_end_matches('.').split('.') {
+        let b = label.as_bytes();
+        if b.is_empty() || b.len() > 63 {
+            return Err(TransportError::InvalidConfig(format!(
+                "invalid DNS label in '{host}'"
+            )));
+        }
+        pkt.push(b.len() as u8);
+        pkt.extend_from_slice(b);
+    }
+    pkt.push(0x00);
+    pkt.extend_from_slice(&qtype.to_be_bytes());
+    pkt.extend_from_slice(&1u16.to_be_bytes()); // CLASS IN
+    Ok(pkt)
+}
+
+/// Builds a minimal RFC 1035 error response (e.g. SERVFAIL=2, REFUSED=5) preserving transaction ID & question.
+pub fn build_dns_error_response(query: &[u8], rcode: u8) -> Option<Vec<u8>> {
+    if query.len() < 12 {
+        return None;
+    }
+    let (_, next) = decode_dns_name(query, 12)?;
+    if next + 4 > query.len() {
+        return None;
+    }
+    let mut resp = Vec::with_capacity(next + 4);
+    resp.extend_from_slice(&query[..next + 4]);
+    resp[2] = 0x81; // QR=1, RD=1
+    resp[3] = 0x80 | (rcode & 0x0f); // RA=1, RCODE
+    resp[6..12].fill(0); // ANCOUNT=0, NSCOUNT=0, ARCOUNT=0
+    Some(resp)
+}
+
+/// Returns the DNS RCODE (`0` = NOERROR) from a wire response packet.
+pub fn dns_response_rcode(resp: &[u8]) -> Option<u8> {
+    (resp.len() >= 4).then(|| resp[3] & 0x0f)
+}
+
+/// Extracts A/AAAA IP answers and minimum TTL (`5..=300 s`) from a raw DNS response packet.
+pub fn extract_dns_answers(resp: &[u8]) -> Option<(Vec<IpAddr>, u32)> {
+    if resp.len() < 12 {
+        return None;
+    }
+    let qdcount = u16::from_be_bytes([resp[4], resp[5]]) as usize;
+    let ancount = u16::from_be_bytes([resp[6], resp[7]]) as usize;
+    let mut offset = 12;
+    for _ in 0..qdcount {
+        let (_, next) = decode_dns_name(resp, offset)?;
+        offset = next + 4;
+        if offset > resp.len() {
+            return None;
+        }
+    }
+
+    let mut ips = Vec::new();
+    let mut min_ttl = u32::MAX;
+    for _ in 0..ancount {
+        let (_, next) = decode_dns_name(resp, offset)?;
+        if next + 10 > resp.len() {
+            break;
+        }
+        let rtype = u16::from_be_bytes([resp[next], resp[next + 1]]);
+        let ttl = u32::from_be_bytes([
+            resp[next + 4],
+            resp[next + 5],
+            resp[next + 6],
+            resp[next + 7],
+        ]);
+        let rdlen = u16::from_be_bytes([resp[next + 8], resp[next + 9]]) as usize;
+        let rdata_start = next + 10;
+        if rdata_start + rdlen > resp.len() {
+            break;
+        }
+        if rtype == 1 && rdlen == 4 {
+            let ip = Ipv4Addr::new(
+                resp[rdata_start],
+                resp[rdata_start + 1],
+                resp[rdata_start + 2],
+                resp[rdata_start + 3],
+            );
+            ips.push(IpAddr::V4(ip));
+            min_ttl = min_ttl.min(ttl);
+        } else if rtype == 28 && rdlen == 16 {
+            let mut arr = [0u8; 16];
+            arr.copy_from_slice(&resp[rdata_start..rdata_start + 16]);
+            ips.push(IpAddr::V6(Ipv6Addr::from(arr)));
+            min_ttl = min_ttl.min(ttl);
+        }
+        offset = rdata_start + rdlen;
+    }
+    let effective_ttl = if ips.is_empty() {
+        60
+    } else {
+        min_ttl.clamp(5, 300)
+    };
+    Some((ips, effective_ttl))
+}
+
+/// Returns true if a public domain name resolved to private/loopback/link-local LAN addresses (rebinding risk).
+pub fn has_dns_rebinding_answer(resp: &[u8], qname: &str) -> bool {
+    let lower = qname.trim_end_matches('.').to_ascii_lowercase();
+    if lower == "localhost"
+        || lower.ends_with(".localhost")
+        || lower.ends_with(".local")
+        || lower.ends_with(".internal")
+        || lower.ends_with(".lan")
+        || lower.ends_with(".home.arpa")
+    {
+        return false;
+    }
+    let Some((ips, _)) = extract_dns_answers(resp) else {
+        return false;
+    };
+    ips.into_iter().any(is_private_or_lan_ip)
+}
+
+#[derive(Debug, Clone)]
+struct CacheEntry {
+    response: Vec<u8>,
+    expires_at_ms: u64,
+}
+
+/// Partition key isolating cached DNS records by network generation, policy version, and node ID.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct DnsCacheKey {
+    pub net_gen: NetworkGeneration,
+    pub policy_ver: PolicyVersion,
+    pub node_id: String,
+    pub qname: String,
+    pub qtype: u16,
+}
+
+impl DnsCacheKey {
+    pub fn new(
+        net_gen: NetworkGeneration,
+        policy_ver: PolicyVersion,
+        qname: &str,
+        qtype: u16,
+    ) -> Self {
+        Self::for_node(net_gen, policy_ver, "", qname, qtype)
+    }
+
+    pub fn for_node(
+        net_gen: NetworkGeneration,
+        policy_ver: PolicyVersion,
+        node_id: &str,
+        qname: &str,
+        qtype: u16,
+    ) -> Self {
+        Self {
+            net_gen,
+            policy_ver,
+            node_id: node_id.to_string(),
+            qname: qname.to_ascii_lowercase(),
+            qtype,
+        }
+    }
+}
+
+/// Network- and policy-partitioned DNS response cache.
+#[derive(Debug, Default)]
+pub struct IsolatedDnsCache {
+    entries: Mutex<HashMap<DnsCacheKey, CacheEntry>>,
+}
+
+impl IsolatedDnsCache {
+    pub fn get(&self, key: &DnsCacheKey, now_ms: u64, query_id: u16) -> Option<Vec<u8>> {
+        let mut guard = self.entries.lock();
+        let entry = guard.get(key)?;
+        if now_ms >= entry.expires_at_ms {
+            guard.remove(key);
+            return None;
+        }
+        let mut out = entry.response.clone();
+        if out.len() >= 2 {
+            out[0..2].copy_from_slice(&query_id.to_be_bytes());
+        }
+        Some(out)
+    }
+
+    pub fn insert(&self, key: DnsCacheKey, response: Vec<u8>, ttl_secs: u32, now_ms: u64) {
+        let mut guard = self.entries.lock();
+        if guard.len() > 2048 {
+            guard.retain(|_, v| now_ms < v.expires_at_ms);
+        }
+        let ttl_ms = u64::from(ttl_secs.clamp(5, 3600)) * 1000;
+        guard.insert(
+            key,
+            CacheEntry {
+                response,
+                expires_at_ms: now_ms.saturating_add(ttl_ms),
+            },
+        );
+    }
+
+    pub fn clear(&self) {
+        self.entries.lock().clear();
+    }
+}
+
+/// Resolves a raw DNS wire query over protected UDP.
+pub async fn resolve_dns_udp(
+    server: SocketAddr,
+    query: &[u8],
+    timeout: Duration,
+    protector: &dyn SocketProtector,
+) -> Result<Vec<u8>, TransportError> {
+    let bind_ip = if server.is_ipv4() {
+        IpAddr::V4(Ipv4Addr::UNSPECIFIED)
+    } else {
+        IpAddr::V6(Ipv6Addr::UNSPECIFIED)
+    };
+    let sock = bind_udp_protected(SocketAddr::new(bind_ip, 0), protector)?;
+    sock.send_to(query, server).await?;
+    let mut buf = vec![0u8; 4096];
+    let (n, _) = tokio::time::timeout(timeout, sock.recv_from(&mut buf))
+        .await
+        .map_err(|_| TransportError::Timeout("UDP DNS query timed out".to_string()))??;
+    buf.truncate(n);
+    Ok(buf)
+}
+
+/// Resolves a length-prefixed RFC 1035 TCP DNS query over any connected stream.
+pub async fn resolve_dns_tcp_over_stream<S>(
+    stream: &mut S,
+    query: &[u8],
+    timeout: Duration,
+) -> Result<Vec<u8>, TransportError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let len_prefix = (query.len() as u16).to_be_bytes();
+    let mut framed = Vec::with_capacity(2 + query.len());
+    framed.extend_from_slice(&len_prefix);
+    framed.extend_from_slice(query);
+
+    tokio::time::timeout(timeout, stream.write_all(&framed))
+        .await
+        .map_err(|_| TransportError::Timeout("TCP/DoT DNS write timed out".to_string()))??;
+
+    let mut resp_len_b = [0u8; 2];
+    tokio::time::timeout(timeout, stream.read_exact(&mut resp_len_b))
+        .await
+        .map_err(|_| TransportError::Timeout("TCP/DoT DNS length read timed out".to_string()))??;
+
+    let resp_len = u16::from_be_bytes(resp_len_b) as usize;
+    if resp_len > 16_384 {
+        return Err(TransportError::Protocol(
+            "TCP/DoT DNS response exceeded 16 KiB".to_string(),
+        ));
+    }
+    let mut resp = vec![0u8; resp_len];
+    tokio::time::timeout(timeout, stream.read_exact(&mut resp))
+        .await
+        .map_err(|_| TransportError::Timeout("TCP/DoT DNS body read timed out".to_string()))??;
+    Ok(resp)
+}
+
+/// Resolves a raw DNS wire query over verified DNS-over-TLS (`RFC 7858`) on top of an existing stream (e.g. proxy tunnel).
+pub async fn resolve_dns_dot_over_stream<S>(
+    stream: S,
+    sni_host: &str,
+    query: &[u8],
+    tls_profile: &TlsClientProfile,
+    timeout: Duration,
+) -> Result<Vec<u8>, TransportError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let mut tls = connect_tls_stream(stream, sni_host, tls_profile, timeout).await?;
+    resolve_dns_tcp_over_stream(&mut tls, query, timeout).await
+}
+
+/// Resolves a raw DNS wire query over verified DNS-over-TLS (`RFC 7858`).
+pub async fn resolve_dns_dot(
+    server: SocketAddr,
+    sni_host: &str,
+    query: &[u8],
+    tls_profile: &TlsClientProfile,
+    timeout: Duration,
+    protector: &dyn SocketProtector,
+) -> Result<Vec<u8>, TransportError> {
+    let tcp = connect_tcp_protected(server, timeout, protector, true).await?;
+    resolve_dns_dot_over_stream(tcp, sni_host, query, tls_profile, timeout).await
+}
+
+/// Decodes a `Transfer-Encoding: chunked` HTTP body safely.
+pub fn decode_http_chunked_body(body: &[u8]) -> Result<Vec<u8>, TransportError> {
+    let mut out = Vec::with_capacity(body.len());
+    let mut pos = 0usize;
+    while pos < body.len() {
+        let Some(rel_crlf) = body[pos..].windows(2).position(|w| w == b"\r\n") else {
+            return Err(TransportError::Protocol(
+                "truncated chunked HTTP size line".to_string(),
+            ));
+        };
+        let size_line = std::str::from_utf8(&body[pos..pos + rel_crlf])
+            .map_err(|_| TransportError::Protocol("invalid UTF-8 chunk size".to_string()))?;
+        let hex_size = size_line.split(';').next().unwrap_or("").trim();
+        let chunk_len = usize::from_str_radix(hex_size, 16)
+            .map_err(|_| TransportError::Protocol("invalid hex chunk size".to_string()))?;
+        pos += rel_crlf + 2;
+        if chunk_len == 0 {
+            return Ok(out);
+        }
+        if pos + chunk_len + 2 > body.len()
+            || &body[pos + chunk_len..pos + chunk_len + 2] != b"\r\n"
+        {
+            return Err(TransportError::Protocol(
+                "malformed HTTP chunked payload".to_string(),
+            ));
+        }
+        out.extend_from_slice(&body[pos..pos + chunk_len]);
+        pos += chunk_len + 2;
+    }
+    Err(TransportError::Protocol(
+        "missing terminating zero chunk in HTTP response".to_string(),
+    ))
+}
+
+/// Resolves a raw DNS wire query over verified DNS-over-HTTPS POST (`RFC 8484`) on top of an existing stream.
+pub async fn resolve_dns_doh_over_stream<S>(
+    stream: S,
+    host_header: &str,
+    path: &str,
+    query: &[u8],
+    tls_profile: &TlsClientProfile,
+    timeout: Duration,
+) -> Result<Vec<u8>, TransportError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let sni = host_header.split(':').next().unwrap_or(host_header);
+    let mut tls = connect_tls_stream(stream, sni, tls_profile, timeout).await?;
+
+    let req_head = format!(
+        "POST {path} HTTP/1.1\r\nHost: {host_header}\r\nAccept: application/dns-message\r\nContent-Type: application/dns-message\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        query.len()
+    );
+    let mut full = Vec::with_capacity(req_head.len() + query.len());
+    full.extend_from_slice(req_head.as_bytes());
+    full.extend_from_slice(query);
+
+    tokio::time::timeout(timeout, tls.write_all(&full))
+        .await
+        .map_err(|_| TransportError::Timeout("DoH write timed out".to_string()))??;
+
+    let mut raw = Vec::with_capacity(4096);
+    tokio::time::timeout(
+        timeout,
+        tls.take(MAX_DOH_RESPONSE_BYTES).read_to_end(&mut raw),
+    )
+    .await
+    .map_err(|_| TransportError::Timeout("DoH response timed out".to_string()))??;
+
+    let Some(split_pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
+        return Err(TransportError::Protocol(
+            "malformed DoH HTTP response".to_string(),
+        ));
+    };
+    let head = String::from_utf8_lossy(&raw[..split_pos]);
+    let status = head
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|c| c.parse::<u16>().ok())
+        .unwrap_or(0);
+    if !(200..=299).contains(&status) {
+        return Err(TransportError::Protocol(format!(
+            "DoH HTTP status {status}"
+        )));
+    }
+    let body = &raw[split_pos + 4..];
+    let is_chunked = head.lines().any(|line| {
+        let lower = line.to_ascii_lowercase();
+        lower.starts_with("transfer-encoding:") && lower.contains("chunked")
+    });
+    if is_chunked {
+        decode_http_chunked_body(body)
+    } else {
+        Ok(body.to_vec())
+    }
+}
+
+/// Resolves a raw DNS wire query over verified DNS-over-HTTPS POST (`RFC 8484`).
+pub async fn resolve_dns_doh(
+    server: SocketAddr,
+    host_header: &str,
+    path: &str,
+    query: &[u8],
+    tls_profile: &TlsClientProfile,
+    timeout: Duration,
+    protector: &dyn SocketProtector,
+) -> Result<Vec<u8>, TransportError> {
+    let tcp = connect_tcp_protected(server, timeout, protector, true).await?;
+    resolve_dns_doh_over_stream(tcp, host_header, path, query, tls_profile, timeout).await
+}

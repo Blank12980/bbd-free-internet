@@ -1,0 +1,17 @@
+name: Предложение функции / Feature Request
+description: Предложить улучшение маршрутизации, совместимости или интерфейса
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Какую задачу решает функция?
+    validations:
+      required: true
+  - type: textarea
+    id: solution
+    attributes:
+      label: Предлагаемое поведение или архитектура
+    validations:
+      required: true
