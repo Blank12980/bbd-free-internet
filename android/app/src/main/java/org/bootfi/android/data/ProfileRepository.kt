@@ -173,6 +173,25 @@ class ProfileRepository(
         storage.putBoolean(KEY_AUTO_CHECK_UPDATES, enabled)
     }
 
+    fun getThemeMode(): String = storage.getString(KEY_THEME_MODE) ?: "dark"
+
+    fun setThemeMode(mode: String) {
+        storage.putString(KEY_THEME_MODE, mode)
+    }
+
+    fun getAccentHex(): String = storage.getString(KEY_ACCENT_HEX) ?: "#2563EB"
+
+    fun setAccentHex(hex: String) {
+        storage.putString(KEY_ACCENT_HEX, hex)
+    }
+
+    fun isDevModeEnabled(defaultValue: Boolean): Boolean =
+        storage.getBoolean(KEY_DEV_MODE_ENABLED, defaultValue)
+
+    fun setDevModeEnabled(enabled: Boolean) {
+        storage.putBoolean(KEY_DEV_MODE_ENABLED, enabled)
+    }
+
     fun listSavedProfiles(): List<ProfileConfig> {
         val raw = storage.getString(KEY_SAVED_PROFILES_LIST)
         val parsed = raw?.let {
@@ -211,5 +230,8 @@ class ProfileRepository(
         const val KEY_START_ON_BOOT = "start_on_boot_v1"
         const val KEY_AUTO_CHECK_UPDATES = "auto_check_updates_v1"
         const val KEY_SAVED_PROFILES_LIST = "saved_profiles_v1"
+        const val KEY_THEME_MODE = "ui_theme_mode_v1"
+        const val KEY_ACCENT_HEX = "ui_accent_hex_v1"
+        const val KEY_DEV_MODE_ENABLED = "dev_mode_enabled_v1"
     }
 }

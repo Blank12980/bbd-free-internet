@@ -3,15 +3,24 @@ package org.bootfi.android
 import android.content.Intent
 import org.bootfi.android.data.BootfiJson
 import org.bootfi.android.data.ConfigParsers
+import org.bootfi.android.data.DryRunDestination
+import org.bootfi.android.data.DryRunProtocol
+import org.bootfi.android.data.DryRunVerdictTone
 import org.bootfi.android.data.InMemoryProfileStorage
 import org.bootfi.android.data.InMemorySecretBackend
+import org.bootfi.android.data.PolicyDryRunEvaluator
 import org.bootfi.android.data.ProfileRepository
 import org.bootfi.android.data.ProfileSanitizer
 import org.bootfi.android.data.SecretStore
 import org.bootfi.android.data.SemVer
 import org.bootfi.android.data.Sha256ChecksumsParser
+import org.bootfi.android.data.TunSignatureHash
+import org.bootfi.android.model.AppRule
+import org.bootfi.android.model.AppRuleKind
 import org.bootfi.android.model.CaptivePortalPolicy
 import org.bootfi.android.model.DnsConfig
+import org.bootfi.android.model.KillSwitchMode
+import org.bootfi.android.model.MtuConfig
 import org.bootfi.android.model.NodeConfig
 import org.bootfi.android.model.NodeKind
 import org.bootfi.android.model.ProfileConfig
@@ -19,6 +28,8 @@ import org.bootfi.android.model.ScopeConfig
 import org.bootfi.android.service.BootAutostartPolicy
 import org.bootfi.android.service.PrivateDnsDetector
 import org.bootfi.android.service.QuickTilePolicy
+import org.bootfi.android.ui.theme.BootfiContrastSolver
+import org.bootfi.android.ui.theme.BootfiThemeMode
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -225,5 +236,118 @@ class BootfiUnitTests {
         assertEquals("edge.proxy", hsp.host)
         assertEquals(8443, hsp.port)
         assertEquals("cdn.example", hsp.sniOverride)
+    }
+
+    @Test
+    fun contrastSolver_guaranteesWcagAAAndAAAAcrossAllFourThemesAndExtremeAccents() {
+        val sampleAccents = listOf("#2563EB", "#FACC15", "#10B981", "#71717A", "#EC4899")
+        for (mode in BootfiThemeMode.entries) {
+            val minRequired = if (mode.isHighContrast) 7.0 else 4.5
+            val bg = BootfiContrastSolver.baseBgArgb(mode)
+            val surface = BootfiContrastSolver.baseSurfaceArgb(mode)
+            for (raw in sampleAccents) {
+                val solved = BootfiContrastSolver.solveAccentTokens(mode, raw)
+                val fgBgRatio = BootfiContrastSolver.contrastRatio(solved.accentFgArgb, bg)
+                val fgSurfaceRatio = BootfiContrastSolver.contrastRatio(solved.accentFgArgb, surface)
+                val buttonRatio = BootfiContrastSolver.contrastRatio(solved.onAccentArgb, solved.accentArgb)
+                assertTrue("accentFg vs bg failed for $mode / $raw: $fgBgRatio", fgBgRatio >= minRequired)
+                assertTrue("accentFg vs surface failed for $mode / $raw: $fgSurfaceRatio", fgSurfaceRatio >= minRequired)
+                assertTrue("onAccent vs accent failed for $mode / $raw: $buttonRatio", buttonRatio >= minRequired)
+            }
+        }
+    }
+
+    @Test
+    fun profileRepository_persistsThemeAccentAndDevMode() {
+        val repo = ProfileRepository(InMemoryProfileStorage(), "org.bootfi.android")
+        assertEquals("dark", repo.getThemeMode())
+        assertEquals("#2563EB", repo.getAccentHex())
+        assertFalse(repo.isDevModeEnabled(false))
+
+        repo.setThemeMode("dark-hc")
+        repo.setAccentHex("#10B981")
+        repo.setDevModeEnabled(true)
+
+        assertEquals("dark-hc", repo.getThemeMode())
+        assertEquals("#10B981", repo.getAccentHex())
+        assertTrue(repo.isDevModeEnabled(false))
+    }
+
+    @Test
+    fun policyDryRunEvaluator_enforcesFailClosedAndRoutingInvariants() {
+        val wgNode = NodeConfig(
+            id = "wg1",
+            name = "WG Fra",
+            enabled = true,
+            priority = 10,
+            kind = NodeKind.WireGuard(
+                endpointHost = "185.199.108.42",
+                endpointPort = 51820,
+                peerPublicKeyB64 = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+                privateKeyRef = "wg_priv",
+            ),
+        )
+        val profile = ProfileConfig(
+            killSwitch = KillSwitchMode.STRICT,
+            nodes = listOf(wgNode, NodeConfig.directDefault()),
+            allowIpv6 = false,
+            appRules = mapOf(
+                "com.discord" to AppRule(
+                    kind = AppRuleKind.MANDATORY_NODE,
+                    allowedNodes = listOf("wg1"),
+                ),
+            ),
+        )
+
+        val unknownRes = PolicyDryRunEvaluator.evaluate(
+            profile = profile,
+            isVpnActive = true,
+            isLockdownEnabled = false,
+            baseNetworkLost = false,
+            nodeStatuses = emptyMap(),
+            packageName = null,
+            protocol = DryRunProtocol.TCP,
+            destination = DryRunDestination.PUBLIC,
+        )
+        assertEquals(DryRunVerdictTone.BLOCKED, unknownRes.tone)
+        assertEquals("UnknownOwnerFailClosed", unknownRes.code)
+
+        val discordRes = PolicyDryRunEvaluator.evaluate(
+            profile = profile,
+            isVpnActive = true,
+            isLockdownEnabled = false,
+            baseNetworkLost = false,
+            nodeStatuses = emptyMap(),
+            packageName = "com.discord",
+            protocol = DryRunProtocol.UDP,
+            destination = DryRunDestination.PUBLIC,
+        )
+        assertEquals(DryRunVerdictTone.PROTECTED, discordRes.tone)
+        assertEquals("AllowedViaPinnedNode", discordRes.code)
+        assertTrue(discordRes.title.contains("WG Fra"))
+
+        val lanRes = PolicyDryRunEvaluator.evaluate(
+            profile = profile,
+            isVpnActive = true,
+            isLockdownEnabled = false,
+            baseNetworkLost = false,
+            nodeStatuses = emptyMap(),
+            packageName = "com.discord",
+            protocol = DryRunProtocol.TCP,
+            destination = DryRunDestination.LAN,
+        )
+        assertEquals(DryRunVerdictTone.BLOCKED, lanRes.tone)
+        assertEquals("LanBlockedByStrict", lanRes.code)
+    }
+
+    @Test
+    fun tunSignatureHash_changesWhenTunParametersChange() {
+        val base = ProfileConfig(mtu = MtuConfig(tunMtu = 1420, wireguardMtu = 1280))
+        val changedMtu = base.copy(mtu = MtuConfig(tunMtu = 1380, wireguardMtu = 1280))
+        val changedScope = base.copy(scope = ScopeConfig.DenyList(setOf("com.example")))
+        val sigBase = TunSignatureHash.compute(base)
+        assertTrue(sigBase.startsWith("sig-"))
+        assertFalse(sigBase == TunSignatureHash.compute(changedMtu))
+        assertFalse(sigBase == TunSignatureHash.compute(changedScope))
     }
 }

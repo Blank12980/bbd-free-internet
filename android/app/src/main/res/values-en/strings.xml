@@ -13,6 +13,24 @@
     <string name="tab_protection">Protection</string>
     <string name="tab_diagnostics">Diagnostics</string>
     <string name="tab_advanced">Advanced</string>
+    <string name="tab_system">System</string>
+
+    <string name="sys_tab_log">Journal</string>
+    <string name="sys_tab_net">Network</string>
+    <string name="sys_tab_profiles">Profiles</string>
+    <string name="sys_tab_updates">Updates</string>
+    <string name="sys_tab_dev">Developer</string>
+
+    <string name="appearance_title">Appearance</string>
+    <string name="theme_section_label">Theme</string>
+    <string name="theme_light">Light</string>
+    <string name="theme_light_hc">Light Contrast</string>
+    <string name="theme_dark">Dark</string>
+    <string name="theme_dark_hc">Dark Contrast</string>
+    <string name="accent_color_label">Accent color</string>
+    <string name="accent_hue_slider">Accent hue</string>
+    <string name="accent_hex_label">Accent hex code</string>
+    <string name="wcag_readout_fmt">Contrast %1$.2f:1 · %2$s</string>
 
     <string name="status_running">Running</string>
     <string name="status_degraded">Partially blocked</string>
@@ -42,6 +60,10 @@
     <string name="action_import_file">Import file…</string>
     <string name="action_import_uri">Import .conf / URI</string>
     <string name="action_dismiss">Dismiss</string>
+    <string name="action_undo">Undo</string>
+    <string name="action_done">Done</string>
+    <string name="action_reset_filters">Reset filters</string>
+    <string name="action_retry_check">Retry check</string>
     <string name="action_check_updates">Check for updates</string>
     <string name="action_download_install">Download &amp; Install</string>
     <string name="action_open_release">Open in browser</string>
@@ -97,6 +119,10 @@
 
     <string name="lockdown_stop_title">Android Lockdown is Active</string>
     <string name="lockdown_stop_body">Stopping BootFI while Block connections without VPN is enabled will leave apps without internet until you disable it in Android settings.</string>
+    <string name="lockdown_hold_label">Hold 1.5s to stop</string>
+
+    <string name="offline_title">No underlying network (Wi-Fi / cellular)</string>
+    <string name="offline_body">Waiting for connectivity. Tunnel rules remain enforced (fail-closed).</string>
 
     <string name="banner_validation_title">Configuration Error</string>
     <string name="captive_title">Wi-Fi Login Required (Captive Portal)</string>
@@ -213,6 +239,77 @@
     <string name="feedback_saved">Saved</string>
     <string name="feedback_rollback_ok">Rolled back to last known good profile</string>
     <string name="feedback_rollback_none">No last known good profile found</string>
+
+    <string name="home_state_title">State</string>
+    <string name="home_traffic_row">Traffic ↑ / ↓</string>
+    <string name="home_profile_row">Profile</string>
+    <string name="home_routes_all">All nodes →</string>
+    <string name="home_sub_running">Tunnels and local routing rules are active</string>
+    <string name="home_sub_stopped">All traffic uses underlying network directly</string>
+    <string name="apps_rule_sheet_title">App Routing Rule</string>
+    <string name="apps_quality_title">Quality Profile</string>
+    <string name="apps_pinned_node_title">Pinned Node</string>
+    <string name="node_detail_stats">Statistics</string>
+    <string name="node_move_up">Up</string>
+    <string name="node_move_down">Down</string>
+    <string name="nodes_empty_title">No nodes configured</string>
+    <string name="nodes_empty_body">Add a WireGuard, SOCKS5, or HTTP(S) node for routing.</string>
+    <string name="wg_advanced_section">Advanced WireGuard Options</string>
+    <string name="field_err_host_port">Enter a valid host/IP and port (1–65535).</string>
+    <string name="field_err_wg_pub">WireGuard node requires a peer public key.</string>
+    <string name="diag_filter_all">All</string>
+    <string name="diag_filter_blocked">Blocked</string>
+    <string name="diag_events_empty_filter">No events matching current filter.</string>
+    <string name="upd_downloading_fmt">Downloading APK: %1$s / %2$s (%3$d%%)</string>
+    <string name="upd_verifying_sha">Verifying SHA-256 (SHA256SUMS.txt)…</string>
+    <string name="adv_appearance_row">Appearance (4 themes &amp; accent color)</string>
+    <string name="version_tap_hint">Tap 7 times to toggle developer tools</string>
+
+    <string name="toast_vpn_started">BootFI enabled</string>
+    <string name="toast_vpn_stopped">BootFI stopped</string>
+    <string name="toast_network_checked">Network state refreshed</string>
+    <string name="toast_node_saved">Node saved</string>
+    <string name="toast_node_deleted">Node removed</string>
+    <string name="toast_probe_all_done">Node probing finished</string>
+    <string name="toast_probe_count_fmt">Probed: %1$d</string>
+    <string name="toast_profile_applied">Profile applied</string>
+    <string name="toast_profile_deleted">Profile deleted</string>
+    <string name="toast_profile_restored">Profile restored</string>
+    <string name="toast_app_blocked_fmt">%1$s: network blocked</string>
+
+    <string name="dev_sec_general">Developer Mode</string>
+    <string name="dev_enable_switch">Show Developer section</string>
+    <string name="dev_enable_sub">Or tap version 7 times in Updates</string>
+    <string name="dev_mode_unlocked">Developer mode enabled</string>
+    <string name="dev_mode_hidden">Developer section hidden</string>
+    <string name="dev_taps_left_fmt">%1$d taps left to toggle developer mode</string>
+    <string name="dev_sec_ui_lab">UI States: Skeletons, Loaders &amp; Toasts</string>
+    <string name="dev_delay_label">Artificial latency (ms)</string>
+    <string name="dev_force_skeleton">Persistent screen skeletons</string>
+    <string name="dev_force_top_loader">Top hairline loader (2dp)</string>
+    <string name="dev_simulate_offline">Simulate BaseNetworkLost</string>
+    <string name="dev_btn_skeleton_3s">Skeletons (3s)</string>
+    <string name="dev_skeleton_done">Screen loading complete</string>
+    <string name="dev_btn_onboarding">Reopen Onboarding</string>
+    <string name="dev_btn_lockdown_dlg">Lockdown Dialog</string>
+    <string name="dev_toast_test_label">Notification Tester (Toast Stack)</string>
+    <string name="dev_sec_shade">Android System Surfaces</string>
+    <string name="dev_pin_shade">Pin live shade strip above</string>
+    <string name="dev_sec_engine">Rust Core, JNI &amp; Policy Check</string>
+    <string name="dev_action_reload">Reload Policy</string>
+    <string name="dev_action_validate">Validate Profile</string>
+    <string name="dev_action_clear_probes">Clear Probes</string>
+    <string name="dev_probes_cleared">Probe results cleared</string>
+    <string name="dev_policy_reloaded">Policy pushed to core</string>
+    <string name="dev_validate_ok">Profile passed core validation</string>
+    <string name="dev_dry_run_title">Policy Route Dry-Run</string>
+    <string name="dev_dry_run_btn">Evaluate Route</string>
+    <string name="dev_unknown_uid_label">Unknown UID (unattributed socket)</string>
+    <string name="dev_sec_a11y">Layout, Motion &amp; WCAG Debug</string>
+    <string name="dev_slow_mo">Slow-Mo animations 4×</string>
+    <string name="dev_reduced_motion">Reduce motion</string>
+    <string name="dev_touch_targets">Show touch-target bounds (≥44dp)</string>
+    <string name="dev_export_snapshot">Copy debug snapshot</string>
 
     <string name="error_tun_establish">Failed to establish TUN interface (missing VPN consent)</string>
     <string name="error_tun_dup">Failed to duplicate TUN file descriptor</string>

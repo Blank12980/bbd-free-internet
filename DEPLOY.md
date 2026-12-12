@@ -45,5 +45,5 @@ powershell -ExecutionPolicy Bypass -File scripts\build-native-android.ps1
 
 ## Откат и восстановление
 
-- `ProfileRepository` сохраняет последний подтверждённый рабочий профиль (`last_good_profile_v1`). Откат доступен в один тап на экране **Прочее**.
+- `ProfileRepository` сохраняет последний подтверждённый рабочий профиль (`last_good_profile_v1`). Откат доступен в один тап в разделе **Система → Профили**.
 - При сбое Keystore или повреждении шифротекста `SecretStore` очищает повреждённую запись без падения приложения.

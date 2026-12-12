@@ -35,7 +35,7 @@
 │       ├── model/              # `@Serializable` DTO и парсеры статусов ядра
 │       ├── data/               # `SecretStore` (AndroidKeyStore), `ProfileRepository`, `ConfigParsers`, `GitHubUpdater`
 │       ├── service/            # `BootfiVpnService`, `NetworkMonitor`, `BootfiQuickTileService`, `BootfiBootReceiver`
-│       └── ui/                 # Тема, компоненты, `MainViewModel`, `MainActivity`, 7 Compose-экранов
+│       └── ui/                 # Тема (4 режима + WCAG solver), компоненты, `MainViewModel`, `MainActivity`, Compose-экраны (`SystemScreen`, `DeveloperSection` и др.)
 └── scripts/
     ├── build-native-android.ps1
     ├── audit-apk.py

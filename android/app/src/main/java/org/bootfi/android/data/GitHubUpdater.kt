@@ -139,6 +139,7 @@ object GitHubUpdater {
     fun downloadAndVerifyApk(
         context: Context,
         info: AppUpdateInfo,
+        onProgress: (downloadedBytes: Long, totalBytes: Long, stage: String) -> Unit = { _, _, _ -> },
     ): UpdateDownloadResult = runCatching {
         val apk = info.apkAsset
             ?: return UpdateDownloadResult.Failure("No APK asset published in ${info.latestTag}")
@@ -155,7 +156,9 @@ object GitHubUpdater {
             if (old.name != apk.name) old.delete()
         }
         val targetFile = File(updatesDir, apk.name)
-        val actualHash = downloadFileWithSha256(apk.downloadUrl, targetFile)
+        val declaredTotal = apk.size.coerceAtLeast(0L)
+        val actualHash = downloadFileWithSha256(apk.downloadUrl, targetFile, declaredTotal, onProgress)
+        onProgress(declaredTotal.coerceAtLeast(targetFile.length()), declaredTotal.coerceAtLeast(targetFile.length()), "verify")
         if (!actualHash.equals(expectedHash, ignoreCase = true)) {
             targetFile.delete()
             return UpdateDownloadResult.Failure("SHA-256 verification failed ($actualHash != $expectedHash)")
@@ -207,7 +210,12 @@ object GitHubUpdater {
         }
     }
 
-    private fun downloadFileWithSha256(urlStr: String, outFile: File): String {
+    private fun downloadFileWithSha256(
+        urlStr: String,
+        outFile: File,
+        fallbackTotalBytes: Long,
+        onProgress: (downloadedBytes: Long, totalBytes: Long, stage: String) -> Unit,
+    ): String {
         val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
             connectTimeout = 10_000
             readTimeout = 30_000
@@ -219,8 +227,12 @@ object GitHubUpdater {
             if (code !in 200..299) {
                 throw IllegalStateException("HTTP $code downloading update")
             }
+            val total = conn.contentLengthLong.takeIf { it > 0L } ?: fallbackTotalBytes
+            onProgress(0L, total, "download")
             val digest = MessageDigest.getInstance("SHA-256")
             val buf = ByteArray(8192)
+            var downloaded = 0L
+            var lastReported = 0L
             conn.inputStream.use { input ->
                 outFile.outputStream().use { output ->
                     while (true) {
@@ -228,9 +240,15 @@ object GitHubUpdater {
                         if (read <= 0) break
                         digest.update(buf, 0, read)
                         output.write(buf, 0, read)
+                        downloaded += read
+                        if (downloaded - lastReported >= 32_768L) {
+                            lastReported = downloaded
+                            onProgress(downloaded, total, "download")
+                        }
                     }
                 }
             }
+            onProgress(downloaded, total.coerceAtLeast(downloaded), "download")
             digest.digest().joinToString("") { "%02x".format(it) }
         } finally {
             conn.disconnect()

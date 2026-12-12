@@ -11,24 +11,46 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Apps
-import androidx.compose.material.icons.outlined.BugReport
 import androidx.compose.material.icons.outlined.Home
 import androidx.compose.material.icons.outlined.Hub
+import androidx.compose.material.icons.outlined.Palette
 import androidx.compose.material.icons.outlined.Shield
+import androidx.compose.material.icons.outlined.Terminal
 import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.NavigationBarItemDefaults
+import androidx.compose.material3.NavigationRail
+import androidx.compose.material3.NavigationRailItem
+import androidx.compose.material3.NavigationRailItemDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -36,35 +58,50 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.viewmodel.compose.viewModel
 import org.bootfi.android.R
 import org.bootfi.android.service.VpnRunState
+import org.bootfi.android.ui.components.AppearanceModalSheet
+import org.bootfi.android.ui.components.BootfiLogo
+import org.bootfi.android.ui.components.BootfiToastHost
 import org.bootfi.android.ui.components.LockdownStopDialog
+import org.bootfi.android.ui.components.QuietAlertStrip
 import org.bootfi.android.ui.components.SemanticTone
-import org.bootfi.android.ui.components.WarningBanner
-import org.bootfi.android.ui.screens.AdvancedScreen
+import org.bootfi.android.ui.components.TopProgressHairline
+import org.bootfi.android.ui.components.devTouchTargetBorder
 import org.bootfi.android.ui.screens.AppsScreen
 import org.bootfi.android.ui.screens.ConnectionsScreen
-import org.bootfi.android.ui.screens.DiagnosticsScreen
 import org.bootfi.android.ui.screens.HomeScreen
 import org.bootfi.android.ui.screens.OnboardingScreen
 import org.bootfi.android.ui.screens.ProtectionScreen
+import org.bootfi.android.ui.screens.SystemScreen
+import org.bootfi.android.ui.screens.SystemSubTab
+import org.bootfi.android.ui.theme.BootfiMonoStyle
 import org.bootfi.android.ui.theme.BootfiTheme
+import org.bootfi.android.ui.theme.LocalBootfiColors
 
 enum class BootfiTab(val labelRes: Int, val icon: ImageVector) {
     HOME(R.string.tab_home, Icons.Outlined.Home),
     APPS(R.string.tab_apps, Icons.Outlined.Apps),
     CONNECTIONS(R.string.tab_connections, Icons.Outlined.Hub),
     PROTECTION(R.string.tab_protection, Icons.Outlined.Shield),
-    DIAGNOSTICS(R.string.tab_diagnostics, Icons.Outlined.BugReport),
-    ADVANCED(R.string.tab_advanced, Icons.Outlined.Tune),
+    SYSTEM(R.string.tab_system, Icons.Outlined.Tune),
 }
+
+private val CompactTabs = listOf(
+    BootfiTab.HOME,
+    BootfiTab.APPS,
+    BootfiTab.CONNECTIONS,
+    BootfiTab.PROTECTION,
+)
 
 class MainActivity : ComponentActivity() {
     private var openLockdownPrompt by mutableStateOf(false)
@@ -74,8 +111,14 @@ class MainActivity : ComponentActivity() {
         openLockdownPrompt = intent?.getBooleanExtra(EXTRA_REQUEST_LOCKDOWN_STOP, false) == true
         enableEdgeToEdge()
         setContent {
-            BootfiTheme {
+            val vm: MainViewModel = viewModel()
+            val state by vm.uiState.collectAsState()
+            BootfiTheme(
+                themeMode = state.themeMode,
+                accentHex = state.accentHex,
+            ) {
                 BootfiAppRoot(
+                    vm = vm,
                     lockdownStopRequested = openLockdownPrompt,
                     onConsumeLockdownRequest = { openLockdownPrompt = false },
                 )
@@ -102,9 +145,12 @@ fun BootfiAppRoot(
     lockdownStopRequested: Boolean = false,
     onConsumeLockdownRequest: () -> Unit = {},
 ) {
+    val colors = LocalBootfiColors.current
     val state by vm.uiState.collectAsState()
     val context = LocalContext.current
     var currentTab by remember { mutableStateOf(BootfiTab.HOME) }
+    var systemSubTab by remember { mutableStateOf(SystemSubTab.LOG) }
+    var showAppearanceSheet by remember { mutableStateOf(false) }
     var notifPromptedThisSession by remember { mutableStateOf(false) }
     var pendingVpnStartAfterNotif by remember { mutableStateOf(false) }
 
@@ -159,178 +205,387 @@ fun BootfiAppRoot(
         )
     }
 
+    if (showAppearanceSheet) {
+        AppearanceModalSheet(
+            themeMode = state.themeMode,
+            accentHex = state.accentHex,
+            onSelectTheme = vm::setThemeMode,
+            onSelectAccent = vm::setAccentHex,
+            onDismiss = { showAppearanceSheet = false },
+        )
+    }
+
+    val hasDevOverride = state.dev.forceSkeleton ||
+        state.dev.timedSkeleton ||
+        state.dev.forceTopLoader ||
+        state.dev.artificialDelayMs > 0L ||
+        state.dev.slowMotion ||
+        state.dev.reducedMotion ||
+        state.dev.debugTouchTargets ||
+        state.dev.pinAndroidShade ||
+        state.dev.simulateOffline
+
     if (!state.onboardingDone) {
-        Scaffold(
-            topBar = { TopAppBar(title = { Text(stringResource(R.string.app_name)) }) },
-        ) { padding ->
-            Column(modifier = Modifier.padding(padding)) {
-                state.validationBanner?.let { err ->
-                    Box(modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp)) {
-                        WarningBanner(
-                            title = stringResource(R.string.banner_validation_title),
-                            body = err,
-                            tone = SemanticTone.BLOCKED,
-                            actionLabel = stringResource(R.string.action_dismiss),
-                            onAction = vm::clearBanner,
+        Box(modifier = Modifier.fillMaxSize()) {
+            Scaffold(
+                containerColor = colors.bg,
+                topBar = {
+                    Column {
+                        TopAppBar(
+                            title = {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                ) {
+                                    BootfiLogo(size = 24.dp, tint = colors.fg)
+                                    Text(stringResource(R.string.app_name), color = colors.fg)
+                                }
+                            },
+                            actions = {
+                                IconButton(
+                                    onClick = { showAppearanceSheet = true },
+                                    modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp),
+                                ) {
+                                    Icon(Icons.Outlined.Palette, contentDescription = stringResource(R.string.appearance_title), tint = colors.fgMuted)
+                                }
+                            },
+                            colors = TopAppBarDefaults.topAppBarColors(containerColor = colors.bg),
                         )
+                        HorizontalDivider(thickness = colors.borderWidth, color = colors.border)
                     }
+                },
+            ) { padding ->
+                Column(modifier = Modifier.padding(padding)) {
+                    state.validationBanner?.let { err ->
+                        Box(modifier = Modifier.padding(horizontal = 18.dp, vertical = 6.dp)) {
+                            QuietAlertStrip(
+                                title = stringResource(R.string.banner_validation_title),
+                                body = err,
+                                tone = SemanticTone.BLOCKED,
+                                actionLabel = stringResource(R.string.action_dismiss),
+                                onAction = vm::clearBanner,
+                            )
+                        }
+                    }
+                    OnboardingScreen(
+                        state = state,
+                        onSelectScope = vm::setScope,
+                        onSelectKillSwitch = vm::setKillSwitch,
+                        onOpenConnections = {
+                            vm.completeOnboarding()
+                            currentTab = BootfiTab.CONNECTIONS
+                        },
+                        onFinishAndStart = {
+                            vm.completeOnboarding()
+                            startOrToggleVpn()
+                        },
+                    )
                 }
-                OnboardingScreen(
-                    state = state,
-                    onSelectScope = vm::setScope,
-                    onSelectKillSwitch = vm::setKillSwitch,
-                    onOpenConnections = {
-                        vm.completeOnboarding()
-                        currentTab = BootfiTab.CONNECTIONS
-                    },
-                    onFinishAndStart = {
-                        vm.completeOnboarding()
-                        startOrToggleVpn()
-                    },
-                )
             }
+            BootfiToastHost(
+                toasts = state.toasts,
+                onDismiss = vm::dismissToast,
+                slowMotion = state.dev.slowMotion,
+                reducedMotion = state.dev.reducedMotion,
+                modifier = Modifier.align(Alignment.BottomCenter).navigationBarsPadding(),
+            )
         }
         return
     }
 
-    Scaffold(
-        topBar = {
-            TopAppBar(
-                title = { Text(stringResource(currentTab.labelRes)) },
-            )
-        },
-        bottomBar = {
-            NavigationBar {
-                BootfiTab.entries.forEach { tab ->
-                    NavigationBarItem(
-                        selected = currentTab == tab,
-                        onClick = { currentTab = tab },
-                        icon = {
-                            Icon(
-                                imageVector = tab.icon,
-                                contentDescription = stringResource(tab.labelRes),
+    BoxWithConstraints(modifier = Modifier.fillMaxSize().background(colors.bg)) {
+        val useRail = maxWidth >= 600.dp
+
+        Box(modifier = Modifier.fillMaxSize()) {
+            Row(modifier = Modifier.fillMaxSize()) {
+                if (useRail) {
+                    NavigationRail(
+                        containerColor = colors.bg,
+                        modifier = Modifier.fillMaxHeight(),
+                    ) {
+                        Box(
+                            modifier = Modifier.padding(top = 14.dp, bottom = 12.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            BootfiLogo(size = 30.dp, tint = colors.fg)
+                        }
+                        CompactTabs.forEach { tab ->
+                            NavigationRailItem(
+                                selected = currentTab == tab,
+                                onClick = { currentTab = tab },
+                                icon = { Icon(tab.icon, contentDescription = stringResource(tab.labelRes)) },
+                                label = { Text(stringResource(tab.labelRes)) },
+                                colors = NavigationRailItemDefaults.colors(
+                                    selectedIconColor = colors.accentFg,
+                                    selectedTextColor = colors.accentFg,
+                                    indicatorColor = colors.accentSoft,
+                                    unselectedIconColor = colors.fgMuted,
+                                    unselectedTextColor = colors.fgMuted,
+                                ),
                             )
-                        },
-                        label = { Text(stringResource(tab.labelRes)) },
-                    )
+                        }
+                        Spacer(modifier = Modifier.weight(1f))
+                        NavigationRailItem(
+                            selected = currentTab == BootfiTab.SYSTEM,
+                            onClick = { currentTab = BootfiTab.SYSTEM },
+                            icon = { Icon(BootfiTab.SYSTEM.icon, contentDescription = stringResource(BootfiTab.SYSTEM.labelRes)) },
+                            label = { Text(stringResource(BootfiTab.SYSTEM.labelRes)) },
+                            colors = NavigationRailItemDefaults.colors(
+                                selectedIconColor = colors.accentFg,
+                                selectedTextColor = colors.accentFg,
+                                indicatorColor = colors.accentSoft,
+                                unselectedIconColor = colors.fgMuted,
+                                unselectedTextColor = colors.fgMuted,
+                            ),
+                        )
+                    }
+                    VerticalDivider(thickness = colors.borderWidth, color = colors.border)
                 }
-            }
-        },
-    ) { padding ->
-        Column(modifier = Modifier.padding(padding)) {
-            state.validationBanner?.let { err ->
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 16.dp, vertical = 4.dp),
-                ) {
-                    WarningBanner(
-                        title = stringResource(R.string.banner_validation_title),
-                        body = err,
-                        tone = SemanticTone.BLOCKED,
-                        actionLabel = stringResource(R.string.action_dismiss),
-                        onAction = vm::clearBanner,
-                    )
-                }
-            }
-            state.infoBanner?.let { info ->
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 16.dp, vertical = 4.dp),
-                ) {
-                    WarningBanner(
-                        title = stringResource(R.string.app_name),
-                        body = info,
-                        tone = SemanticTone.PROTECTED,
-                        actionLabel = stringResource(R.string.action_dismiss),
-                        onAction = vm::clearInfoBanner,
-                    )
-                }
-            }
-            if (state.service.hasOtherActiveVpn &&
-                state.service.runState == VpnRunState.STOPPED
-            ) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 16.dp, vertical = 4.dp),
-                ) {
-                    WarningBanner(
-                        title = stringResource(R.string.other_vpn_title),
-                        body = stringResource(R.string.other_vpn_body),
-                        tone = SemanticTone.DEGRADED,
-                    )
+
+                Scaffold(
+                    containerColor = colors.bg,
+                    topBar = {
+                        Column {
+                            TopAppBar(
+                                title = {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                    ) {
+                                        if (!useRail) {
+                                            BootfiLogo(size = 24.dp, tint = colors.fg)
+                                        }
+                                        Text(
+                                            text = "BootFI · ${stringResource(currentTab.labelRes)}",
+                                            color = colors.fg,
+                                            style = MaterialTheme.typography.titleMedium,
+                                        )
+                                    }
+                                },
+                                actions = {
+                                    if (state.dev.devModeEnabled && hasDevOverride) {
+                                        TextButton(
+                                            onClick = {
+                                                currentTab = BootfiTab.SYSTEM
+                                                systemSubTab = SystemSubTab.DEV
+                                            },
+                                            modifier = Modifier.heightIn(min = 44.dp),
+                                        ) {
+                                            Icon(Icons.Outlined.Terminal, contentDescription = null, tint = colors.accentFg, modifier = Modifier.size(16.dp))
+                                            Text(" DEV", color = colors.accentFg, style = BootfiMonoStyle, fontWeight = FontWeight.SemiBold)
+                                        }
+                                    }
+                                    IconButton(
+                                        onClick = { showAppearanceSheet = true },
+                                        modifier = Modifier
+                                            .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                                            .devTouchTargetBorder(state.dev.debugTouchTargets),
+                                    ) {
+                                        Icon(Icons.Outlined.Palette, contentDescription = stringResource(R.string.appearance_title), tint = colors.fgMuted)
+                                    }
+                                    IconButton(
+                                        onClick = { currentTab = BootfiTab.SYSTEM },
+                                        modifier = Modifier
+                                            .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                                            .devTouchTargetBorder(state.dev.debugTouchTargets),
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Outlined.Tune,
+                                            contentDescription = stringResource(R.string.tab_system),
+                                            tint = if (currentTab == BootfiTab.SYSTEM) colors.accentFg else colors.fgMuted,
+                                        )
+                                    }
+                                },
+                                colors = TopAppBarDefaults.topAppBarColors(containerColor = colors.bg),
+                            )
+                            HorizontalDivider(thickness = colors.borderWidth, color = colors.border)
+                            TopProgressHairline(
+                                active = state.isTopProgressActive,
+                                reducedMotion = state.dev.reducedMotion,
+                            )
+                        }
+                    },
+                    bottomBar = {
+                        if (!useRail) {
+                            Column {
+                                HorizontalDivider(thickness = colors.borderWidth, color = colors.border)
+                                NavigationBar(containerColor = colors.bg) {
+                                    CompactTabs.forEach { tab ->
+                                        NavigationBarItem(
+                                            selected = currentTab == tab,
+                                            onClick = { currentTab = tab },
+                                            icon = { Icon(tab.icon, contentDescription = stringResource(tab.labelRes)) },
+                                            label = { Text(stringResource(tab.labelRes)) },
+                                            colors = NavigationBarItemDefaults.colors(
+                                                selectedIconColor = colors.accentFg,
+                                                selectedTextColor = colors.accentFg,
+                                                indicatorColor = colors.accentSoft,
+                                                unselectedIconColor = colors.fgMuted,
+                                                unselectedTextColor = colors.fgMuted,
+                                            ),
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    },
+                ) { padding ->
+                    Column(modifier = Modifier.padding(padding)) {
+                        if (state.dev.pinAndroidShade) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .background(colors.surface)
+                                    .padding(horizontal = 16.dp, vertical = 6.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    text = "Shade: ${state.service.runState.name} · ${state.service.diagnostics.activeFlows}/${state.service.diagnostics.blockedFlows}",
+                                    style = BootfiMonoStyle,
+                                    color = colors.fg,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                Row {
+                                    TextButton(onClick = startOrToggleVpn, modifier = Modifier.heightIn(min = 44.dp)) {
+                                        Text(
+                                            text = if (state.service.runState == VpnRunState.RUNNING) stringResource(R.string.action_stop) else stringResource(R.string.action_start),
+                                            color = colors.accentFg,
+                                        )
+                                    }
+                                    TextButton(
+                                        onClick = { vm.updateDevSettings { it.copy(pinAndroidShade = false) } },
+                                        modifier = Modifier.heightIn(min = 44.dp),
+                                    ) {
+                                        Text(stringResource(R.string.action_dismiss), color = colors.fgMuted)
+                                    }
+                                }
+                            }
+                            HorizontalDivider(thickness = colors.borderWidth, color = colors.border)
+                        }
+
+                        state.validationBanner?.let { err ->
+                            Box(modifier = Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 6.dp)) {
+                                QuietAlertStrip(
+                                    title = stringResource(R.string.banner_validation_title),
+                                    body = err,
+                                    tone = SemanticTone.BLOCKED,
+                                    actionLabel = stringResource(R.string.action_dismiss),
+                                    onAction = vm::clearBanner,
+                                )
+                            }
+                        }
+
+                        if (state.service.hasOtherActiveVpn && state.service.runState == VpnRunState.STOPPED) {
+                            Box(modifier = Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 6.dp)) {
+                                QuietAlertStrip(
+                                    title = stringResource(R.string.other_vpn_title),
+                                    body = stringResource(R.string.other_vpn_body),
+                                    tone = SemanticTone.DEGRADED,
+                                )
+                            }
+                        }
+
+                        Box(modifier = Modifier.weight(1f)) {
+                            when (currentTab) {
+                                BootfiTab.HOME -> HomeScreen(
+                                    state = state,
+                                    onToggleVpn = startOrToggleVpn,
+                                    onProbeAllNodes = vm::probeAllNodes,
+                                    onRetryNetworkCheck = vm::refreshNetworkCheck,
+                                    onNavigateApps = { currentTab = BootfiTab.APPS },
+                                    onNavigateConnections = { currentTab = BootfiTab.CONNECTIONS },
+                                    onNavigateProtection = { currentTab = BootfiTab.PROTECTION },
+                                    onNavigateProfiles = {
+                                        currentTab = BootfiTab.SYSTEM
+                                        systemSubTab = SystemSubTab.PROFILES
+                                    },
+                                    onGrantCaptiveBypass = { vm.grantTemporaryCaptiveBypass(5) },
+                                    onRestoreCaptiveBlock = vm::restoreCaptiveBlockPolicy,
+                                )
+                                BootfiTab.APPS -> AppsScreen(
+                                    state = state,
+                                    onSelectScope = vm::setScope,
+                                    onToggleScopePackage = vm::toggleScopePackage,
+                                    onIncludeSystemApps = vm::setIncludeSystemApps,
+                                    onSetAppRule = vm::setAppRule,
+                                )
+                                BootfiTab.CONNECTIONS -> ConnectionsScreen(
+                                    state = state,
+                                    onToggleNode = vm::toggleNodeEnabled,
+                                    onMoveNodePriority = vm::moveNodePriority,
+                                    onDeleteNode = vm::deleteNode,
+                                    onProbeNode = vm::probeNode,
+                                    onProbeAllNodes = vm::probeAllNodes,
+                                    onSaveNode = vm::addOrUpdateNode,
+                                    onGetSecret = vm::getSecretValue,
+                                    onImportNodeText = vm::importNodeFromText,
+                                )
+                                BootfiTab.PROTECTION -> ProtectionScreen(
+                                    state = state,
+                                    onSelectKillSwitch = vm::setKillSwitch,
+                                    onSetDns = vm::setDns,
+                                    onSetAllowIpv6 = vm::setAllowIpv6,
+                                    onSetLanPolicy = vm::setLanPolicy,
+                                    onSetStartOnBoot = vm::setStartOnBoot,
+                                    onSetMandatoryTunnelDefault = vm::setMandatoryTunnelDefault,
+                                    onNavigateConnections = { currentTab = BootfiTab.CONNECTIONS },
+                                )
+                                BootfiTab.SYSTEM -> SystemScreen(
+                                    state = state,
+                                    subTab = systemSubTab,
+                                    onSelectSubTab = { systemSubTab = it },
+                                    hasVpnConsent = vm.hasVpnConsent(),
+                                    onOpenAppearance = { showAppearanceSheet = true },
+                                    onVersionTapped = vm::onVersionTapped,
+                                    onSetDevModeEnabled = vm::setDevModeEnabled,
+                                    onUpdateDev = vm::updateDevSettings,
+                                    onTriggerTimedSkeleton = {
+                                        currentTab = BootfiTab.HOME
+                                        vm.triggerTimedSkeleton()
+                                    },
+                                    onReopenOnboarding = vm::reopenOnboarding,
+                                    onOpenLockdownDialog = vm::requestLockdownStopDialog,
+                                    onToggleVpn = startOrToggleVpn,
+                                    onReloadPolicy = vm::reloadPolicyNow,
+                                    onValidateProfile = vm::validateActiveProfileNow,
+                                    onClearProbes = vm::clearProbeResults,
+                                    onPushToast = { t, d, tone, actLabel, actFn ->
+                                        vm.pushToast(t, d, tone, actLabel, actFn)
+                                    },
+                                    onRefreshDiagnostics = vm::refreshDiagnosticsPreview,
+                                    onProbeAllNodes = vm::probeAllNodes,
+                                    onSetAutoRouting = vm::setAutoRouting,
+                                    onUpdateMtu = vm::setMtu,
+                                    onUpdateLocalCompat = vm::updateLocalCompatConfig,
+                                    onExportProfile = vm::exportProfileJson,
+                                    onPreviewImport = vm::previewImportJson,
+                                    onApplyImport = vm::applyImportedPreview,
+                                    onDismissImport = vm::dismissImportPreview,
+                                    onRollback = vm::rollbackLastKnownGood,
+                                    onSaveNamedProfile = vm::saveCurrentAsNamedProfile,
+                                    onSwitchNamedProfile = vm::switchNamedProfile,
+                                    onDeleteNamedProfile = vm::deleteNamedProfile,
+                                    onCheckUpdates = { vm.checkForUpdates(quiet = false) },
+                                    onDownloadInstallUpdate = vm::downloadAndInstallUpdate,
+                                    onSetAutoCheckUpdates = vm::setAutoCheckUpdates,
+                                )
+                            }
+                        }
+                    }
                 }
             }
 
-            Box(modifier = Modifier.weight(1f)) {
-                when (currentTab) {
-                    BootfiTab.HOME -> HomeScreen(
-                        state = state,
-                        onToggleVpn = startOrToggleVpn,
-                        onConfirmLockdownStop = vm::confirmLockdownStop,
-                        onDismissLockdownStop = vm::dismissLockdownDialog,
-                        onNavigateConnections = { currentTab = BootfiTab.CONNECTIONS },
-                        onNavigateDiagnostics = { currentTab = BootfiTab.DIAGNOSTICS },
-                        onGrantCaptiveBypass = { vm.grantTemporaryCaptiveBypass(5) },
-                        onRestoreCaptiveBlock = vm::restoreCaptiveBlockPolicy,
-                    )
-                    BootfiTab.APPS -> AppsScreen(
-                        state = state,
-                        onSelectScope = vm::setScope,
-                        onToggleScopePackage = vm::toggleScopePackage,
-                        onIncludeSystemApps = vm::setIncludeSystemApps,
-                        onSetAppRule = vm::setAppRule,
-                    )
-                    BootfiTab.CONNECTIONS -> ConnectionsScreen(
-                        state = state,
-                        onToggleNode = vm::toggleNodeEnabled,
-                        onMoveNodePriority = vm::moveNodePriority,
-                        onDeleteNode = vm::deleteNode,
-                        onProbeNode = vm::probeNode,
-                        onSaveNode = vm::addOrUpdateNode,
-                        onGetSecret = vm::getSecretValue,
-                        onImportNodeText = vm::importNodeFromText,
-                    )
-                    BootfiTab.PROTECTION -> ProtectionScreen(
-                        state = state,
-                        onSelectKillSwitch = vm::setKillSwitch,
-                        onSetDns = vm::setDns,
-                        onSetAllowIpv6 = vm::setAllowIpv6,
-                        onSetLanPolicy = vm::setLanPolicy,
-                        onSetStartOnBoot = vm::setStartOnBoot,
-                        onSetMandatoryTunnelDefault = vm::setMandatoryTunnelDefault,
-                    )
-                    BootfiTab.DIAGNOSTICS -> DiagnosticsScreen(
-                        state = state,
-                        onRefreshDiagnostics = vm::refreshDiagnosticsPreview,
-                        onProbeAllNodes = vm::probeAllNodes,
-                        onCopiedFeedback = vm::postInfoBanner,
-                    )
-                    BootfiTab.ADVANCED -> AdvancedScreen(
-                        state = state,
-                        onSetAutoRouting = vm::setAutoRouting,
-                        onUpdateMtu = vm::setMtu,
-                        onUpdateLocalCompat = vm::updateLocalCompatConfig,
-                        onExportProfile = vm::exportProfileJson,
-                        onPreviewImport = vm::previewImportJson,
-                        onApplyImport = vm::applyImportedPreview,
-                        onDismissImport = vm::dismissImportPreview,
-                        onRollback = {
-                            val ok = vm.rollbackLastKnownGood()
-                            ok
-                        },
-                        onSaveNamedProfile = vm::saveCurrentAsNamedProfile,
-                        onSwitchNamedProfile = vm::switchNamedProfile,
-                        onDeleteNamedProfile = vm::deleteNamedProfile,
-                        onCheckUpdates = { vm.checkForUpdates(quiet = false) },
-                        onDownloadInstallUpdate = vm::downloadAndInstallUpdate,
-                        onSetAutoCheckUpdates = vm::setAutoCheckUpdates,
-                        onPostBanner = vm::postInfoBanner,
-                    )
-                }
-            }
+            BootfiToastHost(
+                toasts = state.toasts,
+                onDismiss = vm::dismissToast,
+                slowMotion = state.dev.slowMotion,
+                reducedMotion = state.dev.reducedMotion,
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .padding(bottom = if (useRail) 12.dp else 72.dp)
+                    .navigationBarsPadding(),
+            )
         }
     }
 }

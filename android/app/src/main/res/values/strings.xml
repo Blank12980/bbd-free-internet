@@ -13,6 +13,24 @@
     <string name="tab_protection">Защита</string>
     <string name="tab_diagnostics">Журнал</string>
     <string name="tab_advanced">Прочее</string>
+    <string name="tab_system">Система</string>
+
+    <string name="sys_tab_log">Журнал</string>
+    <string name="sys_tab_net">Сеть</string>
+    <string name="sys_tab_profiles">Профили</string>
+    <string name="sys_tab_updates">Обновления</string>
+    <string name="sys_tab_dev">Разработка</string>
+
+    <string name="appearance_title">Оформление</string>
+    <string name="theme_section_label">Тема интерфейса</string>
+    <string name="theme_light">Светлая</string>
+    <string name="theme_light_hc">Светлая контрастная</string>
+    <string name="theme_dark">Тёмная</string>
+    <string name="theme_dark_hc">Тёмная контрастная</string>
+    <string name="accent_color_label">Акцентный цвет</string>
+    <string name="accent_hue_slider">Оттенок акцента</string>
+    <string name="accent_hex_label">Hex код акцента</string>
+    <string name="wcag_readout_fmt">Контраст %1$.2f:1 · %2$s</string>
 
     <string name="status_running">Работает</string>
     <string name="status_degraded">Часть потоков заблокирована</string>
@@ -42,6 +60,10 @@
     <string name="action_import_file">Из файла…</string>
     <string name="action_import_uri">Импорт .conf / URI</string>
     <string name="action_dismiss">Скрыть</string>
+    <string name="action_undo">Отменить</string>
+    <string name="action_done">Готово</string>
+    <string name="action_reset_filters">Сбросить фильтры</string>
+    <string name="action_retry_check">Повторить проверку</string>
     <string name="action_check_updates">Проверить обновления</string>
     <string name="action_download_install">Скачать и установить</string>
     <string name="action_open_release">Открыть в браузере</string>
@@ -97,6 +119,10 @@
 
     <string name="lockdown_stop_title">Включена системная блокировка Android</string>
     <string name="lockdown_stop_body">При остановке BootFI Android заблокирует доступ к интернету для приложений без VPN, пока вы не выключите «Блокировку без VPN» в настройках системы.</string>
+    <string name="lockdown_hold_label">Удерживайте 1.5 с для остановки</string>
+
+    <string name="offline_title">Нет базовой сети (Wi-Fi / мобильная сеть)</string>
+    <string name="offline_body">Ожидание подключения. Туннельные правила сохранены (fail-closed).</string>
 
     <string name="banner_validation_title">Ошибка конфигурации</string>
     <string name="captive_title">Требуется авторизация Wi-Fi (Captive Portal)</string>
@@ -213,6 +239,77 @@
     <string name="feedback_saved">Сохранено</string>
     <string name="feedback_rollback_ok">Восстановлен последний рабочий профиль</string>
     <string name="feedback_rollback_none">Сохранённый рабочий снимок не найден</string>
+
+    <string name="home_state_title">Состояние</string>
+    <string name="home_traffic_row">Трафик ↑ / ↓</string>
+    <string name="home_profile_row">Профиль</string>
+    <string name="home_routes_all">Все узлы →</string>
+    <string name="home_sub_running">Туннели и локальные правила активны</string>
+    <string name="home_sub_stopped">Весь трафик идёт напрямую через базовую сеть</string>
+    <string name="apps_rule_sheet_title">Правило приложения</string>
+    <string name="apps_quality_title">Профиль качества</string>
+    <string name="apps_pinned_node_title">Закреплённый узел</string>
+    <string name="node_detail_stats">Статистика</string>
+    <string name="node_move_up">Выше</string>
+    <string name="node_move_down">Ниже</string>
+    <string name="nodes_empty_title">Нет настроенных узлов</string>
+    <string name="nodes_empty_body">Добавьте WireGuard, SOCKS5 или HTTP(S) узел для маршрутизации.</string>
+    <string name="wg_advanced_section">Дополнительные параметры WireGuard</string>
+    <string name="field_err_host_port">Укажите корректный хост/IP и порт (1–65535).</string>
+    <string name="field_err_wg_pub">Для WireGuard обязателен публичный ключ узла.</string>
+    <string name="diag_filter_all">Все</string>
+    <string name="diag_filter_blocked">Блокировки</string>
+    <string name="diag_events_empty_filter">По выбранному фильтру событий нет.</string>
+    <string name="upd_downloading_fmt">Загрузка APK: %1$s / %2$s (%3$d%%)</string>
+    <string name="upd_verifying_sha">Проверка SHA-256 (SHA256SUMS.txt)…</string>
+    <string name="adv_appearance_row">Оформление (4 темы и акцентный цвет)</string>
+    <string name="version_tap_hint">Нажмите 7 раз для режима разработчика</string>
+
+    <string name="toast_vpn_started">BootFI включён</string>
+    <string name="toast_vpn_stopped">BootFI остановлен</string>
+    <string name="toast_network_checked">Состояние сети обновлено</string>
+    <string name="toast_node_saved">Узел сохранён</string>
+    <string name="toast_node_deleted">Узел удалён</string>
+    <string name="toast_probe_all_done">Проверка узлов завершена</string>
+    <string name="toast_probe_count_fmt">Проверено: %1$d</string>
+    <string name="toast_profile_applied">Профиль применён</string>
+    <string name="toast_profile_deleted">Профиль удалён</string>
+    <string name="toast_profile_restored">Профиль восстановлен</string>
+    <string name="toast_app_blocked_fmt">%1$s: доступ заблокирован</string>
+
+    <string name="dev_sec_general">Режим разработчика</string>
+    <string name="dev_enable_switch">Показывать раздел «Разработка»</string>
+    <string name="dev_enable_sub">Либо нажмите 7 раз по версии в «Обновлениях»</string>
+    <string name="dev_mode_unlocked">Режим разработчика включён</string>
+    <string name="dev_mode_hidden">Раздел разработчика скрыт</string>
+    <string name="dev_taps_left_fmt">До режима разработчика осталось нажатий: %1$d</string>
+    <string name="dev_sec_ui_lab">UI-состояния: скелетоны, лоадеры, тосты</string>
+    <string name="dev_delay_label">Искусственная задержка (мс)</string>
+    <string name="dev_force_skeleton">Постоянные скелетоны экранов</string>
+    <string name="dev_force_top_loader">Верхний hairline лоадер (2dp)</string>
+    <string name="dev_simulate_offline">Симуляция потери базовой сети</string>
+    <string name="dev_btn_skeleton_3s">Скелетоны (3 с)</string>
+    <string name="dev_skeleton_done">Загрузка экрана завершена</string>
+    <string name="dev_btn_onboarding">Открыть онбординг</string>
+    <string name="dev_btn_lockdown_dlg">Диалог Lockdown</string>
+    <string name="dev_toast_test_label">Тест уведомлений (Toast Stack)</string>
+    <string name="dev_sec_shade">Системные поверхности Android</string>
+    <string name="dev_pin_shade">Закрепить предпросмотр сверху</string>
+    <string name="dev_sec_engine">Ядро Rust, JNI и проверка политики</string>
+    <string name="dev_action_reload">Перезагрузить политику</string>
+    <string name="dev_action_validate">Проверить профиль</string>
+    <string name="dev_action_clear_probes">Сбросить пробы</string>
+    <string name="dev_probes_cleared">Результаты проверок очищены</string>
+    <string name="dev_policy_reloaded">Политика отправлена в ядро</string>
+    <string name="dev_validate_ok">Профиль прошёл проверку rust-ядра</string>
+    <string name="dev_dry_run_title">Dry-Run Политики маршрутизации</string>
+    <string name="dev_dry_run_btn">Проверить маршрут</string>
+    <string name="dev_unknown_uid_label">Unknown UID (неизвестный сокет)</string>
+    <string name="dev_sec_a11y">Отладка вёрстки, движения и WCAG</string>
+    <string name="dev_slow_mo">Замедлить анимации 4× (Slow-Mo)</string>
+    <string name="dev_reduced_motion">Уменьшить движение (Reduced Motion)</string>
+    <string name="dev_touch_targets">Границы touch-target (≥44dp)</string>
+    <string name="dev_export_snapshot">Копировать debug-снимок</string>
 
     <string name="error_tun_establish">Не удалось создать TUN-интерфейс (нет разрешения VPN)</string>
     <string name="error_tun_dup">Не удалось передать дескриптор TUN в ядро</string>

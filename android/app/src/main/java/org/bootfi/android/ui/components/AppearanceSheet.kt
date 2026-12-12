@@ -1,0 +1,247 @@
+package org.bootfi.android.ui.components
+
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Check
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.rememberModalBottomSheetState
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import org.bootfi.android.R
+import org.bootfi.android.ui.theme.BootfiAccentPresets
+import org.bootfi.android.ui.theme.BootfiContrastSolver
+import org.bootfi.android.ui.theme.BootfiMonoStyle
+import org.bootfi.android.ui.theme.BootfiThemeMode
+import org.bootfi.android.ui.theme.LocalBootfiColors
+
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
+@Composable
+fun AppearanceModalSheet(
+    themeMode: BootfiThemeMode,
+    accentHex: String,
+    onSelectTheme: (BootfiThemeMode) -> Unit,
+    onSelectAccent: (String) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val colors = LocalBootfiColors.current
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    var hexInput by remember(accentHex) { mutableStateOf(accentHex) }
+    val initHsl = remember(accentHex) {
+        BootfiContrastSolver.argbToHsl(BootfiContrastSolver.hexToArgb(accentHex))
+    }
+    var hueSlider by remember(accentHex) { mutableFloatStateOf(initHsl.first.toFloat()) }
+
+    val ratio = BootfiContrastSolver.contrastRatio(colors.accentFg.toArgb(), colors.bg.toArgb())
+    val tier = if (ratio >= 7.0) "AAA" else "AA"
+
+    val themes = listOf(
+        BootfiThemeMode.LIGHT to stringResource(R.string.theme_light),
+        BootfiThemeMode.LIGHT_HIGH_CONTRAST to stringResource(R.string.theme_light_hc),
+        BootfiThemeMode.DARK to stringResource(R.string.theme_dark),
+        BootfiThemeMode.DARK_HIGH_CONTRAST to stringResource(R.string.theme_dark_hc),
+    )
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        containerColor = colors.bg,
+        contentColor = colors.fg,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 18.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp),
+        ) {
+            Text(
+                text = stringResource(R.string.appearance_title),
+                style = MaterialTheme.typography.titleMedium,
+                color = colors.fg,
+            )
+
+            Text(
+                text = stringResource(R.string.theme_section_label),
+                style = MaterialTheme.typography.labelMedium,
+                color = colors.fgMuted,
+            )
+
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                themes.chunked(2).forEach { pair ->
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        pair.forEach { (mode, label) ->
+                            val selected = mode == themeMode
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = if (selected) colors.accentSoft else colors.surface,
+                                border = BorderStroke(
+                                    colors.borderWidth,
+                                    if (selected) colors.accentBorder else colors.border,
+                                ),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .heightIn(min = 50.dp)
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .clickable(role = Role.RadioButton) { onSelectTheme(mode) },
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Text(
+                                        text = label,
+                                        color = if (selected) colors.accentFg else colors.fg,
+                                        style = MaterialTheme.typography.labelMedium,
+                                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                    if (selected) {
+                                        Icon(
+                                            imageVector = Icons.Outlined.Check,
+                                            contentDescription = null,
+                                            tint = colors.accentFg,
+                                            modifier = Modifier.size(16.dp),
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = stringResource(R.string.accent_color_label),
+                    style = MaterialTheme.typography.labelMedium,
+                    color = colors.fgMuted,
+                )
+                Text(
+                    text = stringResource(R.string.wcag_readout_fmt, ratio, tier),
+                    style = BootfiMonoStyle,
+                    color = colors.fgMuted,
+                )
+            }
+
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                BootfiAccentPresets.forEach { preset ->
+                    val isSelected = accentHex.equals(preset.hex, ignoreCase = true)
+                    val swatchColor = Color(BootfiContrastSolver.hexToArgb(preset.hex))
+                    Box(
+                        modifier = Modifier
+                            .size(48.dp)
+                            .clip(CircleShape)
+                            .clickable(role = Role.RadioButton) {
+                                onSelectAccent(preset.hex)
+                            },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(if (isSelected) 28.dp else 24.dp)
+                                .clip(CircleShape)
+                                .background(swatchColor)
+                                .border(
+                                    width = if (isSelected) 2.5.dp else 1.5.dp,
+                                    color = if (isSelected) colors.fg else colors.borderStrong,
+                                    shape = CircleShape,
+                                ),
+                        )
+                    }
+                }
+            }
+
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text(
+                    text = stringResource(R.string.accent_hue_slider),
+                    style = MaterialTheme.typography.labelMedium,
+                    color = colors.fgMuted,
+                )
+                Slider(
+                    value = hueSlider,
+                    onValueChange = { hue ->
+                        hueSlider = hue
+                        val newArgb = BootfiContrastSolver.hslToArgb(hue.toDouble(), 78.0, 52.0)
+                        val hex = BootfiContrastSolver.argbToHex(newArgb)
+                        hexInput = hex
+                        onSelectAccent(hex)
+                    },
+                    valueRange = 0f..360f,
+                    colors = SliderDefaults.colors(
+                        thumbColor = colors.accentFg,
+                        activeTrackColor = colors.accentFg,
+                        inactiveTrackColor = colors.border,
+                    ),
+                )
+            }
+
+            OutlinedTextField(
+                value = hexInput,
+                onValueChange = { raw ->
+                    hexInput = raw
+                    val clean = raw.trim()
+                    if (Regex("^#?[0-9a-fA-F]{6}$").matches(clean)) {
+                        onSelectAccent(BootfiContrastSolver.normalizeHex(clean))
+                    }
+                },
+                label = { Text(stringResource(R.string.accent_hex_label)) },
+                textStyle = BootfiMonoStyle,
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth(),
+            )
+
+            Spacer(modifier = Modifier.height(14.dp))
+        }
+    }
+}

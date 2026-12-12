@@ -23,9 +23,9 @@
 1. Откройте [GitHub Releases](https://github.com/Blank12980/bbd-free-internet/releases) и скачайте подписанный `bootfi-vX.Y.Z-universal-release.apk` вместе с `SHA256SUMS.txt`.
 2. Проверьте контрольную сумму:
    ```powershell
-   certutil -hashfile bootfi-v0.1.0-universal-release.apk SHA256
+   certutil -hashfile bootfi-v0.2.0-universal-release.apk SHA256
    ```
-3. Внутри уже установленного приложения проверка обновлений привязана к этому же репозиторию (`Прочее → Обновления (GitHub Releases)`): BootFI загружает релиз, сверяет SHA-256 с `SHA256SUMS.txt` и запускает системный установщик Android.
+3. Внутри уже установленного приложения проверка обновлений привязана к этому же репозиторию (`Система → Обновления (GitHub Releases)`): BootFI загружает релиз, сверяет SHA-256 с `SHA256SUMS.txt` и запускает системный установщик Android.
 
 ## Требования для сборки из исходников
 

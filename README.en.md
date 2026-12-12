@@ -22,7 +22,7 @@
 
 1. Download the signed `bootfi-vX.Y.Z-universal-release.apk` and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/Blank12980/bbd-free-internet/releases).
 2. Verify the SHA-256 digest against `SHA256SUMS.txt`.
-3. In-app update checks in **Advanced → Updates (GitHub Releases)** query `Blank12980/bbd-free-internet` releases, verify SHA-256 before launch, and open the Android installer.
+3. In-app update checks in **System → Updates (GitHub Releases)** query `Blank12980/bbd-free-internet` releases, verify SHA-256 before launch, and open the Android installer.
 
 ## Prerequisites
 

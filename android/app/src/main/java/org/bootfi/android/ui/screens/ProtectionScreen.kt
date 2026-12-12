@@ -2,29 +2,35 @@ package org.bootfi.android.ui.screens
 
 import android.content.Intent
 import android.provider.Settings
-import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.OpenInNew
+import androidx.compose.material.icons.outlined.Check
 import androidx.compose.material3.Button
-import androidx.compose.material3.FilterChip
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.RadioButton
-import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
@@ -34,11 +40,19 @@ import org.bootfi.android.model.AppRuleKind
 import org.bootfi.android.model.DnsConfig
 import org.bootfi.android.model.KillSwitchMode
 import org.bootfi.android.model.LanPolicy
+import org.bootfi.android.model.NodeKind
 import org.bootfi.android.ui.MainUiState
-import org.bootfi.android.ui.components.SectionCard
+import org.bootfi.android.ui.components.InlineStatusTag
+import org.bootfi.android.ui.components.QuietAlertStrip
+import org.bootfi.android.ui.components.QuietRow
+import org.bootfi.android.ui.components.QuietSectionHeader
+import org.bootfi.android.ui.components.QuietSegmentedRow
+import org.bootfi.android.ui.components.QuietSwitchRow
 import org.bootfi.android.ui.components.SemanticTone
-import org.bootfi.android.ui.components.StatusBadge
-import org.bootfi.android.ui.components.WarningBanner
+import org.bootfi.android.ui.theme.BootfiMonoStyle
+import org.bootfi.android.ui.theme.LocalBootfiColors
+
+private enum class DnsTab { TUNNEL, DOH, DOT, PLAIN }
 
 @Composable
 fun ProtectionScreen(
@@ -49,8 +63,14 @@ fun ProtectionScreen(
     onSetLanPolicy: (LanPolicy) -> Unit,
     onSetStartOnBoot: (Boolean) -> Unit,
     onSetMandatoryTunnelDefault: (Boolean) -> Unit,
+    onNavigateConnections: () -> Unit,
 ) {
+    val colors = LocalBootfiColors.current
     val context = LocalContext.current
+
+    val hasExternalNode = state.profile.nodes.any { n ->
+        n.enabled && n.kind !is NodeKind.Direct && n.kind !is NodeKind.LocalCompat
+    }
 
     var dohUrl by remember(state.profile.dns) {
         mutableStateOf((state.profile.dns as? DnsConfig.DoH)?.url ?: "https://dns.google/dns-query")
@@ -73,110 +93,232 @@ fun ProtectionScreen(
         val list = (state.profile.dns as? DnsConfig.PlainUdp)?.servers ?: listOf("1.1.1.1")
         mutableStateOf(list.joinToString(", "))
     }
+    var dnsValidationErr by remember { mutableStateOf<String?>(null) }
+
+    val selectedDnsTab = when (state.profile.dns) {
+        DnsConfig.SystemTunnel -> DnsTab.TUNNEL
+        is DnsConfig.DoH -> DnsTab.DOH
+        is DnsConfig.DoT -> DnsTab.DOT
+        is DnsConfig.PlainUdp -> DnsTab.PLAIN
+    }
 
     Column(
         modifier = Modifier
             .fillMaxSize()
             .verticalScroll(rememberScrollState())
-            .padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
+            .padding(horizontal = 18.dp, vertical = 18.dp),
+        verticalArrangement = Arrangement.spacedBy(20.dp),
     ) {
-        SectionCard(
-            title = stringResource(R.string.prot_kill_switch_title),
-            badge = {
-                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                    StatusBadge(
-                        text = if (state.service.isAlwaysOn) {
-                            stringResource(R.string.always_on_active)
-                        } else {
-                            stringResource(R.string.always_on_inactive)
-                        },
-                        tone = if (state.service.isAlwaysOn) SemanticTone.PROTECTED else SemanticTone.NEUTRAL,
-                    )
-                    StatusBadge(
-                        text = if (state.service.isLockdownEnabled) {
-                            stringResource(R.string.lockdown_active)
-                        } else {
-                            stringResource(R.string.lockdown_inactive)
-                        },
-                        tone = if (state.service.isLockdownEnabled) SemanticTone.PROTECTED else SemanticTone.WARNING,
-                    )
-                }
-            },
-        ) {
-            KillSwitchMode.entries.forEach { mode ->
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    RadioButton(
-                        selected = state.profile.killSwitch == mode,
-                        onClick = { onSelectKillSwitch(mode) },
-                    )
-                    Text(
-                        when (mode) {
-                            KillSwitchMode.AUTO_DIRECT_ALLOWED -> stringResource(R.string.ks_auto)
-                            KillSwitchMode.SELECTIVE -> stringResource(R.string.ks_selective)
-                            KillSwitchMode.STRICT -> stringResource(R.string.ks_strict)
-                        },
-                    )
-                }
-            }
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(stringResource(R.string.prot_mandatory_tunnel_default))
-                Switch(
-                    checked = state.profile.defaultRule.kind == AppRuleKind.MANDATORY_TUNNEL,
-                    onCheckedChange = onSetMandatoryTunnelDefault,
+        QuietSectionHeader(title = stringResource(R.string.prot_kill_switch_title))
+
+        Column {
+            KillSwitchMode.entries.forEachIndexed { idx, mode ->
+                val selected = state.profile.killSwitch == mode
+                QuietRow(
+                    title = when (mode) {
+                        KillSwitchMode.AUTO_DIRECT_ALLOWED -> stringResource(R.string.ks_auto)
+                        KillSwitchMode.SELECTIVE -> stringResource(R.string.ks_selective)
+                        KillSwitchMode.STRICT -> stringResource(R.string.ks_strict)
+                    },
+                    showDivider = idx < KillSwitchMode.entries.lastIndex,
+                    onClick = { onSelectKillSwitch(mode) },
+                    trailing = {
+                        if (selected) {
+                            Icon(Icons.Outlined.Check, contentDescription = null, tint = colors.accentFg, modifier = Modifier.size(18.dp))
+                        }
+                    },
                 )
-            }
-            OutlinedButton(
-                onClick = {
-                    context.startActivity(Intent(Settings.ACTION_VPN_SETTINGS))
-                },
-            ) {
-                Text(stringResource(R.string.prot_open_android_vpn_settings))
             }
         }
 
-        SectionCard(title = stringResource(R.string.prot_dns_title)) {
-            val dns = state.profile.dns
-            Row(
-                modifier = Modifier.horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                FilterChip(
-                    selected = dns is DnsConfig.SystemTunnel,
-                    onClick = { onSetDns(DnsConfig.SystemTunnel) },
-                    label = { Text("Tunnel DNS") },
+        if (state.profile.killSwitch == KillSwitchMode.STRICT && !hasExternalNode) {
+            QuietAlertStrip(
+                title = stringResource(R.string.banner_validation_title),
+                body = stringResource(R.string.onb_strict_need_node),
+                tone = SemanticTone.BLOCKED,
+                actionLabel = stringResource(R.string.action_nodes),
+                onAction = onNavigateConnections,
+            )
+        }
+
+        Column {
+            QuietSwitchRow(
+                title = stringResource(R.string.prot_mandatory_tunnel_default),
+                checked = state.profile.defaultRule.kind == AppRuleKind.MANDATORY_TUNNEL,
+                onCheckedChange = onSetMandatoryTunnelDefault,
+            )
+            QuietRow(
+                title = "Always-on VPN (Android)",
+                trailing = {
+                    InlineStatusTag(
+                        text = if (state.service.isAlwaysOn) stringResource(R.string.always_on_active) else stringResource(R.string.always_on_inactive),
+                        tone = if (state.service.isAlwaysOn) SemanticTone.PROTECTED else SemanticTone.NEUTRAL,
+                        showDot = false,
+                    )
+                },
+            )
+            QuietRow(
+                title = "Lockdown (Android)",
+                showDivider = false,
+                trailing = {
+                    InlineStatusTag(
+                        text = if (state.service.isLockdownEnabled) stringResource(R.string.lockdown_active) else stringResource(R.string.lockdown_inactive),
+                        tone = if (state.service.isLockdownEnabled) SemanticTone.DEGRADED else SemanticTone.NEUTRAL,
+                        showDot = false,
+                    )
+                },
+            )
+        }
+
+        OutlinedButton(
+            onClick = { context.startActivity(Intent(Settings.ACTION_VPN_SETTINGS)) },
+            shape = RoundedCornerShape(999.dp),
+            border = BorderStroke(colors.borderWidth, colors.borderStrong),
+            modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+        ) {
+            Icon(Icons.AutoMirrored.Outlined.OpenInNew, contentDescription = null, tint = colors.fg, modifier = Modifier.size(16.dp))
+            Spacer(Modifier.width(8.dp))
+            Text(stringResource(R.string.prot_open_android_vpn_settings), color = colors.fg)
+        }
+
+        QuietSectionHeader(title = stringResource(R.string.prot_dns_title), showTopDivider = true)
+        QuietSegmentedRow(
+            items = listOf(
+                DnsTab.TUNNEL to "Tunnel",
+                DnsTab.DOH to "DoH",
+                DnsTab.DOT to "DoT",
+                DnsTab.PLAIN to "Plain UDP",
+            ),
+            selected = selectedDnsTab,
+            onSelect = { tab ->
+                dnsValidationErr = null
+                when (tab) {
+                    DnsTab.TUNNEL -> onSetDns(DnsConfig.SystemTunnel)
+                    DnsTab.DOH -> onSetDns(
+                        DnsConfig.DoH(
+                            url = dohUrl.trim(),
+                            bootstrapIps = dnsBootstrap.split(',').map { it.trim() }.filter { it.isNotEmpty() },
+                        ),
+                    )
+                    DnsTab.DOT -> onSetDns(
+                        DnsConfig.DoT(
+                            host = dotHost.trim(),
+                            port = dotPort.toIntOrNull() ?: 853,
+                            bootstrapIps = dnsBootstrap.split(',').map { it.trim() }.filter { it.isNotEmpty() },
+                        ),
+                    )
+                    DnsTab.PLAIN -> onSetDns(
+                        DnsConfig.PlainUdp(
+                            servers = plainServers.split(',').map { it.trim() }.filter { it.isNotEmpty() }
+                                .ifEmpty { listOf("1.1.1.1") },
+                        ),
+                    )
+                }
+            },
+        )
+
+        when (state.profile.dns) {
+            is DnsConfig.DoH -> {
+                OutlinedTextField(
+                    value = dohUrl,
+                    onValueChange = { dohUrl = it },
+                    modifier = Modifier.fillMaxWidth(),
+                    label = { Text(stringResource(R.string.field_doh_url)) },
+                    textStyle = BootfiMonoStyle,
+                    singleLine = true,
                 )
-                FilterChip(
-                    selected = dns is DnsConfig.DoH,
+                OutlinedTextField(
+                    value = dnsBootstrap,
+                    onValueChange = { dnsBootstrap = it },
+                    modifier = Modifier.fillMaxWidth(),
+                    label = { Text(stringResource(R.string.field_bootstrap_ips)) },
+                    textStyle = BootfiMonoStyle,
+                    singleLine = true,
+                )
+                dnsValidationErr?.let { Text(it, color = colors.errFg, style = MaterialTheme.typography.labelMedium) }
+                Button(
                     onClick = {
-                        onSetDns(
-                            DnsConfig.DoH(
-                                url = dohUrl.trim(),
-                                bootstrapIps = dnsBootstrap.split(',').map { it.trim() }.filter { it.isNotEmpty() },
-                            ),
-                        )
+                        val trimmed = dohUrl.trim()
+                        if (!trimmed.startsWith("https://")) {
+                            dnsValidationErr = "https://"
+                        } else {
+                            dnsValidationErr = null
+                            onSetDns(
+                                DnsConfig.DoH(
+                                    url = trimmed,
+                                    bootstrapIps = dnsBootstrap.split(',').map { it.trim() }.filter { it.isNotEmpty() },
+                                ),
+                            )
+                        }
                     },
-                    label = { Text("DoH") },
+                    shape = RoundedCornerShape(999.dp),
+                    colors = ButtonDefaults.buttonColors(containerColor = colors.accent, contentColor = colors.onAccent),
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                ) {
+                    Text(stringResource(R.string.action_save))
+                }
+            }
+            is DnsConfig.DoT -> {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(
+                        value = dotHost,
+                        onValueChange = { dotHost = it },
+                        modifier = Modifier.weight(1f),
+                        label = { Text(stringResource(R.string.field_dot_host)) },
+                        textStyle = BootfiMonoStyle,
+                        singleLine = true,
+                    )
+                    OutlinedTextField(
+                        value = dotPort,
+                        onValueChange = { dotPort = it },
+                        modifier = Modifier.weight(0.6f),
+                        label = { Text(stringResource(R.string.field_dot_port)) },
+                        textStyle = BootfiMonoStyle,
+                        singleLine = true,
+                    )
+                }
+                OutlinedTextField(
+                    value = dnsBootstrap,
+                    onValueChange = { dnsBootstrap = it },
+                    modifier = Modifier.fillMaxWidth(),
+                    label = { Text(stringResource(R.string.field_bootstrap_ips)) },
+                    textStyle = BootfiMonoStyle,
+                    singleLine = true,
                 )
-                FilterChip(
-                    selected = dns is DnsConfig.DoT,
+                dnsValidationErr?.let { Text(it, color = colors.errFg, style = MaterialTheme.typography.labelMedium) }
+                Button(
                     onClick = {
-                        onSetDns(
-                            DnsConfig.DoT(
-                                host = dotHost.trim(),
-                                port = dotPort.toIntOrNull() ?: 853,
-                                bootstrapIps = dnsBootstrap.split(',').map { it.trim() }.filter { it.isNotEmpty() },
-                            ),
-                        )
+                        val portNum = dotPort.toIntOrNull()
+                        if (dotHost.trim().isEmpty() || portNum == null || portNum !in 1..65535) {
+                            dnsValidationErr = "1–65535"
+                        } else {
+                            dnsValidationErr = null
+                            onSetDns(
+                                DnsConfig.DoT(
+                                    host = dotHost.trim(),
+                                    port = portNum,
+                                    bootstrapIps = dnsBootstrap.split(',').map { it.trim() }.filter { it.isNotEmpty() },
+                                ),
+                            )
+                        }
                     },
-                    label = { Text("DoT") },
+                    shape = RoundedCornerShape(999.dp),
+                    colors = ButtonDefaults.buttonColors(containerColor = colors.accent, contentColor = colors.onAccent),
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                ) {
+                    Text(stringResource(R.string.action_save))
+                }
+            }
+            is DnsConfig.PlainUdp -> {
+                OutlinedTextField(
+                    value = plainServers,
+                    onValueChange = { plainServers = it },
+                    modifier = Modifier.fillMaxWidth(),
+                    label = { Text(stringResource(R.string.field_plain_dns_ips)) },
+                    textStyle = BootfiMonoStyle,
+                    singleLine = true,
                 )
-                FilterChip(
-                    selected = dns is DnsConfig.PlainUdp,
+                Button(
                     onClick = {
                         onSetDns(
                             DnsConfig.PlainUdp(
@@ -185,146 +327,61 @@ fun ProtectionScreen(
                             ),
                         )
                     },
-                    label = { Text("Plain UDP") },
-                )
-            }
-
-            if (dns is DnsConfig.DoH) {
-                OutlinedTextField(
-                    value = dohUrl,
-                    onValueChange = { dohUrl = it },
-                    modifier = Modifier.fillMaxWidth(),
-                    label = { Text(stringResource(R.string.field_doh_url)) },
-                    singleLine = true,
-                )
-                OutlinedTextField(
-                    value = dnsBootstrap,
-                    onValueChange = { dnsBootstrap = it },
-                    modifier = Modifier.fillMaxWidth(),
-                    label = { Text(stringResource(R.string.field_bootstrap_ips)) },
-                    singleLine = true,
-                )
-                Button(onClick = {
-                    onSetDns(
-                        DnsConfig.DoH(
-                            url = dohUrl.trim(),
-                            bootstrapIps = dnsBootstrap.split(',').map { it.trim() }.filter { it.isNotEmpty() },
-                        ),
-                    )
-                }) {
-                    Text(stringResource(R.string.action_save))
-                }
-            } else if (dns is DnsConfig.DoT) {
-                OutlinedTextField(
-                    value = dotHost,
-                    onValueChange = { dotHost = it },
-                    modifier = Modifier.fillMaxWidth(),
-                    label = { Text(stringResource(R.string.field_dot_host)) },
-                    singleLine = true,
-                )
-                OutlinedTextField(
-                    value = dotPort,
-                    onValueChange = { dotPort = it },
-                    modifier = Modifier.fillMaxWidth(),
-                    label = { Text(stringResource(R.string.field_dot_port)) },
-                    singleLine = true,
-                )
-                OutlinedTextField(
-                    value = dnsBootstrap,
-                    onValueChange = { dnsBootstrap = it },
-                    modifier = Modifier.fillMaxWidth(),
-                    label = { Text(stringResource(R.string.field_bootstrap_ips)) },
-                    singleLine = true,
-                )
-                Button(onClick = {
-                    onSetDns(
-                        DnsConfig.DoT(
-                            host = dotHost.trim(),
-                            port = dotPort.toIntOrNull() ?: 853,
-                            bootstrapIps = dnsBootstrap.split(',').map { it.trim() }.filter { it.isNotEmpty() },
-                        ),
-                    )
-                }) {
-                    Text(stringResource(R.string.action_save))
-                }
-            } else if (dns is DnsConfig.PlainUdp) {
-                OutlinedTextField(
-                    value = plainServers,
-                    onValueChange = { plainServers = it },
-                    modifier = Modifier.fillMaxWidth(),
-                    label = { Text(stringResource(R.string.field_plain_dns_ips)) },
-                    singleLine = true,
-                )
-                Button(onClick = {
-                    onSetDns(
-                        DnsConfig.PlainUdp(
-                            servers = plainServers.split(',').map { it.trim() }.filter { it.isNotEmpty() }
-                                .ifEmpty { listOf("1.1.1.1") },
-                        ),
-                    )
-                }) {
+                    shape = RoundedCornerShape(999.dp),
+                    colors = ButtonDefaults.buttonColors(containerColor = colors.accent, contentColor = colors.onAccent),
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                ) {
                     Text(stringResource(R.string.action_save))
                 }
             }
-
-            if (state.service.networkState.privateDnsMode == "strict") {
-                WarningBanner(
-                    title = stringResource(
-                        R.string.pdns_conflict_title,
-                        state.service.networkState.privateDnsServer.orEmpty(),
-                    ),
-                    body = stringResource(R.string.pdns_conflict_body),
-                    tone = SemanticTone.DEGRADED,
-                    actionLabel = stringResource(R.string.prot_open_network_settings),
-                    onAction = {
-                        context.startActivity(Intent(Settings.ACTION_WIRELESS_SETTINGS))
-                    },
-                )
-            }
+            DnsConfig.SystemTunnel -> Unit
         }
 
-        SectionCard(title = stringResource(R.string.prot_network_options)) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(stringResource(R.string.prot_ipv6))
-                Switch(checked = state.profile.allowIpv6, onCheckedChange = onSetAllowIpv6)
-            }
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(stringResource(R.string.prot_lan))
-                Switch(
-                    checked = state.profile.lanPolicy == LanPolicy.ALLOW_PRIVATE_SUBNETS,
-                    onCheckedChange = { allow ->
-                        onSetLanPolicy(
-                            if (allow) LanPolicy.ALLOW_PRIVATE_SUBNETS else LanPolicy.BLOCK,
-                        )
-                    },
-                )
-            }
-            if (state.profile.lanPolicy == LanPolicy.ALLOW_PRIVATE_SUBNETS &&
-                (state.profile.killSwitch == KillSwitchMode.STRICT || state.service.isLockdownEnabled)
-            ) {
-                Text(
-                    text = stringResource(R.string.prot_lan_lockdown_warn),
-                    style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.error,
-                )
-            }
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(stringResource(R.string.prot_autostart))
-                Switch(checked = state.startOnBoot, onCheckedChange = onSetStartOnBoot)
-            }
-            Text(stringResource(R.string.prot_privacy_note), style = MaterialTheme.typography.labelMedium)
+        if (state.service.networkState.privateDnsMode == "strict") {
+            QuietAlertStrip(
+                title = stringResource(R.string.pdns_conflict_title, state.service.networkState.privateDnsServer.orEmpty()),
+                body = stringResource(R.string.pdns_conflict_body),
+                tone = SemanticTone.DEGRADED,
+                actionLabel = stringResource(R.string.prot_open_network_settings),
+                onAction = { context.startActivity(Intent(Settings.ACTION_WIRELESS_SETTINGS)) },
+            )
         }
+
+        QuietSectionHeader(title = stringResource(R.string.prot_network_options), showTopDivider = true)
+        Column {
+            QuietSwitchRow(
+                title = stringResource(R.string.prot_ipv6),
+                checked = state.profile.allowIpv6,
+                onCheckedChange = onSetAllowIpv6,
+            )
+            QuietSwitchRow(
+                title = stringResource(R.string.prot_lan),
+                checked = state.profile.lanPolicy == LanPolicy.ALLOW_PRIVATE_SUBNETS,
+                onCheckedChange = { allow ->
+                    onSetLanPolicy(if (allow) LanPolicy.ALLOW_PRIVATE_SUBNETS else LanPolicy.BLOCK)
+                },
+            )
+            QuietSwitchRow(
+                title = stringResource(R.string.prot_autostart),
+                checked = state.startOnBoot,
+                onCheckedChange = onSetStartOnBoot,
+                showDivider = false,
+            )
+        }
+
+        if (state.profile.lanPolicy == LanPolicy.ALLOW_PRIVATE_SUBNETS &&
+            (state.profile.killSwitch == KillSwitchMode.STRICT || state.service.isLockdownEnabled)
+        ) {
+            Text(
+                text = stringResource(R.string.prot_lan_lockdown_warn),
+                style = MaterialTheme.typography.labelMedium,
+                color = colors.warnFg,
+            )
+        }
+        Text(
+            text = stringResource(R.string.prot_privacy_note),
+            style = MaterialTheme.typography.labelMedium,
+            color = colors.fgMuted,
+        )
     }
 }
