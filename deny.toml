@@ -1,5 +1,8 @@
 [advisories]
 version = 2
+ignore = [
+    { id = "RUSTSEC-2026-0620", reason = "Affects only the AVX-512 backend of curve25519-dalek; BootFI compiles on stable without AVX-512 target features (arm64-v8a, x86_64, armeabi-v7a) and awaits upstream boringtun/x25519-dalek upgrade." },
+]
 
 [licenses]
 version = 2
@@ -21,6 +24,7 @@ confidence-threshold = 0.8
 [bans]
 multiple-versions = "warn"
 wildcards = "deny"
+allow-wildcard-paths = true
 
 [sources]
 unknown-registry = "deny"

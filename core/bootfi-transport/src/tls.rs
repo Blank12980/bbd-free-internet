@@ -1,8 +1,8 @@
 use crate::error::TransportError;
 use rustls::crypto::ring;
 use rustls::{ClientConfig, RootCertStore};
+use rustls_pki_types::pem::PemObject;
 use rustls_pki_types::{CertificateDer, ServerName};
-use std::io::BufReader;
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -20,8 +20,7 @@ pub struct TlsClientProfile {
 static BASE_ROOT_STORE: OnceLock<RootCertStore> = OnceLock::new();
 
 pub fn load_pem_certs_into(store: &mut RootCertStore, pem_bytes: &[u8]) {
-    let mut reader = BufReader::new(pem_bytes);
-    for cert in rustls_pemfile::certs(&mut reader).flatten() {
+    for cert in CertificateDer::pem_slice_iter(pem_bytes).flatten() {
         let _ = store.add(cert);
     }
 }
