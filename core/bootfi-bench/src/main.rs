@@ -55,6 +55,7 @@ async fn main() {
             allowed_ips: vec!["0.0.0.0/0".to_string()],
             keepalive_secs: None,
             mtu: 1280,
+            obfuscation: None,
         }),
     });
     profile.app_rules.insert(

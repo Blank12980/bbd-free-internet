@@ -186,12 +186,39 @@ object PolicyDryRunEvaluator {
                     code = "PinnedNodeUnavailable",
                     detail = "Узел ${pinnedId ?: "none"} отключён или на паузе; fail-closed.",
                 )
+            } else if (pinned.kind is NodeKind.LocalCompat) {
+                DryRunResult(
+                    tone = DryRunVerdictTone.DIRECT,
+                    title = "LOCAL COMPAT (${pinned.name})",
+                    code = "AllowedViaLocalCompat",
+                    detail = "$packageName (${protocol.name}, ${rule.quality.name.lowercase()}) → локальная совместимость.",
+                )
             } else {
                 DryRunResult(
                     tone = DryRunVerdictTone.PROTECTED,
                     title = "ALLOW → ${pinned.name}",
                     code = "AllowedViaPinnedNode",
                     detail = "$packageName (${protocol.name}, ${rule.quality.name.lowercase()}) через закреплённый узел.",
+                )
+            }
+        }
+
+        if (rule.kind == AppRuleKind.AUTO && rule.allowedNodes.isNotEmpty()) {
+            val matchedAllowed = profile.nodes
+                .sortedBy { it.priority }
+                .firstOrNull {
+                    it.enabled &&
+                        it.id in rule.allowedNodes &&
+                        isNodeHealthy(it.id)
+                }
+            if (matchedAllowed != null) {
+                val isProtected = matchedAllowed.kind !is NodeKind.Direct &&
+                    matchedAllowed.kind !is NodeKind.LocalCompat
+                return DryRunResult(
+                    tone = if (isProtected) DryRunVerdictTone.PROTECTED else DryRunVerdictTone.DIRECT,
+                    title = "ALLOW → ${matchedAllowed.name}",
+                    code = if (isProtected) "AllowedViaPrimaryNode" else "AllowedViaLocalCompat",
+                    detail = "$packageName (${protocol.name}) через ${matchedAllowed.name}.",
                 )
             }
         }

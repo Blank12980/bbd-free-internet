@@ -4,7 +4,7 @@
 
 [![BootFI CI](https://github.com/Blank12980/bbd-free-internet/actions/workflows/ci.yml/badge.svg)](https://github.com/Blank12980/bbd-free-internet/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/Blank12980/bbd-free-internet?label=Release)](https://github.com/Blank12980/bbd-free-internet/releases)
-[![License: MIT OR Apache-2.0](https://img.shields.io/badge/License-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE-MIT)
+[![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE-APACHE)
 [![Android](https://img.shields.io/badge/Android-10%2B%20(API%2029%E2%80%9335)-3DDC84.svg)](android/app/build.gradle.kts)
 [![Rust](https://img.shields.io/badge/Rust-1.82%2B-orange.svg)](Cargo.toml)
 
@@ -13,17 +13,17 @@
 ## Основные возможности
 
 - **Политики по приложениям и Kill Switch (`Strict`, `Selective`, `AutoDirectAllowed`):** обязательные правила туннелирования никогда не откатываются «втихую» на прямой выход. Неизвестные UID блокируются по принципу fail-closed (`UnknownOwnerFailClosed`).
-- **Нативное Rust-ядро + Android `VpnService`:** userspace-стек TCP/IP (`smoltcp`), IP-туннель WireGuard с NAT и проверкой `AllowedIPs` (`boringtun` без пересборки TCP), SOCKS5 (`CONNECT` + `UDP ASSOCIATE`), HTTP/HTTPS `CONNECT`, а также локальная совместимость без root (разбиение TCP/TLS `tlsrec` по SNI, `QUIC v2` Initial decoy).
+- **Нативное Rust-ядро + Android `VpnService`:** userspace-стек TCP/IP (`smoltcp` с немедленным TUN ACK), IP-туннель WireGuard с NAT и проверкой `AllowedIPs` (`boringtun` без пересборки TCP) с опциональной обфускацией **AmneziaWG (`Jc/Jmin/Jmax/S1/S2/H1–H4`)**, SOCKS5 (`CONNECT` + `UDP ASSOCIATE`), HTTP/HTTPS `CONNECT`, а также встроенные локальные конфигурации по умолчанию **без прокси** для **YouTube, Telegram, Discord и WhatsApp** (реассемблирование PQ TLS ClientHello и SNI `tlsrec`, подавление QUIC `:443`, голосовой UDP STUN/Discord, HTTP `Host`-фрагментация, DoH с резервными bootstrap IP, а также автоматический Cloudflare Proxy пул `WS/80` и split-SNI `WSS/443` для Telegram при мобильной IP-блокировке).
 - **Изоляция DNS и системные ограничения Android:** перехват UDP/TCP DNS (`:53`), маршрутизация DoH/DoT/UDP/TCP DNS через разрешённый узел (включая проброс DoH/DoT поверх прокси), кэш DNS с раздельными ключами по узлам и защитой от DNS-rebinding, обнаружение конфликта системного Private DNS и Captive Portal (с контролируемым временным входом).
 - **Секреты в Android Keystore и безопасная диагностика:** ключи WireGuard и пароли прокси шифруются `AES/GCM/NoPadding` в `AndroidKeyStore` и полностью отсутствуют в экспортируемых профилях и диагностических отчётах.
-- **Поддержка 16 KB страниц памяти и импорт конфигов:** `minSdk 29`, `targetSdk 35`, `foregroundServiceType="systemExempted"`, 16 KB ELF-выравненные `.so` для `arm64-v8a`, `x86_64`, `armeabi-v7a`, импорт WireGuard `.conf` и URI `socks5://`/`http://`/`https://`, несколько именованных профилей и проверка обновлений через GitHub Releases с верификацией SHA-256.
+- **Поддержка 16 KB страниц памяти и импорт конфигов:** `minSdk 29`, `targetSdk 35`, `foregroundServiceType="systemExempted"`, 16 KB ELF-выравненные `.so` для `arm64-v8a`, `x86_64`, `armeabi-v7a`, импорт WireGuard / AmneziaWG `.conf` и URI `socks5://`/`http://`/`https://`, несколько именованных профилей и проверка обновлений через GitHub Releases с верификацией SHA-256.
 
 ## Установка и обновления (GitHub Releases)
 
 1. Откройте [GitHub Releases](https://github.com/Blank12980/bbd-free-internet/releases) и скачайте подписанный `bootfi-vX.Y.Z-universal-release.apk` вместе с `SHA256SUMS.txt`.
 2. Проверьте контрольную сумму:
    ```powershell
-   certutil -hashfile bootfi-v0.2.0-universal-release.apk SHA256
+   certutil -hashfile bootfi-v0.3.0-universal-release.apk SHA256
    ```
 3. Внутри уже установленного приложения проверка обновлений привязана к этому же репозиторию (`Система → Обновления (GitHub Releases)`): BootFI загружает релиз, сверяет SHA-256 с `SHA256SUMS.txt` и запускает системный установщик Android.
 
@@ -62,8 +62,9 @@ python scripts\check-repo-hygiene.py
 - [DESIGN.md](DESIGN.md) — дизайн-система Material 3, семантическая палитра, состояния компонентов и экраны.
 - [DEPLOY.md](DEPLOY.md) — подпись релизов, 16 KB ELF/ZIP-аудит, GitHub Releases и откат конфигураций.
 - [CHANGELOG.md](CHANGELOG.md) — история версий и заметных изменений.
+- [docs/telegram-cf-worker.md](docs/telegram-cf-worker.md) — настройка персонального Telegram WS Relay (Cloudflare Worker) при IP-блоке на мобильной сети.
 - [CONTRIBUTING.md](CONTRIBUTING.md) и [SECURITY.md](SECURITY.md) — правила контрибуции и раскрытия уязвимостей.
 
 ## Лицензия
 
-Двойная лицензия на ваш выбор: [MIT](LICENSE-MIT) или [Apache-2.0](LICENSE-APACHE).
+Проект распространяется по лицензии [Apache-2.0](LICENSE-APACHE).

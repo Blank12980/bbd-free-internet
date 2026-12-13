@@ -1,7 +1,7 @@
 use bootfi_model::{
     is_private_or_lan_ip, AppOwner, AppRuleKind, CaptivePortalPolicy, DecisionReason, FlowKey,
-    IpFamily, KillSwitchMode, LanPolicy, NetworkState, NodeConfig, NodeId, ProfileConfig,
-    QualityProfile, SystemPrivateDnsMode,
+    IpFamily, KillSwitchMode, LanPolicy, NetworkState, NodeConfig, NodeId, NodeKind, ProfileConfig,
+    QualityProfile, SystemPrivateDnsMode, TransportProto,
 };
 use serde::{Deserialize, Serialize};
 
@@ -56,12 +56,20 @@ pub fn evaluate_policy(
                         reason: DecisionReason::LanBlockedByPolicy,
                     };
                 }
-                let direct_ids: Vec<NodeId> = profile
+                let mut direct_ids: Vec<NodeId> = profile
                     .nodes
                     .iter()
-                    .filter(|n| n.enabled && !n.kind.is_external_node())
+                    .filter(|n| n.enabled && matches!(n.kind, NodeKind::Direct))
                     .map(|n| n.id.clone())
                     .collect();
+                if direct_ids.is_empty() {
+                    direct_ids = profile
+                        .nodes
+                        .iter()
+                        .filter(|n| n.enabled && !n.kind.is_external_node())
+                        .map(|n| n.id.clone())
+                        .collect();
+                }
                 if direct_ids.is_empty() {
                     return PolicyDecision::Block {
                         reason: DecisionReason::LanBlockedByPolicy,
@@ -77,16 +85,28 @@ pub fn evaluate_policy(
         }
     }
 
-    // Fail-closed on unknown Android UID to prevent silent device-wide or direct-path leaks (S13).
+    // Fail-closed on unknown Android UID to prevent silent device-wide or direct-path leaks (S13),
+    // except:
+    // - Android `netd` DNS queries targeting BootFI's own TUN DNS sink (`ctx.is_tun_dns`)
+    // - Unconnected UDP sockets under `AutoDirectAllowed` (QUIC/Voice/STUN)
+    let auto_unknown_udp_compat = matches!(owner, AppOwner::Unknown)
+        && !ctx.is_tun_dns
+        && profile.kill_switch == KillSwitchMode::AutoDirectAllowed
+        && flow.proto == TransportProto::Udp;
+
     let rule = match owner {
         AppOwner::Known { package_name, .. } => profile
             .app_rules
             .get(package_name)
             .unwrap_or(&profile.default_rule),
         AppOwner::Unknown => {
-            return PolicyDecision::Block {
-                reason: DecisionReason::UnknownOwnerFailClosed,
-            };
+            if profile.kill_switch == KillSwitchMode::AutoDirectAllowed {
+                &profile.default_rule
+            } else {
+                return PolicyDecision::Block {
+                    reason: DecisionReason::UnknownOwnerFailClosed,
+                };
+            }
         }
         AppOwner::LocalProxy { .. } => &profile.default_rule,
     };
@@ -135,12 +155,53 @@ pub fn evaluate_policy(
     let mut ordered_nodes: Vec<&NodeConfig> = profile.nodes.iter().filter(|n| n.enabled).collect();
     ordered_nodes.sort_by_key(|n| n.priority);
 
-    let candidates: Vec<NodeId> = if captive_bypass_active {
+    let unknown_udp_compat_id: Option<NodeId> = if auto_unknown_udp_compat && !captive_bypass_active
+    {
         ordered_nodes
             .iter()
-            .filter(|n| !n.kind.is_external_node())
+            .find(|n| match &n.kind {
+                NodeKind::LocalCompat(c) => {
+                    if flow.dst_port == 443 {
+                        c.block_quic_443 || c.quic_upgrade_v2
+                    } else {
+                        c.udp_voice_compat
+                    }
+                }
+                _ => false,
+            })
             .map(|n| n.id.clone())
-            .collect()
+    } else {
+        None
+    };
+
+    if let Some(compat_id) = unknown_udp_compat_id {
+        return PolicyDecision::AllowCandidates {
+            candidates: vec![compat_id],
+            quality: if flow.dst_port == 443 {
+                QualityProfile::Video
+            } else {
+                QualityProfile::Voice
+            },
+            primary_reason: DecisionReason::LocalCompatSelected,
+            private_dns_conflict: false,
+        };
+    }
+
+    let candidates: Vec<NodeId> = if captive_bypass_active {
+        let direct_only: Vec<NodeId> = ordered_nodes
+            .iter()
+            .filter(|n| matches!(n.kind, NodeKind::Direct))
+            .map(|n| n.id.clone())
+            .collect();
+        if direct_only.is_empty() {
+            ordered_nodes
+                .iter()
+                .filter(|n| !n.kind.is_external_node())
+                .map(|n| n.id.clone())
+                .collect()
+        } else {
+            direct_only
+        }
     } else {
         match rule.kind {
             AppRuleKind::Blocked => Vec::new(),
@@ -150,7 +211,7 @@ pub fn evaluate_policy(
                 } else {
                     ordered_nodes
                         .into_iter()
-                        .filter(|n| !n.kind.is_external_node())
+                        .filter(|n| matches!(n.kind, NodeKind::Direct))
                         .map(|n| n.id.clone())
                         .collect()
                 }
@@ -186,7 +247,7 @@ pub fn evaluate_policy(
                         rule.allowed_nodes.iter().any(|id| id == &n.id)
                             || (rule.allow_direct
                                 && profile.kill_switch != KillSwitchMode::Strict
-                                && !n.kind.is_external_node())
+                                && matches!(n.kind, NodeKind::Direct))
                     }
                 })
                 .map(|n| n.id.clone())

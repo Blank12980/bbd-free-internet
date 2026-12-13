@@ -5,17 +5,22 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
@@ -23,23 +28,35 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.automirrored.outlined.KeyboardArrowRight
 import androidx.compose.material.icons.outlined.BugReport
+import androidx.compose.material.icons.outlined.Check
 import androidx.compose.material.icons.outlined.ContentCopy
+import androidx.compose.material.icons.outlined.Description
 import androidx.compose.material.icons.outlined.Download
+import androidx.compose.material.icons.outlined.Language
+import androidx.compose.material.icons.outlined.MonitorHeart
+import androidx.compose.material.icons.outlined.Palette
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Share
+import androidx.compose.material.icons.outlined.SystemUpdate
+import androidx.compose.material.icons.outlined.Tune
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -49,14 +66,28 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import org.bootfi.android.BuildConfig
 import org.bootfi.android.R
+import org.bootfi.android.data.AppLanguage
+import org.bootfi.android.data.BootfiDefaultPresets
+import org.bootfi.android.data.BootfiErrorTranslator
+import org.bootfi.android.data.BootfiJson
 import org.bootfi.android.data.formatBytesHuman
+import org.bootfi.android.model.AvailabilityDiagMode
+import org.bootfi.android.model.AvailabilityDiagReportDto
 import org.bootfi.android.model.EngineEventDto
+import org.bootfi.android.model.LocalCompatFormatters
 import org.bootfi.android.model.NodeKind
+import org.bootfi.android.model.ServiceCheckStatus
+import org.bootfi.android.model.ServiceTargetReportDto
+import org.bootfi.android.model.StrategyControlMode
+import org.bootfi.android.model.TcpDesyncMode
 import org.bootfi.android.ui.DevUiSettings
 import org.bootfi.android.ui.MainUiState
 import org.bootfi.android.ui.components.BootfiLogo
@@ -67,29 +98,31 @@ import org.bootfi.android.ui.components.QuietChip
 import org.bootfi.android.ui.components.QuietEmptyState
 import org.bootfi.android.ui.components.QuietRow
 import org.bootfi.android.ui.components.QuietSectionHeader
-import org.bootfi.android.ui.components.QuietSegmentedRow
 import org.bootfi.android.ui.components.QuietSpinner
 import org.bootfi.android.ui.components.QuietSwitchRow
 import org.bootfi.android.ui.components.SemanticTone
 import org.bootfi.android.ui.components.SkeletonBlock
 import org.bootfi.android.ui.components.StatusDot
 import org.bootfi.android.ui.components.ToastTone
+import org.bootfi.android.ui.theme.BootfiContrastSolver
 import org.bootfi.android.ui.theme.BootfiMonoStyle
+import org.bootfi.android.ui.theme.BootfiThemeMode
 import org.bootfi.android.ui.theme.LocalBootfiColors
 import java.text.DateFormat
 import java.util.Date
 
-enum class SystemSubTab { LOG, NET, PROFILES, UPDATES, DEV }
+enum class SystemDestination { HUB, NET, DIAGNOSTICS, PROFILES, UPDATES, DEV }
 
 private enum class EventFilter { ALL, BLOCKED }
 
 @Composable
 fun SystemScreen(
     state: MainUiState,
-    subTab: SystemSubTab,
-    onSelectSubTab: (SystemSubTab) -> Unit,
+    destination: SystemDestination,
+    onSelectDestination: (SystemDestination) -> Unit,
     hasVpnConsent: Boolean,
     onOpenAppearance: () -> Unit,
+    onSelectLanguage: (AppLanguage) -> Unit,
     onVersionTapped: () -> Boolean,
     onSetDevModeEnabled: (Boolean) -> Unit,
     onUpdateDev: ((DevUiSettings) -> DevUiSettings) -> Unit,
@@ -102,10 +135,19 @@ fun SystemScreen(
     onClearProbes: () -> Unit,
     onPushToast: (title: String, detail: String?, tone: ToastTone, actionLabel: String?, onAction: (() -> Unit)?) -> Unit,
     onRefreshDiagnostics: () -> Unit,
+    onRunAvailabilityDiagnostics: (AvailabilityDiagMode) -> Unit,
+    onApplyRecommendedDesync: (TcpDesyncMode, Map<String, TcpDesyncMode>) -> Unit,
     onProbeAllNodes: () -> Unit,
     onSetAutoRouting: (Boolean) -> Unit,
     onUpdateMtu: (Int, Int) -> Unit,
-    onUpdateLocalCompat: (Boolean, Int?, Boolean, Boolean, Int, Int, Boolean) -> Unit,
+    onUpdateLocalCompat: (Boolean, NodeKind.LocalCompat) -> Unit,
+    onUpdateTelegramWsRelayUrl: (String) -> Unit,
+    onUpdateTelegramCfProxy: (Boolean, Boolean, String) -> Unit,
+    onRefreshTelegramCfProxyDomains: () -> Unit,
+    onClearSniStrategyMap: () -> Unit,
+    onSetStrategyControlMode: (StrategyControlMode) -> Unit,
+    onRetuneStrategiesNow: () -> Unit,
+    onClearLearnedNetworks: () -> Unit,
     onExportProfile: () -> String,
     onPreviewImport: (String) -> Unit,
     onApplyImport: () -> Unit,
@@ -114,46 +156,67 @@ fun SystemScreen(
     onSaveNamedProfile: (String) -> Unit,
     onSwitchNamedProfile: (String) -> Unit,
     onDeleteNamedProfile: (String) -> Unit,
+    onApplyBuiltinPreset: (String) -> Unit,
     onCheckUpdates: () -> Unit,
     onDownloadInstallUpdate: () -> Unit,
     onSetAutoCheckUpdates: (Boolean) -> Unit,
 ) {
-    val activeSub = if (subTab == SystemSubTab.DEV && !state.dev.devModeEnabled) SystemSubTab.LOG else subTab
-    val tabs = buildList {
-        add(SystemSubTab.LOG to stringResource(R.string.sys_tab_log))
-        add(SystemSubTab.NET to stringResource(R.string.sys_tab_net))
-        add(SystemSubTab.PROFILES to stringResource(R.string.sys_tab_profiles))
-        add(SystemSubTab.UPDATES to stringResource(R.string.sys_tab_updates))
-        if (state.dev.devModeEnabled) add(SystemSubTab.DEV to stringResource(R.string.sys_tab_dev))
+    val colors = LocalBootfiColors.current
+    var showLanguageDialog by remember { mutableStateOf(false) }
+
+    val activeDest = if (destination == SystemDestination.DEV && !state.dev.devModeEnabled) {
+        SystemDestination.HUB
+    } else {
+        destination
     }
 
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .verticalScroll(rememberScrollState())
-            .padding(horizontal = 18.dp, vertical = 18.dp),
-        verticalArrangement = Arrangement.spacedBy(18.dp),
-    ) {
-        QuietSegmentedRow(
-            items = tabs,
-            selected = activeSub,
-            onSelect = onSelectSubTab,
+    if (showLanguageDialog) {
+        LanguagePickerDialog(
+            selected = state.appLanguage,
+            onSelect = { lang ->
+                showLanguageDialog = false
+                onSelectLanguage(lang)
+            },
+            onDismiss = { showLanguageDialog = false },
         )
+    }
 
-        when (activeSub) {
-            SystemSubTab.LOG -> LogSubSection(
+    @Composable
+    fun destinationTitle(dest: SystemDestination): String = when (dest) {
+        SystemDestination.HUB -> stringResource(R.string.tab_system)
+        SystemDestination.NET -> stringResource(R.string.settings_hub_net_title)
+        SystemDestination.DIAGNOSTICS -> stringResource(R.string.settings_hub_diag_title)
+        SystemDestination.PROFILES -> stringResource(R.string.settings_hub_profiles_title)
+        SystemDestination.UPDATES -> stringResource(R.string.settings_hub_updates_title)
+        SystemDestination.DEV -> stringResource(R.string.settings_hub_dev_title)
+    }
+
+    @Composable
+    fun renderDetailContent(dest: SystemDestination) {
+        when (dest) {
+            SystemDestination.HUB -> {}
+            SystemDestination.DIAGNOSTICS -> LogSubSection(
                 state = state,
                 onRefreshDiagnostics = onRefreshDiagnostics,
+                onRunAvailabilityDiagnostics = onRunAvailabilityDiagnostics,
+                onApplyRecommendedDesync = onApplyRecommendedDesync,
                 onProbeAllNodes = onProbeAllNodes,
                 onPushToast = onPushToast,
             )
-            SystemSubTab.NET -> NetworkSubSection(
+            SystemDestination.NET -> NetworkSubSection(
                 state = state,
                 onSetAutoRouting = onSetAutoRouting,
                 onUpdateMtu = onUpdateMtu,
                 onUpdateLocalCompat = onUpdateLocalCompat,
+                onUpdateTelegramWsRelayUrl = onUpdateTelegramWsRelayUrl,
+                onUpdateTelegramCfProxy = onUpdateTelegramCfProxy,
+                onRefreshTelegramCfProxyDomains = onRefreshTelegramCfProxyDomains,
+                onClearSniStrategyMap = onClearSniStrategyMap,
+                onSetStrategyControlMode = onSetStrategyControlMode,
+                onRetuneStrategiesNow = onRetuneStrategiesNow,
+                onClearLearnedNetworks = onClearLearnedNetworks,
             )
-            SystemSubTab.PROFILES -> ProfilesSubSection(
+            SystemDestination.PROFILES -> ProfilesSubSection(
                 state = state,
                 onExportProfile = onExportProfile,
                 onPreviewImport = onPreviewImport,
@@ -163,14 +226,15 @@ fun SystemScreen(
                 onSaveNamedProfile = onSaveNamedProfile,
                 onSwitchNamedProfile = onSwitchNamedProfile,
                 onDeleteNamedProfile = onDeleteNamedProfile,
+                onApplyBuiltinPreset = onApplyBuiltinPreset,
                 onPushToast = onPushToast,
             )
-            SystemSubTab.UPDATES -> UpdatesSubSection(
+            SystemDestination.UPDATES -> UpdatesSubSection(
                 state = state,
                 onVersionTapped = {
                     val unlocked = onVersionTapped()
-                    if (unlocked && activeSub != SystemSubTab.DEV) {
-                        onSelectSubTab(SystemSubTab.DEV)
+                    if (unlocked && dest != SystemDestination.DEV) {
+                        onSelectDestination(SystemDestination.DEV)
                     }
                 },
                 onOpenAppearance = onOpenAppearance,
@@ -178,7 +242,7 @@ fun SystemScreen(
                 onDownloadInstallUpdate = onDownloadInstallUpdate,
                 onSetAutoCheckUpdates = onSetAutoCheckUpdates,
             )
-            SystemSubTab.DEV -> DeveloperSection(
+            SystemDestination.DEV -> DeveloperSection(
                 state = state,
                 hasVpnConsent = hasVpnConsent,
                 onSetDevModeEnabled = onSetDevModeEnabled,
@@ -199,12 +263,359 @@ fun SystemScreen(
             )
         }
     }
+
+    BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+        val isWide = maxWidth >= 680.dp
+
+        if (isWide) {
+            val detailDest = if (activeDest == SystemDestination.HUB) SystemDestination.NET else activeDest
+            Row(modifier = Modifier.fillMaxSize()) {
+                Column(
+                    modifier = Modifier
+                        .width(290.dp)
+                        .fillMaxHeight()
+                        .verticalScroll(rememberScrollState())
+                        .padding(horizontal = 14.dp, vertical = 16.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    SettingsHubMenu(
+                        state = state,
+                        selectedDestination = detailDest,
+                        onSelectDestination = onSelectDestination,
+                        onOpenAppearance = onOpenAppearance,
+                        onOpenLanguage = { showLanguageDialog = true },
+                    )
+                }
+                VerticalDivider(thickness = colors.borderWidth, color = colors.border)
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxHeight()
+                        .verticalScroll(rememberScrollState())
+                        .padding(horizontal = 20.dp, vertical = 18.dp),
+                    verticalArrangement = Arrangement.spacedBy(18.dp),
+                ) {
+                    Text(
+                        text = destinationTitle(detailDest),
+                        style = MaterialTheme.typography.titleMedium,
+                        color = colors.fg,
+                    )
+                    renderDetailContent(detailDest)
+                }
+            }
+        } else {
+            BackHandler(enabled = activeDest != SystemDestination.HUB) {
+                onSelectDestination(SystemDestination.HUB)
+            }
+
+            if (activeDest == SystemDestination.HUB) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .verticalScroll(rememberScrollState())
+                        .padding(horizontal = 18.dp, vertical = 16.dp),
+                    verticalArrangement = Arrangement.spacedBy(16.dp),
+                ) {
+                    SettingsHubMenu(
+                        state = state,
+                        selectedDestination = null,
+                        onSelectDestination = onSelectDestination,
+                        onOpenAppearance = onOpenAppearance,
+                        onOpenLanguage = { showLanguageDialog = true },
+                    )
+                }
+            } else {
+                Column(modifier = Modifier.fillMaxSize()) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { onSelectDestination(SystemDestination.HUB) }
+                            .padding(horizontal = 14.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Outlined.ArrowBack,
+                            contentDescription = stringResource(R.string.settings_back),
+                            tint = colors.accentFg,
+                            modifier = Modifier.size(20.dp),
+                        )
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = stringResource(R.string.settings_back),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = colors.accentFg,
+                            )
+                            Text(
+                                text = destinationTitle(activeDest),
+                                style = MaterialTheme.typography.titleMedium,
+                                color = colors.fg,
+                            )
+                        }
+                    }
+                    HorizontalDivider(thickness = colors.borderWidth, color = colors.border)
+                    Column(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .verticalScroll(rememberScrollState())
+                            .padding(horizontal = 18.dp, vertical = 16.dp),
+                        verticalArrangement = Arrangement.spacedBy(18.dp),
+                    ) {
+                        renderDetailContent(activeDest)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SettingsHubMenu(
+    state: MainUiState,
+    selectedDestination: SystemDestination?,
+    onSelectDestination: (SystemDestination) -> Unit,
+    onOpenAppearance: () -> Unit,
+    onOpenLanguage: () -> Unit,
+) {
+    val colors = LocalBootfiColors.current
+    val primaryCompat = state.profile.nodes
+        .sortedBy { it.priority }
+        .firstOrNull { it.enabled && it.kind is NodeKind.LocalCompat }
+        ?.kind as? NodeKind.LocalCompat
+
+    val transportLabel = when (state.service.networkState.transport.lowercase()) {
+        "wifi" -> stringResource(R.string.net_transport_wifi)
+        "cellular" -> stringResource(R.string.net_transport_cellular)
+        "ethernet" -> stringResource(R.string.net_transport_ethernet)
+        else -> stringResource(R.string.net_transport_other)
+    }
+    val modeName = if (state.strategyControlMode == StrategyControlMode.MANUAL) {
+        stringResource(R.string.autotune_badge_manual)
+    } else {
+        stringResource(R.string.autotune_badge_auto)
+    }
+    val netSummary = "$modeName · $transportLabel · ${(primaryCompat?.desyncMode ?: TcpDesyncMode.AUTO).name.lowercase()}"
+    val themeSummary = when (state.themeMode) {
+        BootfiThemeMode.SYSTEM -> stringResource(R.string.theme_system)
+        BootfiThemeMode.LIGHT -> stringResource(R.string.theme_light)
+        BootfiThemeMode.LIGHT_HIGH_CONTRAST -> stringResource(R.string.theme_light_hc)
+        BootfiThemeMode.DARK -> stringResource(R.string.theme_dark)
+        BootfiThemeMode.DARK_HIGH_CONTRAST -> stringResource(R.string.theme_dark_hc)
+    }
+    val langSummary = when (state.appLanguage) {
+        AppLanguage.SYSTEM -> stringResource(R.string.lang_system)
+        AppLanguage.RU -> stringResource(R.string.lang_ru)
+        AppLanguage.EN -> stringResource(R.string.lang_en)
+    }
+
+    QuietSectionHeader(title = stringResource(R.string.settings_cat_connectivity))
+    Column {
+        SettingsHubRow(
+            icon = Icons.Outlined.Tune,
+            title = stringResource(R.string.settings_hub_net_title),
+            subtitle = netSummary,
+            selected = selectedDestination == SystemDestination.NET,
+            onClick = { onSelectDestination(SystemDestination.NET) },
+        )
+        SettingsHubRow(
+            icon = Icons.Outlined.MonitorHeart,
+            title = stringResource(R.string.settings_hub_diag_title),
+            subtitle = stringResource(
+                R.string.settings_hub_diag_sub_fmt,
+                state.service.diagnostics.activeFlows,
+                state.service.diagnostics.blockedFlows,
+            ),
+            selected = selectedDestination == SystemDestination.DIAGNOSTICS,
+            onClick = { onSelectDestination(SystemDestination.DIAGNOSTICS) },
+        )
+        SettingsHubRow(
+            icon = Icons.Outlined.Description,
+            title = stringResource(R.string.settings_hub_profiles_title),
+            subtitle = "${state.profile.name} · r${state.profile.revision}",
+            selected = selectedDestination == SystemDestination.PROFILES,
+            showDivider = false,
+            onClick = { onSelectDestination(SystemDestination.PROFILES) },
+        )
+    }
+
+    QuietSectionHeader(title = stringResource(R.string.settings_cat_interface), showTopDivider = true)
+    Column {
+        SettingsHubRow(
+            icon = Icons.Outlined.Palette,
+            title = stringResource(R.string.appearance_title),
+            subtitle = "$themeSummary · ${state.accentHex}",
+            selected = false,
+            trailingSwatchHex = state.accentHex,
+            onClick = onOpenAppearance,
+        )
+        SettingsHubRow(
+            icon = Icons.Outlined.Language,
+            title = stringResource(R.string.settings_language_title),
+            subtitle = langSummary,
+            selected = false,
+            showDivider = false,
+            onClick = onOpenLanguage,
+        )
+    }
+
+    QuietSectionHeader(title = stringResource(R.string.settings_cat_app), showTopDivider = true)
+    Column {
+        SettingsHubRow(
+            icon = Icons.Outlined.SystemUpdate,
+            title = stringResource(R.string.settings_hub_updates_title),
+            subtitle = stringResource(R.string.settings_hub_updates_sub_fmt, BuildConfig.VERSION_NAME),
+            selected = selectedDestination == SystemDestination.UPDATES,
+            showDot = state.updateInfo?.isUpdateAvailable == true,
+            showDivider = state.dev.devModeEnabled,
+            onClick = { onSelectDestination(SystemDestination.UPDATES) },
+        )
+        if (state.dev.devModeEnabled) {
+            SettingsHubRow(
+                icon = Icons.Outlined.BugReport,
+                title = stringResource(R.string.settings_hub_dev_title),
+                subtitle = stringResource(R.string.settings_hub_dev_sub),
+                selected = selectedDestination == SystemDestination.DEV,
+                showDivider = false,
+                onClick = { onSelectDestination(SystemDestination.DEV) },
+            )
+        }
+    }
+}
+
+@Composable
+private fun SettingsHubRow(
+    icon: ImageVector,
+    title: String,
+    subtitle: String,
+    selected: Boolean,
+    trailingSwatchHex: String? = null,
+    showDot: Boolean = false,
+    showDivider: Boolean = true,
+    onClick: () -> Unit,
+) {
+    val colors = LocalBootfiColors.current
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 58.dp)
+            .clip(RoundedCornerShape(8.dp))
+            .background(if (selected) colors.accentSoft else Color.Transparent)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 8.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = null,
+            tint = if (selected) colors.accentFg else colors.fgMuted,
+            modifier = Modifier.size(22.dp),
+        )
+        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.bodyMedium,
+                color = if (selected) colors.accentFg else colors.fg,
+            )
+            Text(
+                text = subtitle,
+                style = MaterialTheme.typography.bodySmall,
+                color = colors.fgMuted,
+            )
+        }
+        if (trailingSwatchHex != null) {
+            Box(
+                modifier = Modifier
+                    .size(16.dp)
+                    .clip(CircleShape)
+                    .background(Color(BootfiContrastSolver.hexToArgb(trailingSwatchHex)))
+                    .border(1.dp, colors.borderStrong, CircleShape),
+            )
+        }
+        if (showDot) {
+            StatusDot(tone = SemanticTone.PROTECTED)
+        }
+        Icon(
+            imageVector = Icons.AutoMirrored.Outlined.KeyboardArrowRight,
+            contentDescription = null,
+            tint = colors.fgMuted,
+            modifier = Modifier.size(18.dp),
+        )
+    }
+    if (showDivider) {
+        HorizontalDivider(thickness = colors.borderWidth, color = colors.border)
+    }
+}
+
+@Composable
+private fun LanguagePickerDialog(
+    selected: AppLanguage,
+    onSelect: (AppLanguage) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val colors = LocalBootfiColors.current
+    val options = listOf(
+        AppLanguage.SYSTEM to stringResource(R.string.lang_system),
+        AppLanguage.RU to stringResource(R.string.lang_ru),
+        AppLanguage.EN to stringResource(R.string.lang_en),
+    )
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = colors.surfaceElev,
+        title = {
+            Text(
+                text = stringResource(R.string.settings_language_title),
+                color = colors.fg,
+            )
+        },
+        text = {
+            Column {
+                options.forEachIndexed { idx, (lang, label) ->
+                    val isSel = lang == selected
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .clip(RoundedCornerShape(8.dp))
+                            .clickable { onSelect(lang) }
+                            .padding(horizontal = 8.dp, vertical = 10.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = label,
+                            color = if (isSel) colors.accentFg else colors.fg,
+                            style = MaterialTheme.typography.bodyMedium,
+                        )
+                        if (isSel) {
+                            Icon(
+                                imageVector = Icons.Outlined.Check,
+                                contentDescription = null,
+                                tint = colors.accentFg,
+                                modifier = Modifier.size(18.dp),
+                            )
+                        }
+                    }
+                    if (idx < options.lastIndex) {
+                        HorizontalDivider(thickness = colors.borderWidth, color = colors.border)
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) {
+                Text(stringResource(R.string.action_cancel), color = colors.fgMuted)
+            }
+        },
+    )
 }
 
 @Composable
 private fun LogSubSection(
     state: MainUiState,
     onRefreshDiagnostics: () -> Unit,
+    onRunAvailabilityDiagnostics: (AvailabilityDiagMode) -> Unit,
+    onApplyRecommendedDesync: (TcpDesyncMode, Map<String, TcpDesyncMode>) -> Unit,
     onProbeAllNodes: () -> Unit,
     onPushToast: (title: String, detail: String?, tone: ToastTone, actionLabel: String?, onAction: (() -> Unit)?) -> Unit,
 ) {
@@ -227,7 +638,7 @@ private fun LogSubSection(
         }
     }
 
-    LaunchedEffect(Unit) {
+    LaunchedEffect(Unit, state.service.runState, state.service.diagnostics.activeFlows) {
         onRefreshDiagnostics()
     }
 
@@ -240,6 +651,21 @@ private fun LogSubSection(
     }
 
     val diag = state.service.diagnostics
+    AvailabilityDiagnosticsCard(
+        runningMode = state.availabilityDiagRunning,
+        report = state.availabilityDiagReport,
+        reducedMotion = state.dev.reducedMotion,
+        onRunQuick = { onRunAvailabilityDiagnostics(AvailabilityDiagMode.QUICK) },
+        onRunFull = { onRunAvailabilityDiagnostics(AvailabilityDiagMode.FULL) },
+        onApplyRecommendedDesync = onApplyRecommendedDesync,
+        onCopyReport = { json ->
+            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+            cm.setPrimaryClip(ClipData.newPlainText("BootFI Availability Diagnostics", json))
+            onPushToast(copiedMsg, null, ToastTone.OK, null, null)
+        },
+    )
+
+    QuietSectionHeader(title = stringResource(R.string.diag_summary_title), showTopDivider = true)
     Column {
         QuietRow(
             title = stringResource(R.string.diag_summary_title),
@@ -398,14 +824,69 @@ private fun LogSubSection(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun NetworkSubSection(
     state: MainUiState,
     onSetAutoRouting: (Boolean) -> Unit,
     onUpdateMtu: (Int, Int) -> Unit,
-    onUpdateLocalCompat: (Boolean, Int?, Boolean, Boolean, Int, Int, Boolean) -> Unit,
+    onUpdateLocalCompat: (Boolean, NodeKind.LocalCompat) -> Unit,
+    onUpdateTelegramWsRelayUrl: (String) -> Unit,
+    onUpdateTelegramCfProxy: (Boolean, Boolean, String) -> Unit,
+    onRefreshTelegramCfProxyDomains: () -> Unit,
+    onClearSniStrategyMap: () -> Unit,
+    onSetStrategyControlMode: (StrategyControlMode) -> Unit,
+    onRetuneStrategiesNow: () -> Unit,
+    onClearLearnedNetworks: () -> Unit,
 ) {
     val colors = LocalBootfiColors.current
+    val context = LocalContext.current
+    val isManualMode = state.strategyControlMode == StrategyControlMode.MANUAL
+    var showManualRiskDialog by remember { mutableStateOf(false) }
+    var relayScriptCopied by remember { mutableStateOf(false) }
+
+    if (showManualRiskDialog) {
+        AlertDialog(
+            onDismissRequest = { showManualRiskDialog = false },
+            containerColor = colors.surface,
+            titleContentColor = colors.fg,
+            textContentColor = colors.fgMuted,
+            title = {
+                Text(
+                    text = stringResource(R.string.net_manual_warn_dialog_title),
+                    style = MaterialTheme.typography.titleLarge,
+                )
+            },
+            text = {
+                Text(
+                    text = stringResource(R.string.net_manual_warn_dialog_body),
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = { showManualRiskDialog = false },
+                    modifier = Modifier.heightIn(min = 44.dp),
+                ) {
+                    Text(stringResource(R.string.net_manual_warn_keep_auto), color = colors.accentFg)
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showManualRiskDialog = false
+                        onSetStrategyControlMode(StrategyControlMode.MANUAL)
+                    },
+                    shape = RoundedCornerShape(999.dp),
+                    colors = ButtonDefaults.buttonColors(containerColor = colors.errFg, contentColor = colors.bg),
+                    modifier = Modifier.heightIn(min = 44.dp),
+                ) {
+                    Text(stringResource(R.string.net_manual_warn_confirm))
+                }
+            },
+        )
+    }
+
     var tunMtuText by remember(state.profile.mtu.tunMtu) { mutableStateOf(state.profile.mtu.tunMtu.toString()) }
     var wgMtuText by remember(state.profile.mtu.wireguardMtu) { mutableStateOf(state.profile.mtu.wireguardMtu.toString()) }
 
@@ -415,11 +896,203 @@ private fun NetworkSubSection(
     var tlsSplit by remember(compat.tlsRecordSplit) { mutableStateOf(compat.tlsRecordSplit) }
     var quicV2 by remember(compat.quicUpgradeV2) { mutableStateOf(compat.quicUpgradeV2) }
     var preferIpv4 by remember(compat.preferIpv4) { mutableStateOf(compat.preferIpv4) }
+    var blockQuic443 by remember(compat.blockQuic443) { mutableStateOf(compat.blockQuic443) }
+    var udpVoiceCompat by remember(compat.udpVoiceCompat) { mutableStateOf(compat.udpVoiceCompat) }
+    var httpHostMix by remember(compat.httpHostMix) { mutableStateOf(compat.httpHostMix) }
+    var telegramWsBridge by remember(compat.telegramWsBridge) { mutableStateOf(compat.telegramWsBridge) }
+    var desyncMode by remember(compat.desyncMode) { mutableStateOf(compat.desyncMode) }
     var tcpSplitText by remember(compat.tcpSplitPos) { mutableStateOf((compat.tcpSplitPos ?: 2).toString()) }
+    var splitDelayText by remember(compat.splitDelayMs) { mutableStateOf(compat.splitDelayMs.toString()) }
     var udpDecoyText by remember(compat.udpDecoyCount) { mutableStateOf(compat.udpDecoyCount.toString()) }
     var udplenText by remember(compat.udplenPadding) { mutableStateOf(compat.udplenPadding.toString()) }
+    var fakeTtlText by remember(compat.fakeTtl) { mutableStateOf(compat.fakeTtl.toString()) }
+    var tcpMssText by remember(compat.tcpMss) { mutableStateOf(compat.tcpMss?.toString().orEmpty()) }
+    var telegramDcIpsText by remember(compat.telegramDcIps) {
+        mutableStateOf(LocalCompatFormatters.formatTelegramDcIps(compat.telegramDcIps))
+    }
+    var telegramRelayUrlText by remember(compat.telegramWsRelayUrl) {
+        mutableStateOf(compat.telegramWsRelayUrl.orEmpty())
+    }
+    var cfProxyEnabled by remember(compat.telegramCfProxyEnabled) {
+        mutableStateOf(compat.telegramCfProxyEnabled)
+    }
+    var cfProxyWs80 by remember(compat.telegramCfProxyWs80) {
+        mutableStateOf(compat.telegramCfProxyWs80)
+    }
+    var cfProxyDomainsText by remember(compat.telegramCfProxyDomains) {
+        mutableStateOf(LocalCompatFormatters.formatCfProxyDomains(compat.telegramCfProxyDomains))
+    }
 
-    QuietSectionHeader(title = stringResource(R.string.adv_routing_mtu_title))
+    val autoTune = state.service.autoTune
+    val transportLabel = when (state.service.networkState.transport.lowercase()) {
+        "wifi" -> stringResource(R.string.net_transport_wifi)
+        "cellular" -> stringResource(R.string.net_transport_cellular)
+        "ethernet" -> stringResource(R.string.net_transport_ethernet)
+        else -> stringResource(R.string.net_transport_other)
+    }
+
+    QuietSectionHeader(title = stringResource(R.string.net_strategy_section))
+    QuietSwitchRow(
+        title = stringResource(R.string.net_strategy_auto_switch),
+        subtitle = stringResource(R.string.net_strategy_auto_sub),
+        checked = !isManualMode,
+        onCheckedChange = { wantAuto ->
+            if (wantAuto) {
+                onSetStrategyControlMode(StrategyControlMode.AUTONOMOUS)
+            } else {
+                showManualRiskDialog = true
+            }
+        },
+    )
+    QuietRow(
+        title = "$transportLabel · ${compat.desyncMode.name}",
+        subtitle = stringResource(R.string.net_learned_networks_fmt, maxOf(state.learnedNetworksCount, autoTune.learnedNetworksCount)),
+        monoSubtitle = true,
+        showDivider = false,
+        trailing = {
+            InlineStatusTag(
+                text = if (isManualMode) stringResource(R.string.autotune_badge_manual) else stringResource(R.string.autotune_badge_auto),
+                tone = if (isManualMode) SemanticTone.WARNING else SemanticTone.PROTECTED,
+            )
+        },
+    )
+    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Button(
+            onClick = onRetuneStrategiesNow,
+            enabled = !isManualMode && state.availabilityDiagRunning == null,
+            shape = RoundedCornerShape(999.dp),
+            colors = ButtonDefaults.buttonColors(containerColor = colors.accent, contentColor = colors.onAccent),
+            modifier = Modifier.weight(1f).heightIn(min = 48.dp),
+        ) {
+            Text(stringResource(R.string.autotune_action_retune))
+        }
+        OutlinedButton(
+            onClick = onClearLearnedNetworks,
+            shape = RoundedCornerShape(999.dp),
+            border = BorderStroke(colors.borderWidth, colors.borderStrong),
+            modifier = Modifier.weight(1f).heightIn(min = 48.dp),
+        ) {
+            Text(stringResource(R.string.net_clear_learned_btn), color = colors.fg)
+        }
+    }
+
+    QuietSectionHeader(title = stringResource(R.string.net_tg_cf_proxy_title), showTopDivider = true)
+    QuietSwitchRow(
+        title = stringResource(R.string.net_tg_cf_proxy_enable),
+        subtitle = stringResource(R.string.net_tg_cf_proxy_enable_sub),
+        checked = cfProxyEnabled,
+        onCheckedChange = { checked ->
+            cfProxyEnabled = checked
+            onUpdateTelegramCfProxy(checked, cfProxyWs80, cfProxyDomainsText)
+        },
+        showDivider = cfProxyEnabled,
+    )
+    if (cfProxyEnabled) {
+        QuietSwitchRow(
+            title = stringResource(R.string.net_tg_cf_proxy_ws80),
+            subtitle = stringResource(R.string.net_tg_cf_proxy_ws80_sub),
+            checked = cfProxyWs80,
+            onCheckedChange = { checked ->
+                cfProxyWs80 = checked
+                onUpdateTelegramCfProxy(cfProxyEnabled, checked, cfProxyDomainsText)
+            },
+            showDivider = false,
+        )
+        OutlinedTextField(
+            value = cfProxyDomainsText,
+            onValueChange = { cfProxyDomainsText = it },
+            label = { Text(stringResource(R.string.net_tg_cf_proxy_domains_label)) },
+            placeholder = { Text(stringResource(R.string.net_tg_cf_proxy_domains_hint), style = BootfiMonoStyle) },
+            textStyle = BootfiMonoStyle,
+            modifier = Modifier.fillMaxWidth(),
+            maxLines = 3,
+        )
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedButton(
+                onClick = { onUpdateTelegramCfProxy(cfProxyEnabled, cfProxyWs80, cfProxyDomainsText) },
+                shape = RoundedCornerShape(999.dp),
+                border = BorderStroke(colors.borderWidth, colors.borderStrong),
+                modifier = Modifier.weight(1f).heightIn(min = 48.dp),
+            ) {
+                Text(stringResource(R.string.action_save), color = colors.fg)
+            }
+            OutlinedButton(
+                onClick = onRefreshTelegramCfProxyDomains,
+                enabled = !state.cfProxyDomainsRefreshing,
+                shape = RoundedCornerShape(999.dp),
+                border = BorderStroke(colors.borderWidth, colors.borderStrong),
+                modifier = Modifier.weight(1f).heightIn(min = 48.dp),
+            ) {
+                Text(
+                    text = if (state.cfProxyDomainsRefreshing) {
+                        stringResource(R.string.net_tg_cf_proxy_refreshing)
+                    } else {
+                        stringResource(R.string.net_tg_cf_proxy_refresh)
+                    },
+                    color = colors.fg,
+                )
+            }
+        }
+    }
+
+    QuietSectionHeader(title = stringResource(R.string.net_tg_relay_title), showTopDivider = true)
+    Text(
+        text = stringResource(R.string.net_tg_relay_hint),
+        style = MaterialTheme.typography.bodyMedium,
+        color = colors.fgMuted,
+    )
+    Text(
+        text = stringResource(R.string.net_tg_relay_steps),
+        style = MaterialTheme.typography.bodySmall,
+        color = colors.fgMuted,
+    )
+    OutlinedTextField(
+        value = telegramRelayUrlText,
+        onValueChange = { telegramRelayUrlText = it },
+        label = { Text(stringResource(R.string.net_tg_relay_label)) },
+        placeholder = { Text("https://tg-relay.example.workers.dev", style = BootfiMonoStyle) },
+        textStyle = BootfiMonoStyle,
+        modifier = Modifier.fillMaxWidth(),
+        singleLine = true,
+    )
+    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        OutlinedButton(
+            onClick = { onUpdateTelegramWsRelayUrl(telegramRelayUrlText) },
+            shape = RoundedCornerShape(999.dp),
+            border = BorderStroke(colors.borderWidth, colors.borderStrong),
+            modifier = Modifier.weight(1f).heightIn(min = 48.dp),
+        ) {
+            Text(stringResource(R.string.action_save), color = colors.fg)
+        }
+        OutlinedButton(
+            onClick = {
+                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                cm?.setPrimaryClip(ClipData.newPlainText("BootFI CF Worker", TELEGRAM_CF_WORKER_SCRIPT))
+                relayScriptCopied = true
+            },
+            shape = RoundedCornerShape(999.dp),
+            border = BorderStroke(colors.borderWidth, if (relayScriptCopied) colors.accentBorder else colors.borderStrong),
+            modifier = Modifier.weight(1f).heightIn(min = 48.dp),
+        ) {
+            Icon(
+                if (relayScriptCopied) Icons.Outlined.Check else Icons.Outlined.ContentCopy,
+                contentDescription = null,
+                tint = if (relayScriptCopied) colors.accentFg else colors.fg,
+                modifier = Modifier.size(16.dp),
+            )
+            Spacer(Modifier.width(6.dp))
+            Text(
+                text = if (relayScriptCopied) {
+                    stringResource(R.string.net_tg_relay_script_copied)
+                } else {
+                    stringResource(R.string.net_tg_relay_copy_script)
+                },
+                color = if (relayScriptCopied) colors.accentFg else colors.fg,
+            )
+        }
+    }
+
+    QuietSectionHeader(title = stringResource(R.string.adv_routing_mtu_title), showTopDivider = true)
     QuietSwitchRow(
         title = stringResource(R.string.adv_auto_routing),
         checked = state.profile.autoRouting,
@@ -454,56 +1127,229 @@ private fun NetworkSubSection(
     }
 
     QuietSectionHeader(title = stringResource(R.string.adv_local_compat_title), showTopDivider = true)
-    Text(stringResource(R.string.adv_local_compat_note), style = MaterialTheme.typography.bodyMedium, color = colors.fgMuted)
-    Column {
-        QuietSwitchRow(stringResource(R.string.adv_local_compat_enable), checked = compatEnabled, onCheckedChange = { compatEnabled = it })
-        QuietSwitchRow(stringResource(R.string.adv_tls_record_split), checked = tlsSplit, onCheckedChange = { tlsSplit = it })
-        QuietSwitchRow(stringResource(R.string.adv_quic_upgrade), checked = quicV2, onCheckedChange = { quicV2 = it })
-        QuietSwitchRow(stringResource(R.string.adv_prefer_ipv4), checked = preferIpv4, onCheckedChange = { preferIpv4 = it }, showDivider = false)
-    }
-    OutlinedTextField(
-        value = tcpSplitText,
-        onValueChange = { tcpSplitText = it },
-        label = { Text(stringResource(R.string.adv_tcp_split_pos)) },
-        textStyle = BootfiMonoStyle,
-        modifier = Modifier.fillMaxWidth(),
-        singleLine = true,
-    )
-    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        OutlinedTextField(
-            value = udpDecoyText,
-            onValueChange = { udpDecoyText = it },
-            label = { Text(stringResource(R.string.adv_udp_decoy_count)) },
-            textStyle = BootfiMonoStyle,
-            modifier = Modifier.weight(1f),
-            singleLine = true,
-        )
-        OutlinedTextField(
-            value = udplenText,
-            onValueChange = { udplenText = it },
-            label = { Text(stringResource(R.string.adv_udplen_pad)) },
-            textStyle = BootfiMonoStyle,
-            modifier = Modifier.weight(1f),
-            singleLine = true,
-        )
-    }
-    Button(
-        onClick = {
-            onUpdateLocalCompat(
-                compatEnabled,
-                tcpSplitText.toIntOrNull()?.coerceIn(1, 64),
-                tlsSplit,
-                quicV2,
-                udpDecoyText.toIntOrNull() ?: 1,
-                udplenText.toIntOrNull() ?: 0,
-                preferIpv4,
+    if (!isManualMode) {
+        Text(stringResource(R.string.adv_local_compat_note), style = MaterialTheme.typography.bodyMedium, color = colors.fgMuted)
+        Column {
+            QuietRow(
+                title = stringResource(R.string.adv_desync_mode),
+                trailing = { Text(compat.desyncMode.name, style = BootfiMonoStyle, color = colors.accentFg) },
             )
-        },
-        shape = RoundedCornerShape(999.dp),
-        colors = ButtonDefaults.buttonColors(containerColor = colors.accent, contentColor = colors.onAccent),
-        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
-    ) {
-        Text(stringResource(R.string.action_save))
+            if (compat.sniStrategyMap.isNotEmpty()) {
+                QuietRow(
+                    title = stringResource(R.string.adv_sni_rules_title),
+                    subtitle = compat.sniStrategyMap.entries
+                        .sortedBy { it.key }
+                        .joinToString(", ") { "${it.key}=${it.value.name.lowercase()}" },
+                    monoSubtitle = true,
+                )
+            }
+            QuietRow(
+                title = stringResource(R.string.adv_telegram_ws_bridge),
+                trailing = { Text(if (compat.telegramWsBridge) stringResource(R.string.yes) else stringResource(R.string.no), style = BootfiMonoStyle, color = colors.fgMuted) },
+            )
+            QuietRow(
+                title = stringResource(R.string.adv_tcp_mss),
+                showDivider = false,
+                trailing = { Text(compat.tcpMss?.toString() ?: "auto", style = BootfiMonoStyle, color = colors.fgMuted) },
+            )
+        }
+        OutlinedButton(
+            onClick = { showManualRiskDialog = true },
+            shape = RoundedCornerShape(999.dp),
+            border = BorderStroke(colors.borderWidth, colors.borderStrong),
+            modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+        ) {
+            Text(stringResource(R.string.net_manual_unlock_btn), color = colors.fg)
+        }
+    } else {
+        QuietAlertStrip(
+            title = stringResource(R.string.net_manual_active_title),
+            body = stringResource(R.string.net_manual_active_body),
+            tone = SemanticTone.WARNING,
+            actionLabel = stringResource(R.string.autotune_action_restore_auto),
+            onAction = { onSetStrategyControlMode(StrategyControlMode.AUTONOMOUS) },
+        )
+        Text(stringResource(R.string.adv_local_compat_note), style = MaterialTheme.typography.bodyMedium, color = colors.fgMuted)
+        Text(stringResource(R.string.desync_wave1_title), style = MaterialTheme.typography.labelMedium, color = colors.fgMuted)
+        FlowRow(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            listOf(
+                TcpDesyncMode.AUTO to "Auto",
+                TcpDesyncMode.RAW_SPLIT to "SNI Split",
+                TcpDesyncMode.SPLIT1_OOB_SNI to "Split1+OOB",
+                TcpDesyncMode.SPLIT1_DISORDER_SNI to "Split1+Dis",
+                TcpDesyncMode.DISORDER1_TLSREC_SNI to "Dis1+Rec",
+                TcpDesyncMode.RAW_MULTI_SPLIT to "MultiSplit",
+                TcpDesyncMode.MSS_SPLIT to "MSS 88",
+                TcpDesyncMode.SPLIT to "Split (tlsrec)",
+                TcpDesyncMode.OOB to "OOB",
+                TcpDesyncMode.DISORDER to "Disorder",
+                TcpDesyncMode.DIS_OOB to "DisOOB",
+            ).forEach { (mode, label) ->
+                QuietChip(
+                    label = label,
+                    selected = desyncMode == mode,
+                    onClick = { desyncMode = mode },
+                )
+            }
+        }
+        Text(stringResource(R.string.desync_wave2_title), style = MaterialTheme.typography.labelMedium, color = colors.fgMuted)
+        FlowRow(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            listOf(
+                TcpDesyncMode.HOST_FAKE_SPLIT to "HostFake",
+                TcpDesyncMode.FAKE_TTL3_TLSREC_OOB to "Fake3+Rec+OOB",
+                TcpDesyncMode.MULTI_DISORDER_SNI to "MultiDisorder",
+                TcpDesyncMode.WINCLAMP_MSS_DISORDER to "WinClamp+MSS",
+                TcpDesyncMode.FAKE_TTL_TLSREC to "Fake TTL+Rec",
+                TcpDesyncMode.FAKE_TTL_OOB to "Fake TTL+OOB",
+                TcpDesyncMode.OOB_POS1 to "OOB pos=1",
+                TcpDesyncMode.HYBRID_MSS_OOB to "Hybrid MSS+OOB",
+                TcpDesyncMode.HYBRID_TLSREC_OOB to "Hybrid tlsrec+OOB",
+                TcpDesyncMode.TTL2_DISORDER_MSS to "TTL=2+MSS",
+                TcpDesyncMode.OOB_MULTISPLIT to "OOB MultiSplit",
+                TcpDesyncMode.SNI_MICRO_LADDER to "SNI Ladder",
+                TcpDesyncMode.TLSREC_VER_FUZZ to "Ver Fuzz",
+                TcpDesyncMode.TTL3_DISORDER_OOB to "TTL=3+OOB",
+                TcpDesyncMode.HYBRID_DISORDER_TLSREC to "Disorder 3x",
+                TcpDesyncMode.HYBRID_WINCLAMP_OOB to "WinClamp 1460",
+            ).forEach { (mode, label) ->
+                QuietChip(
+                    label = label,
+                    selected = desyncMode == mode,
+                    onClick = { desyncMode = mode },
+                )
+            }
+        }
+        Column {
+            QuietSwitchRow(stringResource(R.string.adv_local_compat_enable), checked = compatEnabled, onCheckedChange = { compatEnabled = it })
+            QuietSwitchRow(stringResource(R.string.adv_tls_record_split), checked = tlsSplit, onCheckedChange = { tlsSplit = it })
+            QuietSwitchRow(stringResource(R.string.adv_telegram_ws_bridge), checked = telegramWsBridge, onCheckedChange = { telegramWsBridge = it })
+            QuietSwitchRow(stringResource(R.string.adv_block_quic_443), checked = blockQuic443, onCheckedChange = { blockQuic443 = it })
+            QuietSwitchRow(stringResource(R.string.adv_udp_voice_compat), checked = udpVoiceCompat, onCheckedChange = { udpVoiceCompat = it })
+            QuietSwitchRow(stringResource(R.string.adv_http_host_mix), checked = httpHostMix, onCheckedChange = { httpHostMix = it })
+            QuietSwitchRow(stringResource(R.string.adv_quic_upgrade), checked = quicV2, onCheckedChange = { quicV2 = it })
+            QuietSwitchRow(stringResource(R.string.adv_prefer_ipv4), checked = preferIpv4, onCheckedChange = { preferIpv4 = it }, showDivider = false)
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedTextField(
+                value = tcpSplitText,
+                onValueChange = { tcpSplitText = it },
+                label = { Text(stringResource(R.string.adv_tcp_split_pos)) },
+                textStyle = BootfiMonoStyle,
+                modifier = Modifier.weight(1f),
+                singleLine = true,
+            )
+            OutlinedTextField(
+                value = splitDelayText,
+                onValueChange = { splitDelayText = it },
+                label = { Text(stringResource(R.string.adv_split_delay_ms)) },
+                textStyle = BootfiMonoStyle,
+                modifier = Modifier.weight(1f),
+                singleLine = true,
+            )
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedTextField(
+                value = udpDecoyText,
+                onValueChange = { udpDecoyText = it },
+                label = { Text(stringResource(R.string.adv_udp_decoy_count)) },
+                textStyle = BootfiMonoStyle,
+                modifier = Modifier.weight(1f),
+                singleLine = true,
+            )
+            OutlinedTextField(
+                value = udplenText,
+                onValueChange = { udplenText = it },
+                label = { Text(stringResource(R.string.adv_udplen_pad)) },
+                textStyle = BootfiMonoStyle,
+                modifier = Modifier.weight(1f),
+                singleLine = true,
+            )
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedTextField(
+                value = fakeTtlText,
+                onValueChange = { fakeTtlText = it },
+                label = { Text(stringResource(R.string.adv_fake_ttl)) },
+                textStyle = BootfiMonoStyle,
+                modifier = Modifier.weight(1f),
+                singleLine = true,
+            )
+            OutlinedTextField(
+                value = tcpMssText,
+                onValueChange = { tcpMssText = it },
+                label = { Text(stringResource(R.string.adv_tcp_mss)) },
+                textStyle = BootfiMonoStyle,
+                modifier = Modifier.weight(1f),
+                singleLine = true,
+            )
+        }
+        OutlinedTextField(
+            value = telegramDcIpsText,
+            onValueChange = { telegramDcIpsText = it },
+            label = { Text(stringResource(R.string.adv_telegram_dc_ips)) },
+            textStyle = BootfiMonoStyle,
+            modifier = Modifier.fillMaxWidth(),
+            singleLine = true,
+        )
+        if (compat.sniStrategyMap.isNotEmpty()) {
+            QuietRow(
+                title = stringResource(R.string.adv_sni_rules_title),
+                subtitle = compat.sniStrategyMap.entries
+                    .sortedBy { it.key }
+                    .joinToString(", ") { "${it.key}=${it.value.name.lowercase()}" },
+                monoSubtitle = true,
+                showDivider = false,
+                trailing = {
+                    TextButton(
+                        onClick = onClearSniStrategyMap,
+                        modifier = Modifier.heightIn(min = 44.dp),
+                    ) {
+                        Text(stringResource(R.string.action_clear_sni_map), color = colors.errFg)
+                    }
+                },
+            )
+        }
+        Button(
+            onClick = {
+                onUpdateLocalCompat(
+                    compatEnabled,
+                    compat.copy(
+                        tcpSplitPos = tcpSplitText.toIntOrNull()?.coerceIn(1, 64),
+                        tlsRecordSplit = tlsSplit,
+                        udpDecoyCount = udpDecoyText.toIntOrNull() ?: 1,
+                        quicUpgradeV2 = quicV2,
+                        udplenPadding = udplenText.toIntOrNull() ?: 0,
+                        preferIpv4 = preferIpv4,
+                        splitDelayMs = splitDelayText.toIntOrNull()?.coerceIn(0, 50) ?: 0,
+                        blockQuic443 = blockQuic443,
+                        udpVoiceCompat = udpVoiceCompat,
+                        httpHostMix = httpHostMix,
+                        desyncMode = desyncMode,
+                        fakeTtl = fakeTtlText.toIntOrNull()?.coerceIn(0, 32) ?: 6,
+                        telegramWsBridge = telegramWsBridge,
+                        tcpMss = tcpMssText.trim().toIntOrNull()?.coerceIn(88, 1460),
+                        telegramDcIps = LocalCompatFormatters.parseTelegramDcIps(telegramDcIpsText),
+                        telegramWsRelayUrl = telegramRelayUrlText.trim().ifEmpty { null },
+                        telegramCfProxyEnabled = cfProxyEnabled,
+                        telegramCfProxyWs80 = cfProxyWs80,
+                        telegramCfProxyDomains = LocalCompatFormatters.parseCfProxyDomains(cfProxyDomainsText),
+                    ),
+                )
+            },
+            shape = RoundedCornerShape(999.dp),
+            colors = ButtonDefaults.buttonColors(containerColor = colors.accent, contentColor = colors.onAccent),
+            modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+        ) {
+            Text(stringResource(R.string.action_save))
+        }
     }
 }
 
@@ -518,6 +1364,7 @@ private fun ProfilesSubSection(
     onSaveNamedProfile: (String) -> Unit,
     onSwitchNamedProfile: (String) -> Unit,
     onDeleteNamedProfile: (String) -> Unit,
+    onApplyBuiltinPreset: (String) -> Unit,
     onPushToast: (title: String, detail: String?, tone: ToastTone, actionLabel: String?, onAction: (() -> Unit)?) -> Unit,
 ) {
     val colors = LocalBootfiColors.current
@@ -558,7 +1405,38 @@ private fun ProfilesSubSection(
         }
     }
 
-    QuietSectionHeader(title = stringResource(R.string.adv_named_profiles))
+    val isRussian = LocalConfiguration.current.locales[0].language.equals("ru", ignoreCase = true)
+    QuietSectionHeader(title = stringResource(R.string.presets_builtin_title))
+    Text(
+        text = stringResource(R.string.presets_builtin_note),
+        style = MaterialTheme.typography.bodyMedium,
+        color = colors.fgMuted,
+    )
+    val builtinPresets = BootfiDefaultPresets.allPresets()
+    Column {
+        builtinPresets.forEachIndexed { idx, preset ->
+            val isActivePreset = state.profile.profileId == preset.id
+            QuietRow(
+                title = if (isRussian) preset.titleRu else preset.titleEn,
+                subtitle = if (isRussian) preset.summaryRu else preset.summaryEn,
+                showDivider = idx < builtinPresets.lastIndex,
+                trailing = {
+                    if (isActivePreset) {
+                        InlineStatusTag(text = stringResource(R.string.enabled), tone = SemanticTone.PROTECTED)
+                    } else {
+                        TextButton(
+                            onClick = { onApplyBuiltinPreset(preset.id) },
+                            modifier = Modifier.heightIn(min = 44.dp),
+                        ) {
+                            Text(stringResource(R.string.action_apply), color = colors.accentFg)
+                        }
+                    }
+                },
+            )
+        }
+    }
+
+    QuietSectionHeader(title = stringResource(R.string.adv_named_profiles), showTopDivider = true)
     Column {
         state.savedProfiles.forEachIndexed { idx, prof ->
             val isCurrent = prof.profileId == state.profile.profileId
@@ -687,12 +1565,15 @@ private fun ProfilesSubSection(
 
     state.importPreview?.let { preview ->
         val valid = state.importPreviewValidation?.valid == true
+        val firstErr = state.importPreviewValidation?.errors?.firstOrNull()
+        val translatedPreviewErr = firstErr?.let {
+            BootfiErrorTranslator.translateValidation(it.code, it.message, isRussian)
+        }
         QuietAlertStrip(
             title = if (valid) {
                 stringResource(R.string.adv_import_valid, preview.nodes.size)
             } else {
-                state.importPreviewValidation?.errors?.firstOrNull()?.message
-                    ?: stringResource(R.string.banner_validation_title)
+                translatedPreviewErr ?: stringResource(R.string.banner_validation_title)
             },
             body = stringResource(
                 R.string.adv_import_diff,
@@ -833,4 +1714,228 @@ private fun formatEventHuman(ev: EngineEventDto): String {
         ev.reason?.let { add(it) }
     }.joinToString(" · ")
     return if (details.isNotEmpty()) "$time · $details" else "$time · ${ev.eventType}"
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun AvailabilityDiagnosticsCard(
+    runningMode: AvailabilityDiagMode?,
+    report: AvailabilityDiagReportDto?,
+    reducedMotion: Boolean,
+    onRunQuick: () -> Unit,
+    onRunFull: () -> Unit,
+    onApplyRecommendedDesync: (TcpDesyncMode, Map<String, TcpDesyncMode>) -> Unit,
+    onCopyReport: (String) -> Unit,
+) {
+    val colors = LocalBootfiColors.current
+    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        QuietSectionHeader(title = stringResource(R.string.avail_diag_title))
+        Text(
+            text = stringResource(R.string.avail_diag_subtitle),
+            style = MaterialTheme.typography.bodyMedium,
+            color = colors.fgMuted,
+        )
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Button(
+                onClick = onRunQuick,
+                enabled = runningMode == null,
+                shape = RoundedCornerShape(999.dp),
+                colors = ButtonDefaults.buttonColors(containerColor = colors.accent, contentColor = colors.onAccent),
+                modifier = Modifier.weight(1f).heightIn(min = 48.dp),
+            ) {
+                if (runningMode == AvailabilityDiagMode.QUICK) {
+                    QuietSpinner(color = colors.onAccent, reducedMotion = reducedMotion)
+                    Spacer(Modifier.width(6.dp))
+                }
+                Text(stringResource(R.string.avail_diag_quick_btn))
+            }
+            OutlinedButton(
+                onClick = onRunFull,
+                enabled = runningMode == null,
+                shape = RoundedCornerShape(999.dp),
+                border = BorderStroke(colors.borderWidth, colors.borderStrong),
+                modifier = Modifier.weight(1f).heightIn(min = 48.dp),
+            ) {
+                if (runningMode == AvailabilityDiagMode.FULL) {
+                    QuietSpinner(color = colors.fg, reducedMotion = reducedMotion)
+                    Spacer(Modifier.width(6.dp))
+                }
+                Text(stringResource(R.string.avail_diag_full_btn), color = colors.fg)
+            }
+        }
+
+        if (runningMode != null) {
+            Text(
+                text = if (runningMode == AvailabilityDiagMode.QUICK) {
+                    stringResource(R.string.avail_diag_running_quick)
+                } else {
+                    stringResource(R.string.avail_diag_running_full)
+                },
+                style = BootfiMonoStyle,
+                color = colors.fgMuted,
+            )
+        }
+
+        if (report != null) {
+            val s = report.summary
+            val verdictTitle = when (s.verdict_codeForUi()) {
+                "network_offline" -> stringResource(R.string.avail_verdict_offline_fmt, report.elapsedMs)
+                "desync_recommended" -> stringResource(
+                    R.string.avail_verdict_desync_fmt,
+                    s.recommendedStrategyLabel ?: "split",
+                    report.elapsedMs,
+                )
+                "telegram_ip_blocked" -> stringResource(R.string.avail_verdict_tg_ip_fmt, report.elapsedMs)
+                "dpi_or_ip_blocked" -> stringResource(R.string.avail_verdict_blocked_fmt, report.elapsedMs)
+                else -> stringResource(R.string.avail_verdict_ok_fmt, report.elapsedMs)
+            }
+            val verdictTone = when {
+                !s.baseInternetOk -> SemanticTone.BLOCKED
+                s.blockedCount == 0 && s.bypassOkCount == 0 -> SemanticTone.PROTECTED
+                s.bypassOkCount > 0 -> SemanticTone.WARNING
+                else -> SemanticTone.BLOCKED
+            }
+            val summaryLines = buildList {
+                add(stringResource(R.string.avail_diag_counts_fmt, s.directOkCount, s.bypassOkCount, s.blockedCount))
+                if (s.recommendedCategoryModes.isNotEmpty()) {
+                    val catList = s.recommendedCategoryModes.entries
+                        .sortedBy { it.key }
+                        .joinToString(", ") { "${it.key}→${it.value.name.lowercase()}" }
+                    add(stringResource(R.string.avail_diag_cat_modes_fmt, catList))
+                }
+                if (s.workingDohServers.isNotEmpty()) {
+                    add("DoH OK: ${s.workingDohServers.joinToString(", ")}")
+                } else {
+                    add(stringResource(R.string.avail_diag_no_doh))
+                }
+                if (s.quicBlocked) add(stringResource(R.string.avail_diag_quic_blocked))
+                if (s.telegramIpBlocked) add(stringResource(R.string.avail_diag_tg_ip_blocked))
+            }.joinToString("\n")
+
+            QuietAlertStrip(
+                title = verdictTitle,
+                body = summaryLines,
+                tone = verdictTone,
+                actionLabel = s.recommendedDesyncMode?.let { mode ->
+                    stringResource(R.string.avail_diag_apply_fmt, mode.name)
+                },
+                onAction = s.recommendedDesyncMode?.let { mode ->
+                    { onApplyRecommendedDesync(mode, s.recommendedCategoryModes) }
+                },
+            )
+
+            Column {
+                report.targets.forEachIndexed { idx, target ->
+                    AvailabilityTargetRow(
+                        target = target,
+                        showDivider = idx < report.targets.lastIndex,
+                    )
+                }
+            }
+
+            OutlinedButton(
+                onClick = { onCopyReport(BootfiJson.encodeToString(AvailabilityDiagReportDto.serializer(), report)) },
+                shape = RoundedCornerShape(999.dp),
+                border = BorderStroke(colors.borderWidth, colors.borderStrong),
+                modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+            ) {
+                Icon(Icons.Outlined.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
+                Spacer(Modifier.width(6.dp))
+                Text(stringResource(R.string.avail_diag_copy_report), color = colors.fg)
+            }
+        }
+    }
+}
+
+private const val TELEGRAM_CF_WORKER_SCRIPT = """const ALLOWED_DST_RE = /^(?:[kz]ws[1-5](?:-1)?|pluto|venus|aurora|vesta|flora)\.web\.telegram\.org${'$'}/i;
+
+export default {
+  async fetch(request) {
+    const url = new URL(request.url);
+    if (url.pathname !== '/apiws') {
+      return new Response('Not found', { status: 404 });
+    }
+    if (request.headers.get('Upgrade')?.toLowerCase() !== 'websocket') {
+      return new Response('Expected WebSocket', { status: 426 });
+    }
+    const rawDst = (url.searchParams.get('dst') || request.headers.get('X-Target-Host') || 'kws2.web.telegram.org').trim();
+    if (!ALLOWED_DST_RE.test(rawDst)) {
+      return new Response('Forbidden target', { status: 403 });
+    }
+    const targetUrl = `https://${'$'}{rawDst}/apiws`;
+    const headers = new Headers(request.headers);
+    headers.set('Host', rawDst);
+    headers.set('Origin', 'https://web.telegram.org');
+    headers.delete('X-Target-Host');
+    return fetch(targetUrl, {
+      method: request.method,
+      headers,
+    });
+  },
+};"""
+
+private fun org.bootfi.android.model.AvailabilityDiagSummaryDto.verdict_codeForUi(): String =
+    verdictCode.ifBlank { "unknown" }
+
+@Composable
+private fun AvailabilityTargetRow(
+    target: ServiceTargetReportDto,
+    showDivider: Boolean,
+) {
+    val isRussian = LocalConfiguration.current.locales[0].language.equals("ru", ignoreCase = true)
+    val (statusText, tone) = when (target.status) {
+        ServiceCheckStatus.OK_DIRECT -> stringResource(R.string.avail_status_direct) to SemanticTone.PROTECTED
+        ServiceCheckStatus.OK_WITH_DESYNC -> (target.bestDesync ?: "bypass") to SemanticTone.DIRECT
+        ServiceCheckStatus.DPI_TLS_BLOCK -> stringResource(R.string.avail_status_dpi_tls) to SemanticTone.BLOCKED
+        ServiceCheckStatus.DPI_THROTTLE_16K -> stringResource(R.string.avail_status_dpi_16k) to SemanticTone.WARNING
+        ServiceCheckStatus.IP_TCP_BLOCKED -> stringResource(R.string.avail_status_ip_block) to SemanticTone.BLOCKED
+        ServiceCheckStatus.DNS_BLOCKED -> stringResource(R.string.avail_status_dns_block) to SemanticTone.BLOCKED
+        ServiceCheckStatus.CERT_MITM -> stringResource(R.string.avail_status_mitm) to SemanticTone.BLOCKED
+        ServiceCheckStatus.NETWORK_OFFLINE -> stringResource(R.string.avail_status_offline) to SemanticTone.NEUTRAL
+    }
+
+    val layers = buildList {
+        target.dnsMs?.let { add("DNS ${it}ms") }
+        if (target.dnsHijacked) add("DNS!")
+        if (target.tcpOk) {
+            add("TCP ${target.tcpRttMs ?: 0}ms")
+        } else {
+            add("TCP ✗")
+        }
+        target.tlsOk?.let { ok ->
+            add(if (ok) "TLS ${target.tlsRttMs ?: 0}ms" else "TLS ✗")
+        }
+        target.httpStatus?.let { code ->
+            add(if (target.httpDpiRedirect) "HTTP $code!" else "HTTP $code")
+        }
+        target.bodyProbeKb?.let { kb -> add("${kb}KB") }
+        target.quicOk?.let { q ->
+            add(if (q) "QUIC ${target.quicRttMs ?: 0}ms" else "QUIC ✗")
+        }
+    }.joinToString(" · ")
+
+    val stratLine = if (target.strategies.isNotEmpty()) {
+        "\n" + target.strategies.joinToString("  ") { st ->
+            if (st.ok) "${st.strategy} ✓ ${st.tlsRttMs ?: 0}ms" else "${st.strategy} ✗"
+        }
+    } else {
+        ""
+    }
+
+    val detailSuffix = target.detail?.let { raw ->
+        "\n" + BootfiErrorTranslator.translateError(raw, isRussian)
+    }.orEmpty()
+
+    QuietRow(
+        title = "${target.label} (${target.host})",
+        subtitle = layers + stratLine + detailSuffix,
+        monoSubtitle = true,
+        showDivider = showDivider,
+        trailing = {
+            InlineStatusTag(text = statusText, tone = tone, mono = true)
+        },
+    )
 }

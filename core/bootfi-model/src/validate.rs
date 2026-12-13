@@ -25,6 +25,7 @@ pub enum ValidationCode {
     InvalidMtu,
     InvalidAddress,
     InvalidKeyFormat,
+    InvalidObfuscation,
     InsecurePlaintextAuth,
     EmptyDnsServers,
 }
@@ -123,7 +124,50 @@ pub fn validate_profile(profile: &ProfileConfig, own_package_name: &str) -> Vali
         }
 
         match &node.kind {
-            NodeKind::Direct | NodeKind::LocalCompat(_) => {}
+            NodeKind::Direct => {}
+            NodeKind::LocalCompat(lc) => {
+                if let Some(mss) = lc.tcp_mss {
+                    if !(88..=1460).contains(&mss) {
+                        errors.push(ValidationError {
+                            path: format!("{prefix}.tcp_mss"),
+                            code: ValidationCode::InvalidMtu,
+                            message: "LocalCompat TCP MSS must be between 88 and 1460 bytes"
+                                .to_string(),
+                        });
+                    }
+                }
+                for (&dc_id, ip_str) in &lc.telegram_dc_ips {
+                    if !(1..=5).contains(&dc_id) || ip_str.trim().parse::<IpAddr>().is_err() {
+                        errors.push(ValidationError {
+                            path: format!("{prefix}.telegram_dc_ips.{dc_id}"),
+                            code: ValidationCode::InvalidAddress,
+                            message: format!(
+                                "Telegram DC override ({dc_id} -> '{ip_str}') requires DC 1..5 and a valid IP"
+                            ),
+                        });
+                    }
+                }
+                if let Some(ref raw_relay) = lc.telegram_ws_relay_url {
+                    if !is_valid_telegram_ws_relay_url(raw_relay) {
+                        errors.push(ValidationError {
+                            path: format!("{prefix}.telegram_ws_relay_url"),
+                            code: ValidationCode::InvalidAddress,
+                            message: "Telegram WS Relay URL must be a valid wss://, https://, ws://, or http:// host URL".to_string(),
+                        });
+                    }
+                }
+                for (dom_idx, raw_dom) in lc.telegram_cf_proxy_domains.iter().enumerate() {
+                    if !is_valid_cf_proxy_domain(raw_dom) {
+                        errors.push(ValidationError {
+                            path: format!("{prefix}.telegram_cf_proxy_domains[{dom_idx}]"),
+                            code: ValidationCode::InvalidAddress,
+                            message: format!(
+                                "CF Proxy domain '{raw_dom}' must be a valid non-Telegram hostname"
+                            ),
+                        });
+                    }
+                }
+            }
             NodeKind::WireGuard(wg) => {
                 if wg.endpoint_host.trim().is_empty() || wg.endpoint_port == 0 {
                     errors.push(ValidationError {
@@ -162,6 +206,69 @@ pub fn validate_profile(profile: &ProfileConfig, own_package_name: &str) -> Vali
                             path: format!("{prefix}.allowed_ips"),
                             code: ValidationCode::InvalidAddress,
                             message: format!("Invalid AllowedIPs CIDR '{cidr}'"),
+                        });
+                    }
+                }
+                if let Some(ref awg) = wg.obfuscation {
+                    if awg.jc > 128 {
+                        errors.push(ValidationError {
+                            path: format!("{prefix}.obfuscation.jc"),
+                            code: ValidationCode::InvalidObfuscation,
+                            message: "AmneziaWG Jc must be between 0 and 128".to_string(),
+                        });
+                    }
+                    if awg.jmax > 1280 || awg.jmin > awg.jmax {
+                        errors.push(ValidationError {
+                            path: format!("{prefix}.obfuscation.jmin"),
+                            code: ValidationCode::InvalidObfuscation,
+                            message: "AmneziaWG Jmin/Jmax must satisfy 0 <= Jmin <= Jmax <= 1280"
+                                .to_string(),
+                        });
+                    }
+                    if awg.jc > 0 && awg.jmax == 0 {
+                        errors.push(ValidationError {
+                            path: format!("{prefix}.obfuscation.jmax"),
+                            code: ValidationCode::InvalidObfuscation,
+                            message: "AmneziaWG Jmax must be >= 1 when Jc > 0".to_string(),
+                        });
+                    }
+                    if awg.s1 > 1132 {
+                        errors.push(ValidationError {
+                            path: format!("{prefix}.obfuscation.s1"),
+                            code: ValidationCode::InvalidObfuscation,
+                            message: "AmneziaWG S1 must be between 0 and 1132".to_string(),
+                        });
+                    }
+                    if awg.s2 > 1188 {
+                        errors.push(ValidationError {
+                            path: format!("{prefix}.obfuscation.s2"),
+                            code: ValidationCode::InvalidObfuscation,
+                            message: "AmneziaWG S2 must be between 0 and 1188".to_string(),
+                        });
+                    }
+                    if awg.s1.saturating_add(56) == awg.s2 {
+                        errors.push(ValidationError {
+                            path: format!("{prefix}.obfuscation.s2"),
+                            code: ValidationCode::InvalidObfuscation,
+                            message:
+                                "AmneziaWG S1 + 56 must not equal S2 (handshake length collision)"
+                                    .to_string(),
+                        });
+                    }
+                    let headers = [awg.h1, awg.h2, awg.h3, awg.h4];
+                    if headers.contains(&0) {
+                        errors.push(ValidationError {
+                            path: format!("{prefix}.obfuscation.h1"),
+                            code: ValidationCode::InvalidObfuscation,
+                            message: "AmneziaWG H1–H4 magic headers must be non-zero".to_string(),
+                        });
+                    }
+                    let unique_headers: BTreeSet<u32> = headers.into_iter().collect();
+                    if unique_headers.len() != 4 {
+                        errors.push(ValidationError {
+                            path: format!("{prefix}.obfuscation.h1"),
+                            code: ValidationCode::InvalidObfuscation,
+                            message: "AmneziaWG H1–H4 magic headers must be distinct".to_string(),
                         });
                     }
                 }
@@ -337,5 +444,120 @@ pub fn validate_profile(profile: &ProfileConfig, own_package_name: &str) -> Vali
     ValidationReport {
         valid: errors.is_empty(),
         errors,
+    }
+}
+
+fn is_valid_telegram_ws_relay_url(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.bytes().any(|b| b.is_ascii_whitespace() || b < 0x20) {
+        return false;
+    }
+    let after_scheme = if let Some(idx) = trimmed.find("://") {
+        let scheme = &trimmed[..idx];
+        if !matches!(
+            scheme.to_ascii_lowercase().as_str(),
+            "wss" | "https" | "ws" | "http"
+        ) {
+            return false;
+        }
+        &trimmed[idx + 3..]
+    } else {
+        trimmed
+    };
+    let authority = after_scheme.split('/').next().unwrap_or("");
+    if authority.is_empty() {
+        return false;
+    }
+    if let Some(rest) = authority.strip_prefix('[') {
+        let Some(end_bracket) = rest.find(']') else {
+            return false;
+        };
+        let ip_part = &rest[..end_bracket];
+        if ip_part.parse::<IpAddr>().is_err() {
+            return false;
+        }
+        let port_tail = &rest[end_bracket + 1..];
+        if let Some(port_str) = port_tail.strip_prefix(':') {
+            return port_str.parse::<u16>().is_ok_and(|p| p > 0);
+        }
+        return port_tail.is_empty();
+    }
+    if let Some((host, port_str)) = authority.rsplit_once(':') {
+        !host.is_empty()
+            && !host.contains(':')
+            && (host.contains('.') || host.parse::<IpAddr>().is_ok())
+            && port_str.parse::<u16>().is_ok_and(|p| p > 0)
+    } else {
+        !authority.contains(':') && (authority.contains('.') || authority.parse::<IpAddr>().is_ok())
+    }
+}
+
+fn is_valid_cf_proxy_domain(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 253
+        || trimmed
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || !(0x20..=0x7e).contains(&b))
+        || trimmed.contains("://")
+        || trimmed.contains('/')
+        || trimmed.contains('?')
+        || trimmed.contains('#')
+        || trimmed.contains(':')
+        || trimmed.contains('@')
+    {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.parse::<IpAddr>().is_ok()
+        || lower == "web.telegram.org"
+        || lower.ends_with(".web.telegram.org")
+    {
+        return false;
+    }
+    let labels: Vec<&str> = lower.split('.').collect();
+    if labels.len() < 2 {
+        return false;
+    }
+    labels.iter().all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{LocalCompatProfile, NodeConfig, ProfileConfig};
+
+    #[test]
+    fn validate_cf_proxy_domains_rejects_malformed_and_telegram_hosts() {
+        let mut prof = ProfileConfig::default();
+        prof.nodes.push(NodeConfig {
+            id: "compat".to_string(),
+            name: "Compat".to_string(),
+            enabled: true,
+            priority: 10,
+            kind: NodeKind::LocalCompat(LocalCompatProfile {
+                telegram_cf_proxy_domains: vec![
+                    "pclead.co.uk".to_string(),
+                    "https://bad.example.com/path".to_string(),
+                    "web.telegram.org".to_string(),
+                    "162.159.136.232".to_string(),
+                ],
+                ..LocalCompatProfile::default()
+            }),
+        });
+        let rep = validate_profile(&prof, "org.bootfi.android");
+        assert!(!rep.valid);
+        assert_eq!(rep.errors.len(), 3);
+        assert_eq!(rep.errors[0].path, "nodes[1].telegram_cf_proxy_domains[1]");
+        assert_eq!(rep.errors[1].path, "nodes[1].telegram_cf_proxy_domains[2]");
+        assert_eq!(rep.errors[2].path, "nodes[1].telegram_cf_proxy_domains[3]");
     }
 }

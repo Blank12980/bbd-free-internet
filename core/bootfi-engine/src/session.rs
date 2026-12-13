@@ -7,20 +7,28 @@ use crate::tun_io::TunHandle;
 use bootfi_model::{
     AppOwner, CaptivePortalPolicy, DecisionAction, DecisionReason, DiagnosticSnapshot, DnsConfig,
     EngineEvent, EngineEventKind, EventRingBuffer, FailureClass, FlowKey, IpFamily, LanPolicy,
-    NetworkGeneration, NetworkState, NodeConfig, NodeHealthState, NodeId, NodeKind, PolicyVersion,
-    ProfileConfig, QualityProfile, SecretBundle, SessionId, TransportProto,
+    LocalCompatProfile, NetworkGeneration, NetworkState, NodeConfig, NodeHealthState, NodeId,
+    NodeKind, PolicyVersion, ProfileConfig, QualityProfile, SecretBundle, SessionId, TcpDesyncMode,
+    TransportProto,
 };
 use bootfi_policy::{
     evaluate_policy, Clock, FlowContext, FlowTransferStats, IngressStormSampler, PolicyDecision,
     RouteEngine, RouteOutcome, RouteQuery, RouteSample, SystemClock,
 };
 use bootfi_transport::{
-    bind_udp_protected, build_dns_error_response, connect_tcp_protected, dns_response_rcode,
-    has_dns_rebinding_answer, http_connect, https_connect, parse_dns_question, resolve_dns_doh,
-    resolve_dns_doh_over_stream, resolve_dns_dot, resolve_dns_dot_over_stream,
-    resolve_dns_tcp_over_stream, resolve_dns_udp, send_udp_with_compat, socks5_connect,
-    socks5_udp_associate, write_tcp_initial_with_compat, DnsCacheKey, IsolatedDnsCache, ProxyAuth,
-    ProxyTarget, SharedProtector, TlsClientProfile, TlsStream, TransportError, WireGuardTunnel,
+    bind_udp_protected, build_dns_error_response, build_dns_nodata_response, classify_sni_category,
+    connect_tcp_protected, connect_tcp_protected_with_opts, dns_response_rcode,
+    extract_tls_sni_host, has_dns_rebinding_answer, http_connect, https_connect,
+    is_quic_443_datagram, is_telegram_dc_ip, parse_and_patch_mtproto_init, parse_dns_question,
+    resolve_dns_doh, resolve_dns_doh_desync, resolve_dns_doh_over_stream, resolve_dns_dot,
+    resolve_dns_dot_over_stream, resolve_dns_tcp_over_stream, resolve_dns_udp,
+    resolve_sni_override_mode, resolve_strategy, restore_tcp_window_clamp, send_udp_with_compat,
+    socks5_connect, socks5_udp_associate, strategy_tcp_mss, strategy_tcp_window_clamp,
+    telegram_dc_mtproto_fallback_addrs, telegram_ip_to_dc, tls_client_hello_expected_len,
+    write_tcp_initial_with_compat, write_tcp_initial_with_strategy, DesyncStrategyCache,
+    DnsCacheKey, IsolatedDnsCache, MtprotoAbridgedSplitter, ProxyAuth, ProxyTarget,
+    SharedProtector, TelegramWsEvent, TelegramWsFailCache, TelegramWsStream, TlsClientProfile,
+    TlsStream, TransportError, WireGuardTunnel, AUTO_CHAIN, WIN_CLAMP_RESTORE_BYTES,
 };
 use parking_lot::Mutex;
 use std::collections::{HashMap, HashSet};
@@ -29,7 +37,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, Notify};
+use tokio::task::JoinSet;
 
 const TCP_READ_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 const TCP_HALF_CLOSE_TIMEOUT: Duration = Duration::from_secs(15);
@@ -62,6 +71,7 @@ pub struct BootfiSessionConfig {
     pub profile: ProfileConfig,
     pub secrets: SecretBundle,
     pub network: NetworkState,
+    pub tun_client_ipv4: IpAddr,
     pub tun_dns_ip: IpAddr,
     pub tun_dns_ipv6: Option<IpAddr>,
     pub direct_dns_server: Option<SocketAddr>,
@@ -82,6 +92,7 @@ impl Default for BootfiSessionConfig {
             profile: ProfileConfig::default(),
             secrets: SecretBundle::default(),
             network: NetworkState::default(),
+            tun_client_ipv4: IpAddr::V4(Ipv4Addr::new(10, 88, 0, 1)),
             tun_dns_ip: IpAddr::V4(Ipv4Addr::new(10, 88, 0, 2)),
             tun_dns_ipv6: Some(IpAddr::V6(Ipv6Addr::new(0xfd00, 0xb007, 0, 0, 0, 0, 0, 2))),
             direct_dns_server: None,
@@ -311,6 +322,7 @@ struct SessionState {
     profile: ProfileConfig,
     secrets: SecretBundle,
     network: NetworkState,
+    tun_client_ipv4: IpAddr,
     tun_dns_ip: IpAddr,
     tun_dns_ipv6: Option<IpAddr>,
     direct_dns_server: Option<SocketAddr>,
@@ -322,12 +334,16 @@ struct SessionState {
     policy_version: PolicyVersion,
     route_engine: RouteEngine,
     netstack: TcpUserspaceStack,
+    netstack_wake: Arc<Notify>,
     tcp_flow_meta: HashMap<FlowKey, TcpFlowMeta>,
     wg_tunnels: HashMap<NodeId, ActiveWgEntry>,
     wg_flows: HashMap<FlowKey, WgFlowMeta>,
     wg_dns_nat: WgDnsNatMap,
     udp_nat: HashMap<FlowKey, UdpNatEntry>,
     dns_cache: Arc<IsolatedDnsCache>,
+    doh_cache: Arc<DohWinnerCache>,
+    desync_cache: Arc<DesyncStrategyCache>,
+    tg_ws_cache: Arc<TelegramWsFailCache>,
     storm_sampler: IngressStormSampler<DecisionReason>,
     events: EventRingBuffer,
     blocked_flows: u64,
@@ -876,7 +892,7 @@ impl SessionState {
                 local_ipv4: wg_cfg.local_ipv4.as_deref().and_then(parse_cidr_ip),
                 local_ipv6: wg_cfg.local_ipv6.as_deref().and_then(parse_cidr_ip),
                 allowed_ips: wg_cfg.allowed_ips.clone(),
-                default_tun_v4: IpAddr::V4(Ipv4Addr::new(10, 88, 0, 1)),
+                default_tun_v4: self.tun_client_ipv4,
                 default_tun_v6: IpAddr::V6(Ipv6Addr::new(0xfd00, 0xb007, 0, 0, 0, 0, 0, 1)),
             },
         );
@@ -894,16 +910,30 @@ impl SessionState {
         let Some((qid, qname, qtype)) = parse_dns_question(&query) else {
             return;
         };
+        let node_cache_id = if matches!(node.kind, NodeKind::Direct | NodeKind::LocalCompat(_)) {
+            "local"
+        } else {
+            node.id.as_str()
+        };
         let cache_key = DnsCacheKey::for_node(
             self.network.generation,
             self.policy_version,
-            &node.id,
+            node_cache_id,
             &qname,
             qtype,
         );
         if let Some(cached) = self.dns_cache.get(&cache_key, now_ms, qid) {
             self.send_udp_reply_to_tun(dns_dst, client_src, &cached);
             return;
+        }
+        if matches!(&node.kind, NodeKind::LocalCompat(c) if c.prefer_ipv4)
+            && qtype == 28
+            && self.network.has_ipv4
+        {
+            if let Some(nodata) = build_dns_nodata_response(&query) {
+                self.send_udp_reply_to_tun(dns_dst, client_src, &nodata);
+                return;
+            }
         }
 
         // WireGuard DNS traverses inside the encrypted WireGuard tunnel directly.
@@ -956,6 +986,8 @@ impl SessionState {
         let timeout = self.connect_timeout;
         let extra_roots = self.tls_extra_roots_pem.clone();
         let cache = Arc::clone(&self.dns_cache);
+        let doh_cache = Arc::clone(&self.doh_cache);
+        let net_gen = self.network.generation;
         let tun_out = self.tun_out_tx.clone();
         let block_rebinding = self.profile.lan_policy == LanPolicy::Block;
 
@@ -968,7 +1000,9 @@ impl SessionState {
                 &secrets,
                 timeout,
                 &extra_roots,
-                protector.as_ref(),
+                net_gen,
+                doh_cache.as_ref(),
+                Arc::clone(&protector),
             )
             .await;
 
@@ -1008,9 +1042,11 @@ impl SessionState {
         let timeout = self.connect_timeout;
         let extra_roots = self.tls_extra_roots_pem.clone();
         let cache = Arc::clone(&self.dns_cache);
+        let doh_cache = Arc::clone(&self.doh_cache);
         let net_gen = self.network.generation;
         let policy_ver = self.policy_version;
         let block_rebinding = self.profile.lan_policy == LanPolicy::Block;
+        let netstack_wake = Arc::clone(&self.netstack_wake);
 
         tokio::spawn(async move {
             let mut buf = Vec::with_capacity(512);
@@ -1032,7 +1068,14 @@ impl SessionState {
                     let Some((qid, qname, qtype)) = parse_dns_question(&query) else {
                         break;
                     };
-                    let key = DnsCacheKey::for_node(net_gen, policy_ver, &node.id, &qname, qtype);
+                    let node_cache_id =
+                        if matches!(node.kind, NodeKind::Direct | NodeKind::LocalCompat(_)) {
+                            "local"
+                        } else {
+                            node.id.as_str()
+                        };
+                    let key =
+                        DnsCacheKey::for_node(net_gen, policy_ver, node_cache_id, &qname, qtype);
                     let reply = if let Some(hit) = cache.get(&key, now_ms, qid) {
                         hit
                     } else {
@@ -1044,7 +1087,9 @@ impl SessionState {
                             &secrets,
                             timeout,
                             &extra_roots,
-                            protector.as_ref(),
+                            net_gen,
+                            doh_cache.as_ref(),
+                            Arc::clone(&protector),
                         )
                         .await;
                         finalize_dns_reply(
@@ -1061,13 +1106,16 @@ impl SessionState {
                         let mut framed = Vec::with_capacity(2 + reply.len());
                         framed.extend_from_slice(&(reply.len() as u16).to_be_bytes());
                         framed.extend_from_slice(&reply);
-                        if from_upstream_tx.send(framed).await.is_err() {
+                        let send_err = from_upstream_tx.send(framed).await.is_err();
+                        netstack_wake.notify_one();
+                        if send_err {
                             return;
                         }
                     }
                 }
             }
             let _ = from_upstream_tx.send(Vec::new()).await;
+            netstack_wake.notify_one();
         });
     }
 
@@ -1083,6 +1131,11 @@ impl SessionState {
         initial_payload: Vec<u8>,
         quality: QualityProfile,
     ) {
+        if let NodeKind::LocalCompat(ref c) = node.kind {
+            if c.block_quic_443 && is_quic_443_datagram(tun_dst_sa.port(), &initial_payload) {
+                return;
+            }
+        }
         if self.udp_nat.len() >= self.max_flows {
             self.record_block_event(&app_pkg, DecisionReason::ResourceLimitExceeded, &[]);
             return;
@@ -1297,6 +1350,9 @@ impl SessionState {
         let timeout = self.connect_timeout;
         let extra_roots = self.tls_extra_roots_pem.clone();
         let tel_tx = self.telemetry_tx.clone();
+        let netstack_wake = Arc::clone(&self.netstack_wake);
+        let desync_cache = Arc::clone(&self.desync_cache);
+        let tg_ws_cache = Arc::clone(&self.tg_ws_cache);
         let sid = self.session_id;
         let ngen = self.network.generation;
         let pver = self.policy_version;
@@ -1308,6 +1364,32 @@ impl SessionState {
         let dst_sa = SocketAddr::new(mapped_ip, flow_key.dst_port);
 
         tokio::spawn(async move {
+            if let Some((first_node, eff_family)) = candidates.first().cloned() {
+                if let NodeKind::LocalCompat(compat) = first_node.kind.clone() {
+                    run_local_compat_tcp_flow(
+                        first_node,
+                        compat,
+                        eff_family,
+                        dst_sa,
+                        quality,
+                        timeout,
+                        &extra_roots,
+                        protector,
+                        desync_cache,
+                        tg_ws_cache,
+                        to_upstream_rx,
+                        from_upstream_tx,
+                        netstack_wake,
+                        tel_tx,
+                        sid,
+                        ngen,
+                        pver,
+                    )
+                    .await;
+                    return;
+                }
+            }
+
             let mut last_failure = Some(FailureClass::NodeUnavailable);
             let mut last_node_id = candidates
                 .first()
@@ -1438,6 +1520,7 @@ impl SessionState {
                                 let tls = TlsClientProfile {
                                     classical_curves_only: false,
                                     extra_roots_pem: extra_roots.clone(),
+                                    ..TlsClientProfile::default()
                                 };
                                 let first = https_connect(
                                     proxy_sa,
@@ -1462,6 +1545,7 @@ impl SessionState {
                                         let fallback_tls = TlsClientProfile {
                                             classical_curves_only: true,
                                             extra_roots_pem: extra_roots.clone(),
+                                            ..TlsClientProfile::default()
                                         };
                                         https_connect(
                                             proxy_sa,
@@ -1493,6 +1577,7 @@ impl SessionState {
                                     &mut s,
                                     &mut to_upstream_rx,
                                     &from_upstream_tx,
+                                    &netstack_wake,
                                     compat.as_ref(),
                                 )
                                 .await
@@ -1502,6 +1587,7 @@ impl SessionState {
                                     s.as_mut(),
                                     &mut to_upstream_rx,
                                     &from_upstream_tx,
+                                    &netstack_wake,
                                 )
                                 .await
                             }
@@ -1552,6 +1638,7 @@ impl SessionState {
             }
 
             let _ = from_upstream_tx.send(Vec::new()).await;
+            netstack_wake.notify_one();
             let _ = tel_tx
                 .send(TelemetryMsg::FlowOutcome {
                     node_id: last_node_id,
@@ -1599,6 +1686,91 @@ fn parse_doh_url(url: &str) -> (&str, &str) {
     (host, path)
 }
 
+#[derive(Debug, Clone)]
+struct CachedDohEndpoint {
+    net_gen: NetworkGeneration,
+    addr: SocketAddr,
+    host: String,
+    path: String,
+    use_desync: bool,
+}
+
+#[derive(Debug, Default)]
+struct DohWinnerCache {
+    winner: Mutex<Option<CachedDohEndpoint>>,
+}
+
+impl DohWinnerCache {
+    fn get(&self, net_gen: NetworkGeneration) -> Option<CachedDohEndpoint> {
+        let guard = self.winner.lock();
+        guard.as_ref().filter(|ep| ep.net_gen == net_gen).cloned()
+    }
+
+    fn set(&self, ep: CachedDohEndpoint) {
+        *self.winner.lock() = Some(ep);
+    }
+
+    fn clear(&self) {
+        *self.winner.lock() = None;
+    }
+}
+
+struct DohTarget<'a> {
+    addr: SocketAddr,
+    host: &'a str,
+    path: &'a str,
+}
+
+async fn try_single_doh_endpoint(
+    target: DohTarget<'_>,
+    query: &[u8],
+    tls: &TlsClientProfile,
+    local_compat: &LocalCompatProfile,
+    timeout: Duration,
+    protector: &dyn bootfi_transport::SocketProtector,
+) -> (Result<Vec<u8>, TransportError>, bool) {
+    match resolve_dns_doh(
+        target.addr,
+        target.host,
+        target.path,
+        query,
+        tls,
+        timeout,
+        protector,
+    )
+    .await
+    {
+        Ok(resp) => (Ok(resp), false),
+        Err(err @ TransportError::TlsCert(_)) => (Err(err), false),
+        Err(err) => {
+            if local_compat.tls_record_split
+                || matches!(
+                    local_compat.desync_mode,
+                    TcpDesyncMode::Auto | TcpDesyncMode::RawSplit
+                )
+            {
+                match resolve_dns_doh_desync(
+                    target.addr,
+                    target.host,
+                    target.path,
+                    query,
+                    tls,
+                    local_compat,
+                    timeout,
+                    protector,
+                )
+                .await
+                {
+                    Ok(resp) => (Ok(resp), true),
+                    Err(e2) => (Err(e2), true),
+                }
+            } else {
+                (Err(err), false)
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn resolve_dns_over_node(
     node: &NodeConfig,
@@ -1608,34 +1780,189 @@ async fn resolve_dns_over_node(
     secrets: &SecretBundle,
     timeout: Duration,
     extra_roots: &[Vec<u8>],
-    protector: &dyn bootfi_transport::SocketProtector,
+    net_gen: NetworkGeneration,
+    doh_cache: &DohWinnerCache,
+    protector: SharedProtector,
 ) -> Result<Vec<u8>, TransportError> {
     let tls = TlsClientProfile {
         classical_curves_only: false,
         extra_roots_pem: extra_roots.to_vec(),
+        ..TlsClientProfile::default()
     };
+    let prot_ref = protector.as_ref();
     match &node.kind {
         NodeKind::Direct | NodeKind::LocalCompat(_) => {
             let prefer_v4 = matches!(node.kind, NodeKind::LocalCompat(ref c) if c.prefer_ipv4);
+            let local_compat = match &node.kind {
+                NodeKind::LocalCompat(c) => c.clone(),
+                _ => LocalCompatProfile::default(),
+            };
+            let per_try_timeout = timeout.min(Duration::from_millis(1800));
             match dns_cfg {
                 DnsConfig::DoH { url, bootstrap_ips } => {
-                    let (host, path) = parse_doh_url(url);
-                    let addr =
-                        resolve_bootstrap_or_host(host, 443, bootstrap_ips, prefer_v4, timeout)
+                    // 1. Fast path: cached working DoH endpoint for current network_generation.
+                    if let Some(cached) = doh_cache.get(net_gen) {
+                        let cached_res = if cached.use_desync {
+                            resolve_dns_doh_desync(
+                                cached.addr,
+                                &cached.host,
+                                &cached.path,
+                                query,
+                                &tls,
+                                &local_compat,
+                                per_try_timeout,
+                                prot_ref,
+                            )
                             .await
-                            .ok_or_else(TransportError::node_unavailable_stub)?;
-                    resolve_dns_doh(addr, host, path, query, &tls, timeout, protector).await
+                        } else {
+                            resolve_dns_doh(
+                                cached.addr,
+                                &cached.host,
+                                &cached.path,
+                                query,
+                                &tls,
+                                per_try_timeout,
+                                prot_ref,
+                            )
+                            .await
+                        };
+                        match cached_res {
+                            Ok(resp) => return Ok(resp),
+                            Err(err @ TransportError::TlsCert(_)) => return Err(err),
+                            Err(_) => doh_cache.clear(),
+                        }
+                    }
+
+                    // 2. Concurrent race over configured DoH + fast resilient fallbacks (Quad9, Cloudflare, Google).
+                    let (host, path) = parse_doh_url(url);
+                    let primary_addrs = resolve_bootstrap_candidates(
+                        host,
+                        443,
+                        bootstrap_ips,
+                        prefer_v4,
+                        per_try_timeout,
+                    )
+                    .await;
+
+                    let mut targets: Vec<(SocketAddr, String, String)> = Vec::with_capacity(4);
+                    if let Some(addr) = primary_addrs.into_iter().next() {
+                        targets.push((addr, host.to_string(), path.to_string()));
+                    }
+                    const FALLBACK_DOH: [(&str, &str, &str); 3] = [
+                        ("9.9.9.9", "dns.quad9.net", "/dns-query"),
+                        ("1.1.1.1", "one.one.one.one", "/dns-query"),
+                        ("8.8.8.8", "dns.google", "/dns-query"),
+                    ];
+                    for (fb_ip, fb_host, fb_path) in FALLBACK_DOH {
+                        if let Ok(ip) = fb_ip.parse::<IpAddr>() {
+                            let sa = SocketAddr::new(ip, 443);
+                            if !targets.iter().any(|(a, _, _)| *a == sa) {
+                                targets.push((sa, fb_host.to_string(), fb_path.to_string()));
+                            }
+                        }
+                    }
+
+                    let mut set = JoinSet::new();
+                    for (sa, thost, tpath) in targets {
+                        let q_vec = query.to_vec();
+                        let tls_c = tls.clone();
+                        let compat_c = local_compat.clone();
+                        let prot_c = Arc::clone(&protector);
+                        set.spawn(async move {
+                            let (res, used_desync) = try_single_doh_endpoint(
+                                DohTarget {
+                                    addr: sa,
+                                    host: &thost,
+                                    path: &tpath,
+                                },
+                                &q_vec,
+                                &tls_c,
+                                &compat_c,
+                                per_try_timeout,
+                                prot_c.as_ref(),
+                            )
+                            .await;
+                            (sa, thost, tpath, used_desync, res)
+                        });
+                    }
+
+                    let mut last_err = None;
+                    while let Some(joined) = set.join_next().await {
+                        if let Ok((sa, thost, tpath, used_desync, res)) = joined {
+                            match res {
+                                Ok(resp) => {
+                                    set.abort_all();
+                                    doh_cache.set(CachedDohEndpoint {
+                                        net_gen,
+                                        addr: sa,
+                                        host: thost,
+                                        path: tpath,
+                                        use_desync: used_desync,
+                                    });
+                                    return Ok(resp);
+                                }
+                                Err(err @ TransportError::TlsCert(_)) => {
+                                    last_err = Some(err);
+                                }
+                                Err(err) => {
+                                    last_err = Some(err);
+                                }
+                            }
+                        }
+                    }
+
+                    if let Ok(resp) =
+                        resolve_dns_udp(fallback_dns, query, Duration::from_millis(1200), prot_ref)
+                            .await
+                    {
+                        return Ok(resp);
+                    }
+                    Err(last_err.unwrap_or_else(TransportError::node_unavailable_stub))
                 }
                 DnsConfig::DoT {
                     host,
                     port,
                     bootstrap_ips,
                 } => {
-                    let addr =
-                        resolve_bootstrap_or_host(host, *port, bootstrap_ips, prefer_v4, timeout)
+                    let candidates = resolve_bootstrap_candidates(
+                        host,
+                        *port,
+                        bootstrap_ips,
+                        prefer_v4,
+                        per_try_timeout,
+                    )
+                    .await;
+                    let mut last_err = None;
+                    for addr in candidates.into_iter().take(2) {
+                        match resolve_dns_dot(addr, host, query, &tls, per_try_timeout, prot_ref)
                             .await
-                            .ok_or_else(TransportError::node_unavailable_stub)?;
-                    resolve_dns_dot(addr, host, query, &tls, timeout, protector).await
+                        {
+                            Ok(resp) => return Ok(resp),
+                            Err(err @ TransportError::TlsCert(_)) => return Err(err),
+                            Err(err) => last_err = Some(err),
+                        }
+                    }
+                    if let Ok(ip) = "9.9.9.9".parse::<IpAddr>() {
+                        if let Ok(resp) = resolve_dns_doh(
+                            SocketAddr::new(ip, 443),
+                            "dns.quad9.net",
+                            "/dns-query",
+                            query,
+                            &tls,
+                            per_try_timeout,
+                            prot_ref,
+                        )
+                        .await
+                        {
+                            return Ok(resp);
+                        }
+                    }
+                    if let Ok(resp) =
+                        resolve_dns_udp(fallback_dns, query, per_try_timeout, prot_ref).await
+                    {
+                        return Ok(resp);
+                    }
+                    Err(last_err.unwrap_or_else(TransportError::node_unavailable_stub))
                 }
                 DnsConfig::PlainUdp { servers } => {
                     let sa = servers
@@ -1643,10 +1970,10 @@ async fn resolve_dns_over_node(
                         .and_then(|ip| ip.parse::<IpAddr>().ok())
                         .map(|ip| SocketAddr::new(ip, 53))
                         .unwrap_or(fallback_dns);
-                    resolve_dns_udp(sa, query, timeout, protector).await
+                    resolve_dns_udp(sa, query, timeout, prot_ref).await
                 }
                 DnsConfig::SystemTunnel => {
-                    resolve_dns_udp(fallback_dns, query, timeout, protector).await
+                    resolve_dns_udp(fallback_dns, query, timeout, prot_ref).await
                 }
             }
         }
@@ -1669,7 +1996,7 @@ async fn resolve_dns_over_node(
                     let (host, path) = parse_doh_url(url);
                     let target =
                         dns_proxy_target(host, 443, bootstrap_ips, s5.remote_dns, timeout).await?;
-                    let tcp = socks5_connect(proxy_sa, &target, auth, timeout, protector).await?;
+                    let tcp = socks5_connect(proxy_sa, &target, auth, timeout, prot_ref).await?;
                     resolve_dns_doh_over_stream(tcp, host, path, query, &tls, timeout).await
                 }
                 DnsConfig::DoT {
@@ -1680,7 +2007,7 @@ async fn resolve_dns_over_node(
                     let target =
                         dns_proxy_target(host, *port, bootstrap_ips, s5.remote_dns, timeout)
                             .await?;
-                    let tcp = socks5_connect(proxy_sa, &target, auth, timeout, protector).await?;
+                    let tcp = socks5_connect(proxy_sa, &target, auth, timeout, prot_ref).await?;
                     resolve_dns_dot_over_stream(tcp, host, query, &tls, timeout).await
                 }
                 DnsConfig::PlainUdp { servers } => {
@@ -1690,7 +2017,7 @@ async fn resolve_dns_over_node(
                         .unwrap_or_else(|| fallback_dns.ip());
                     let target_sa = SocketAddr::new(target_ip, 53);
                     if s5.udp_associate {
-                        let sess = socks5_udp_associate(proxy_sa, auth, timeout, protector).await?;
+                        let sess = socks5_udp_associate(proxy_sa, auth, timeout, prot_ref).await?;
                         sess.send_to(&ProxyTarget::SocketAddr(target_sa), query)
                             .await?;
                         let mut buf = vec![0u8; 4096];
@@ -1704,7 +2031,7 @@ async fn resolve_dns_over_node(
                             &ProxyTarget::SocketAddr(target_sa),
                             auth,
                             timeout,
-                            protector,
+                            prot_ref,
                         )
                         .await?;
                         resolve_dns_tcp_over_stream(&mut tcp, query, timeout).await
@@ -1712,7 +2039,7 @@ async fn resolve_dns_over_node(
                 }
                 DnsConfig::SystemTunnel => {
                     if s5.udp_associate {
-                        let sess = socks5_udp_associate(proxy_sa, auth, timeout, protector).await?;
+                        let sess = socks5_udp_associate(proxy_sa, auth, timeout, prot_ref).await?;
                         sess.send_to(&ProxyTarget::SocketAddr(fallback_dns), query)
                             .await?;
                         let mut buf = vec![0u8; 4096];
@@ -1726,7 +2053,7 @@ async fn resolve_dns_over_node(
                             &ProxyTarget::SocketAddr(fallback_dns),
                             auth,
                             timeout,
-                            protector,
+                            prot_ref,
                         )
                         .await?;
                         resolve_dns_tcp_over_stream(&mut tcp, query, timeout).await
@@ -1757,7 +2084,7 @@ async fn resolve_dns_over_node(
                 fallback_dns,
                 &tls,
                 timeout,
-                protector,
+                prot_ref,
             )
             .await
         }
@@ -1786,7 +2113,7 @@ async fn resolve_dns_over_node(
                 fallback_dns,
                 &tls,
                 timeout,
-                protector,
+                prot_ref,
             )
             .await
         }
@@ -1918,17 +2245,762 @@ fn finalize_dns_reply(
     }
 }
 
+async fn collect_tls_client_hello_tail(
+    initial: &mut Vec<u8>,
+    to_upstream: &mut mpsc::Receiver<Vec<u8>>,
+    up_bytes: &mut u64,
+    client_done: &mut bool,
+) {
+    if let Some(expected) = tls_client_hello_expected_len(initial) {
+        if initial.len() < expected {
+            let deadline = tokio::time::Instant::now() + Duration::from_millis(250);
+            while initial.len() < expected {
+                match tokio::time::timeout_at(deadline, to_upstream.recv()).await {
+                    Ok(Some(more)) if !more.is_empty() => {
+                        *up_bytes = up_bytes.saturating_add(more.len() as u64);
+                        initial.extend_from_slice(&more);
+                    }
+                    Ok(Some(_)) | Ok(None) => {
+                        *client_done = true;
+                        break;
+                    }
+                    Err(_) => break,
+                }
+            }
+        }
+    }
+}
+
+async fn connect_tcp_or_tg_alt_port(
+    dst_sa: SocketAddr,
+    attempt_timeout: Duration,
+    protector: &dyn bootfi_transport::SocketProtector,
+    tcp_mss: Option<u16>,
+    tcp_window_clamp: Option<u32>,
+    is_tg_dc: bool,
+) -> Result<tokio::net::TcpStream, bootfi_transport::TransportError> {
+    match connect_tcp_protected_with_opts(
+        dst_sa,
+        attempt_timeout,
+        protector,
+        true,
+        tcp_mss,
+        tcp_window_clamp,
+    )
+    .await
+    {
+        Ok(s) => Ok(s),
+        Err(first_err) => {
+            if is_tg_dc {
+                let dc_id = telegram_ip_to_dc(dst_sa.ip())
+                    .map(|(dc, _)| dc)
+                    .unwrap_or(2);
+                let alt_timeout = attempt_timeout.min(Duration::from_millis(1800));
+                for alt_sa in telegram_dc_mtproto_fallback_addrs(dc_id, dst_sa)
+                    .into_iter()
+                    .take(4)
+                {
+                    if let Ok(s) = connect_tcp_protected_with_opts(
+                        alt_sa,
+                        alt_timeout,
+                        protector,
+                        true,
+                        tcp_mss,
+                        tcp_window_clamp,
+                    )
+                    .await
+                    {
+                        return Ok(s);
+                    }
+                }
+            }
+            Err(first_err)
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_local_compat_tcp_flow(
+    node: NodeConfig,
+    compat: LocalCompatProfile,
+    eff_family: IpFamily,
+    dst_sa: SocketAddr,
+    quality: QualityProfile,
+    timeout: Duration,
+    extra_roots: &[Vec<u8>],
+    protector: SharedProtector,
+    desync_cache: Arc<DesyncStrategyCache>,
+    tg_ws_cache: Arc<TelegramWsFailCache>,
+    mut to_upstream_rx: mpsc::Receiver<Vec<u8>>,
+    from_upstream_tx: mpsc::Sender<Vec<u8>>,
+    wake: Arc<Notify>,
+    tel_tx: mpsc::Sender<TelemetryMsg>,
+    sid: SessionId,
+    ngen: NetworkGeneration,
+    pver: PolicyVersion,
+) {
+    let attempt_timeout = timeout.min(Duration::from_secs(4));
+    let started = Instant::now();
+    let mut pre_up_bytes = 0u64;
+    let mut client_done = false;
+
+    let first_chunk = tokio::select! {
+        _ = from_upstream_tx.closed() => {
+            let _ = tel_tx.send(TelemetryMsg::FlowOutcome {
+                node_id: node.id,
+                session_id: sid,
+                net_gen: ngen,
+                policy_ver: pver,
+                proto: TransportProto::Tcp,
+                family: eff_family,
+                quality,
+                rtt_ms: None,
+                up_bytes: 0,
+                down_bytes: 0,
+                is_one_way: false,
+                failure: Some(FailureClass::ClientCancelled),
+            }).await;
+            return;
+        }
+        res = tokio::time::timeout(Duration::from_millis(300), to_upstream_rx.recv()) => res,
+    };
+
+    let mut initial = match first_chunk {
+        Ok(Some(data)) if !data.is_empty() => {
+            pre_up_bytes = pre_up_bytes.saturating_add(data.len() as u64);
+            data
+        }
+        Ok(Some(_)) | Ok(None) => {
+            let _ = from_upstream_tx.send(Vec::new()).await;
+            wake.notify_one();
+            let _ = tel_tx
+                .send(TelemetryMsg::FlowOutcome {
+                    node_id: node.id,
+                    session_id: sid,
+                    net_gen: ngen,
+                    policy_ver: pver,
+                    proto: TransportProto::Tcp,
+                    family: eff_family,
+                    quality,
+                    rtt_ms: None,
+                    up_bytes: 0,
+                    down_bytes: 0,
+                    is_one_way: false,
+                    failure: Some(FailureClass::ClientCancelled),
+                })
+                .await;
+            return;
+        }
+        Err(_) => {
+            // Server-speaks-first protocol (300ms without client bytes): connect normally.
+            match connect_tcp_protected(dst_sa, attempt_timeout, protector.as_ref(), true).await {
+                Ok(mut s) => {
+                    let rtt = started.elapsed().as_millis() as u32;
+                    let (up_b, down_b, failure) = pump_tcp_stream_inner(
+                        &mut s,
+                        &mut to_upstream_rx,
+                        &from_upstream_tx,
+                        &wake,
+                        Some(&compat),
+                        true,
+                        0,
+                        0,
+                        None,
+                    )
+                    .await;
+                    let _ = tel_tx
+                        .send(TelemetryMsg::FlowOutcome {
+                            node_id: node.id,
+                            session_id: sid,
+                            net_gen: ngen,
+                            policy_ver: pver,
+                            proto: TransportProto::Tcp,
+                            family: eff_family,
+                            quality,
+                            rtt_ms: Some(rtt),
+                            up_bytes: up_b,
+                            down_bytes: down_b,
+                            is_one_way: false,
+                            failure,
+                        })
+                        .await;
+                }
+                Err(e) => {
+                    let _ = from_upstream_tx.send(Vec::new()).await;
+                    wake.notify_one();
+                    let _ = tel_tx
+                        .send(TelemetryMsg::FlowOutcome {
+                            node_id: node.id,
+                            session_id: sid,
+                            net_gen: ngen,
+                            policy_ver: pver,
+                            proto: TransportProto::Tcp,
+                            family: eff_family,
+                            quality,
+                            rtt_ms: None,
+                            up_bytes: 0,
+                            down_bytes: 0,
+                            is_one_way: false,
+                            failure: Some(e.failure_class()),
+                        })
+                        .await;
+                }
+            }
+            return;
+        }
+    };
+
+    collect_tls_client_hello_tail(
+        &mut initial,
+        &mut to_upstream_rx,
+        &mut pre_up_bytes,
+        &mut client_done,
+    )
+    .await;
+
+    // Telegram MTProto-over-WebSocket bridge (wss://kws{dc}.web.telegram.org/apiws)
+    if compat.telegram_ws_bridge && is_telegram_dc_ip(dst_sa.ip()) {
+        if initial.len() < 64 && !client_done {
+            let deadline = tokio::time::Instant::now() + Duration::from_millis(250);
+            while initial.len() < 64 {
+                match tokio::time::timeout_at(deadline, to_upstream_rx.recv()).await {
+                    Ok(Some(more)) if !more.is_empty() => {
+                        pre_up_bytes = pre_up_bytes.saturating_add(more.len() as u64);
+                        initial.extend_from_slice(&more);
+                    }
+                    Ok(Some(_)) | Ok(None) => {
+                        client_done = true;
+                        break;
+                    }
+                    Err(_) => break,
+                }
+            }
+        }
+        if let Some(mut mtproto) = parse_and_patch_mtproto_init(&initial, dst_sa.ip()) {
+            if !tg_ws_cache.is_cooling_down(ngen, mtproto.dc_id, mtproto.is_media) {
+                let tls_profile = TlsClientProfile {
+                    classical_curves_only: false,
+                    extra_roots_pem: extra_roots.to_vec(),
+                    alpn_http11: true,
+                };
+                let skip_direct = tg_ws_cache.is_direct_blocked(ngen);
+                let preferred = tg_ws_cache.preferred_winner(ngen, mtproto.dc_id);
+                if let Ok((mut ws, winner, direct_tcp_blocked)) =
+                    TelegramWsStream::connect_with_winner(
+                        dst_sa.ip(),
+                        mtproto.dc_id,
+                        mtproto.is_media,
+                        &compat,
+                        &tls_profile,
+                        attempt_timeout,
+                        protector.as_ref(),
+                        true,
+                        skip_direct,
+                        preferred,
+                    )
+                    .await
+                {
+                    if direct_tcp_blocked {
+                        tg_ws_cache.mark_direct_blocked(ngen, Duration::from_secs(120));
+                    }
+                    tg_ws_cache.record_success(ngen, mtproto.dc_id, mtproto.is_media);
+                    tg_ws_cache.record_winner(ngen, mtproto.dc_id, winner);
+                    let mut init_ok = ws.send_binary(&mtproto.patched_init[..64]).await.is_ok();
+                    if init_ok && mtproto.patched_init.len() > 64 {
+                        let tail = &mtproto.patched_init[64..];
+                        let tail_parts = match mtproto.splitter.as_mut() {
+                            Some(sp) => sp.split_chunk(tail),
+                            None => vec![tail.to_vec()],
+                        };
+                        for part in tail_parts {
+                            if ws.send_binary(&part).await.is_err() {
+                                init_ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if init_ok {
+                        let rtt = started.elapsed().as_millis() as u32;
+                        let (ws_up, ws_down, ws_fail) = pump_telegram_ws_stream(
+                            &mut ws,
+                            mtproto.splitter,
+                            &mut to_upstream_rx,
+                            &from_upstream_tx,
+                            &wake,
+                            pre_up_bytes,
+                        )
+                        .await;
+                        let _ = tel_tx
+                            .send(TelemetryMsg::FlowOutcome {
+                                node_id: node.id,
+                                session_id: sid,
+                                net_gen: ngen,
+                                policy_ver: pver,
+                                proto: TransportProto::Tcp,
+                                family: eff_family,
+                                quality,
+                                rtt_ms: Some(rtt),
+                                up_bytes: ws_up,
+                                down_bytes: ws_down,
+                                is_one_way: false,
+                                failure: ws_fail,
+                            })
+                            .await;
+                        return;
+                    }
+                }
+                tg_ws_cache.clear_winner(ngen, mtproto.dc_id);
+                tg_ws_cache.record_failure(ngen, mtproto.dc_id, mtproto.is_media);
+            }
+        }
+    }
+
+    let sni_host = extract_tls_sni_host(&initial);
+    let is_tg_dc = is_telegram_dc_ip(dst_sa.ip());
+    let sni_group = sni_host
+        .as_deref()
+        .map(classify_sni_category)
+        .or_else(|| is_tg_dc.then_some("telegram"));
+    let effective_mode = resolve_sni_override_mode(sni_host.as_deref(), &compat.sni_strategy_map)
+        .or_else(|| {
+            if is_tg_dc {
+                compat
+                    .sni_strategy_map
+                    .iter()
+                    .find(|(k, _)| k.trim().eq_ignore_ascii_case("telegram"))
+                    .map(|(_, &m)| m)
+            } else {
+                None
+            }
+        })
+        .unwrap_or(compat.desync_mode);
+
+    if effective_mode == TcpDesyncMode::Auto {
+        let start_idx = desync_cache.preferred_for_flow(ngen, dst_sa.ip(), sni_group);
+        let max_attempts = AUTO_CHAIN.len().min(6);
+        let mut last_failure = Some(FailureClass::NodeUnavailable);
+
+        for attempt in 0..max_attempts {
+            let strat_idx = (start_idx + attempt) % AUTO_CHAIN.len();
+            let strat = AUTO_CHAIN[strat_idx];
+            let mss = strategy_tcp_mss(strat, &compat);
+            let win_clamp = strategy_tcp_window_clamp(strat);
+
+            let mut s = match connect_tcp_or_tg_alt_port(
+                dst_sa,
+                attempt_timeout,
+                protector.as_ref(),
+                mss,
+                win_clamp,
+                is_tg_dc,
+            )
+            .await
+            {
+                Ok(stream) => stream,
+                Err(e) => {
+                    last_failure = Some(e.failure_class());
+                    break;
+                }
+            };
+
+            if write_tcp_initial_with_strategy(&mut s, &initial, &compat, Some(strat))
+                .await
+                .is_err()
+            {
+                desync_cache.advance_for_flow(ngen, dst_sa.ip(), sni_group, strat_idx);
+                last_failure = Some(FailureClass::Network);
+                continue;
+            }
+            if client_done {
+                let _ = s.shutdown().await;
+            }
+
+            let mut first_rx = vec![0u8; 16_384];
+            let read_outcome = tokio::select! {
+                _ = from_upstream_tx.closed() => {
+                    let _ = tel_tx.send(TelemetryMsg::FlowOutcome {
+                        node_id: node.id,
+                        session_id: sid,
+                        net_gen: ngen,
+                        policy_ver: pver,
+                        proto: TransportProto::Tcp,
+                        family: eff_family,
+                        quality,
+                        rtt_ms: None,
+                        up_bytes: pre_up_bytes,
+                        down_bytes: 0,
+                        is_one_way: false,
+                        failure: Some(FailureClass::ClientCancelled),
+                    }).await;
+                    return;
+                }
+                res = tokio::time::timeout(Duration::from_millis(1400), s.read(&mut first_rx)) => res,
+            };
+
+            match read_outcome {
+                Ok(Ok(n)) if n > 0 => {
+                    let pending_clamp = if win_clamp.is_some() {
+                        if n >= WIN_CLAMP_RESTORE_BYTES {
+                            restore_tcp_window_clamp(&s);
+                            None
+                        } else {
+                            Some(WIN_CLAMP_RESTORE_BYTES as u64)
+                        }
+                    } else {
+                        None
+                    };
+                    let is_tls_fatal = n >= 7 && first_rx[0] == 0x15 && first_rx[5] == 0x02;
+                    if is_tls_fatal && attempt + 1 < max_attempts {
+                        desync_cache.advance_for_flow(ngen, dst_sa.ip(), sni_group, strat_idx);
+                        last_failure = Some(FailureClass::Network);
+                        continue;
+                    }
+                    if !is_tls_fatal {
+                        desync_cache.record_success_for_flow(
+                            ngen,
+                            dst_sa.ip(),
+                            sni_group,
+                            strat_idx,
+                        );
+                    }
+                    let send_err = from_upstream_tx.send(first_rx[..n].to_vec()).await.is_err();
+                    wake.notify_one();
+                    if send_err {
+                        let _ = tel_tx
+                            .send(TelemetryMsg::FlowOutcome {
+                                node_id: node.id,
+                                session_id: sid,
+                                net_gen: ngen,
+                                policy_ver: pver,
+                                proto: TransportProto::Tcp,
+                                family: eff_family,
+                                quality,
+                                rtt_ms: None,
+                                up_bytes: pre_up_bytes,
+                                down_bytes: n as u64,
+                                is_one_way: false,
+                                failure: Some(FailureClass::ClientCancelled),
+                            })
+                            .await;
+                        return;
+                    }
+
+                    let rtt = started.elapsed().as_millis() as u32;
+                    let (total_up, total_down, failure) = pump_tcp_stream_inner(
+                        &mut s,
+                        &mut to_upstream_rx,
+                        &from_upstream_tx,
+                        &wake,
+                        None,
+                        false,
+                        pre_up_bytes,
+                        n as u64,
+                        pending_clamp,
+                    )
+                    .await;
+                    if matches!(failure, Some(FailureClass::BlackholeZeroDownstream)) {
+                        desync_cache.advance_for_flow(ngen, dst_sa.ip(), sni_group, strat_idx);
+                    }
+                    let _ = tel_tx
+                        .send(TelemetryMsg::FlowOutcome {
+                            node_id: node.id,
+                            session_id: sid,
+                            net_gen: ngen,
+                            policy_ver: pver,
+                            proto: TransportProto::Tcp,
+                            family: eff_family,
+                            quality,
+                            rtt_ms: Some(rtt),
+                            up_bytes: total_up,
+                            down_bytes: total_down,
+                            is_one_way: false,
+                            failure,
+                        })
+                        .await;
+                    return;
+                }
+                Ok(Ok(_)) => {
+                    desync_cache.advance_for_flow(ngen, dst_sa.ip(), sni_group, strat_idx);
+                    last_failure = Some(FailureClass::Network);
+                }
+                Ok(Err(_)) => {
+                    desync_cache.advance_for_flow(ngen, dst_sa.ip(), sni_group, strat_idx);
+                    last_failure = Some(FailureClass::Network);
+                }
+                Err(_) => {
+                    desync_cache.advance_for_flow(ngen, dst_sa.ip(), sni_group, strat_idx);
+                    last_failure = Some(FailureClass::BlackholeZeroDownstream);
+                }
+            }
+        }
+
+        let _ = from_upstream_tx.send(Vec::new()).await;
+        wake.notify_one();
+        let _ = tel_tx
+            .send(TelemetryMsg::FlowOutcome {
+                node_id: node.id,
+                session_id: sid,
+                net_gen: ngen,
+                policy_ver: pver,
+                proto: TransportProto::Tcp,
+                family: eff_family,
+                quality,
+                rtt_ms: None,
+                up_bytes: pre_up_bytes,
+                down_bytes: 0,
+                is_one_way: false,
+                failure: last_failure,
+            })
+            .await;
+        return;
+    }
+
+    // Explicit non-Auto LocalCompat mode (or per-SNI override): single attempt with strategy & MSS.
+    let explicit_strat = resolve_strategy(effective_mode, None);
+    let explicit_mss = strategy_tcp_mss(explicit_strat, &compat);
+    let explicit_win_clamp = strategy_tcp_window_clamp(explicit_strat);
+    match connect_tcp_or_tg_alt_port(
+        dst_sa,
+        attempt_timeout,
+        protector.as_ref(),
+        explicit_mss,
+        explicit_win_clamp,
+        is_tg_dc,
+    )
+    .await
+    {
+        Ok(mut s) => {
+            if write_tcp_initial_with_strategy(&mut s, &initial, &compat, Some(explicit_strat))
+                .await
+                .is_err()
+            {
+                let _ = from_upstream_tx.send(Vec::new()).await;
+                wake.notify_one();
+                let _ = tel_tx
+                    .send(TelemetryMsg::FlowOutcome {
+                        node_id: node.id,
+                        session_id: sid,
+                        net_gen: ngen,
+                        policy_ver: pver,
+                        proto: TransportProto::Tcp,
+                        family: eff_family,
+                        quality,
+                        rtt_ms: None,
+                        up_bytes: pre_up_bytes,
+                        down_bytes: 0,
+                        is_one_way: false,
+                        failure: Some(FailureClass::Network),
+                    })
+                    .await;
+                return;
+            }
+            if client_done {
+                let _ = s.shutdown().await;
+            }
+            let mut initial_down_bytes = 0u64;
+            let mut pending_clamp = explicit_win_clamp.map(|_| WIN_CLAMP_RESTORE_BYTES as u64);
+            if explicit_win_clamp.is_some() {
+                let mut first_rx = vec![0u8; 16_384];
+                if let Ok(Ok(n)) =
+                    tokio::time::timeout(Duration::from_millis(2000), s.read(&mut first_rx)).await
+                {
+                    if n > 0 {
+                        if n >= WIN_CLAMP_RESTORE_BYTES {
+                            restore_tcp_window_clamp(&s);
+                            pending_clamp = None;
+                        }
+                        initial_down_bytes = n as u64;
+                        if from_upstream_tx.send(first_rx[..n].to_vec()).await.is_err() {
+                            return;
+                        }
+                        wake.notify_one();
+                    }
+                }
+            }
+            let rtt = started.elapsed().as_millis() as u32;
+            let (total_up, total_down, failure) = pump_tcp_stream_inner(
+                &mut s,
+                &mut to_upstream_rx,
+                &from_upstream_tx,
+                &wake,
+                None,
+                false,
+                pre_up_bytes,
+                initial_down_bytes,
+                pending_clamp,
+            )
+            .await;
+            let _ = tel_tx
+                .send(TelemetryMsg::FlowOutcome {
+                    node_id: node.id,
+                    session_id: sid,
+                    net_gen: ngen,
+                    policy_ver: pver,
+                    proto: TransportProto::Tcp,
+                    family: eff_family,
+                    quality,
+                    rtt_ms: Some(rtt),
+                    up_bytes: total_up,
+                    down_bytes: total_down,
+                    is_one_way: false,
+                    failure,
+                })
+                .await;
+        }
+        Err(e) => {
+            let _ = from_upstream_tx.send(Vec::new()).await;
+            wake.notify_one();
+            let _ = tel_tx
+                .send(TelemetryMsg::FlowOutcome {
+                    node_id: node.id,
+                    session_id: sid,
+                    net_gen: ngen,
+                    policy_ver: pver,
+                    proto: TransportProto::Tcp,
+                    family: eff_family,
+                    quality,
+                    rtt_ms: None,
+                    up_bytes: pre_up_bytes,
+                    down_bytes: 0,
+                    is_one_way: false,
+                    failure: Some(e.failure_class()),
+                })
+                .await;
+        }
+    }
+}
+
+async fn pump_telegram_ws_stream(
+    ws: &mut TelegramWsStream,
+    mut splitter: Option<MtprotoAbridgedSplitter>,
+    to_upstream: &mut mpsc::Receiver<Vec<u8>>,
+    from_upstream: &mpsc::Sender<Vec<u8>>,
+    wake: &Notify,
+    initial_up: u64,
+) -> (u64, u64, Option<FailureClass>) {
+    let mut up_bytes = initial_up;
+    let mut down_bytes = 0u64;
+    let mut client_done = false;
+    let mut last_activity_at = Instant::now();
+    let mut watchdog = tokio::time::interval(Duration::from_secs(2));
+
+    loop {
+        tokio::select! {
+            chunk = to_upstream.recv(), if !client_done => {
+                match chunk {
+                    Some(data) if data.is_empty() => {
+                        client_done = true;
+                    }
+                    Some(data) => {
+                        up_bytes = up_bytes.saturating_add(data.len() as u64);
+                        last_activity_at = Instant::now();
+                        let parts = match splitter.as_mut() {
+                            Some(sp) => sp.split_chunk(&data),
+                            None => vec![data],
+                        };
+                        for part in parts {
+                            if ws.send_binary(&part).await.is_err() {
+                                let _ = from_upstream.send(Vec::new()).await;
+                                wake.notify_one();
+                                return (up_bytes, down_bytes, Some(FailureClass::Network));
+                            }
+                        }
+                    }
+                    None => {
+                        client_done = true;
+                    }
+                }
+            }
+            read_res = ws.recv_event() => {
+                match read_res {
+                    Ok(TelegramWsEvent::Binary(payload)) => {
+                        down_bytes = down_bytes.saturating_add(payload.len() as u64);
+                        last_activity_at = Instant::now();
+                        let send_err = from_upstream.send(payload).await.is_err();
+                        wake.notify_one();
+                        if send_err {
+                            return (up_bytes, down_bytes, Some(FailureClass::ClientCancelled));
+                        }
+                    }
+                    Ok(TelegramWsEvent::Ping(payload)) => {
+                        last_activity_at = Instant::now();
+                        if ws.send_pong(&payload).await.is_err() {
+                            let _ = from_upstream.send(Vec::new()).await;
+                            wake.notify_one();
+                            return (up_bytes, down_bytes, Some(FailureClass::Network));
+                        }
+                    }
+                    Ok(TelegramWsEvent::Close(payload)) => {
+                        let _ = ws.send_close(&payload).await;
+                        let _ = from_upstream.send(Vec::new()).await;
+                        wake.notify_one();
+                        return (up_bytes, down_bytes, None);
+                    }
+                    Ok(TelegramWsEvent::Eof) => {
+                        let _ = from_upstream.send(Vec::new()).await;
+                        wake.notify_one();
+                        return (up_bytes, down_bytes, None);
+                    }
+                    Err(_) => {
+                        let _ = from_upstream.send(Vec::new()).await;
+                        wake.notify_one();
+                        return (up_bytes, down_bytes, Some(FailureClass::Network));
+                    }
+                }
+            }
+            _ = watchdog.tick() => {
+                let idle_limit = if client_done {
+                    TCP_HALF_CLOSE_TIMEOUT
+                } else {
+                    TCP_READ_IDLE_TIMEOUT
+                };
+                if last_activity_at.elapsed() >= idle_limit {
+                    let _ = from_upstream.send(Vec::new()).await;
+                    wake.notify_one();
+                    return (up_bytes, down_bytes, None);
+                }
+            }
+        }
+    }
+}
+
 async fn pump_tcp_stream(
     stream: &mut TcpStream,
     to_upstream: &mut mpsc::Receiver<Vec<u8>>,
     from_upstream: &mpsc::Sender<Vec<u8>>,
+    wake: &Notify,
     compat: Option<&bootfi_model::LocalCompatProfile>,
 ) -> (u64, u64, Option<FailureClass>) {
-    let mut up_bytes = 0u64;
-    let mut down_bytes = 0u64;
-    let mut first_write = true;
+    pump_tcp_stream_inner(
+        stream,
+        to_upstream,
+        from_upstream,
+        wake,
+        compat,
+        true,
+        0,
+        0,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn pump_tcp_stream_inner(
+    stream: &mut TcpStream,
+    to_upstream: &mut mpsc::Receiver<Vec<u8>>,
+    from_upstream: &mpsc::Sender<Vec<u8>>,
+    wake: &Notify,
+    compat: Option<&bootfi_model::LocalCompatProfile>,
+    mut first_write: bool,
+    initial_up: u64,
+    initial_down: u64,
+    mut restore_clamp_at_bytes: Option<u64>,
+) -> (u64, u64, Option<FailureClass>) {
+    let mut up_bytes = initial_up;
+    let mut down_bytes = initial_down;
     let mut client_done = false;
-    let mut rx_buf = vec![0u8; 16_384];
+    let mut rx_buf = vec![0u8; 32_768];
     let mut last_down_at = Instant::now();
     let mut last_activity_at = Instant::now();
     let mut watchdog = tokio::time::interval(Duration::from_secs(2));
@@ -1947,7 +3019,17 @@ async fn pump_tcp_stream(
                         let res = if first_write {
                             first_write = false;
                             if let Some(c) = compat {
-                                write_tcp_initial_with_compat(stream, &data, c).await
+                                let mut initial = data;
+                                if c.tls_record_split {
+                                    collect_tls_client_hello_tail(
+                                        &mut initial,
+                                        to_upstream,
+                                        &mut up_bytes,
+                                        &mut client_done,
+                                    )
+                                    .await;
+                                }
+                                write_tcp_initial_with_compat(stream, &initial, c).await
                             } else {
                                 stream.write_all(&data).await
                             }
@@ -1956,6 +3038,7 @@ async fn pump_tcp_stream(
                         };
                         if res.is_err() {
                             let _ = from_upstream.send(Vec::new()).await;
+                            wake.notify_one();
                             return (up_bytes, down_bytes, Some(FailureClass::Network));
                         }
                     }
@@ -1969,18 +3052,28 @@ async fn pump_tcp_stream(
                 match read_res {
                     Ok(0) => {
                         let _ = from_upstream.send(Vec::new()).await;
+                        wake.notify_one();
                         return (up_bytes, down_bytes, None);
                     }
                     Ok(n) => {
                         down_bytes = down_bytes.saturating_add(n as u64);
+                        if let Some(threshold) = restore_clamp_at_bytes {
+                            if down_bytes >= threshold {
+                                restore_tcp_window_clamp(stream);
+                                restore_clamp_at_bytes = None;
+                            }
+                        }
                         last_down_at = Instant::now();
                         last_activity_at = Instant::now();
-                        if from_upstream.send(rx_buf[..n].to_vec()).await.is_err() {
+                        let send_err = from_upstream.send(rx_buf[..n].to_vec()).await.is_err();
+                        wake.notify_one();
+                        if send_err {
                             return (up_bytes, down_bytes, Some(FailureClass::ClientCancelled));
                         }
                     }
                     Err(_) => {
                         let _ = from_upstream.send(Vec::new()).await;
+                        wake.notify_one();
                         return (up_bytes, down_bytes, Some(FailureClass::Network));
                     }
                 }
@@ -1991,6 +3084,7 @@ async fn pump_tcp_stream(
                     && last_down_at.elapsed() >= Duration::from_secs(BLACKHOLE_WATCHDOG_SECS)
                 {
                     let _ = from_upstream.send(Vec::new()).await;
+                    wake.notify_one();
                     return (up_bytes, down_bytes, Some(FailureClass::BlackholeZeroDownstream));
                 }
                 let idle_limit = if client_done {
@@ -2000,6 +3094,7 @@ async fn pump_tcp_stream(
                 };
                 if last_activity_at.elapsed() >= idle_limit {
                     let _ = from_upstream.send(Vec::new()).await;
+                    wake.notify_one();
                     return (up_bytes, down_bytes, None);
                 }
             }
@@ -2011,6 +3106,7 @@ async fn pump_generic_stream<S>(
     stream: &mut S,
     to_upstream: &mut mpsc::Receiver<Vec<u8>>,
     from_upstream: &mpsc::Sender<Vec<u8>>,
+    wake: &Notify,
 ) -> (u64, u64, Option<FailureClass>)
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -2018,7 +3114,7 @@ where
     let mut up_bytes = 0u64;
     let mut down_bytes = 0u64;
     let mut client_done = false;
-    let mut rx_buf = vec![0u8; 16_384];
+    let mut rx_buf = vec![0u8; 32_768];
     let mut last_down_at = Instant::now();
     let mut last_activity_at = Instant::now();
     let mut watchdog = tokio::time::interval(Duration::from_secs(2));
@@ -2036,6 +3132,7 @@ where
                         last_activity_at = Instant::now();
                         if stream.write_all(&data).await.is_err() {
                             let _ = from_upstream.send(Vec::new()).await;
+                            wake.notify_one();
                             return (up_bytes, down_bytes, Some(FailureClass::Network));
                         }
                     }
@@ -2049,18 +3146,22 @@ where
                 match read_res {
                     Ok(0) => {
                         let _ = from_upstream.send(Vec::new()).await;
+                        wake.notify_one();
                         return (up_bytes, down_bytes, None);
                     }
                     Ok(n) => {
                         down_bytes = down_bytes.saturating_add(n as u64);
                         last_down_at = Instant::now();
                         last_activity_at = Instant::now();
-                        if from_upstream.send(rx_buf[..n].to_vec()).await.is_err() {
+                        let send_err = from_upstream.send(rx_buf[..n].to_vec()).await.is_err();
+                        wake.notify_one();
+                        if send_err {
                             return (up_bytes, down_bytes, Some(FailureClass::ClientCancelled));
                         }
                     }
                     Err(_) => {
                         let _ = from_upstream.send(Vec::new()).await;
+                        wake.notify_one();
                         return (up_bytes, down_bytes, Some(FailureClass::Network));
                     }
                 }
@@ -2071,6 +3172,7 @@ where
                     && last_down_at.elapsed() >= Duration::from_secs(BLACKHOLE_WATCHDOG_SECS)
                 {
                     let _ = from_upstream.send(Vec::new()).await;
+                    wake.notify_one();
                     return (up_bytes, down_bytes, Some(FailureClass::BlackholeZeroDownstream));
                 }
                 let idle_limit = if client_done {
@@ -2080,6 +3182,7 @@ where
                 };
                 if last_activity_at.elapsed() >= idle_limit {
                     let _ = from_upstream.send(Vec::new()).await;
+                    wake.notify_one();
                     return (up_bytes, down_bytes, None);
                 }
             }
@@ -2116,12 +3219,18 @@ async fn run_session_loop(
         1,
         &cfg.profile.nodes,
     );
-    let netstack = TcpUserspaceStack::new(
+    let tun_dns_v4 = match cfg.tun_dns_ip {
+        IpAddr::V4(v4) => v4,
+        IpAddr::V6(_) => Ipv4Addr::new(10, 88, 0, 2),
+    };
+    let netstack = TcpUserspaceStack::new_with_tun_dns(
         usize::from(cfg.profile.mtu.tun_mtu),
         cfg.max_flows,
         cfg.max_total_queue_bytes,
+        tun_dns_v4,
         now_ms,
     );
+    let netstack_wake = Arc::new(Notify::new());
 
     let mut state = SessionState {
         session_id: cfg.session_id,
@@ -2129,6 +3238,7 @@ async fn run_session_loop(
         profile: cfg.profile,
         secrets: cfg.secrets,
         network: cfg.network,
+        tun_client_ipv4: cfg.tun_client_ipv4,
         tun_dns_ip: cfg.tun_dns_ip,
         tun_dns_ipv6: cfg.tun_dns_ipv6,
         direct_dns_server: cfg.direct_dns_server,
@@ -2140,12 +3250,16 @@ async fn run_session_loop(
         policy_version: 1,
         route_engine,
         netstack,
+        netstack_wake: Arc::clone(&netstack_wake),
         tcp_flow_meta: HashMap::new(),
         wg_tunnels: HashMap::new(),
         wg_flows: HashMap::new(),
         wg_dns_nat: Arc::new(Mutex::new(HashMap::new())),
         udp_nat: HashMap::new(),
         dns_cache: Arc::new(IsolatedDnsCache::default()),
+        doh_cache: Arc::new(DohWinnerCache::default()),
+        desync_cache: Arc::new(DesyncStrategyCache::default()),
+        tg_ws_cache: Arc::new(TelegramWsFailCache::default()),
         storm_sampler: IngressStormSampler::new(),
         events: EventRingBuffer::new(128),
         blocked_flows: 0,
@@ -2309,6 +3423,9 @@ async fn run_session_loop(
                         state.network = net;
                         state.route_engine.notify_network_change(ngen);
                         state.dns_cache.clear();
+                        state.doh_cache.clear();
+                        state.desync_cache.clear();
+                        state.tg_ws_cache.clear();
                         // Tear down WireGuard sockets/flows so endpoints re-resolve & rebind to new link.
                         for (_, entry) in state.wg_tunnels.drain() {
                             entry.shutdown();
@@ -2386,7 +3503,11 @@ async fn run_session_loop(
                             });
                         }
                         if !bh {
-                            let sample = if failure.is_none() {
+                            let is_silent_udp_idle = proto == TransportProto::Udp
+                                && failure.is_none()
+                                && down_bytes == 0
+                                && rtt_ms.is_none();
+                            let sample = if failure.is_none() && !is_silent_udp_idle {
                                 let lat = rtt_ms.unwrap_or(10).max(1);
                                 let approx_kbps = if down_bytes > 0 {
                                     ((down_bytes * 8) / u64::from(lat)).clamp(64, 500_000) as u32
@@ -2528,6 +3649,14 @@ async fn run_session_loop(
                     }
                 }
             }
+            _ = netstack_wake.notified(), if state.netstack.active_flow_count() > 0 => {
+                let now = state.clock.now_ms();
+                let out = state.netstack.process_packet(None, now);
+                for p in out {
+                    let _ = state.tun_out_tx.try_send(p);
+                }
+                state.cleanup_finished_tcp_meta();
+            }
             _ = stack_tick.tick(), if state.netstack.active_flow_count() > 0 => {
                 let now = state.clock.now_ms();
                 let out = state.netstack.process_packet(None, now);
@@ -2628,17 +3757,54 @@ async fn resolve_host_port(
     }
 }
 
-async fn resolve_bootstrap_or_host(
+async fn resolve_bootstrap_candidates(
     host: &str,
     port: u16,
     bootstrap_ips: &[String],
     prefer_ipv4: bool,
     timeout: Duration,
-) -> Option<SocketAddr> {
+) -> Vec<SocketAddr> {
+    let mut v4 = Vec::new();
+    let mut v6 = Vec::new();
     for raw in bootstrap_ips {
         if let Ok(ip) = raw.parse::<IpAddr>() {
-            return Some(SocketAddr::new(ip, port));
+            let sa = SocketAddr::new(ip, port);
+            if sa.is_ipv4() {
+                v4.push(sa);
+            } else {
+                v6.push(sa);
+            }
         }
     }
-    resolve_host_port(host, port, true, prefer_ipv4, timeout).await
+    let mut out = if prefer_ipv4 {
+        v4.into_iter().chain(v6).collect::<Vec<_>>()
+    } else {
+        let mut combined = v4;
+        combined.extend(v6);
+        combined
+    };
+    if out.is_empty() {
+        if let Some(sa) = resolve_host_port(host, port, true, prefer_ipv4, timeout).await {
+            out.push(sa);
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bootfi_transport::{build_dns_query, dns_response_rcode, extract_dns_answers};
+
+    #[test]
+    fn prefer_ipv4_nodata_response_sets_noerror_zero_answers() -> Result<(), TransportError> {
+        let query = build_dns_query(0x4242, "www.youtube.com", 28)?;
+        let resp = build_dns_nodata_response(&query)
+            .ok_or_else(|| TransportError::Protocol("nodata build failed".to_string()))?;
+        assert_eq!(dns_response_rcode(&resp), Some(0));
+        let (ips, _) = extract_dns_answers(&resp)
+            .ok_or_else(|| TransportError::Protocol("answer parse failed".to_string()))?;
+        assert!(ips.is_empty());
+        Ok(())
+    }
 }

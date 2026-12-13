@@ -15,6 +15,7 @@ use tokio_rustls::TlsConnector;
 pub struct TlsClientProfile {
     pub classical_curves_only: bool,
     pub extra_roots_pem: Vec<Vec<u8>>,
+    pub alpn_http11: bool,
 }
 
 static BASE_ROOT_STORE: OnceLock<RootCertStore> = OnceLock::new();
@@ -87,11 +88,14 @@ pub fn build_tls_client_config(
         ];
     }
 
-    let config = ClientConfig::builder_with_provider(Arc::new(provider))
+    let mut config = ClientConfig::builder_with_provider(Arc::new(provider))
         .with_safe_default_protocol_versions()
         .map_err(|e| TransportError::InvalidConfig(e.to_string()))?
         .with_root_certificates(roots)
         .with_no_client_auth();
+    if profile.alpn_http11 {
+        config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    }
 
     Ok(Arc::new(config))
 }

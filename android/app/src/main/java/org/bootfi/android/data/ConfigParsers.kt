@@ -76,7 +76,38 @@ object ConfigParsers {
         val keepalive = peer["persistentkeepalive"]?.toIntOrNull()?.takeIf { it > 0 } ?: 25
         val psk = peer["presharedkey"]?.takeIf { it.isNotBlank() }
 
-        val id = "wg_" + UUID.randomUUID().toString().take(8)
+        val awgKeys = listOf("jc", "jmin", "jmax", "s1", "s2", "h1", "h2", "h3", "h4")
+        val awg = if (awgKeys.any { it in iface }) {
+            fun parseAwgInt(k: String, def: Int): Int {
+                val raw = iface[k] ?: return def
+                return raw.toIntOrNull()
+                    ?: throw IllegalArgumentException("Invalid integer for $k: '$raw'")
+            }
+            fun parseAwgLong(k: String, def: Long): Long {
+                val raw = iface[k] ?: return def
+                return raw.toLongOrNull()
+                    ?: throw IllegalArgumentException("Invalid header integer for $k: '$raw'")
+            }
+            NodeKind.AmneziaWgConfig(
+                jc = parseAwgInt("jc", 0),
+                jmin = parseAwgInt("jmin", 0),
+                jmax = parseAwgInt("jmax", 0),
+                s1 = parseAwgInt("s1", 0),
+                s2 = parseAwgInt("s2", 0),
+                h1 = parseAwgLong("h1", 1L),
+                h2 = parseAwgLong("h2", 2L),
+                h3 = parseAwgLong("h3", 3L),
+                h4 = parseAwgLong("h4", 4L),
+            ).also { parsedAwg ->
+                parsedAwg.validate()?.let { err ->
+                    throw IllegalArgumentException("Invalid AmneziaWG config: $err")
+                }
+            }
+        } else {
+            null
+        }
+
+        val id = (if (awg != null) "awg_" else "wg_") + UUID.randomUUID().toString().take(8)
         val privRef = "${id}_priv"
         val pskRef = if (psk != null) "${id}_psk" else null
 
@@ -88,7 +119,7 @@ object ConfigParsers {
         ParsedNodeImport(
             node = NodeConfig(
                 id = id,
-                name = "WG $host",
+                name = if (awg != null) "AWG $host" else "WG $host",
                 enabled = true,
                 priority = priority,
                 kind = NodeKind.WireGuard(
@@ -102,6 +133,7 @@ object ConfigParsers {
                     allowedIps = allowedIps,
                     keepaliveSecs = keepalive,
                     mtu = mtu,
+                    obfuscation = awg,
                 ),
             ),
             secrets = secrets,

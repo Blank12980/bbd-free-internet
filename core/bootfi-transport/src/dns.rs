@@ -1,7 +1,8 @@
 use crate::error::TransportError;
+use crate::local_compat::DesyncFirstWriteStream;
 use crate::socket::{bind_udp_protected, connect_tcp_protected, SocketProtector};
 use crate::tls::{connect_tls_stream, TlsClientProfile};
-use bootfi_model::{is_private_or_lan_ip, NetworkGeneration, PolicyVersion};
+use bootfi_model::{is_private_or_lan_ip, LocalCompatProfile, NetworkGeneration, PolicyVersion};
 use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -107,6 +108,12 @@ pub fn build_dns_error_response(query: &[u8], rcode: u8) -> Option<Vec<u8>> {
     resp[3] = 0x80 | (rcode & 0x0f); // RA=1, RCODE
     resp[6..12].fill(0); // ANCOUNT=0, NSCOUNT=0, ARCOUNT=0
     Some(resp)
+}
+
+/// Builds an empty `NOERROR` (NODATA) DNS response preserving transaction ID and question,
+/// used when `prefer_ipv4` suppresses AAAA (`qtype=28`) queries on IPv4-capable links.
+pub fn build_dns_nodata_response(query: &[u8]) -> Option<Vec<u8>> {
+    build_dns_error_response(query, 0)
 }
 
 /// Returns the DNS RCODE (`0` = NOERROR) from a wire response packet.
@@ -472,4 +479,21 @@ pub async fn resolve_dns_doh(
 ) -> Result<Vec<u8>, TransportError> {
     let tcp = connect_tcp_protected(server, timeout, protector, true).await?;
     resolve_dns_doh_over_stream(tcp, host_header, path, query, tls_profile, timeout).await
+}
+
+/// Resolves a raw DNS wire query over DoH while applying local TLS ClientHello desync on connect.
+#[allow(clippy::too_many_arguments)]
+pub async fn resolve_dns_doh_desync(
+    server: SocketAddr,
+    host_header: &str,
+    path: &str,
+    query: &[u8],
+    tls_profile: &TlsClientProfile,
+    compat: &LocalCompatProfile,
+    timeout: Duration,
+    protector: &dyn SocketProtector,
+) -> Result<Vec<u8>, TransportError> {
+    let tcp = connect_tcp_protected(server, timeout, protector, true).await?;
+    let desync = DesyncFirstWriteStream::new(tcp, compat.clone());
+    resolve_dns_doh_over_stream(desync, host_header, path, query, tls_profile, timeout).await
 }

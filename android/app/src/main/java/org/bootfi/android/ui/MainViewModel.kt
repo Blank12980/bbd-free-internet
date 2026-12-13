@@ -1,7 +1,10 @@
 package org.bootfi.android.ui
 
 import android.app.Application
+import android.content.Context
 import android.content.Intent
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.Dispatchers
@@ -11,18 +14,29 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.drop
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
 import org.bootfi.android.BuildConfig
 import org.bootfi.android.R
+import org.bootfi.android.data.AppLanguage
 import org.bootfi.android.data.AppUpdateInfo
+import org.bootfi.android.data.BootfiDefaultPresets
+import org.bootfi.android.data.BootfiErrorTranslator
 import org.bootfi.android.data.BootfiJson
+import org.bootfi.android.data.BootfiLocaleHelper
+import org.bootfi.android.data.CfProxyDomainUpdater
 import org.bootfi.android.data.ConfigParsers
 import org.bootfi.android.data.EncryptedSecretBackend
 import org.bootfi.android.data.GitHubUpdater
 import org.bootfi.android.data.InstalledAppEntry
 import org.bootfi.android.data.InstalledAppsRepository
+import org.bootfi.android.data.LearnedNetworkStrategy
+import org.bootfi.android.data.NetworkStrategyKey
 import org.bootfi.android.data.ProfileRepository
 import org.bootfi.android.data.ProfileSanitizer
 import org.bootfi.android.data.SecretStore
@@ -30,19 +44,29 @@ import org.bootfi.android.data.UpdateCheckResult
 import org.bootfi.android.data.UpdateDownloadResult
 import org.bootfi.android.model.AppRule
 import org.bootfi.android.model.AppRuleKind
+import org.bootfi.android.model.AutoTunePhase
+import org.bootfi.android.model.AutoTuneSnapshot
+import org.bootfi.android.model.AvailabilityDiagMode
+import org.bootfi.android.model.AvailabilityDiagReportDto
+import org.bootfi.android.model.AvailabilityDiagRequestDto
 import org.bootfi.android.model.CaptivePortalPolicy
+import org.bootfi.android.model.DiagProgressEventDto
 import org.bootfi.android.model.DnsConfig
 import org.bootfi.android.model.KillSwitchMode
 import org.bootfi.android.model.LanPolicy
+import org.bootfi.android.model.LocalCompatFormatters
 import org.bootfi.android.model.MtuConfig
 import org.bootfi.android.model.NodeConfig
 import org.bootfi.android.model.NodeKind
 import org.bootfi.android.model.ProbeNodeResponseDto
 import org.bootfi.android.model.ProfileConfig
 import org.bootfi.android.model.ScopeConfig
+import org.bootfi.android.model.StrategyControlMode
+import org.bootfi.android.model.TcpDesyncMode
 import org.bootfi.android.model.ValidationReportDto
 import org.bootfi.android.nativebridge.NativeCallbacks
 import org.bootfi.android.nativebridge.NativeEngine
+import org.bootfi.android.service.AutonomousStrategyPlanner
 import org.bootfi.android.service.BootfiVpnService
 import org.bootfi.android.service.ServiceController
 import org.bootfi.android.service.ServiceSnapshot
@@ -51,6 +75,7 @@ import org.bootfi.android.ui.components.BootfiToast
 import org.bootfi.android.ui.components.ToastTone
 import org.bootfi.android.ui.theme.BootfiContrastSolver
 import org.bootfi.android.ui.theme.BootfiThemeMode
+import org.bootfi.android.ui.theme.DEFAULT_ACCENT_HEX
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicLong
 
@@ -92,7 +117,7 @@ data class MainUiState(
     val probingNodes: Set<String> = emptySet(),
     val probeAllProgress: ProbeAllProgress? = null,
     val startOnBoot: Boolean = false,
-    val autoCheckUpdates: Boolean = false,
+    val autoCheckUpdates: Boolean = true,
     val showLockdownStopDialog: Boolean = false,
     val validationBanner: String? = null,
     val infoBanner: String? = null,
@@ -100,13 +125,19 @@ data class MainUiState(
     val importPreviewValidation: ValidationReportDto? = null,
     val diagnosticsPreview: String = "",
     val diagnosticsLoading: Boolean = false,
+    val availabilityDiagRunning: AvailabilityDiagMode? = null,
+    val availabilityDiagReport: AvailabilityDiagReportDto? = null,
+    val strategyControlMode: StrategyControlMode = StrategyControlMode.AUTONOMOUS,
+    val learnedNetworksCount: Int = 0,
+    val cfProxyDomainsRefreshing: Boolean = false,
     val updateChecking: Boolean = false,
     val updateDownloading: Boolean = false,
     val updateProgress: UpdateDownloadProgress? = null,
     val updateInfo: AppUpdateInfo? = null,
     val updateStatusMessage: String? = null,
-    val themeMode: BootfiThemeMode = BootfiThemeMode.DARK,
-    val accentHex: String = "#2563EB",
+    val themeMode: BootfiThemeMode = BootfiThemeMode.SYSTEM,
+    val accentHex: String = DEFAULT_ACCENT_HEX,
+    val appLanguage: AppLanguage = AppLanguage.SYSTEM,
     val toasts: List<BootfiToast> = emptyList(),
     val dev: DevUiSettings = DevUiSettings(),
 ) {
@@ -114,9 +145,11 @@ data class MainUiState(
         get() = dev.forceTopLoader ||
             dev.timedSkeleton ||
             service.runState == VpnRunState.STARTING ||
+            service.autoTune.phase == AutoTunePhase.PROBING ||
             probingNodes.isNotEmpty() ||
             probeAllProgress != null ||
             diagnosticsLoading ||
+            availabilityDiagRunning != null ||
             updateChecking ||
             updateDownloading
 
@@ -150,6 +183,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _importValidation = MutableStateFlow<ValidationReportDto?>(null)
     private val _diagPreview = MutableStateFlow("")
     private val _diagLoading = MutableStateFlow(false)
+    private val _availabilityDiagRunning = MutableStateFlow<AvailabilityDiagMode?>(null)
+    private val _availabilityDiagReport = MutableStateFlow<AvailabilityDiagReportDto?>(null)
     private val _updateChecking = MutableStateFlow(false)
     private val _updateDownloading = MutableStateFlow(false)
     private val _updateProgress = MutableStateFlow<UpdateDownloadProgress?>(null)
@@ -157,6 +192,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _updateStatusMsg = MutableStateFlow<String?>(null)
     private val _themeMode = MutableStateFlow(BootfiThemeMode.fromId(profileRepo.getThemeMode()))
     private val _accentHex = MutableStateFlow(BootfiContrastSolver.normalizeHex(profileRepo.getAccentHex()))
+    private val _appLanguage = MutableStateFlow(profileRepo.getAppLanguage())
+    private val _strategyControlMode = MutableStateFlow(profileRepo.getStrategyControlMode())
+    private val _learnedNetworksCount = MutableStateFlow(profileRepo.listLearnedNetworkStrategies().size)
+    private val _cfProxyRefreshing = MutableStateFlow(false)
+    private val _localAutoTuneOverride = MutableStateFlow<AutoTuneSnapshot?>(null)
     private val _toasts = MutableStateFlow<List<BootfiToast>>(emptyList())
     private val _dev = MutableStateFlow(
         DevUiSettings(devModeEnabled = profileRepo.isDevModeEnabled(BuildConfig.DEBUG)),
@@ -188,6 +228,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private data class DiagUpdateExtra(
         val diagPreview: String,
         val diagLoading: Boolean,
+        val availabilityDiagRunning: AvailabilityDiagMode?,
+        val availabilityDiagReport: AvailabilityDiagReportDto?,
         val updateChecking: Boolean,
         val updateDownloading: Boolean,
         val updateProgress: UpdateDownloadProgress?,
@@ -198,6 +240,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private data class VisualExtra(
         val themeMode: BootfiThemeMode,
         val accentHex: String,
+        val appLanguage: AppLanguage,
+        val strategyControlMode: StrategyControlMode,
+        val learnedNetworksCount: Int,
+        val cfProxyRefreshing: Boolean,
+        val localAutoTune: AutoTuneSnapshot?,
         val toasts: List<BootfiToast>,
         val dev: DevUiSettings,
     )
@@ -238,10 +285,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         combine(_diagPreview, _diagLoading, _updateChecking) { dp, dl, uc -> Triple(dp, dl, uc) },
         combine(_updateDownloading, _updateProgress) { ud, up -> ud to up },
         combine(_updateInfo, _updateStatusMsg) { ui, um -> ui to um },
-    ) { g1, g2, g3 ->
+        combine(_availabilityDiagRunning, _availabilityDiagReport) { ar, rep -> ar to rep },
+    ) { g1, g2, g3, avail ->
         DiagUpdateExtra(
             diagPreview = g1.first,
             diagLoading = g1.second,
+            availabilityDiagRunning = avail.first,
+            availabilityDiagReport = avail.second,
             updateChecking = g1.third,
             updateDownloading = g2.first,
             updateProgress = g2.second,
@@ -251,12 +301,25 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private val visualExtraFlow = combine(
-        _themeMode,
-        _accentHex,
+        combine(_themeMode, _accentHex, _appLanguage) { m, a, l -> Triple(m, a, l) },
+        combine(_strategyControlMode, _learnedNetworksCount, _localAutoTuneOverride) { cm, lc, loc ->
+            Triple(cm, lc, loc)
+        },
+        _cfProxyRefreshing,
         _toasts,
         _dev,
-    ) { mode, accent, toasts, dev ->
-        VisualExtra(mode, accent, toasts, dev)
+    ) { themeTriple, autoTriple, cfRefreshing, toasts, dev ->
+        VisualExtra(
+            themeMode = themeTriple.first,
+            accentHex = themeTriple.second,
+            appLanguage = themeTriple.third,
+            strategyControlMode = autoTriple.first,
+            learnedNetworksCount = autoTriple.second,
+            cfProxyRefreshing = cfRefreshing,
+            localAutoTune = autoTriple.third,
+            toasts = toasts,
+            dev = dev,
+        )
     }
 
     val uiState: StateFlow<MainUiState> = combine(
@@ -266,11 +329,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         diagUpdateExtraFlow,
         visualExtraFlow,
     ) { base, apps, settings, diagUpd, visual ->
+        val rawSvc = base.third
+        val mergedSvc = if (rawSvc.sessionId == null && visual.localAutoTune != null) {
+            rawSvc.copy(autoTune = visual.localAutoTune)
+        } else {
+            rawSvc
+        }
         MainUiState(
             onboardingDone = base.first,
             profile = base.second,
             savedProfiles = apps.savedProfiles,
-            service = base.third,
+            service = mergedSvc,
             installedApps = apps.apps,
             appsLoading = apps.appsLoading,
             includeSystemApps = apps.includeSystem,
@@ -286,6 +355,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             importPreviewValidation = settings.importVal,
             diagnosticsPreview = diagUpd.diagPreview,
             diagnosticsLoading = diagUpd.diagLoading,
+            availabilityDiagRunning = diagUpd.availabilityDiagRunning,
+            availabilityDiagReport = diagUpd.availabilityDiagReport,
+            strategyControlMode = visual.strategyControlMode,
+            learnedNetworksCount = visual.learnedNetworksCount,
+            cfProxyDomainsRefreshing = visual.cfProxyRefreshing,
             updateChecking = diagUpd.updateChecking,
             updateDownloading = diagUpd.updateDownloading,
             updateProgress = diagUpd.updateProgress,
@@ -293,6 +367,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             updateStatusMessage = diagUpd.updateMsg,
             themeMode = visual.themeMode,
             accentHex = visual.accentHex,
+            appLanguage = visual.appLanguage,
             toasts = visual.toasts,
             dev = visual.dev,
         )
@@ -305,8 +380,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             savedProfiles = _savedProfiles.value,
             startOnBoot = _startOnBoot.value,
             autoCheckUpdates = _autoCheckUpdates.value,
+            strategyControlMode = _strategyControlMode.value,
+            learnedNetworksCount = _learnedNetworksCount.value,
             themeMode = _themeMode.value,
             accentHex = _accentHex.value,
+            appLanguage = _appLanguage.value,
             dev = _dev.value,
         ),
     )
@@ -316,10 +394,43 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (_autoCheckUpdates.value) {
             checkForUpdates(quiet = true)
         }
+        viewModelScope.launch {
+            BootfiVpnService.globalState
+                .map { it.profileSyncSeq }
+                .distinctUntilChanged()
+                .drop(1)
+                .collect {
+                    _profile.value = profileRepo.loadActive()
+                    _savedProfiles.value = profileRepo.listSavedProfiles()
+                    _learnedNetworksCount.value = profileRepo.listLearnedNetworkStrategies().size
+                }
+        }
+        viewModelScope.launch {
+            BootfiVpnService.globalState
+                .map { it.autoTune.lastReport }
+                .distinctUntilChanged()
+                .collect { rep ->
+                    if (rep != null) {
+                        _availabilityDiagReport.value = rep
+                    }
+                }
+        }
     }
 
+    private fun localizedContext(): Context =
+        BootfiLocaleHelper.wrapContext(getApplication(), _appLanguage.value)
+
+    private fun isRussianUi(): Boolean =
+        localizedContext().resources.configuration.locales[0].language.equals("ru", ignoreCase = true)
+
     private fun appStr(resId: Int, vararg args: Any): String =
-        getApplication<Application>().getString(resId, *args)
+        localizedContext().getString(resId, *args)
+
+    fun setAppLanguage(lang: AppLanguage) {
+        if (_appLanguage.value == lang) return
+        profileRepo.setAppLanguage(lang)
+        _appLanguage.value = lang
+    }
 
     fun setThemeMode(mode: BootfiThemeMode) {
         _themeMode.value = mode
@@ -460,7 +571,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
         val validation = validateProfileWithCore(_profile.value)
         if (!validation.valid) {
-            val msg = validation.errors.firstOrNull()?.message ?: "Profile validation failed"
+            val firstErr = validation.errors.firstOrNull()
+            val msg = if (firstErr != null) {
+                BootfiErrorTranslator.translateValidation(firstErr.code, firstErr.message, isRussianUi())
+            } else {
+                BootfiErrorTranslator.translateError("Profile validation failed", isRussianUi())
+            }
             _validationBanner.value = msg
             pushToast(appStr(R.string.banner_validation_title), msg, ToastTone.ERR)
             return
@@ -679,7 +795,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 true
             },
             onFailure = { err ->
-                val msg = err.message ?: "Import failed"
+                val msg = BootfiErrorTranslator.translateError(err.message ?: "Import failed", isRussianUi())
                 _validationBanner.value = msg
                 pushToast(appStr(R.string.banner_validation_title), msg, ToastTone.ERR)
                 false
@@ -735,7 +851,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             } else {
                 pushToast(
                     title = node.name,
-                    detail = parsed.error ?: appStr(R.string.probe_failed),
+                    detail = parsed.error?.let { BootfiErrorTranslator.translateError(it, isRussianUi()) }
+                        ?: appStr(R.string.probe_failed),
                     tone = ToastTone.ERR,
                 )
             }
@@ -787,7 +904,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _validationBanner.value = null
             pushToast(appStr(R.string.dev_validate_ok), tone = ToastTone.OK)
         } else {
-            val msg = report.errors.firstOrNull()?.message ?: "Invalid profile"
+            val firstErr = report.errors.firstOrNull()
+            val msg = if (firstErr != null) {
+                BootfiErrorTranslator.translateValidation(firstErr.code, firstErr.message, isRussianUi())
+            } else {
+                BootfiErrorTranslator.translateError("Invalid profile", isRussianUi())
+            }
             _validationBanner.value = msg
             pushToast(appStr(R.string.banner_validation_title), msg, ToastTone.ERR)
         }
@@ -805,29 +927,183 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun updateLocalCompatConfig(
         enabled: Boolean,
-        splitPos: Int?,
-        tlsSplit: Boolean,
-        quicV2: Boolean,
-        udpDecoyCount: Int,
-        udplenPadding: Int,
-        preferIpv4: Boolean,
+        updated: NodeKind.LocalCompat,
     ) {
-        val existing = _profile.value.nodes.firstOrNull { it.kind is NodeKind.LocalCompat }
-        val node = NodeConfig(
-            id = existing?.id ?: "local_compat",
-            name = existing?.name ?: "Local Compatibility",
-            enabled = enabled,
-            priority = existing?.priority ?: 90,
-            kind = NodeKind.LocalCompat(
-                tcpSplitPos = splitPos,
-                tlsRecordSplit = tlsSplit,
-                udpDecoyCount = udpDecoyCount.coerceIn(0, 8),
-                quicUpgradeV2 = quicV2,
-                udplenPadding = udplenPadding.coerceIn(0, 512),
-                preferIpv4 = preferIpv4,
-            ),
+        val clean = updated.copy(
+            tcpSplitPos = updated.tcpSplitPos?.coerceIn(1, 64),
+            udpDecoyCount = updated.udpDecoyCount.coerceIn(0, 8),
+            udplenPadding = updated.udplenPadding.coerceIn(0, 512),
+            splitDelayMs = updated.splitDelayMs.coerceIn(0, 50),
+            fakeTtl = updated.fakeTtl.coerceIn(0, 32),
+            tcpMss = updated.tcpMss?.coerceIn(88, 1460),
         )
-        addOrUpdateNode(node)
+        val hasAnyCompat = _profile.value.nodes.any { it.kind is NodeKind.LocalCompat }
+        val nextNodes = if (hasAnyCompat) {
+            _profile.value.nodes.map { node ->
+                if (node.kind is NodeKind.LocalCompat) {
+                    node.copy(enabled = enabled, kind = clean)
+                } else {
+                    node
+                }
+            }
+        } else {
+            _profile.value.nodes + NodeConfig(
+                id = "local_compat",
+                name = "Local Compatibility",
+                enabled = enabled,
+                priority = 90,
+                kind = clean,
+            )
+        }
+        if (applyProfileUpdate(_profile.value.copy(nodes = nextNodes))) {
+            pushToast(appStr(R.string.toast_node_saved), tone = ToastTone.OK)
+        }
+    }
+
+    fun updateTelegramWsRelayUrl(rawUrl: String) {
+        val cleanUrl = rawUrl.trim().ifEmpty { null }
+        val hasAnyCompat = _profile.value.nodes.any { it.kind is NodeKind.LocalCompat }
+        val nextNodes = if (hasAnyCompat) {
+            _profile.value.nodes.map { node ->
+                val compat = node.kind as? NodeKind.LocalCompat ?: return@map node
+                node.copy(
+                    kind = compat.copy(
+                        telegramWsBridge = if (cleanUrl != null) true else compat.telegramWsBridge,
+                        telegramWsRelayUrl = cleanUrl,
+                    ),
+                )
+            }
+        } else {
+            _profile.value.nodes + NodeConfig(
+                id = "local_compat",
+                name = "Local Compatibility",
+                enabled = true,
+                priority = 90,
+                kind = NodeKind.LocalCompat(
+                    telegramWsBridge = cleanUrl != null,
+                    telegramWsRelayUrl = cleanUrl,
+                ),
+            )
+        }
+        if (applyProfileUpdate(_profile.value.copy(nodes = nextNodes))) {
+            pushToast(appStr(R.string.net_tg_relay_saved), detail = cleanUrl, tone = ToastTone.OK)
+            if (BootfiVpnService.globalState.value.sessionId != null) {
+                controller.triggerAutoTuneNow()
+            }
+        }
+    }
+
+    fun updateTelegramCfProxyConfig(enabled: Boolean, ws80: Boolean, rawDomains: String) {
+        val parsedDomains = LocalCompatFormatters.parseCfProxyDomains(rawDomains)
+        val hasAnyCompat = _profile.value.nodes.any { it.kind is NodeKind.LocalCompat }
+        val nextNodes = if (hasAnyCompat) {
+            _profile.value.nodes.map { node ->
+                val compat = node.kind as? NodeKind.LocalCompat ?: return@map node
+                node.copy(
+                    kind = compat.copy(
+                        telegramWsBridge = if (enabled) true else compat.telegramWsBridge,
+                        telegramCfProxyEnabled = enabled,
+                        telegramCfProxyWs80 = ws80,
+                        telegramCfProxyDomains = parsedDomains,
+                    ),
+                )
+            }
+        } else {
+            _profile.value.nodes + NodeConfig(
+                id = "local_compat",
+                name = "Local Compatibility",
+                enabled = true,
+                priority = 90,
+                kind = NodeKind.LocalCompat(
+                    telegramWsBridge = enabled,
+                    telegramCfProxyEnabled = enabled,
+                    telegramCfProxyWs80 = ws80,
+                    telegramCfProxyDomains = parsedDomains,
+                ),
+            )
+        }
+        if (applyProfileUpdate(_profile.value.copy(nodes = nextNodes))) {
+            pushToast(appStr(R.string.net_tg_cf_proxy_saved), tone = ToastTone.OK)
+            if (BootfiVpnService.globalState.value.sessionId != null) {
+                controller.triggerAutoTuneNow()
+            }
+        }
+    }
+
+    fun refreshTelegramCfProxyDomains() {
+        if (_cfProxyRefreshing.value) return
+        _cfProxyRefreshing.value = true
+        viewModelScope.launch {
+            val result = withContext(Dispatchers.IO) { CfProxyDomainUpdater.fetchUpstreamDomains() }
+            _cfProxyRefreshing.value = false
+            result.fold(
+                onSuccess = { fetched ->
+                    val hasAnyCompat = _profile.value.nodes.any { it.kind is NodeKind.LocalCompat }
+                    val nextNodes = if (hasAnyCompat) {
+                        _profile.value.nodes.map { node ->
+                            val compat = node.kind as? NodeKind.LocalCompat ?: return@map node
+                            node.copy(
+                                kind = compat.copy(
+                                    telegramWsBridge = true,
+                                    telegramCfProxyEnabled = true,
+                                    telegramCfProxyDomains = fetched,
+                                ),
+                            )
+                        }
+                    } else {
+                        _profile.value.nodes + NodeConfig(
+                            id = "local_compat",
+                            name = "Local Compatibility",
+                            enabled = true,
+                            priority = 90,
+                            kind = NodeKind.LocalCompat(
+                                telegramWsBridge = true,
+                                telegramCfProxyEnabled = true,
+                                telegramCfProxyDomains = fetched,
+                            ),
+                        )
+                    }
+                    if (applyProfileUpdate(_profile.value.copy(nodes = nextNodes))) {
+                        pushToast(
+                            appStr(R.string.net_tg_cf_proxy_refreshed_fmt, fetched.size),
+                            tone = ToastTone.OK,
+                        )
+                        if (BootfiVpnService.globalState.value.sessionId != null) {
+                            controller.triggerAutoTuneNow()
+                        }
+                    }
+                },
+                onFailure = { err ->
+                    val ru = isRussianUi()
+                    pushToast(
+                        title = appStr(R.string.net_tg_cf_proxy_refresh_failed),
+                        detail = BootfiErrorTranslator.translateError(err.message, ru),
+                        tone = ToastTone.ERR,
+                    )
+                },
+            )
+        }
+    }
+
+    fun applyBuiltinPreset(presetId: String) {
+        val spec = BootfiDefaultPresets.findById(presetId) ?: return
+        val previous = _profile.value
+        val target = spec.profile
+        if (applyProfileUpdate(target)) {
+            profileRepo.saveNamedProfile(target)
+            _savedProfiles.value = profileRepo.listSavedProfiles()
+            pushToast(
+                title = appStr(R.string.toast_profile_applied),
+                detail = target.name,
+                tone = ToastTone.OK,
+                actionLabel = appStr(R.string.action_undo),
+                onAction = {
+                    if (applyProfileUpdate(previous)) {
+                        pushToast(appStr(R.string.toast_profile_restored), detail = previous.name, tone = ToastTone.OK)
+                    }
+                },
+            )
+        }
     }
 
     fun saveCurrentAsNamedProfile(name: String) {
@@ -878,7 +1154,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _importValidation.value = validateProfileWithCore(prof)
         }.onFailure { err ->
             _importPreview.value = null
-            val msg = "Import parse failed: ${err.message}"
+            val msg = BootfiErrorTranslator.translateError("Import parse failed: ${err.message}", isRussianUi())
             _validationBanner.value = msg
             pushToast(appStr(R.string.banner_validation_title), msg, ToastTone.ERR)
         }
@@ -924,6 +1200,351 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun runAvailabilityDiagnostics(mode: AvailabilityDiagMode) {
+        if (_availabilityDiagRunning.value != null) return
+        _availabilityDiagRunning.value = mode
+        viewModelScope.launch(Dispatchers.IO) {
+            val delayMs = _dev.value.artificialDelayMs
+            if (delayMs > 0L) delay(delayMs)
+            val compat = _profile.value.nodes
+                .firstOrNull { it.enabled && it.kind is NodeKind.LocalCompat }
+                ?.kind as? NodeKind.LocalCompat
+                ?: (_profile.value.nodes.firstOrNull { it.kind is NodeKind.LocalCompat }?.kind as? NodeKind.LocalCompat)
+                ?: NodeKind.LocalCompat()
+            val req = AvailabilityDiagRequestDto(mode = mode, compatProfile = compat)
+            val callbacks = object : NativeCallbacks {
+                override fun protectSocket(fd: Int): Boolean =
+                    BootfiVpnService.protectSocketIfRunning(fd)
+
+                override fun getConnectionOwnerUid(
+                    protocol: Int,
+                    srcIp: String,
+                    srcPort: Int,
+                    dstIp: String,
+                    dstPort: Int,
+                ): Int = -1
+
+                override fun getPackageForUid(uid: Int): String = ""
+                override fun onEngineEvent(eventJson: String) {}
+            }
+            val raw = runCatching {
+                NativeEngine.nativeRunDiagnostics(BootfiJson.encodeToString(req), callbacks)
+            }.getOrNull()
+            val parsed = raw?.let { jsonStr ->
+                runCatching { BootfiJson.decodeFromString<AvailabilityDiagReportDto>(jsonStr) }.getOrNull()
+            } ?: AvailabilityDiagReportDto(
+                ok = false,
+                mode = mode,
+                error = appStr(R.string.avail_diag_failed),
+            )
+            _availabilityDiagReport.value = parsed
+            _availabilityDiagRunning.value = null
+            if (parsed.ok) {
+                val s = parsed.summary
+                pushToast(
+                    title = appStr(R.string.avail_diag_done_fmt, parsed.elapsedMs),
+                    detail = appStr(
+                        R.string.avail_diag_counts_fmt,
+                        s.directOkCount,
+                        s.bypassOkCount,
+                        s.blockedCount,
+                    ),
+                    tone = if (s.blockedCount == 0) ToastTone.OK else ToastTone.WARN,
+                )
+            } else {
+                val errMsg = BootfiErrorTranslator.translateError(
+                    parsed.error ?: appStr(R.string.avail_diag_failed),
+                    isRussianUi(),
+                )
+                pushToast(
+                    title = appStr(R.string.avail_diag_title),
+                    detail = errMsg,
+                    tone = ToastTone.ERR,
+                )
+            }
+        }
+    }
+
+    private fun resolveCurrentNetworkStrategyKey(): String? {
+        val ns = BootfiVpnService.globalState.value.networkState
+        NetworkStrategyKey.fromNetworkState(ns.transport, ns.dnsServers)?.let { return it }
+
+        val ctx = getApplication<Application>()
+        val cm = ctx.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return null
+        val net = cm.activeNetwork ?: return null
+        val caps = cm.getNetworkCapabilities(net) ?: return null
+        if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) return null
+        val transport = when {
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> "wifi"
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> "cellular"
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> "ethernet"
+            else -> "other"
+        }
+        val dnsServers = cm.getLinkProperties(net)?.dnsServers?.mapNotNull { it.hostAddress }.orEmpty()
+        return NetworkStrategyKey.fromNetworkState(transport, dnsServers)
+    }
+
+    fun applyRecommendedDesync(
+        mode: TcpDesyncMode,
+        categoryModes: Map<String, TcpDesyncMode> = emptyMap(),
+    ) {
+        fun mssFor(m: TcpDesyncMode): Int? = when (m) {
+            TcpDesyncMode.MSS_SPLIT,
+            TcpDesyncMode.HYBRID_MSS_OOB,
+            TcpDesyncMode.SNI_MICRO_LADDER,
+            -> 88
+            TcpDesyncMode.TTL2_DISORDER_MSS -> 104
+            else -> null
+        }
+        val autoMss = mssFor(mode) ?: categoryModes.values.firstNotNullOfOrNull(::mssFor)
+        val diagTgIps = _availabilityDiagReport.value?.summary?.recommendedTelegramDcIps.orEmpty()
+        val nextNodes = _profile.value.nodes.map { node ->
+            val cur = node.kind as? NodeKind.LocalCompat ?: return@map node
+            node.copy(
+                kind = cur.copy(
+                    desyncMode = mode,
+                    sniStrategyMap = cur.sniStrategyMap + categoryModes,
+                    tcpMss = cur.tcpMss ?: autoMss,
+                    telegramDcIps = if (diagTgIps.isNotEmpty()) cur.telegramDcIps + diagTgIps else cur.telegramDcIps,
+                ),
+            )
+        }
+        if (applyProfileUpdate(_profile.value.copy(nodes = nextNodes))) {
+            val updatedCompat = nextNodes.firstNotNullOfOrNull { it.kind as? NodeKind.LocalCompat }
+            val netKey = resolveCurrentNetworkStrategyKey()
+            if (netKey != null && updatedCompat != null) {
+                profileRepo.saveLearnedNetworkStrategy(
+                    netKey,
+                    LearnedNetworkStrategy(
+                        desyncMode = updatedCompat.desyncMode,
+                        categoryModes = updatedCompat.sniStrategyMap,
+                        tcpMss = updatedCompat.tcpMss,
+                        telegramDcIps = diagTgIps,
+                        updatedAtMs = System.currentTimeMillis(),
+                    ),
+                )
+                _learnedNetworksCount.value = profileRepo.listLearnedNetworkStrategies().size
+            }
+            val catSummary = categoryModes.entries
+                .sortedBy { it.key }
+                .joinToString(", ") { "${it.key}→${it.value.name.lowercase()}" }
+                .ifEmpty { null }
+            pushToast(
+                title = appStr(R.string.avail_diag_applied_fmt, mode.name),
+                detail = catSummary,
+                tone = ToastTone.OK,
+            )
+        }
+    }
+
+    fun clearSniStrategyMap() {
+        val nextNodes = _profile.value.nodes.map { node ->
+            val cur = node.kind as? NodeKind.LocalCompat ?: return@map node
+            node.copy(kind = cur.copy(sniStrategyMap = emptyMap()))
+        }
+        if (applyProfileUpdate(_profile.value.copy(nodes = nextNodes))) {
+            pushToast(title = appStr(R.string.feedback_saved), tone = ToastTone.OK)
+        }
+    }
+
+    fun setStrategyControlMode(mode: StrategyControlMode) {
+        profileRepo.setStrategyControlMode(mode)
+        _strategyControlMode.value = mode
+        controller.syncStrategyControlMode()
+        if (mode == StrategyControlMode.AUTONOMOUS) {
+            pushToast(title = appStr(R.string.toast_autotune_enabled), tone = ToastTone.OK)
+            if (BootfiVpnService.globalState.value.sessionId != null) {
+                controller.triggerAutoTuneNow()
+            }
+        } else {
+            pushToast(title = appStr(R.string.toast_manual_mode_enabled), tone = ToastTone.WARN)
+        }
+    }
+
+    fun cancelAutoTuneNow() {
+        if (BootfiVpnService.globalState.value.sessionId != null) {
+            controller.cancelAutoTuneNow()
+            return
+        }
+        runCatching { NativeEngine.nativeCancelDiagnostics() }
+        _availabilityDiagRunning.value = null
+        _localAutoTuneOverride.value = _localAutoTuneOverride.value?.let { cur ->
+            cur.copy(
+                phase = AutoTunePhase.IDLE,
+                currentStage = "cancelled",
+                progressPct = 0,
+                services = cur.services.map { it.copy(isProbing = false) },
+            )
+        }
+    }
+
+    fun triggerAutoTuneNow() {
+        if (BootfiVpnService.globalState.value.sessionId != null) {
+            controller.triggerAutoTuneNow()
+            return
+        }
+        if (_availabilityDiagRunning.value != null) return
+        _availabilityDiagRunning.value = AvailabilityDiagMode.FULL
+        _localAutoTuneOverride.value = AutoTuneSnapshot(
+            controlMode = _strategyControlMode.value,
+            phase = AutoTunePhase.PROBING,
+            services = AutonomousStrategyPlanner.buildServiceBadges(
+                report = null,
+                learned = null,
+                profile = _profile.value,
+                isProbing = true,
+            ),
+            progressPct = 4,
+            currentStage = "doh",
+            learnedNetworksCount = _learnedNetworksCount.value,
+        )
+        viewModelScope.launch(Dispatchers.IO) {
+            val compat = _profile.value.nodes
+                .firstOrNull { it.enabled && it.kind is NodeKind.LocalCompat }
+                ?.kind as? NodeKind.LocalCompat
+                ?: (_profile.value.nodes.firstOrNull { it.kind is NodeKind.LocalCompat }?.kind as? NodeKind.LocalCompat)
+                ?: NodeKind.LocalCompat()
+            val req = AvailabilityDiagRequestDto(
+                mode = AvailabilityDiagMode.FULL,
+                compatProfile = compat,
+            )
+            val callbacks = object : NativeCallbacks {
+                override fun protectSocket(fd: Int): Boolean =
+                    BootfiVpnService.protectSocketIfRunning(fd)
+
+                override fun getConnectionOwnerUid(
+                    protocol: Int,
+                    srcIp: String,
+                    srcPort: Int,
+                    dstIp: String,
+                    dstPort: Int,
+                ): Int = -1
+
+                override fun getPackageForUid(uid: Int): String = ""
+                override fun onEngineEvent(eventJson: String) {
+                    val prog = runCatching {
+                        BootfiJson.decodeFromString<DiagProgressEventDto>(eventJson)
+                    }.getOrNull() ?: return
+                    if (prog.event == "diag_progress") {
+                        _localAutoTuneOverride.value?.let { cur ->
+                            if (cur.phase == AutoTunePhase.PROBING) {
+                                _localAutoTuneOverride.value =
+                                    AutonomousStrategyPlanner.applyProgressEvent(cur, prog)
+                            }
+                        }
+                    }
+                }
+            }
+            val raw = runCatching {
+                NativeEngine.nativeRunDiagnostics(BootfiJson.encodeToString(req), callbacks)
+            }.getOrNull()
+            val parsed = raw?.let { jsonStr ->
+                runCatching { BootfiJson.decodeFromString<AvailabilityDiagReportDto>(jsonStr) }.getOrNull()
+            }
+            _availabilityDiagRunning.value = null
+            if (parsed != null) {
+                _availabilityDiagReport.value = parsed
+                val nowMs = System.currentTimeMillis()
+                if (parsed.ok && parsed.summary.baseInternetOk &&
+                    _strategyControlMode.value == StrategyControlMode.AUTONOMOUS &&
+                    AutonomousStrategyPlanner.hasManagedLocalCompat(_profile.value)
+                ) {
+                    val (nextNodes, learned) = AutonomousStrategyPlanner.buildLearnedAndNodesFromReport(
+                        profile = _profile.value,
+                        report = parsed,
+                        nowMs = nowMs,
+                    )
+                    val netKey = resolveCurrentNetworkStrategyKey()
+                    if (netKey != null) {
+                        profileRepo.saveLearnedNetworkStrategy(netKey, learned)
+                        _learnedNetworksCount.value = profileRepo.listLearnedNetworkStrategies().size
+                    }
+                    if (nextNodes != _profile.value.nodes) {
+                        applyProfileUpdate(_profile.value.copy(nodes = nextNodes))
+                    }
+                    val effBlocked = AutonomousStrategyPlanner.effectiveBlockedCount(parsed)
+                    _localAutoTuneOverride.value = AutoTuneSnapshot(
+                        controlMode = _strategyControlMode.value,
+                        phase = if (effBlocked == 0) AutoTunePhase.APPLIED else AutoTunePhase.PARTIAL,
+                        activeGlobalMode = learned.desyncMode,
+                        activeCategoryModes = learned.categoryModes,
+                        services = AutonomousStrategyPlanner.buildServiceBadges(parsed, learned, _profile.value),
+                        lastRunElapsedMs = parsed.elapsedMs,
+                        lastUpdatedMs = nowMs,
+                        lastReport = parsed,
+                        learnedNetworksCount = _learnedNetworksCount.value,
+                        progressPct = 100,
+                        currentStage = "done",
+                        probingElapsedMs = parsed.elapsedMs,
+                        discoveredTelegramDcIps = learned.telegramDcIps,
+                    )
+                    pushToast(
+                        title = appStr(
+                            R.string.avail_diag_applied_fmt,
+                            learned.desyncMode.name,
+                        ),
+                        detail = appStr(R.string.avail_diag_done_fmt, parsed.elapsedMs),
+                        tone = ToastTone.OK,
+                    )
+                } else {
+                    _localAutoTuneOverride.value = _localAutoTuneOverride.value?.copy(
+                        phase = if (parsed.error == "cancelled") AutoTunePhase.IDLE else AutoTunePhase.PARTIAL,
+                        lastReport = parsed,
+                        lastRunElapsedMs = parsed.elapsedMs,
+                        progressPct = if (parsed.error == "cancelled") 0 else 100,
+                        currentStage = if (parsed.error == "cancelled") "cancelled" else "done",
+                        services = _localAutoTuneOverride.value?.services?.map { it.copy(isProbing = false) }.orEmpty(),
+                    )
+                    val s = parsed.summary
+                    if (parsed.error == "cancelled") {
+                        pushToast(appStr(R.string.autotune_stage_cancelled), tone = ToastTone.NEUTRAL)
+                    } else {
+                        pushToast(
+                            title = appStr(R.string.avail_diag_done_fmt, parsed.elapsedMs),
+                            detail = appStr(
+                                R.string.avail_diag_counts_fmt,
+                                s.directOkCount,
+                                s.bypassOkCount,
+                                s.blockedCount,
+                            ),
+                            tone = if (s.blockedCount == 0) ToastTone.OK else ToastTone.WARN,
+                        )
+                    }
+                }
+            } else {
+                _localAutoTuneOverride.value = _localAutoTuneOverride.value?.copy(
+                    phase = AutoTunePhase.IDLE,
+                    progressPct = 0,
+                    services = _localAutoTuneOverride.value?.services?.map { it.copy(isProbing = false) }.orEmpty(),
+                )
+                pushToast(
+                    title = appStr(R.string.avail_diag_title),
+                    detail = appStr(R.string.avail_diag_failed),
+                    tone = ToastTone.ERR,
+                )
+            }
+        }
+    }
+
+    fun clearLearnedNetworkStrategies() {
+        profileRepo.clearLearnedNetworkStrategies()
+        _learnedNetworksCount.value = 0
+        controller.syncStrategyControlMode()
+        pushToast(title = appStr(R.string.net_learned_cleared), tone = ToastTone.OK)
+    }
+
+    fun toggleOnboardingQuad9Doh(enabled: Boolean) {
+        val nextDns = if (enabled) {
+            DnsConfig.DoH(
+                url = "https://dns.quad9.net/dns-query",
+                bootstrapIps = listOf("9.9.9.9", "149.112.112.112"),
+            )
+        } else {
+            DnsConfig.SystemTunnel
+        }
+        setDns(nextDns)
+    }
+
     fun setMandatoryTunnelDefault(enabled: Boolean) {
         val nextKind = if (enabled) AppRuleKind.MANDATORY_TUNNEL else AppRuleKind.AUTO
         val nextRule = _profile.value.defaultRule.copy(
@@ -951,8 +1572,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
                 is UpdateCheckResult.Failure -> {
                     if (!quiet) {
-                        _updateStatusMsg.value = res.message
-                        pushToast(appStr(R.string.adv_updates_title), res.message, ToastTone.ERR)
+                        val tr = BootfiErrorTranslator.translateError(res.message, isRussianUi())
+                        _updateStatusMsg.value = tr
+                        pushToast(appStr(R.string.adv_updates_title), tr, ToastTone.ERR)
                     }
                 }
             }
@@ -985,8 +1607,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     )
                 }
                 is UpdateDownloadResult.Failure -> {
-                    _updateStatusMsg.value = dl.message
-                    pushToast(appStr(R.string.adv_updates_title), dl.message, ToastTone.ERR)
+                    val tr = BootfiErrorTranslator.translateError(dl.message, isRussianUi())
+                    _updateStatusMsg.value = tr
+                    pushToast(appStr(R.string.adv_updates_title), tr, ToastTone.ERR)
                 }
             }
             _updateProgress.value = null
@@ -998,7 +1621,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val clean = ProfileSanitizer.stripOwnPackage(candidate, ownPackage)
         val report = validateProfileWithCore(clean)
         if (!report.valid) {
-            val msg = report.errors.firstOrNull()?.message ?: "Invalid rule"
+            val firstErr = report.errors.firstOrNull()
+            val msg = if (firstErr != null) {
+                BootfiErrorTranslator.translateValidation(firstErr.code, firstErr.message, isRussianUi())
+            } else {
+                BootfiErrorTranslator.translateError("Invalid rule", isRussianUi())
+            }
             _validationBanner.value = msg
             pushToast(appStr(R.string.banner_validation_title), msg, ToastTone.ERR)
             return false

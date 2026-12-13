@@ -570,6 +570,7 @@ pub async fn start_bench_session(
         profile,
         secrets,
         network: NetworkState::default(),
+        tun_client_ipv4: IpAddr::V4(Ipv4Addr::new(10, 88, 0, 1)),
         tun_dns_ip: IpAddr::V4(Ipv4Addr::new(10, 88, 0, 2)),
         tun_dns_ipv6: Some(IpAddr::V6(std::net::Ipv6Addr::new(
             0xfd00, 0xb007, 0, 0, 0, 0, 0, 2,

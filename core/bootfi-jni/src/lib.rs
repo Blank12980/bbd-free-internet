@@ -7,13 +7,23 @@ use bootfi_engine::{
     BootfiSession, BootfiSessionConfig, BootfiSessionHandle, EventSink, OwnerResolver, TunHandle,
 };
 use bootfi_model::{
-    strip_own_package_from_allow_list, validate_profile, AppOwner, DiagnosticSnapshot, EngineEvent,
-    EngineEventKind, FailureClass, NetworkState, NodeConfig, NodeKind, ProfileConfig, SecretBundle,
-    SessionId, TransportProto,
+    is_private_or_lan_ip, strip_own_package_from_allow_list, validate_profile, AppOwner,
+    AvailabilityDiagMode, AvailabilityDiagReport, AvailabilityDiagRequest, AvailabilityDiagSummary,
+    DiagnosticSnapshot, EngineEvent, EngineEventKind, FailureClass, LocalCompatProfile,
+    NetworkState, NodeConfig, NodeKind, NodeServiceCheck, ProfileConfig, SecretBundle, SessionId,
+    TcpDesyncMode, TransportProto,
 };
 use bootfi_transport::{
-    connect_tcp_protected, http_connect, https_connect, socks5_connect, socks5_udp_associate,
-    ProxyAuth, ProxyTarget, SocketProtector, TlsClientProfile, TransportError, WireGuardTunnel,
+    build_dns_query, build_ws_relay_request_path, candidate_gateway_ips_with_overrides,
+    cloudflare_relay_edge_fallbacks, connect_tcp_protected, connect_tcp_protected_with_opts,
+    connect_tls_stream, extract_dns_answers, http_connect, https_connect,
+    parse_telegram_ws_relay_url, probe_cf_proxy_for_dc, probe_telegram_ws_upgrade,
+    probe_telegram_ws_upgrade_with_path, probe_tls_body_20kb, resolve_dns_doh,
+    resolve_sni_override_mode, resolve_strategy, run_availability_diagnostics_with_progress,
+    socks5_connect, socks5_udp_associate, strategy_name, strategy_tcp_mss,
+    strategy_tcp_window_clamp, DesyncFirstWriteStream, DesyncStrategy, DiagProgressSink,
+    MaybeDesyncStream, ProxyAuth, ProxyTarget, SharedProtector, SocketProtector, TelegramWsStream,
+    TlsClientProfile, TransportError, WireGuardTunnel,
 };
 use jni::objects::{GlobalRef, JClass, JObject, JString, JValue};
 use jni::sys::{jboolean, jint, jlong, JNI_FALSE, JNI_TRUE};
@@ -24,7 +34,7 @@ use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::runtime::Runtime;
@@ -32,9 +42,14 @@ use tokio::sync::oneshot;
 
 static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
 static REGISTRY: OnceLock<Mutex<HashMap<SessionId, Arc<RunningSession>>>> = OnceLock::new();
+static ACTIVE_DIAG_CANCEL: OnceLock<Mutex<Option<Arc<AtomicBool>>>> = OnceLock::new();
 
 fn registry() -> &'static Mutex<HashMap<SessionId, Arc<RunningSession>>> {
     REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn diag_cancel_slot() -> &'static Mutex<Option<Arc<AtomicBool>>> {
+    ACTIVE_DIAG_CANCEL.get_or_init(|| Mutex::new(None))
 }
 
 struct RunningSession {
@@ -97,6 +112,8 @@ struct ProbeNodeResponse {
     remote_dns: bool,
     failure_class: Option<FailureClass>,
     error: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    service_checks: Vec<NodeServiceCheck>,
 }
 
 impl ProbeNodeResponse {
@@ -112,6 +129,7 @@ impl ProbeNodeResponse {
             remote_dns: false,
             failure_class,
             error: Some(msg.into()),
+            service_checks: Vec::new(),
         }
     }
 }
@@ -225,12 +243,9 @@ impl OwnerResolver for JniCallbacksBridge {
     }
 }
 
-impl EventSink for JniCallbacksBridge {
-    fn on_event(&self, event: EngineEvent) {
+impl JniCallbacksBridge {
+    fn emit_raw_event_json(&self, json: &str) {
         let Ok(mut env) = self.jvm.attach_current_thread() else {
-            return;
-        };
-        let Ok(json) = serde_json::to_string(&event) else {
             return;
         };
         if let Ok(jstr) = env.new_string(json) {
@@ -243,6 +258,14 @@ impl EventSink for JniCallbacksBridge {
             clear_jni_exception(&mut env);
         } else {
             clear_jni_exception(&mut env);
+        }
+    }
+}
+
+impl EventSink for JniCallbacksBridge {
+    fn on_event(&self, event: EngineEvent) {
+        if let Ok(json) = serde_json::to_string(&event) {
+            self.emit_raw_event_json(&json);
         }
     }
 }
@@ -386,7 +409,8 @@ pub extern "system" fn Java_org_bootfi_android_nativebridge_NativeEngine_nativeS
             profile,
             secrets,
             network: NetworkState::default(),
-            tun_dns_ip: IpAddr::V4(Ipv4Addr::new(10, 88, 0, 2)),
+            tun_client_ipv4: IpAddr::V4(Ipv4Addr::new(198, 18, 0, 1)),
+            tun_dns_ip: IpAddr::V4(Ipv4Addr::new(198, 18, 0, 2)),
             tun_dns_ipv6: Some(IpAddr::V6(std::net::Ipv6Addr::new(
                 0xfd00, 0xb007, 0, 0, 0, 0, 0, 2,
             ))),
@@ -642,6 +666,103 @@ pub extern "system" fn Java_org_bootfi_android_nativebridge_NativeEngine_nativeP
     new_jstring(&mut env, &json)
 }
 
+fn diag_error_report(mode: AvailabilityDiagMode, msg: impl Into<String>) -> AvailabilityDiagReport {
+    AvailabilityDiagReport {
+        ok: false,
+        mode,
+        elapsed_ms: 0,
+        summary: AvailabilityDiagSummary {
+            verdict_code: "error".to_string(),
+            ..AvailabilityDiagSummary::default()
+        },
+        targets: Vec::new(),
+        error: Some(msg.into()),
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_bootfi_android_nativebridge_NativeEngine_nativeCancelDiagnostics<
+    'local,
+>(
+    _env: JNIEnv<'local>,
+    _class: JClass<'local>,
+) {
+    if let Some(flag) = diag_cancel_slot().lock().as_ref() {
+        flag.store(true, Ordering::Relaxed);
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_bootfi_android_nativebridge_NativeEngine_nativeRunDiagnostics<
+    'local,
+>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    request_json: JString<'local>,
+    callbacks: JObject<'local>,
+) -> JString<'local> {
+    let res = catch_unwind(AssertUnwindSafe(|| -> AvailabilityDiagReport {
+        let Ok(req_str) = read_jstring(&mut env, &request_json) else {
+            return diag_error_report(AvailabilityDiagMode::Quick, "Invalid request JSON string");
+        };
+        let Ok(req) = serde_json::from_str::<AvailabilityDiagRequest>(&req_str) else {
+            return diag_error_report(
+                AvailabilityDiagMode::Quick,
+                "Malformed availability diagnostics request",
+            );
+        };
+        let mode = req.mode;
+        let Ok(jvm) = env.get_java_vm() else {
+            return diag_error_report(mode, "Missing JavaVM");
+        };
+        let Ok(callback_ref) = env.new_global_ref(callbacks) else {
+            return diag_error_report(mode, "Failed to retain callback ref");
+        };
+        let bridge = Arc::new(JniCallbacksBridge { jvm, callback_ref });
+        let protector: SharedProtector = bridge.clone();
+        let progress_bridge = Arc::clone(&bridge);
+        let sink: DiagProgressSink = Arc::new(move |ev| {
+            if let Ok(json) = serde_json::to_string(&ev) {
+                progress_bridge.emit_raw_event_json(&json);
+            }
+        });
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        {
+            let mut slot = diag_cancel_slot().lock();
+            if let Some(prev) = slot.replace(Arc::clone(&cancel_flag)) {
+                prev.store(true, Ordering::Relaxed);
+            }
+        }
+        let Ok(rt) = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+        else {
+            *diag_cancel_slot().lock() = None;
+            return diag_error_report(mode, "Diagnostics runtime init failed");
+        };
+
+        let report = rt.block_on(async move {
+            run_availability_diagnostics_with_progress(&req, protector, Some(sink), cancel_flag)
+                .await
+        });
+        *diag_cancel_slot().lock() = None;
+        report
+    }));
+
+    let report = res.unwrap_or_else(|_| {
+        *diag_cancel_slot().lock() = None;
+        diag_error_report(
+            AvailabilityDiagMode::Quick,
+            "native panic prevented during availability diagnostics",
+        )
+    });
+    let json = serde_json::to_string(&report).unwrap_or_else(|_| {
+        "{\"ok\":false,\"mode\":\"quick\",\"elapsed_ms\":0,\"summary\":{\"base_internet_ok\":false,\"quic_blocked\":false,\"telegram_ip_blocked\":false,\"direct_ok_count\":0,\"bypass_ok_count\":0,\"blocked_count\":0,\"verdict_code\":\"error\"},\"targets\":[]}".to_string()
+    });
+    new_jstring(&mut env, &json)
+}
+
 async fn resolve_probe_addr(host: &str, port: u16, allow_ipv6: bool) -> Result<SocketAddr, String> {
     if let Ok(ip) = host.parse::<IpAddr>() {
         return Ok(SocketAddr::new(ip, port));
@@ -667,6 +788,439 @@ async fn resolve_probe_addr(host: &str, port: u16, allow_ipv6: bool) -> Result<S
         .ok_or_else(|| format!("No IP resolved for {host}"))
 }
 
+async fn resolve_host_protected_doh(
+    host: &str,
+    tls_profile: &TlsClientProfile,
+    protector: &dyn SocketProtector,
+) -> Option<IpAddr> {
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return Some(ip);
+    }
+    const DOH: [([u8; 4], &str); 2] = [
+        ([9, 9, 9, 9], "dns.quad9.net"),
+        ([1, 1, 1, 1], "one.one.one.one"),
+    ];
+    let timeout = Duration::from_millis(1200);
+    for (octets, doh_host) in DOH {
+        let sa = SocketAddr::new(IpAddr::V4(Ipv4Addr::from(octets)), 443);
+        if let Ok(q) = build_dns_query(0x3a19, host, 1) {
+            if let Ok(resp) = resolve_dns_doh(
+                sa,
+                doh_host,
+                "/dns-query",
+                &q,
+                tls_profile,
+                timeout,
+                protector,
+            )
+            .await
+            {
+                if let Some((ips, _)) = extract_dns_answers(&resp) {
+                    if let Some(ip) = ips.into_iter().find(|ip| !is_private_or_lan_ip(*ip)) {
+                        return Some(ip);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+struct CompatServiceProbeTarget<'a> {
+    ip: IpAddr,
+    port: u16,
+    host: &'a str,
+    compat: &'a LocalCompatProfile,
+    strategy: Option<DesyncStrategy>,
+    check_body: bool,
+    check_ws: bool,
+}
+
+async fn test_single_compat_service_attempt(
+    req: CompatServiceProbeTarget<'_>,
+    tls_profile: &TlsClientProfile,
+    protector: &dyn SocketProtector,
+) -> Result<u32, String> {
+    let started = Instant::now();
+    let timeout = Duration::from_millis(2200);
+    let mss = req.strategy.and_then(|s| strategy_tcp_mss(s, req.compat));
+    let win_clamp = req.strategy.and_then(strategy_tcp_window_clamp);
+    let tcp = connect_tcp_protected_with_opts(
+        SocketAddr::new(req.ip, req.port),
+        timeout,
+        protector,
+        true,
+        mss,
+        win_clamp,
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+
+    if !req.check_ws && req.host == "e1.whatsapp.net" {
+        return Ok(started.elapsed().as_millis() as u32);
+    }
+
+    let mut tls = match req.strategy {
+        Some(strat) => {
+            let wrapped = DesyncFirstWriteStream::with_strategy(tcp, req.compat.clone(), strat);
+            connect_tls_stream(wrapped, req.host, tls_profile, timeout)
+                .await
+                .map_err(|e| e.to_string())?
+        }
+        None => {
+            let stream = DesyncFirstWriteStream::with_strategy(
+                tcp,
+                LocalCompatProfile {
+                    tls_record_split: false,
+                    tcp_split_pos: None,
+                    ..LocalCompatProfile::default()
+                },
+                DesyncStrategy::RawSplitSni,
+            );
+            connect_tls_stream(stream, req.host, tls_profile, timeout)
+                .await
+                .map_err(|e| e.to_string())?
+        }
+    };
+
+    if req.check_body {
+        let (ok, kb) = probe_tls_body_20kb(&mut tls, req.host, Duration::from_millis(2200)).await;
+        if !ok {
+            return Err(format!("Body stalled at {kb} KB"));
+        }
+    }
+    if req.check_ws {
+        probe_telegram_ws_upgrade(&mut tls, req.host, timeout)
+            .await
+            .map_err(|e| format!("WS upgrade failed ({e})"))?;
+    }
+    Ok(started.elapsed().as_millis() as u32)
+}
+
+async fn probe_compat_service(
+    service: &str,
+    host: &str,
+    check_body: bool,
+    check_ws: bool,
+    compat: &LocalCompatProfile,
+    protector: &dyn SocketProtector,
+) -> NodeServiceCheck {
+    let tls_profile = TlsClientProfile {
+        alpn_http11: true,
+        ..TlsClientProfile::default()
+    };
+    let mode_override =
+        resolve_sni_override_mode(Some(host), &compat.sni_strategy_map).or_else(|| {
+            if check_ws {
+                compat
+                    .sni_strategy_map
+                    .iter()
+                    .find(|(k, _)| k.trim().eq_ignore_ascii_case("telegram"))
+                    .map(|(_, &m)| m)
+            } else {
+                None
+            }
+        });
+    let effective_mode = mode_override.unwrap_or(compat.desync_mode);
+
+    let candidate_strategies: Vec<DesyncStrategy> = if effective_mode == TcpDesyncMode::Auto {
+        vec![
+            DesyncStrategy::RawOobSni,
+            DesyncStrategy::RawSplitSni,
+            DesyncStrategy::Split1OobSni,
+            DesyncStrategy::Split1DisorderSni,
+            DesyncStrategy::MultiSplitSniTlsRec,
+            DesyncStrategy::MssSplitSni,
+            DesyncStrategy::HostFakeSplit,
+            DesyncStrategy::FakeTtl3TlsRecOob,
+            DesyncStrategy::HybridMssOob,
+            DesyncStrategy::SniMicroLadder,
+        ]
+    } else {
+        vec![resolve_strategy(effective_mode, None)]
+    };
+
+    if check_ws {
+        let candidate_ips = candidate_gateway_ips_with_overrides(
+            2,
+            IpAddr::V4(Ipv4Addr::new(149, 154, 167, 220)),
+            &compat.telegram_dc_ips,
+        );
+        let mut domains = TelegramWsStream::candidate_domains(2, false);
+        domains.truncate(2);
+        let mut last_err = "Telegram WS unreachable".to_string();
+        for ip in candidate_ips.into_iter().take(2) {
+            if connect_tcp_protected(
+                SocketAddr::new(ip, 443),
+                Duration::from_millis(1200),
+                protector,
+                true,
+            )
+            .await
+            .is_err()
+            {
+                last_err = format!("TCP 443 unreachable ({ip})");
+                continue;
+            }
+            for dom in &domains {
+                for &strat in &candidate_strategies {
+                    match test_single_compat_service_attempt(
+                        CompatServiceProbeTarget {
+                            ip,
+                            port: 443,
+                            host: dom,
+                            compat,
+                            strategy: Some(strat),
+                            check_body: false,
+                            check_ws: true,
+                        },
+                        &tls_profile,
+                        protector,
+                    )
+                    .await
+                    {
+                        Ok(rtt) => {
+                            return NodeServiceCheck {
+                                service: service.to_string(),
+                                host: dom.clone(),
+                                ok: true,
+                                rtt_ms: Some(rtt),
+                                strategy: Some(strategy_name(strat).to_string()),
+                                detail: Some(format!("WS 101 OK ({ip})")),
+                            };
+                        }
+                        Err(e) => last_err = e,
+                    }
+                }
+            }
+        }
+        if let Some(relay) = compat
+            .telegram_ws_relay_url
+            .as_deref()
+            .and_then(parse_telegram_ws_relay_url)
+        {
+            let mut relay_ips = Vec::new();
+            if let Some(ip) = resolve_host_protected_doh(&relay.host, &tls_profile, protector).await
+            {
+                relay_ips.push(ip);
+            }
+            for edge_ip in cloudflare_relay_edge_fallbacks(&relay.host, &relay_ips) {
+                if !relay_ips.contains(&edge_ip) {
+                    relay_ips.push(edge_ip);
+                }
+            }
+            let relay_path = build_ws_relay_request_path(&relay.base_path, &domains[0]);
+            for ip in relay_ips.into_iter().take(3) {
+                for strat_opt in std::iter::once(None)
+                    .chain(candidate_strategies.iter().copied().take(4).map(Some))
+                {
+                    let started = Instant::now();
+                    let timeout = Duration::from_millis(2000);
+                    let mss = strat_opt.and_then(|s| strategy_tcp_mss(s, compat));
+                    let win_clamp = strat_opt.and_then(strategy_tcp_window_clamp);
+                    let Ok(tcp) = connect_tcp_protected_with_opts(
+                        SocketAddr::new(ip, relay.port),
+                        timeout,
+                        protector,
+                        true,
+                        mss,
+                        win_clamp,
+                    )
+                    .await
+                    else {
+                        break;
+                    };
+                    if relay.use_tls {
+                        let maybe = match strat_opt {
+                            Some(strat) => MaybeDesyncStream::Desync(Box::new(
+                                DesyncFirstWriteStream::with_strategy(tcp, compat.clone(), strat),
+                            )),
+                            None => MaybeDesyncStream::Plain(tcp),
+                        };
+                        if let Ok(mut tls) =
+                            connect_tls_stream(maybe, &relay.host, &tls_profile, timeout).await
+                        {
+                            if probe_telegram_ws_upgrade_with_path(
+                                &mut tls,
+                                &relay.host,
+                                &relay_path,
+                                Some(&domains[0]),
+                                timeout,
+                            )
+                            .await
+                            .is_ok()
+                            {
+                                return NodeServiceCheck {
+                                    service: service.to_string(),
+                                    host: relay.host.clone(),
+                                    ok: true,
+                                    rtt_ms: Some(started.elapsed().as_millis() as u32),
+                                    strategy: Some(
+                                        strat_opt
+                                            .map(|s| format!("ws_relay+{}", strategy_name(s)))
+                                            .unwrap_or_else(|| "ws_relay".to_string()),
+                                    ),
+                                    detail: Some(format!("WS Relay 101 OK ({ip})")),
+                                };
+                            }
+                        }
+                    } else {
+                        let mut tcp = tcp;
+                        if probe_telegram_ws_upgrade_with_path(
+                            &mut tcp,
+                            &relay.host,
+                            &relay_path,
+                            Some(&domains[0]),
+                            timeout,
+                        )
+                        .await
+                        .is_ok()
+                        {
+                            return NodeServiceCheck {
+                                service: service.to_string(),
+                                host: relay.host.clone(),
+                                ok: true,
+                                rtt_ms: Some(started.elapsed().as_millis() as u32),
+                                strategy: Some("ws_relay_http".to_string()),
+                                detail: Some(format!("WS Relay 101 OK ({ip})")),
+                            };
+                        }
+                    }
+                }
+            }
+        }
+        if compat.telegram_cf_proxy_enabled {
+            if let Some(hit) = probe_cf_proxy_for_dc(
+                2,
+                compat,
+                &tls_profile,
+                Duration::from_millis(2200),
+                protector,
+            )
+            .await
+            {
+                let strat_label = if hit.use_tls {
+                    match hit.strategy {
+                        Some(s) => format!("cf_ws443+{}", strategy_name(s)),
+                        None => "cf_ws443".to_string(),
+                    }
+                } else {
+                    match hit.strategy {
+                        Some(s) => format!("cf_ws80+{}", strategy_name(s)),
+                        None => "cf_ws80".to_string(),
+                    }
+                };
+                let transport_tag = if hit.use_tls { "WSS/443" } else { "WS/80" };
+                return NodeServiceCheck {
+                    service: service.to_string(),
+                    host: hit.host,
+                    ok: true,
+                    rtt_ms: Some(hit.rtt_ms),
+                    strategy: Some(strat_label),
+                    detail: Some(format!(
+                        "CF Proxy {} 101 OK ({} @ {})",
+                        transport_tag, hit.domain, hit.edge_ip
+                    )),
+                };
+            }
+        }
+        return NodeServiceCheck {
+            service: service.to_string(),
+            host: host.to_string(),
+            ok: false,
+            rtt_ms: None,
+            strategy: None,
+            detail: Some(last_err),
+        };
+    }
+
+    let Some(ip) = resolve_host_protected_doh(host, &tls_profile, protector).await else {
+        return NodeServiceCheck {
+            service: service.to_string(),
+            host: host.to_string(),
+            ok: false,
+            rtt_ms: None,
+            strategy: None,
+            detail: Some("DNS lookup failed".to_string()),
+        };
+    };
+
+    if host == "e1.whatsapp.net" {
+        return match test_single_compat_service_attempt(
+            CompatServiceProbeTarget {
+                ip,
+                port: 443,
+                host,
+                compat,
+                strategy: None,
+                check_body: false,
+                check_ws: false,
+            },
+            &tls_profile,
+            protector,
+        )
+        .await
+        {
+            Ok(rtt) => NodeServiceCheck {
+                service: service.to_string(),
+                host: host.to_string(),
+                ok: true,
+                rtt_ms: Some(rtt),
+                strategy: Some("tcp".to_string()),
+                detail: Some("TCP 443 OK".to_string()),
+            },
+            Err(e) => NodeServiceCheck {
+                service: service.to_string(),
+                host: host.to_string(),
+                ok: false,
+                rtt_ms: None,
+                strategy: None,
+                detail: Some(e),
+            },
+        };
+    }
+
+    let mut last_err = "TLS blocked".to_string();
+    for strat in candidate_strategies {
+        match test_single_compat_service_attempt(
+            CompatServiceProbeTarget {
+                ip,
+                port: 443,
+                host,
+                compat,
+                strategy: Some(strat),
+                check_body,
+                check_ws: false,
+            },
+            &tls_profile,
+            protector,
+        )
+        .await
+        {
+            Ok(rtt) => {
+                return NodeServiceCheck {
+                    service: service.to_string(),
+                    host: host.to_string(),
+                    ok: true,
+                    rtt_ms: Some(rtt),
+                    strategy: Some(strategy_name(strat).to_string()),
+                    detail: Some(format!("Bypassed with {}", strategy_name(strat))),
+                };
+            }
+            Err(e) => last_err = e,
+        }
+    }
+
+    NodeServiceCheck {
+        service: service.to_string(),
+        host: host.to_string(),
+        ok: false,
+        rtt_ms: None,
+        strategy: None,
+        detail: Some(last_err),
+    }
+}
+
 async fn probe_node_async(
     node: &NodeConfig,
     secrets: &SecretBundle,
@@ -677,7 +1231,7 @@ async fn probe_node_async(
     let probe_target_v4 = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 443);
 
     match &node.kind {
-        NodeKind::Direct | NodeKind::LocalCompat(_) => {
+        NodeKind::Direct => {
             match connect_tcp_protected(probe_target_v4, timeout, protector, true).await {
                 Ok(_) => ProbeNodeResponse {
                     ok: true,
@@ -690,8 +1244,71 @@ async fn probe_node_async(
                     remote_dns: false,
                     failure_class: None,
                     error: None,
+                    service_checks: Vec::new(),
                 },
                 Err(e) => ProbeNodeResponse::err(false, Some(e.failure_class()), e.to_string()),
+            }
+        }
+        NodeKind::LocalCompat(compat) => {
+            let targets: Vec<(&'static str, &'static str, bool, bool)> =
+                if node.id.contains("video") {
+                    vec![
+                        ("YouTube", "www.youtube.com", true, false),
+                        ("YouTube CDN", "redirector.googlevideo.com", false, false),
+                    ]
+                } else if node.id.contains("messengers") {
+                    vec![
+                        ("Telegram", "kws2.web.telegram.org", false, true),
+                        ("WhatsApp", "e1.whatsapp.net", false, false),
+                    ]
+                } else if node.id.contains("discord") {
+                    vec![
+                        ("Discord", "discord.com", false, false),
+                        ("Discord GW", "gateway.discord.gg", true, false),
+                    ]
+                } else {
+                    vec![
+                        ("YouTube", "www.youtube.com", true, false),
+                        ("Telegram", "kws2.web.telegram.org", false, true),
+                        ("Discord", "discord.com", false, false),
+                    ]
+                };
+
+            let mut service_checks = Vec::with_capacity(targets.len());
+            for (svc, host, body, ws) in targets {
+                service_checks
+                    .push(probe_compat_service(svc, host, body, ws, compat, protector).await);
+            }
+            let ok_count = service_checks.iter().filter(|c| c.ok).count();
+            let total = service_checks.len();
+            let avg_rtt = {
+                let sum: u32 = service_checks.iter().filter_map(|c| c.rtt_ms).sum();
+                if ok_count > 0 {
+                    Some(sum / (ok_count as u32))
+                } else {
+                    None
+                }
+            };
+            let error = if ok_count == 0 {
+                Some("all_services_blocked".to_string())
+            } else if ok_count < total {
+                Some(format!("partial: {ok_count}/{total}"))
+            } else {
+                None
+            };
+
+            ProbeNodeResponse {
+                ok: ok_count > 0,
+                rtt_ms: avg_rtt.or_else(|| Some(started.elapsed().as_millis() as u32)),
+                tcp: ok_count > 0,
+                udp: !compat.block_quic_443 || compat.udp_voice_compat,
+                ipv4: true,
+                ipv6: !compat.prefer_ipv4,
+                encrypted: false,
+                remote_dns: false,
+                failure_class: (ok_count == 0).then_some(FailureClass::Network),
+                error,
+                service_checks,
             }
         }
         NodeKind::WireGuard(wg) => {
@@ -739,6 +1356,7 @@ async fn probe_node_async(
                             remote_dns: true,
                             failure_class: None,
                             error: None,
+                            service_checks: Vec::new(),
                         };
                     }
                     Ok(_) => continue,
@@ -801,6 +1419,7 @@ async fn probe_node_async(
                         remote_dns: s5.remote_dns,
                         failure_class: None,
                         error: None,
+                        service_checks: Vec::new(),
                     }
                 }
                 Err(e) => ProbeNodeResponse::err(false, Some(e.failure_class()), e.to_string()),
@@ -843,6 +1462,7 @@ async fn probe_node_async(
                     remote_dns: true,
                     failure_class: None,
                     error: None,
+                    service_checks: Vec::new(),
                 },
                 Err(e) => ProbeNodeResponse::err(false, Some(e.failure_class()), e.to_string()),
             }
@@ -876,6 +1496,7 @@ async fn probe_node_async(
                     let fallback_tls = TlsClientProfile {
                         classical_curves_only: true,
                         extra_roots_pem: Vec::new(),
+                        ..TlsClientProfile::default()
                     };
                     https_connect(sa, sni, &target, auth, &fallback_tls, timeout, protector).await
                 }
@@ -893,6 +1514,7 @@ async fn probe_node_async(
                     remote_dns: true,
                     failure_class: None,
                     error: None,
+                    service_checks: Vec::new(),
                 },
                 Err(e) => ProbeNodeResponse::err(true, Some(e.failure_class()), e.to_string()),
             }

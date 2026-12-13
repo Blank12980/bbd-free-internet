@@ -107,6 +107,48 @@ fun AppearanceModalSheet(
             )
 
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                val sysSelected = themeMode == BootfiThemeMode.SYSTEM
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = if (sysSelected) colors.accentSoft else colors.surface,
+                    border = BorderStroke(
+                        colors.borderWidth,
+                        if (sysSelected) colors.accentBorder else colors.border,
+                    ),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 52.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .clickable(role = Role.RadioButton) { onSelectTheme(BootfiThemeMode.SYSTEM) },
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = stringResource(R.string.theme_system),
+                                color = if (sysSelected) colors.accentFg else colors.fg,
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = if (sysSelected) FontWeight.SemiBold else FontWeight.Medium,
+                            )
+                            Text(
+                                text = stringResource(R.string.theme_system_sub),
+                                color = colors.fgMuted,
+                                style = MaterialTheme.typography.bodySmall,
+                            )
+                        }
+                        if (sysSelected) {
+                            Icon(
+                                imageVector = Icons.Outlined.Check,
+                                contentDescription = null,
+                                tint = colors.accentFg,
+                                modifier = Modifier.size(16.dp),
+                            )
+                        }
+                    }
+                }
                 themes.chunked(2).forEach { pair ->
                     Row(
                         modifier = Modifier.fillMaxWidth(),

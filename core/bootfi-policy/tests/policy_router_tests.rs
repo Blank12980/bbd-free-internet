@@ -23,6 +23,7 @@ fn wg_node(id: &str, priority: u32, with_v6: bool) -> NodeConfig {
             allowed_ips: vec!["0.0.0.0/0".to_string()],
             keepalive_secs: Some(25),
             mtu: 1280,
+            obfuscation: None,
         }),
     }
 }
@@ -570,4 +571,432 @@ fn router_hysteresis_requires_two_windows_before_switching_winner() {
         }
     );
     assert_eq!(switched.reason, DecisionReason::AutoQualityWinner);
+}
+
+#[test]
+fn policy_separates_direct_only_and_service_specific_local_compat_nodes() {
+    let mut profile = ProfileConfig {
+        kill_switch: KillSwitchMode::AutoDirectAllowed,
+        default_rule: AppRule {
+            kind: AppRuleKind::DirectOnly,
+            quality: QualityProfile::Default,
+            allow_direct: true,
+            allowed_nodes: Vec::new(),
+        },
+        nodes: vec![
+            NodeConfig {
+                id: "compat_video".to_string(),
+                name: "YouTube Compat".to_string(),
+                enabled: true,
+                priority: 10,
+                kind: NodeKind::LocalCompat(LocalCompatProfile {
+                    block_quic_443: true,
+                    ..Default::default()
+                }),
+            },
+            NodeConfig {
+                id: "compat_messengers".to_string(),
+                name: "Messengers Compat".to_string(),
+                enabled: true,
+                priority: 20,
+                kind: NodeKind::LocalCompat(LocalCompatProfile {
+                    udp_voice_compat: true,
+                    ..Default::default()
+                }),
+            },
+            NodeConfig::direct_default(),
+        ],
+        ..Default::default()
+    };
+    profile.app_rules.insert(
+        "com.google.android.youtube".to_string(),
+        AppRule {
+            kind: AppRuleKind::Auto,
+            quality: QualityProfile::Video,
+            allow_direct: true,
+            allowed_nodes: vec!["compat_video".to_string()],
+        },
+    );
+    profile.app_rules.insert(
+        "org.telegram.messenger".to_string(),
+        AppRule {
+            kind: AppRuleKind::Auto,
+            quality: QualityProfile::Default,
+            allow_direct: true,
+            allowed_nodes: vec!["compat_messengers".to_string()],
+        },
+    );
+
+    let flow = FlowKey {
+        proto: TransportProto::Tcp,
+        src_ip: IpAddr::V4(Ipv4Addr::new(10, 88, 0, 1)),
+        src_port: 40000,
+        dst_ip: IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)),
+        dst_port: 443,
+    };
+    let net = NetworkState::default();
+    let ctx = FlowContext::default();
+
+    // Banking / unspecified app defaults to DirectOnly -> strictly ["direct"] without LocalCompat.
+    let bank_dec = evaluate_policy(
+        &profile,
+        &flow,
+        &AppOwner::Known {
+            uid: 10101,
+            package_name: "ru.sberbankmobile".to_string(),
+        },
+        &net,
+        ctx,
+        1_000,
+    );
+    assert_eq!(
+        bank_dec,
+        PolicyDecision::AllowCandidates {
+            candidates: vec!["direct".to_string()],
+            quality: QualityProfile::Default,
+            primary_reason: DecisionReason::DirectAllowed,
+            private_dns_conflict: false,
+        }
+    );
+
+    // YouTube gets ONLY ["compat_video", "direct"], never compat_messengers.
+    let yt_dec = evaluate_policy(
+        &profile,
+        &flow,
+        &AppOwner::Known {
+            uid: 10102,
+            package_name: "com.google.android.youtube".to_string(),
+        },
+        &net,
+        ctx,
+        1_000,
+    );
+    assert_eq!(
+        yt_dec,
+        PolicyDecision::AllowCandidates {
+            candidates: vec!["compat_video".to_string(), "direct".to_string()],
+            quality: QualityProfile::Video,
+            primary_reason: DecisionReason::AutoVerifiedPreferred,
+            private_dns_conflict: false,
+        }
+    );
+
+    // Telegram gets ONLY ["compat_messengers", "direct"], never compat_video.
+    let tg_dec = evaluate_policy(
+        &profile,
+        &flow,
+        &AppOwner::Known {
+            uid: 10103,
+            package_name: "org.telegram.messenger".to_string(),
+        },
+        &net,
+        ctx,
+        1_000,
+    );
+    assert_eq!(
+        tg_dec,
+        PolicyDecision::AllowCandidates {
+            candidates: vec!["compat_messengers".to_string(), "direct".to_string()],
+            quality: QualityProfile::Default,
+            primary_reason: DecisionReason::AutoVerifiedPreferred,
+            private_dns_conflict: false,
+        }
+    );
+}
+
+#[test]
+fn router_never_lets_healthy_direct_hijack_local_compat_or_put_it_in_cooldown() {
+    let compat_video = NodeConfig {
+        id: "compat_video".to_string(),
+        name: "YouTube Compat".to_string(),
+        enabled: true,
+        priority: 10,
+        kind: NodeKind::LocalCompat(LocalCompatProfile {
+            block_quic_443: true,
+            ..Default::default()
+        }),
+    };
+    let direct = NodeConfig::direct_default();
+    let mut engine = RouteEngine::new(1, 1, 1, &[compat_video, direct]);
+
+    // Warm "direct" into Healthy + last_good using Video quality (exact collision with YouTube rule!).
+    for _ in 0..6 {
+        engine.record_outcome(&RouteOutcome {
+            node_id: "direct",
+            session_id: 1,
+            net_gen: 1,
+            policy_ver: 1,
+            proto: TransportProto::Tcp,
+            family: IpFamily::V4,
+            quality: QualityProfile::Video,
+            sample: Some(RouteSample {
+                success: true,
+                latency_ms: 12,
+                jitter_ms: 1,
+                throughput_kbps: 50_000,
+            }),
+            failure: None,
+            now_ms: 1_000,
+        });
+    }
+    assert_eq!(engine.node_health("direct"), Some(NodeHealthState::Healthy));
+    assert_eq!(
+        engine.node_health("compat_video"),
+        Some(NodeHealthState::Unknown)
+    );
+
+    let candidates = vec!["compat_video".to_string(), "direct".to_string()];
+    let sel = engine.select_route(&RouteQuery {
+        candidates: &candidates,
+        proto: TransportProto::Tcp,
+        requested_family: IpFamily::V4,
+        quality: QualityProfile::Video,
+        auto_routing: true,
+        allow_v6_to_v4_fallback: true,
+        now_ms: 2_000,
+    });
+    assert_eq!(
+        sel.action,
+        DecisionAction::Allow {
+            node_id: "compat_video".to_string()
+        }
+    );
+
+    // 5 consecutive transient failures + a zero-downstream blackhole must NEVER put LocalCompat in Cooldown.
+    for i in 0..5u64 {
+        engine.record_outcome(&RouteOutcome {
+            node_id: "compat_video",
+            session_id: 1,
+            net_gen: 1,
+            policy_ver: 1,
+            proto: TransportProto::Tcp,
+            family: IpFamily::V4,
+            quality: QualityProfile::Video,
+            sample: None,
+            failure: Some(FailureClass::Network),
+            now_ms: 3_000 + i * 3_000,
+        });
+    }
+    engine.record_flow_transfer(&FlowTransferStats {
+        node_id: "compat_video",
+        session_id: 1,
+        net_gen: 1,
+        policy_ver: 1,
+        up_bytes: 32_768,
+        down_bytes: 0,
+        is_one_way: false,
+        now_ms: 20_000,
+    });
+    let snap = engine.snapshot();
+    assert!(!matches!(
+        snap["compat_video"].health,
+        NodeHealthState::Cooldown { .. }
+    ));
+    assert!(snap["compat_video"].failure_count >= 5);
+
+    let sel_after = engine.select_route(&RouteQuery {
+        candidates: &candidates,
+        proto: TransportProto::Tcp,
+        requested_family: IpFamily::V4,
+        quality: QualityProfile::Video,
+        auto_routing: true,
+        allow_v6_to_v4_fallback: true,
+        now_ms: 20_500,
+    });
+    assert_eq!(
+        sel_after.action,
+        DecisionAction::Allow {
+            node_id: "compat_video".to_string()
+        }
+    );
+}
+
+#[test]
+fn policy_allows_tun_dns_and_auto_unknown_udp_while_strict_selective_fail_closed() {
+    let mut profile = ProfileConfig {
+        kill_switch: KillSwitchMode::AutoDirectAllowed,
+        default_rule: AppRule {
+            kind: AppRuleKind::DirectOnly,
+            quality: QualityProfile::Default,
+            allow_direct: true,
+            allowed_nodes: Vec::new(),
+        },
+        nodes: vec![
+            NodeConfig {
+                id: "compat_video".to_string(),
+                name: "YouTube Compat".to_string(),
+                enabled: true,
+                priority: 10,
+                kind: NodeKind::LocalCompat(LocalCompatProfile {
+                    block_quic_443: true,
+                    ..Default::default()
+                }),
+            },
+            NodeConfig {
+                id: "compat_discord".to_string(),
+                name: "Discord Voice".to_string(),
+                enabled: true,
+                priority: 20,
+                kind: NodeKind::LocalCompat(LocalCompatProfile {
+                    udp_voice_compat: true,
+                    ..Default::default()
+                }),
+            },
+            wg_node("wg1", 50, false),
+            NodeConfig::direct_default(),
+        ],
+        ..Default::default()
+    };
+    let net = NetworkState::default();
+
+    let tun_dns = FlowKey {
+        proto: TransportProto::Udp,
+        src_ip: IpAddr::V4(Ipv4Addr::new(198, 18, 0, 1)),
+        src_port: 41000,
+        dst_ip: IpAddr::V4(Ipv4Addr::new(198, 18, 0, 2)),
+        dst_port: 53,
+    };
+    // Unknown UID targeting virtual TUN DNS under AutoDirectAllowed -> allowed via DirectOnly default rule.
+    let auto_dns = evaluate_policy(
+        &profile,
+        &tun_dns,
+        &AppOwner::Unknown,
+        &net,
+        FlowContext { is_tun_dns: true },
+        1_000,
+    );
+    assert_eq!(
+        auto_dns,
+        PolicyDecision::AllowCandidates {
+            candidates: vec!["direct".to_string()],
+            quality: QualityProfile::Default,
+            primary_reason: DecisionReason::DirectAllowed,
+            private_dns_conflict: false,
+        }
+    );
+
+    // Unknown UDP:443 under AutoDirectAllowed -> routes to compat_video (QUIC:443 compat/block).
+    let udp_443 = FlowKey {
+        proto: TransportProto::Udp,
+        src_ip: IpAddr::V4(Ipv4Addr::new(198, 18, 0, 1)),
+        src_port: 41001,
+        dst_ip: IpAddr::V4(Ipv4Addr::new(142, 250, 74, 14)),
+        dst_port: 443,
+    };
+    let dec_443 = evaluate_policy(
+        &profile,
+        &udp_443,
+        &AppOwner::Unknown,
+        &net,
+        FlowContext::default(),
+        1_000,
+    );
+    assert_eq!(
+        dec_443,
+        PolicyDecision::AllowCandidates {
+            candidates: vec!["compat_video".to_string()],
+            quality: QualityProfile::Video,
+            primary_reason: DecisionReason::LocalCompatSelected,
+            private_dns_conflict: false,
+        }
+    );
+
+    // Unknown non-443 UDP (voice/STUN) under AutoDirectAllowed -> routes to compat_discord.
+    let udp_voice = FlowKey {
+        proto: TransportProto::Udp,
+        src_ip: IpAddr::V4(Ipv4Addr::new(198, 18, 0, 1)),
+        src_port: 41002,
+        dst_ip: IpAddr::V4(Ipv4Addr::new(66, 22, 200, 1)),
+        dst_port: 50005,
+    };
+    let dec_voice = evaluate_policy(
+        &profile,
+        &udp_voice,
+        &AppOwner::Unknown,
+        &net,
+        FlowContext::default(),
+        1_000,
+    );
+    assert_eq!(
+        dec_voice,
+        PolicyDecision::AllowCandidates {
+            candidates: vec!["compat_discord".to_string()],
+            quality: QualityProfile::Voice,
+            primary_reason: DecisionReason::LocalCompatSelected,
+            private_dns_conflict: false,
+        }
+    );
+
+    // Under Selective or Strict KillSwitch:
+    // - Unknown non-DNS remains strictly fail-closed (S13)!
+    // - Unknown TUN DNS in Strict with MandatoryTunnel default routes ONLY via wg1 (zero direct leak)!
+    profile.kill_switch = KillSwitchMode::Selective;
+    assert_eq!(
+        evaluate_policy(
+            &profile,
+            &udp_443,
+            &AppOwner::Unknown,
+            &net,
+            FlowContext::default(),
+            1_000,
+        ),
+        PolicyDecision::Block {
+            reason: DecisionReason::UnknownOwnerFailClosed
+        }
+    );
+
+    profile.kill_switch = KillSwitchMode::Strict;
+    profile.default_rule = AppRule {
+        kind: AppRuleKind::MandatoryTunnel,
+        quality: QualityProfile::Default,
+        allow_direct: false,
+        allowed_nodes: Vec::new(),
+    };
+    assert_eq!(
+        evaluate_policy(
+            &profile,
+            &udp_443,
+            &AppOwner::Unknown,
+            &net,
+            FlowContext::default(),
+            1_000,
+        ),
+        PolicyDecision::Block {
+            reason: DecisionReason::UnknownOwnerFailClosed
+        }
+    );
+    // Unknown UID under Strict remains strictly fail-closed (even for TUN DNS, S13/S10).
+    assert_eq!(
+        evaluate_policy(
+            &profile,
+            &tun_dns,
+            &AppOwner::Unknown,
+            &net,
+            FlowContext { is_tun_dns: true },
+            1_000,
+        ),
+        PolicyDecision::Block {
+            reason: DecisionReason::UnknownOwnerFailClosed
+        }
+    );
+    // Known Android netd / resolved UID targeting TUN DNS under Strict routes strictly via wg1.
+    assert_eq!(
+        evaluate_policy(
+            &profile,
+            &tun_dns,
+            &AppOwner::Known {
+                uid: 1051,
+                package_name: "uid:1051".to_string(),
+            },
+            &net,
+            FlowContext { is_tun_dns: true },
+            1_000,
+        ),
+        PolicyDecision::AllowCandidates {
+            candidates: vec!["wg1".to_string()],
+            quality: QualityProfile::Default,
+            primary_reason: DecisionReason::MandatoryTunnelRequired,
+            private_dns_conflict: false,
+        }
+    );
 }

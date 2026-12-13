@@ -1,10 +1,616 @@
-use bootfi_model::LocalCompatProfile;
+use crate::socket::restore_tcp_window_clamp;
+use bootfi_model::{LocalCompatProfile, TcpDesyncMode};
+use parking_lot::Mutex;
+use rand::RngCore;
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::future::Future;
 use std::io;
-use std::net::SocketAddr;
-use tokio::io::AsyncWriteExt;
+use std::net::{IpAddr, SocketAddr};
+use std::pin::Pin;
+use std::task::{Context, Poll};
+use std::time::Duration;
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpStream, UdpSocket};
 
-fn find_tls_sni_mid_offset(rec_payload: &[u8]) -> Option<usize> {
+/// Concrete non-root TCP desync framing strategy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DesyncStrategy {
+    RawSplitSni,
+    RawMultiSplitSni,
+    MssSplitSni,
+    MultiSplitSniTlsRec,
+    RawOobSni,
+    RawDisorderSni,
+    DisorderTlsRec,
+    DisOobTlsRec,
+    OobTlsRec,
+    // Wave 2 custom, hybrid & proprietary mobile-TSPU strategies
+    HybridTlsRecOob,
+    HybridMssOob,
+    HybridDisorderMultiTlsRec,
+    OobMultiSplit,
+    Ttl2DisorderMss,
+    Ttl3DisorderOob,
+    TlsRecVerFuzzSni,
+    SniMicroLadder,
+    HybridWinClampOob,
+    Split1OobSni,
+    OobPos1,
+    FakeTtlTlsRec,
+    FakeTtlOob,
+    Split1DisorderSni,
+    Disorder1TlsRecSni,
+    HostFakeSplit,
+    FakeTtl3TlsRecOob,
+    MultiDisorderSni,
+    WinClampMssDisorder,
+}
+
+/// Wave 1 fast core strategies (tested first concurrently).
+pub const WAVE1_STRATEGIES: [DesyncStrategy; 9] = [
+    DesyncStrategy::RawSplitSni,
+    DesyncStrategy::RawOobSni,
+    DesyncStrategy::Split1OobSni,
+    DesyncStrategy::Split1DisorderSni,
+    DesyncStrategy::Disorder1TlsRecSni,
+    DesyncStrategy::MultiSplitSniTlsRec,
+    DesyncStrategy::MssSplitSni,
+    DesyncStrategy::RawMultiSplitSni,
+    DesyncStrategy::RawDisorderSni,
+];
+
+/// Wave 2 custom, hybrid & non-root fake-TTL strategies (tested only when Wave 1 fails).
+pub const WAVE2_STRATEGIES: [DesyncStrategy; 14] = [
+    DesyncStrategy::HostFakeSplit,
+    DesyncStrategy::FakeTtl3TlsRecOob,
+    DesyncStrategy::MultiDisorderSni,
+    DesyncStrategy::WinClampMssDisorder,
+    DesyncStrategy::FakeTtlTlsRec,
+    DesyncStrategy::FakeTtlOob,
+    DesyncStrategy::OobPos1,
+    DesyncStrategy::HybridMssOob,
+    DesyncStrategy::HybridTlsRecOob,
+    DesyncStrategy::Ttl2DisorderMss,
+    DesyncStrategy::OobMultiSplit,
+    DesyncStrategy::SniMicroLadder,
+    DesyncStrategy::TlsRecVerFuzzSni,
+    DesyncStrategy::HybridWinClampOob,
+];
+
+/// Ordered failover strategy chain used when `TcpDesyncMode::Auto` is active,
+/// combining proven Wave 1 core methods with top Wave 2 hybrid & non-root fake strategies.
+pub const AUTO_CHAIN: [DesyncStrategy; 16] = [
+    DesyncStrategy::RawSplitSni,
+    DesyncStrategy::MultiSplitSniTlsRec,
+    DesyncStrategy::RawOobSni,
+    DesyncStrategy::Split1OobSni,
+    DesyncStrategy::Split1DisorderSni,
+    DesyncStrategy::Disorder1TlsRecSni,
+    DesyncStrategy::HostFakeSplit,
+    DesyncStrategy::FakeTtl3TlsRecOob,
+    DesyncStrategy::MultiDisorderSni,
+    DesyncStrategy::WinClampMssDisorder,
+    DesyncStrategy::FakeTtlTlsRec,
+    DesyncStrategy::FakeTtlOob,
+    DesyncStrategy::OobPos1,
+    DesyncStrategy::MssSplitSni,
+    DesyncStrategy::HybridMssOob,
+    DesyncStrategy::SniMicroLadder,
+];
+
+/// Stable lowercase identifier for a concrete `DesyncStrategy`.
+pub fn strategy_name(strategy: DesyncStrategy) -> &'static str {
+    match strategy {
+        DesyncStrategy::RawSplitSni => "raw_split",
+        DesyncStrategy::RawMultiSplitSni => "raw_multisplit",
+        DesyncStrategy::MssSplitSni => "mss_split",
+        DesyncStrategy::MultiSplitSniTlsRec => "split",
+        DesyncStrategy::RawOobSni => "raw_oob",
+        DesyncStrategy::RawDisorderSni => "raw_disorder",
+        DesyncStrategy::DisorderTlsRec => "disorder",
+        DesyncStrategy::DisOobTlsRec => "disoob",
+        DesyncStrategy::OobTlsRec => "oob",
+        DesyncStrategy::HybridTlsRecOob => "hybrid_tlsrec_oob",
+        DesyncStrategy::HybridMssOob => "hybrid_mss_oob",
+        DesyncStrategy::HybridDisorderMultiTlsRec => "hybrid_disorder_tlsrec",
+        DesyncStrategy::OobMultiSplit => "oob_multisplit",
+        DesyncStrategy::Ttl2DisorderMss => "ttl2_disorder_mss",
+        DesyncStrategy::Ttl3DisorderOob => "ttl3_disorder_oob",
+        DesyncStrategy::TlsRecVerFuzzSni => "tlsrec_ver_fuzz",
+        DesyncStrategy::SniMicroLadder => "sni_micro_ladder",
+        DesyncStrategy::HybridWinClampOob => "hybrid_winclamp_oob",
+        DesyncStrategy::Split1OobSni => "split1_oob_sni",
+        DesyncStrategy::OobPos1 => "oob_pos1",
+        DesyncStrategy::FakeTtlTlsRec => "fake_ttl_tlsrec",
+        DesyncStrategy::FakeTtlOob => "fake_ttl_oob",
+        DesyncStrategy::Split1DisorderSni => "split1_disorder_sni",
+        DesyncStrategy::Disorder1TlsRecSni => "disorder1_tlsrec_sni",
+        DesyncStrategy::HostFakeSplit => "host_fake_split",
+        DesyncStrategy::FakeTtl3TlsRecOob => "fake_ttl3_tlsrec_oob",
+        DesyncStrategy::MultiDisorderSni => "multi_disorder_sni",
+        DesyncStrategy::WinClampMssDisorder => "winclamp_mss_disorder",
+    }
+}
+
+/// Maps a concrete `DesyncStrategy` back to the user-selectable `TcpDesyncMode`.
+pub fn strategy_to_desync_mode(strategy: DesyncStrategy) -> TcpDesyncMode {
+    match strategy {
+        DesyncStrategy::RawSplitSni => TcpDesyncMode::RawSplit,
+        DesyncStrategy::RawMultiSplitSni => TcpDesyncMode::RawMultiSplit,
+        DesyncStrategy::MssSplitSni => TcpDesyncMode::MssSplit,
+        DesyncStrategy::MultiSplitSniTlsRec => TcpDesyncMode::Split,
+        DesyncStrategy::RawOobSni | DesyncStrategy::OobTlsRec => TcpDesyncMode::Oob,
+        DesyncStrategy::RawDisorderSni | DesyncStrategy::DisorderTlsRec => TcpDesyncMode::Disorder,
+        DesyncStrategy::DisOobTlsRec => TcpDesyncMode::DisOob,
+        DesyncStrategy::HybridTlsRecOob => TcpDesyncMode::HybridTlsRecOob,
+        DesyncStrategy::HybridMssOob => TcpDesyncMode::HybridMssOob,
+        DesyncStrategy::HybridDisorderMultiTlsRec => TcpDesyncMode::HybridDisorderTlsRec,
+        DesyncStrategy::OobMultiSplit => TcpDesyncMode::OobMultiSplit,
+        DesyncStrategy::Ttl2DisorderMss => TcpDesyncMode::Ttl2DisorderMss,
+        DesyncStrategy::Ttl3DisorderOob => TcpDesyncMode::Ttl3DisorderOob,
+        DesyncStrategy::TlsRecVerFuzzSni => TcpDesyncMode::TlsRecVerFuzz,
+        DesyncStrategy::SniMicroLadder => TcpDesyncMode::SniMicroLadder,
+        DesyncStrategy::HybridWinClampOob => TcpDesyncMode::HybridWinClampOob,
+        DesyncStrategy::Split1OobSni => TcpDesyncMode::Split1OobSni,
+        DesyncStrategy::OobPos1 => TcpDesyncMode::OobPos1,
+        DesyncStrategy::FakeTtlTlsRec => TcpDesyncMode::FakeTtlTlsRec,
+        DesyncStrategy::FakeTtlOob => TcpDesyncMode::FakeTtlOob,
+        DesyncStrategy::Split1DisorderSni => TcpDesyncMode::Split1DisorderSni,
+        DesyncStrategy::Disorder1TlsRecSni => TcpDesyncMode::Disorder1TlsRecSni,
+        DesyncStrategy::HostFakeSplit => TcpDesyncMode::HostFakeSplit,
+        DesyncStrategy::FakeTtl3TlsRecOob => TcpDesyncMode::FakeTtl3TlsRecOob,
+        DesyncStrategy::MultiDisorderSni => TcpDesyncMode::MultiDisorderSni,
+        DesyncStrategy::WinClampMssDisorder => TcpDesyncMode::WinClampMssDisorder,
+    }
+}
+
+/// Returns the pre-connect `TCP_MAXSEG` MSS clamp to apply for a strategy/profile pair.
+pub fn strategy_tcp_mss(strategy: DesyncStrategy, profile: &LocalCompatProfile) -> Option<u16> {
+    match strategy {
+        DesyncStrategy::MssSplitSni
+        | DesyncStrategy::HybridMssOob
+        | DesyncStrategy::SniMicroLadder
+        | DesyncStrategy::WinClampMssDisorder => {
+            Some(profile.tcp_mss.unwrap_or(88).clamp(88, 1460))
+        }
+        DesyncStrategy::Ttl2DisorderMss => Some(profile.tcp_mss.unwrap_or(104).clamp(88, 1460)),
+        _ => profile.tcp_mss.map(|m| m.clamp(88, 1460)),
+    }
+}
+
+/// Returns pre-connect `TCP_WINDOW_CLAMP` (in bytes) when strategy triggers small server records.
+pub fn strategy_tcp_window_clamp(strategy: DesyncStrategy) -> Option<u32> {
+    match strategy {
+        DesyncStrategy::WinClampMssDisorder => Some(1024),
+        DesyncStrategy::HybridWinClampOob => Some(1460),
+        _ => None,
+    }
+}
+
+/// Remembers working `AUTO_CHAIN` strategy indices per `(network_generation, sni_or_category)`,
+/// `(network_generation, destination_ip)`, and global `(network_generation)` fallback.
+#[derive(Debug, Default)]
+pub struct DesyncStrategyCache {
+    sni_winners: Mutex<HashMap<(u64, String), usize>>,
+    winners: Mutex<HashMap<(u64, IpAddr), usize>>,
+    net_winners: Mutex<HashMap<u64, usize>>,
+}
+
+impl DesyncStrategyCache {
+    pub fn preferred(&self, net_gen: u64, ip: IpAddr) -> usize {
+        self.preferred_for_flow(net_gen, ip, None)
+    }
+
+    pub fn preferred_for_flow(&self, net_gen: u64, ip: IpAddr, sni_key: Option<&str>) -> usize {
+        if let Some(key) = sni_key.filter(|k| !k.is_empty()) {
+            if let Some(idx) = self
+                .sni_winners
+                .lock()
+                .get(&(net_gen, key.to_string()))
+                .copied()
+            {
+                return idx;
+            }
+        }
+        if let Some(idx) = self.winners.lock().get(&(net_gen, ip)).copied() {
+            return idx;
+        }
+        self.net_winners.lock().get(&net_gen).copied().unwrap_or(0)
+    }
+
+    pub fn record_success(&self, net_gen: u64, ip: IpAddr, idx: usize) {
+        self.record_success_for_flow(net_gen, ip, None, idx);
+    }
+
+    pub fn record_success_for_flow(
+        &self,
+        net_gen: u64,
+        ip: IpAddr,
+        sni_key: Option<&str>,
+        idx: usize,
+    ) {
+        let wrapped = idx % AUTO_CHAIN.len();
+        if let Some(key) = sni_key.filter(|k| !k.is_empty()) {
+            let mut sni_guard = self.sni_winners.lock();
+            if sni_guard.len() >= 1024 {
+                sni_guard.clear();
+            }
+            sni_guard.insert((net_gen, key.to_string()), wrapped);
+        }
+        {
+            let mut guard = self.winners.lock();
+            if guard.len() >= 1024 {
+                guard.clear();
+            }
+            guard.insert((net_gen, ip), wrapped);
+        }
+        {
+            let mut net_guard = self.net_winners.lock();
+            if net_guard.len() >= 64 {
+                net_guard.clear();
+            }
+            net_guard.insert(net_gen, wrapped);
+        }
+    }
+
+    pub fn advance(&self, net_gen: u64, ip: IpAddr, failed_idx: usize) -> usize {
+        self.advance_for_flow(net_gen, ip, None, failed_idx)
+    }
+
+    pub fn advance_for_flow(
+        &self,
+        net_gen: u64,
+        ip: IpAddr,
+        sni_key: Option<&str>,
+        failed_idx: usize,
+    ) -> usize {
+        let next = (failed_idx + 1) % AUTO_CHAIN.len();
+        if let Some(key) = sni_key.filter(|k| !k.is_empty()) {
+            let mut sni_guard = self.sni_winners.lock();
+            if sni_guard.len() >= 1024 {
+                sni_guard.clear();
+            }
+            sni_guard.insert((net_gen, key.to_string()), next);
+        }
+        let mut guard = self.winners.lock();
+        if guard.len() >= 1024 {
+            guard.clear();
+        }
+        guard.insert((net_gen, ip), next);
+        next
+    }
+
+    pub fn clear(&self) {
+        self.sni_winners.lock().clear();
+        self.winners.lock().clear();
+        self.net_winners.lock().clear();
+    }
+}
+
+/// Extracts lowercase ASCII SNI hostname from a TLS ClientHello record, if present.
+pub fn extract_tls_sni_host(payload: &[u8]) -> Option<String> {
+    let exp = tls_client_hello_expected_len(payload)?;
+    if exp > payload.len() {
+        return None;
+    }
+    let (start, _, end) = find_tls_sni_bounds(&payload[5..exp])?;
+    std::str::from_utf8(&payload[5 + start..5 + end])
+        .ok()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_ascii_lowercase())
+}
+
+fn matches_domain_suffix(host_lower: &str, suffix: &str) -> bool {
+    host_lower == suffix
+        || (host_lower.len() > suffix.len()
+            && host_lower.ends_with(suffix)
+            && host_lower.as_bytes()[host_lower.len() - suffix.len() - 1] == b'.')
+}
+
+/// Maps an SNI hostname into BootFI's built-in service hostlist category.
+pub fn classify_sni_category(sni: &str) -> &'static str {
+    let lower = sni.trim().to_ascii_lowercase();
+    const YOUTUBE_DOMAINS: &[&str] = &[
+        "youtube.com",
+        "youtu.be",
+        "ytimg.com",
+        "googlevideo.com",
+        "ggpht.com",
+        "youtubei.googleapis.com",
+    ];
+    const DISCORD_DOMAINS: &[&str] = &[
+        "discord.com",
+        "discord.gg",
+        "discordapp.com",
+        "discordapp.net",
+        "discord.media",
+        "discordcdn.com",
+    ];
+    const TELEGRAM_DOMAINS: &[&str] = &["telegram.org", "t.me", "tdesktop.com", "telegra.ph"];
+    const WHATSAPP_DOMAINS: &[&str] = &["whatsapp.com", "whatsapp.net", "wa.me"];
+
+    if YOUTUBE_DOMAINS
+        .iter()
+        .any(|d| matches_domain_suffix(&lower, d))
+    {
+        "youtube"
+    } else if DISCORD_DOMAINS
+        .iter()
+        .any(|d| matches_domain_suffix(&lower, d))
+    {
+        "discord"
+    } else if TELEGRAM_DOMAINS
+        .iter()
+        .any(|d| matches_domain_suffix(&lower, d))
+    {
+        "telegram"
+    } else if WHATSAPP_DOMAINS
+        .iter()
+        .any(|d| matches_domain_suffix(&lower, d))
+    {
+        "whatsapp"
+    } else {
+        "other"
+    }
+}
+
+/// Resolves an explicit per-domain, domain-suffix, or service-category `TcpDesyncMode` override.
+pub fn resolve_sni_override_mode(
+    sni: Option<&str>,
+    map: &BTreeMap<String, TcpDesyncMode>,
+) -> Option<TcpDesyncMode> {
+    if map.is_empty() {
+        return None;
+    }
+    let host = sni?.trim().to_ascii_lowercase();
+    if host.is_empty() {
+        return None;
+    }
+    if let Some(&mode) = map.get(&host) {
+        return Some(mode);
+    }
+    let mut best_suffix: Option<(usize, TcpDesyncMode)> = None;
+    for (pat, &mode) in map {
+        let pat_lower = pat.trim().to_ascii_lowercase();
+        if pat_lower.contains('.')
+            && matches_domain_suffix(&host, &pat_lower)
+            && best_suffix.is_none_or(|(len, _)| pat_lower.len() > len)
+        {
+            best_suffix = Some((pat_lower.len(), mode));
+        }
+    }
+    if let Some((_, mode)) = best_suffix {
+        return Some(mode);
+    }
+    let cat = classify_sni_category(&host);
+    map.get(cat).copied()
+}
+
+fn is_loopback_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_loopback(),
+        IpAddr::V6(v6) => {
+            v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+        }
+    }
+}
+
+fn is_v4_socket(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(_) => true,
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().is_some(),
+    }
+}
+
+fn set_tcp_ttl(stream: &TcpStream, ttl: u32) -> Option<u32> {
+    let peer = stream.peer_addr().ok()?;
+    if is_loopback_ip(peer.ip()) {
+        return None;
+    }
+    let sock = socket2::SockRef::from(stream);
+    if is_v4_socket(peer.ip()) {
+        let orig = sock.ttl().ok()?;
+        let _ = sock.set_ttl(ttl.max(1));
+        Some(orig)
+    } else {
+        let orig = sock.unicast_hops_v6().ok()?;
+        let _ = sock.set_unicast_hops_v6(ttl.max(1));
+        Some(orig)
+    }
+}
+
+fn restore_tcp_ttl(stream: &TcpStream, orig: Option<u32>) {
+    let Some(ttl) = orig else {
+        return;
+    };
+    let Ok(peer) = stream.peer_addr() else {
+        return;
+    };
+    let sock = socket2::SockRef::from(stream);
+    if is_v4_socket(peer.ip()) {
+        let _ = sock.set_ttl(ttl.max(1));
+    } else {
+        let _ = sock.set_unicast_hops_v6(ttl.max(1));
+    }
+}
+
+fn set_udp_ttl(sock: &UdpSocket, target: SocketAddr, ttl: u32) -> Option<u32> {
+    if is_loopback_ip(target.ip()) {
+        return None;
+    }
+    let sref = socket2::SockRef::from(sock);
+    if is_v4_socket(target.ip()) {
+        let orig = sref.ttl().ok()?;
+        let _ = sref.set_ttl(ttl.clamp(1, 255));
+        Some(orig)
+    } else {
+        let orig = sref.unicast_hops_v6().ok()?;
+        let _ = sref.set_unicast_hops_v6(ttl.clamp(1, 255));
+        Some(orig)
+    }
+}
+
+fn restore_udp_ttl(sock: &UdpSocket, target: SocketAddr, orig: Option<u32>) {
+    let Some(ttl) = orig else {
+        return;
+    };
+    let sref = socket2::SockRef::from(sock);
+    if is_v4_socket(target.ip()) {
+        let _ = sref.set_ttl(ttl.max(1));
+    } else {
+        let _ = sref.set_unicast_hops_v6(ttl.max(1));
+    }
+}
+
+/// Sends `data_with_oob` with the trailing byte marked urgent (`MSG_OOB`) on Unix/Android.
+/// Falls back cleanly to standard TCP write without the OOB marker if unsupported by the host/OS.
+pub async fn send_tcp_oob(stream: &mut TcpStream, data_with_oob: &[u8]) -> io::Result<()> {
+    if data_with_oob.is_empty() {
+        return Ok(());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        let mut sent = 0usize;
+        while sent < data_with_oob.len() {
+            stream.writable().await?;
+            let fd = stream.as_raw_fd();
+            let remaining = &data_with_oob[sent..];
+            let res = stream.try_io(tokio::io::Interest::WRITABLE, || {
+                // SAFETY: `fd` is an open, valid TCP stream descriptor owned by `stream`,
+                // and `remaining` is a valid non-empty slice for this synchronous call.
+                let rc = unsafe {
+                    libc::send(
+                        fd,
+                        remaining.as_ptr().cast::<libc::c_void>(),
+                        remaining.len(),
+                        libc::MSG_OOB,
+                    )
+                };
+                if rc < 0 {
+                    Err(io::Error::last_os_error())
+                } else {
+                    Ok(rc as usize)
+                }
+            });
+            match res {
+                Ok(0) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "MSG_OOB send wrote 0 bytes",
+                    ));
+                }
+                Ok(n) => sent += n,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e)
+                    if e.raw_os_error() == Some(libc::EOPNOTSUPP)
+                        || e.raw_os_error() == Some(libc::EINVAL) =>
+                {
+                    let fallback_end = data_with_oob.len().saturating_sub(1);
+                    if sent < fallback_end {
+                        stream.write_all(&data_with_oob[sent..fallback_end]).await?;
+                    }
+                    return stream.flush().await;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        let fallback_end = data_with_oob.len().saturating_sub(1);
+        if fallback_end > 0 {
+            stream.write_all(&data_with_oob[..fallback_end]).await?;
+        }
+        stream.flush().await
+    }
+}
+
+/// Returns total wire byte length of a leading TLS record (`5 + rec_len`) when `prefix` starts
+/// with a TLS ClientHello-compatible handshake header, up to RFC 8446 16 KiB record bounds.
+pub fn tls_client_hello_expected_len(prefix: &[u8]) -> Option<usize> {
+    if prefix.len() < 5 || prefix[0] != 0x16 || prefix[1] != 0x03 {
+        return None;
+    }
+    let rec_len = u16::from_be_bytes([prefix[3], prefix[4]]) as usize;
+    if (4..=16_379).contains(&rec_len) {
+        Some(5 + rec_len)
+    } else {
+        None
+    }
+}
+
+/// Splits a plain HTTP request across the `Host:` header value, optionally applying `hOsT` case-mix.
+pub fn split_http_host_request(data: &[u8], mix_case: bool) -> Option<(Vec<u8>, Vec<u8>)> {
+    const METHODS: &[&[u8]] = &[
+        b"GET ",
+        b"POST ",
+        b"HEAD ",
+        b"PUT ",
+        b"DELETE ",
+        b"OPTIONS ",
+        b"PATCH ",
+    ];
+    if !METHODS.iter().any(|m| data.starts_with(m)) {
+        return None;
+    }
+    let hdr_end = data
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .unwrap_or(data.len());
+
+    let mut pos = data[..hdr_end].windows(2).position(|w| w == b"\r\n")? + 2;
+    while pos + 5 <= hdr_end {
+        let next_crlf = data[pos..hdr_end]
+            .windows(2)
+            .position(|w| w == b"\r\n")
+            .map(|rel| pos + rel)
+            .unwrap_or(hdr_end);
+        if data[pos..next_crlf].len() >= 5 && data[pos..pos + 5].eq_ignore_ascii_case(b"host:") {
+            let mut val_start = pos + 5;
+            while val_start < next_crlf && (data[val_start] == b' ' || data[val_start] == b'\t') {
+                val_start += 1;
+            }
+            if next_crlf > val_start + 3 {
+                let mut rewritten = data.to_vec();
+                if mix_case {
+                    rewritten[pos..pos + 4].copy_from_slice(b"hOsT");
+                }
+                let cut = val_start + (next_crlf - val_start) / 2;
+                let first = rewritten[..cut].to_vec();
+                let second = rewritten[cut..].to_vec();
+                return Some((first, second));
+            }
+        }
+        if next_crlf >= hdr_end {
+            break;
+        }
+        pos = next_crlf + 2;
+    }
+    None
+}
+
+/// Returns true if an outbound UDP datagram on port 443 resembles a QUIC handshake/Initial packet.
+pub fn is_quic_443_datagram(dst_port: u16, payload: &[u8]) -> bool {
+    dst_port == 443 && payload.len() >= 20 && ((payload[0] & 0x80) != 0 || payload.len() >= 1200)
+}
+
+/// Returns true when `payload` is a STUN Binding Request (WhatsApp/WebRTC/Discord ICE)
+/// or Discord Voice IP Discovery packet, excluding live RTP voice media frames.
+pub fn is_voice_discovery_udp(payload: &[u8]) -> bool {
+    let is_stun_binding = payload.len() >= 20
+        && payload[0] == 0x00
+        && payload[1] == 0x01
+        && payload[4..8] == [0x21, 0x12, 0xa4, 0x42];
+    let is_discord_ip_discovery = payload.len() == 74 && payload[0..4] == [0x00, 0x01, 0x00, 0x46];
+    is_stun_binding || is_discord_ip_discovery
+}
+
+/// Returns `(sni_start, sni_mid, sni_end)` offsets inside a raw TLS ClientHello record payload.
+pub fn find_tls_sni_bounds(rec_payload: &[u8]) -> Option<(usize, usize, usize)> {
     // Handshake: type(1)=0x01 ClientHello, len(3), legacy_ver(2), random(32) -> sid_len at 38
     if rec_payload.len() < 42 || rec_payload[0] != 0x01 {
         return None;
@@ -30,12 +636,17 @@ fn find_tls_sni_mid_offset(rec_payload: &[u8]) -> Option<usize> {
             let name_start = pos + 5;
             let name_end = pos + elen;
             if name_start < name_end {
-                return Some(name_start + (name_end - name_start) / 2);
+                let mid = name_start + (name_end - name_start) / 2;
+                return Some((name_start, mid, name_end));
             }
         }
         pos += elen;
     }
     None
+}
+
+fn find_tls_sni_mid_offset(rec_payload: &[u8]) -> Option<usize> {
+    find_tls_sni_bounds(rec_payload).map(|(_, mid, _)| mid)
 }
 
 /// Splits a leading TLS ClientHello record into two valid 5-byte-framed TLS records.
@@ -71,35 +682,1902 @@ pub fn split_tls_client_hello_record(
     Some((r1, r2))
 }
 
-/// Writes the first TCP payload chunk using userspace-safe local compatibility framing.
-pub async fn write_tcp_initial_with_compat(
-    stream: &mut TcpStream,
+/// Returns an exact split byte offset inside the intact TLS ClientHello record (`5 + sni_mid`
+/// when SNI is present, or `fallback_pos` within bounds when SNI is absent).
+fn find_raw_tls_sni_split_offset(payload: &[u8], fallback_pos: usize) -> Option<usize> {
+    let exp = tls_client_hello_expected_len(payload)?;
+    if exp > payload.len() {
+        return None;
+    }
+    if let Some((_, sni_mid, _)) = find_tls_sni_bounds(&payload[5..exp]) {
+        return Some((5 + sni_mid).clamp(6, payload.len().saturating_sub(1)));
+    }
+    if payload.len() >= 4 {
+        Some(fallback_pos.clamp(2, payload.len().saturating_sub(1)))
+    } else {
+        None
+    }
+}
+
+/// Splits a valid TLS ClientHello record into up to 4 intact-record TCP chunks cutting across
+/// the SNI (`start+1`, `mid`, `end-1`), preserving exact TLS bytes without adding `tlsrec` headers.
+pub fn build_raw_multi_split_sni_chunks(
+    payload: &[u8],
+    fallback_pos: usize,
+) -> Option<Vec<Vec<u8>>> {
+    let exp = tls_client_hello_expected_len(payload)?;
+    if exp > payload.len() {
+        return None;
+    }
+    let len = payload.len();
+    if let Some((sni_start, sni_mid, sni_end)) = find_tls_sni_bounds(&payload[5..exp]) {
+        let c1 = (5 + sni_start + 1).clamp(1, len.saturating_sub(1));
+        let c2 = (5 + sni_mid).clamp(c1, len.saturating_sub(1));
+        let c3 = (5 + sni_end.saturating_sub(1)).clamp(c2, len.saturating_sub(1));
+        let mut cuts = Vec::with_capacity(3);
+        for c in [c1, c2, c3] {
+            if c > 0 && c < len && cuts.last().copied() != Some(c) {
+                cuts.push(c);
+            }
+        }
+        if cuts.is_empty() {
+            return Some(vec![payload.to_vec()]);
+        }
+        let mut chunks = Vec::with_capacity(cuts.len() + 1);
+        let mut prev = 0usize;
+        for c in cuts {
+            chunks.push(payload[prev..c].to_vec());
+            prev = c;
+        }
+        chunks.push(payload[prev..].to_vec());
+        return Some(chunks);
+    }
+    if len >= 4 {
+        let cut = fallback_pos.clamp(2, len.saturating_sub(1));
+        Some(vec![payload[..cut].to_vec(), payload[cut..].to_vec()])
+    } else {
+        None
+    }
+}
+
+/// Splits a leading TLS ClientHello record into 3 or 4 valid 5-byte-framed TLS records slicing
+/// across the SNI extension (`sni_start+1`, `sni_mid`, `sni_end-1`). When `fuzz_legacy_version` is
+/// true, alternates record legacy version between `0x03 0x01` (TLS 1.0) and `0x03 0x03` (TLS 1.2).
+pub fn split_tls_client_hello_multi_record(
+    data: &[u8],
+    cuts_count: usize,
+    fuzz_legacy_version: bool,
+) -> Option<Vec<Vec<u8>>> {
+    let exp = tls_client_hello_expected_len(data)?;
+    if exp > data.len() || exp < 16 {
+        return None;
+    }
+    let rec_len = exp - 5;
+    let payload = &data[5..exp];
+    let trailing = &data[exp..];
+
+    let mut cut_points = Vec::with_capacity(4);
+    if let Some((sni_start, sni_mid, sni_end)) = find_tls_sni_bounds(payload) {
+        if cuts_count >= 4 {
+            cut_points.push((sni_start + 1).clamp(2, rec_len.saturating_sub(3)));
+            cut_points.push(sni_mid.clamp(2, rec_len.saturating_sub(2)));
+            cut_points.push(
+                sni_end
+                    .saturating_sub(1)
+                    .clamp(2, rec_len.saturating_sub(1)),
+            );
+        } else {
+            cut_points.push((sni_start + 1).clamp(2, rec_len.saturating_sub(2)));
+            cut_points.push(sni_mid.clamp(2, rec_len.saturating_sub(1)));
+        }
+    } else {
+        cut_points.push((rec_len / 3).max(2));
+        if cuts_count >= 4 && rec_len >= 12 {
+            cut_points.push(((rec_len * 2) / 3).max(4));
+        }
+    }
+
+    cut_points.sort_unstable();
+    cut_points.dedup();
+    cut_points.retain(|&c| c > 1 && c < rec_len.saturating_sub(1));
+    if cut_points.is_empty() {
+        cut_points.push(rec_len / 2);
+    }
+
+    let mut records = Vec::with_capacity(cut_points.len() + 1);
+    let mut prev = 0usize;
+    let total_slices = cut_points.len() + 1;
+    for (idx, cut) in cut_points
+        .into_iter()
+        .chain(std::iter::once(rec_len))
+        .enumerate()
+    {
+        let slice = &payload[prev..cut];
+        prev = cut;
+        let is_last = idx + 1 == total_slices;
+        let mut rec =
+            Vec::with_capacity(5 + slice.len() + if is_last { trailing.len() } else { 0 });
+        let ver_minor = if fuzz_legacy_version {
+            if idx % 2 == 0 {
+                0x01
+            } else {
+                0x03
+            }
+        } else {
+            data[2]
+        };
+        rec.extend_from_slice(&[0x16, data[1], ver_minor]);
+        rec.extend_from_slice(&(slice.len() as u16).to_be_bytes());
+        rec.extend_from_slice(slice);
+        if is_last && !trailing.is_empty() {
+            rec.extend_from_slice(trailing);
+        }
+        records.push(rec);
+    }
+    Some(records)
+}
+
+/// Builds fine-grained TCP segments: 1-byte TLS record header, prefix before SNI, 2–3 byte rungs
+/// walking directly across the SNI hostname, and trailing ClientHello suffix.
+pub fn build_sni_micro_ladder_chunks(payload: &[u8]) -> Option<Vec<Vec<u8>>> {
+    let exp = tls_client_hello_expected_len(payload)?;
+    if exp > payload.len() || payload.len() < 12 {
+        return None;
+    }
+    let (sni_start, _, sni_end) = find_tls_sni_bounds(&payload[5..exp])?;
+    let wire_sni_start = (5 + sni_start).min(payload.len());
+    let wire_sni_end = (5 + sni_end).min(payload.len());
+    if wire_sni_start >= wire_sni_end {
+        return None;
+    }
+    let mut chunks = Vec::with_capacity(12);
+    chunks.push(payload[..1].to_vec());
+    if wire_sni_start > 1 {
+        chunks.push(payload[1..wire_sni_start].to_vec());
+    }
+    let mut pos = wire_sni_start;
+    while pos < wire_sni_end {
+        let step = if (pos - wire_sni_start) % 2 == 0 {
+            2
+        } else {
+            3
+        };
+        let next = (pos + step).min(wire_sni_end);
+        chunks.push(payload[pos..next].to_vec());
+        pos = next;
+    }
+    if wire_sni_end < payload.len() {
+        chunks.push(payload[wire_sni_end..].to_vec());
+    }
+    Some(chunks)
+}
+
+pub fn resolve_strategy(
+    mode: TcpDesyncMode,
+    override_opt: Option<DesyncStrategy>,
+) -> DesyncStrategy {
+    if let Some(s) = override_opt {
+        return s;
+    }
+    match mode {
+        TcpDesyncMode::Auto | TcpDesyncMode::RawSplit => DesyncStrategy::RawSplitSni,
+        TcpDesyncMode::RawMultiSplit => DesyncStrategy::RawMultiSplitSni,
+        TcpDesyncMode::MssSplit => DesyncStrategy::MssSplitSni,
+        TcpDesyncMode::Split => DesyncStrategy::MultiSplitSniTlsRec,
+        TcpDesyncMode::Oob => DesyncStrategy::RawOobSni,
+        TcpDesyncMode::Disorder => DesyncStrategy::RawDisorderSni,
+        TcpDesyncMode::DisOob => DesyncStrategy::DisOobTlsRec,
+        TcpDesyncMode::HybridTlsRecOob => DesyncStrategy::HybridTlsRecOob,
+        TcpDesyncMode::HybridMssOob => DesyncStrategy::HybridMssOob,
+        TcpDesyncMode::HybridDisorderTlsRec => DesyncStrategy::HybridDisorderMultiTlsRec,
+        TcpDesyncMode::OobMultiSplit => DesyncStrategy::OobMultiSplit,
+        TcpDesyncMode::Ttl2DisorderMss => DesyncStrategy::Ttl2DisorderMss,
+        TcpDesyncMode::Ttl3DisorderOob => DesyncStrategy::Ttl3DisorderOob,
+        TcpDesyncMode::TlsRecVerFuzz => DesyncStrategy::TlsRecVerFuzzSni,
+        TcpDesyncMode::SniMicroLadder => DesyncStrategy::SniMicroLadder,
+        TcpDesyncMode::HybridWinClampOob => DesyncStrategy::HybridWinClampOob,
+        TcpDesyncMode::Split1OobSni => DesyncStrategy::Split1OobSni,
+        TcpDesyncMode::OobPos1 => DesyncStrategy::OobPos1,
+        TcpDesyncMode::FakeTtlTlsRec => DesyncStrategy::FakeTtlTlsRec,
+        TcpDesyncMode::FakeTtlOob => DesyncStrategy::FakeTtlOob,
+        TcpDesyncMode::Split1DisorderSni => DesyncStrategy::Split1DisorderSni,
+        TcpDesyncMode::Disorder1TlsRecSni => DesyncStrategy::Disorder1TlsRecSni,
+        TcpDesyncMode::HostFakeSplit => DesyncStrategy::HostFakeSplit,
+        TcpDesyncMode::FakeTtl3TlsRecOob => DesyncStrategy::FakeTtl3TlsRecOob,
+        TcpDesyncMode::MultiDisorderSni => DesyncStrategy::MultiDisorderSni,
+        TcpDesyncMode::WinClampMssDisorder => DesyncStrategy::WinClampMssDisorder,
+    }
+}
+
+fn split_http_host_chunks(data: &[u8], mix_case: bool) -> Option<Vec<Vec<u8>>> {
+    let (h1, h2) = split_http_host_request(data, mix_case)?;
+    if h1.len() >= 4 {
+        Some(vec![h1[..2].to_vec(), h1[2..].to_vec(), h2])
+    } else {
+        Some(vec![h1, h2])
+    }
+}
+
+fn strategy_prefers_oob(strategy: DesyncStrategy) -> bool {
+    matches!(
+        strategy,
+        DesyncStrategy::RawOobSni
+            | DesyncStrategy::OobTlsRec
+            | DesyncStrategy::DisOobTlsRec
+            | DesyncStrategy::HybridTlsRecOob
+            | DesyncStrategy::HybridMssOob
+            | DesyncStrategy::OobMultiSplit
+            | DesyncStrategy::Ttl3DisorderOob
+            | DesyncStrategy::HybridWinClampOob
+            | DesyncStrategy::Split1OobSni
+            | DesyncStrategy::OobPos1
+            | DesyncStrategy::FakeTtlOob
+            | DesyncStrategy::FakeTtl3TlsRecOob
+    )
+}
+
+/// Builds a randomized TLS 1.3 decoy ClientHello (`ya.ru` SNI) padded or trimmed to `exact_len`.
+pub fn build_fake_tls_client_hello(exact_len: usize) -> Vec<u8> {
+    if exact_len == 0 {
+        return Vec::new();
+    }
+    let host = b"ya.ru";
+    let sni_list_len = 3 + host.len(); // 8
+    let sni_ext_payload = 2 + sni_list_len; // 10 (total SNI ext = 14)
+    let sv_ext_total = 9usize; // supported_versions 0x002b: 4 + 5 bytes
+    let base_body = 43usize + 4 + sni_ext_payload + sv_ext_total; // 66
+    let min_full_len = 9 + base_body; // 75 bytes
+
+    let mut random_bytes = [0u8; 32];
+    rand::thread_rng().fill_bytes(&mut random_bytes);
+
+    if exact_len >= min_full_len {
+        let mut extra = exact_len - min_full_len;
+        let ec_ext_total = if extra >= 6 {
+            extra -= 6;
+            6usize
+        } else {
+            0usize
+        };
+        let (sid_len, pad_ext_total) = if extra >= 4 {
+            (0usize, extra)
+        } else {
+            (extra, 0usize)
+        };
+        let exts_len = 4 + sni_ext_payload + sv_ext_total + ec_ext_total + pad_ext_total;
+        let hs_len = 2 + 32 + 1 + sid_len + 4 + 2 + 2 + exts_len;
+        let rec_len = 4 + hs_len;
+
+        let mut out = Vec::with_capacity(exact_len);
+        out.extend_from_slice(&[0x16, 0x03, 0x01]);
+        out.extend_from_slice(&((rec_len as u16).min(16_384)).to_be_bytes());
+        out.push(0x01); // ClientHello
+        out.push(((hs_len >> 16) & 0xff) as u8);
+        out.push(((hs_len >> 8) & 0xff) as u8);
+        out.push((hs_len & 0xff) as u8);
+        out.extend_from_slice(&[0x03, 0x03]); // legacy TLS 1.2
+        out.extend_from_slice(&random_bytes);
+        out.push(sid_len as u8);
+        out.resize(out.len() + sid_len, 0x00);
+        out.extend_from_slice(&[0x00, 0x02, 0x13, 0x01]); // TLS_AES_128_GCM_SHA256
+        out.extend_from_slice(&[0x01, 0x00]); // null compression
+        out.extend_from_slice(&(exts_len as u16).to_be_bytes());
+        out.extend_from_slice(&0x0000u16.to_be_bytes()); // SNI
+        out.extend_from_slice(&(sni_ext_payload as u16).to_be_bytes());
+        out.extend_from_slice(&(sni_list_len as u16).to_be_bytes());
+        out.push(0x00);
+        out.extend_from_slice(&(host.len() as u16).to_be_bytes());
+        out.extend_from_slice(host);
+        out.extend_from_slice(&[0x00, 0x2b, 0x00, 0x05, 0x04, 0x03, 0x04, 0x03, 0x03]);
+        if ec_ext_total > 0 {
+            out.extend_from_slice(&[0x00, 0x0b, 0x00, 0x02, 0x01, 0x00]);
+        }
+        if pad_ext_total >= 4 {
+            let inner_pad = pad_ext_total - 4;
+            out.extend_from_slice(&0x0015u16.to_be_bytes()); // padding extension
+            out.extend_from_slice(&(inner_pad as u16).to_be_bytes());
+            out.resize(out.len() + inner_pad, 0x00);
+        }
+        return out;
+    }
+
+    let mut out = Vec::with_capacity(exact_len);
+    out.extend_from_slice(&[0x16, 0x03, 0x01]);
+    let rec_len = exact_len.saturating_sub(5) as u16;
+    if exact_len >= 5 {
+        out.extend_from_slice(&rec_len.to_be_bytes());
+    }
+    if exact_len >= 9 {
+        let hs_len = exact_len - 9;
+        out.push(0x01);
+        out.push(((hs_len >> 16) & 0xff) as u8);
+        out.push(((hs_len >> 8) & 0xff) as u8);
+        out.push((hs_len & 0xff) as u8);
+    }
+    let mut tail = Vec::with_capacity(64);
+    tail.extend_from_slice(&[0x03, 0x03]);
+    tail.extend_from_slice(&random_bytes[..16]);
+    tail.extend_from_slice(host);
+    for b in tail {
+        if out.len() >= exact_len {
+            break;
+        }
+        out.push(b);
+    }
+    out.resize(exact_len, 0x00);
+    out
+}
+
+/// Builds benign ASCII decoy hostname bytes of exact length for `HostFakeSplit` mid-SNI overlap.
+pub fn build_fake_sni_slice(exact_len: usize) -> Vec<u8> {
+    const PATTERN: &[u8] = b"ya.ru.vk.com.";
+    (0..exact_len).map(|i| PATTERN[i % PATTERN.len()]).collect()
+}
+
+fn strategy_preferred_ttl(strategy: DesyncStrategy) -> Option<u32> {
+    match strategy {
+        DesyncStrategy::Ttl2DisorderMss => Some(2),
+        DesyncStrategy::Ttl3DisorderOob => Some(3),
+        DesyncStrategy::RawDisorderSni
+        | DesyncStrategy::DisorderTlsRec
+        | DesyncStrategy::DisOobTlsRec
+        | DesyncStrategy::HybridDisorderMultiTlsRec => Some(1),
+        _ => None,
+    }
+}
+
+fn build_desync_chunks(
     payload: &[u8],
     profile: &LocalCompatProfile,
-) -> io::Result<()> {
-    let _ = stream.set_nodelay(true);
+    strategy: DesyncStrategy,
+) -> VecDeque<DesyncChunk> {
+    let extra_delay = Duration::from_millis(u64::from(profile.split_delay_ms.min(50)));
+    let step_delay = extra_delay.max(Duration::from_millis(2));
+    let fallback_pos = profile.tcp_split_pos.unwrap_or(5).max(2);
+    let mut chunks = VecDeque::with_capacity(12);
 
-    if profile.tls_record_split {
-        let split_at = profile.tcp_split_pos.unwrap_or(5).max(2);
-        if let Some((r1, r2)) = split_tls_client_hello_record(payload, split_at) {
-            stream.write_all(&r1).await?;
-            stream.flush().await?;
-            stream.write_all(&r2).await?;
-            return stream.flush().await;
+    let push_oob =
+        |q: &mut VecDeque<DesyncChunk>, data: &[u8], ttl: Option<u32>, pause: Duration| {
+            let mut with_oob = Vec::with_capacity(data.len() + 1);
+            with_oob.extend_from_slice(data);
+            with_oob.push(b'a');
+            q.push_back(DesyncChunk {
+                data: with_oob,
+                ttl,
+                use_oob: true,
+                use_fake_tls_ttl: None,
+                pause_after: pause,
+            });
+        };
+
+    // 1. Specialized multi-record & author TLS ClientHello strategies
+    match strategy {
+        DesyncStrategy::HybridTlsRecOob | DesyncStrategy::HybridWinClampOob => {
+            if let Some(recs) = split_tls_client_hello_multi_record(payload, 3, false) {
+                let total = recs.len();
+                for (idx, r) in recs.into_iter().enumerate() {
+                    let pause = if idx + 1 < total {
+                        step_delay
+                    } else {
+                        Duration::ZERO
+                    };
+                    if idx == 0 {
+                        push_oob(&mut chunks, &r, None, pause);
+                    } else {
+                        chunks.push_back(DesyncChunk {
+                            data: r,
+                            ttl: None,
+                            use_oob: false,
+                            use_fake_tls_ttl: None,
+                            pause_after: pause,
+                        });
+                    }
+                }
+                return chunks;
+            }
         }
+        DesyncStrategy::HybridDisorderMultiTlsRec => {
+            if let Some(recs) = split_tls_client_hello_multi_record(payload, 3, false) {
+                let total = recs.len();
+                for (idx, r) in recs.into_iter().enumerate() {
+                    chunks.push_back(DesyncChunk {
+                        data: r,
+                        ttl: if idx == 0 { Some(1) } else { None },
+                        use_oob: false,
+                        use_fake_tls_ttl: None,
+                        pause_after: if idx + 1 < total {
+                            step_delay
+                        } else {
+                            Duration::ZERO
+                        },
+                    });
+                }
+                return chunks;
+            }
+        }
+        DesyncStrategy::TlsRecVerFuzzSni => {
+            if let Some(recs) = split_tls_client_hello_multi_record(payload, 4, true) {
+                let total = recs.len();
+                for (idx, r) in recs.into_iter().enumerate() {
+                    if idx == 0 && r.len() > 2 {
+                        chunks.push_back(DesyncChunk {
+                            data: r[..1].to_vec(),
+                            ttl: None,
+                            use_oob: false,
+                            use_fake_tls_ttl: None,
+                            pause_after: step_delay,
+                        });
+                        chunks.push_back(DesyncChunk {
+                            data: r[1..].to_vec(),
+                            ttl: None,
+                            use_oob: false,
+                            use_fake_tls_ttl: None,
+                            pause_after: if idx + 1 < total {
+                                step_delay
+                            } else {
+                                Duration::ZERO
+                            },
+                        });
+                    } else {
+                        chunks.push_back(DesyncChunk {
+                            data: r,
+                            ttl: None,
+                            use_oob: false,
+                            use_fake_tls_ttl: None,
+                            pause_after: if idx + 1 < total {
+                                step_delay
+                            } else {
+                                Duration::ZERO
+                            },
+                        });
+                    }
+                }
+                return chunks;
+            }
+        }
+        DesyncStrategy::SniMicroLadder => {
+            if let Some(rungs) = build_sni_micro_ladder_chunks(payload) {
+                let total = rungs.len();
+                for (idx, piece) in rungs.into_iter().enumerate() {
+                    chunks.push_back(DesyncChunk {
+                        data: piece,
+                        ttl: None,
+                        use_oob: false,
+                        use_fake_tls_ttl: None,
+                        pause_after: if idx + 1 < total {
+                            step_delay
+                        } else {
+                            Duration::ZERO
+                        },
+                    });
+                }
+                return chunks;
+            }
+        }
+        DesyncStrategy::OobMultiSplit => {
+            if let Some(exp) =
+                tls_client_hello_expected_len(payload).filter(|&e| e <= payload.len())
+            {
+                if let Some((_, sni_mid, sni_end)) = find_tls_sni_bounds(&payload[5..exp]) {
+                    let wire_mid = (5 + sni_mid).clamp(2, payload.len().saturating_sub(2));
+                    let wire_end = (5 + sni_end.saturating_sub(1))
+                        .clamp(wire_mid, payload.len().saturating_sub(1));
+                    chunks.push_back(DesyncChunk {
+                        data: payload[..1].to_vec(),
+                        ttl: None,
+                        use_oob: false,
+                        use_fake_tls_ttl: None,
+                        pause_after: step_delay,
+                    });
+                    push_oob(
+                        &mut chunks,
+                        &payload[1..wire_mid],
+                        None,
+                        Duration::from_millis(3),
+                    );
+                    if wire_end > wire_mid {
+                        chunks.push_back(DesyncChunk {
+                            data: payload[wire_mid..wire_end].to_vec(),
+                            ttl: None,
+                            use_oob: false,
+                            use_fake_tls_ttl: None,
+                            pause_after: step_delay,
+                        });
+                        chunks.push_back(DesyncChunk {
+                            data: payload[wire_end..].to_vec(),
+                            ttl: None,
+                            use_oob: false,
+                            use_fake_tls_ttl: None,
+                            pause_after: Duration::ZERO,
+                        });
+                    } else {
+                        chunks.push_back(DesyncChunk {
+                            data: payload[wire_mid..].to_vec(),
+                            ttl: None,
+                            use_oob: false,
+                            use_fake_tls_ttl: None,
+                            pause_after: Duration::ZERO,
+                        });
+                    }
+                    return chunks;
+                }
+            }
+        }
+        DesyncStrategy::RawMultiSplitSni => {
+            if let Some(owned) = build_raw_multi_split_sni_chunks(payload, fallback_pos) {
+                let total = owned.len();
+                for (idx, piece) in owned.into_iter().enumerate() {
+                    chunks.push_back(DesyncChunk {
+                        data: piece,
+                        ttl: None,
+                        use_oob: false,
+                        use_fake_tls_ttl: None,
+                        pause_after: if idx + 1 < total {
+                            step_delay
+                        } else {
+                            Duration::ZERO
+                        },
+                    });
+                }
+                return chunks;
+            }
+        }
+        DesyncStrategy::Split1OobSni => {
+            if let Some(exp) =
+                tls_client_hello_expected_len(payload).filter(|&e| e <= payload.len())
+            {
+                if let Some((sni_start, _, _)) = find_tls_sni_bounds(&payload[5..exp]) {
+                    let wire_cut = (5 + sni_start + 1).clamp(2, payload.len().saturating_sub(1));
+                    chunks.push_back(DesyncChunk {
+                        data: payload[..1].to_vec(),
+                        ttl: None,
+                        use_oob: false,
+                        use_fake_tls_ttl: None,
+                        pause_after: step_delay,
+                    });
+                    push_oob(&mut chunks, &payload[1..wire_cut], None, step_delay);
+                    chunks.push_back(DesyncChunk {
+                        data: payload[wire_cut..].to_vec(),
+                        ttl: None,
+                        use_oob: false,
+                        use_fake_tls_ttl: None,
+                        pause_after: Duration::ZERO,
+                    });
+                    return chunks;
+                }
+            }
+        }
+        DesyncStrategy::OobPos1 => {
+            if payload.len() >= 2 {
+                push_oob(&mut chunks, &payload[..1], None, step_delay);
+                chunks.push_back(DesyncChunk {
+                    data: payload[1..].to_vec(),
+                    ttl: None,
+                    use_oob: false,
+                    use_fake_tls_ttl: None,
+                    pause_after: Duration::ZERO,
+                });
+                return chunks;
+            }
+        }
+        DesyncStrategy::FakeTtlTlsRec => {
+            if let Some(recs) = split_tls_client_hello_multi_record(payload, 4, false) {
+                let fake_ttl = u32::from(profile.fake_ttl.clamp(2, 5));
+                let mut pieces: Vec<Vec<u8>> = recs;
+                // Ensure at least 4 post-fake TCP segments so server sends >=3 DupACKs for Fast Retransmit.
+                if pieces.len() <= 4 {
+                    if let Some(last) = pieces.pop() {
+                        if last.len() >= 8 {
+                            let mid = last.len() / 2;
+                            pieces.push(last[..mid].to_vec());
+                            pieces.push(last[mid..].to_vec());
+                        } else {
+                            pieces.push(last);
+                        }
+                    }
+                }
+                let total = pieces.len();
+                for (idx, r) in pieces.into_iter().enumerate() {
+                    chunks.push_back(DesyncChunk {
+                        data: r,
+                        ttl: None,
+                        use_oob: false,
+                        use_fake_tls_ttl: (idx == 0)
+                            .then_some((fake_ttl, FakePayloadKind::FullTlsHello)),
+                        pause_after: if idx == 0 {
+                            Duration::from_millis(4)
+                        } else if idx + 1 < total {
+                            Duration::from_millis(2)
+                        } else {
+                            Duration::ZERO
+                        },
+                    });
+                }
+                return chunks;
+            }
+        }
+        DesyncStrategy::FakeTtlOob => {
+            if let Some(exp) =
+                tls_client_hello_expected_len(payload).filter(|&e| e <= payload.len())
+            {
+                if let Some((sni_start, sni_mid, sni_end)) = find_tls_sni_bounds(&payload[5..exp]) {
+                    let fake_ttl = u32::from(profile.fake_ttl.clamp(2, 4));
+                    let c1 = (5 + sni_start + 1).clamp(2, payload.len().saturating_sub(3));
+                    let c2 = (5 + sni_mid).clamp(c1 + 1, payload.len().saturating_sub(2));
+                    let c3 = (5 + sni_end.saturating_sub(1))
+                        .clamp(c2 + 1, payload.len().saturating_sub(1));
+                    chunks.push_back(DesyncChunk {
+                        data: payload[..c1].to_vec(),
+                        ttl: None,
+                        use_oob: false,
+                        use_fake_tls_ttl: Some((fake_ttl, FakePayloadKind::FullTlsHello)),
+                        pause_after: Duration::from_millis(4),
+                    });
+                    push_oob(
+                        &mut chunks,
+                        &payload[c1..c2],
+                        None,
+                        Duration::from_millis(2),
+                    );
+                    chunks.push_back(DesyncChunk {
+                        data: payload[c2..c3].to_vec(),
+                        ttl: None,
+                        use_oob: false,
+                        use_fake_tls_ttl: None,
+                        pause_after: Duration::from_millis(2),
+                    });
+                    let tail = &payload[c3..];
+                    if tail.len() >= 4 {
+                        let half = tail.len() / 2;
+                        chunks.push_back(DesyncChunk {
+                            data: tail[..half].to_vec(),
+                            ttl: None,
+                            use_oob: false,
+                            use_fake_tls_ttl: None,
+                            pause_after: Duration::from_millis(2),
+                        });
+                        chunks.push_back(DesyncChunk {
+                            data: tail[half..].to_vec(),
+                            ttl: None,
+                            use_oob: false,
+                            use_fake_tls_ttl: None,
+                            pause_after: Duration::ZERO,
+                        });
+                    } else {
+                        chunks.push_back(DesyncChunk {
+                            data: tail.to_vec(),
+                            ttl: None,
+                            use_oob: false,
+                            use_fake_tls_ttl: None,
+                            pause_after: Duration::ZERO,
+                        });
+                    }
+                    return chunks;
+                }
+            }
+        }
+        DesyncStrategy::Split1DisorderSni => {
+            if let Some(exp) =
+                tls_client_hello_expected_len(payload).filter(|&e| e <= payload.len())
+            {
+                if let Some((sni_start, _, _)) = find_tls_sni_bounds(&payload[5..exp]) {
+                    let wire_cut = (5 + sni_start + 2).clamp(2, payload.len().saturating_sub(1));
+                    chunks.push_back(DesyncChunk {
+                        data: payload[..1].to_vec(),
+                        ttl: None,
+                        use_oob: false,
+                        use_fake_tls_ttl: None,
+                        pause_after: Duration::from_millis(2),
+                    });
+                    chunks.push_back(DesyncChunk {
+                        data: payload[1..wire_cut].to_vec(),
+                        ttl: Some(1),
+                        use_oob: false,
+                        use_fake_tls_ttl: None,
+                        pause_after: Duration::from_millis(3),
+                    });
+                    chunks.push_back(DesyncChunk {
+                        data: payload[wire_cut..].to_vec(),
+                        ttl: None,
+                        use_oob: false,
+                        use_fake_tls_ttl: None,
+                        pause_after: Duration::ZERO,
+                    });
+                    return chunks;
+                }
+            }
+        }
+        DesyncStrategy::Disorder1TlsRecSni => {
+            if let Some(exp) =
+                tls_client_hello_expected_len(payload).filter(|&e| e <= payload.len())
+            {
+                let offset = find_tls_sni_bounds(&payload[5..exp])
+                    .map(|(s, _, _)| s + 1)
+                    .unwrap_or(fallback_pos);
+                if let Some((r1, r2)) = split_tls_client_hello_record(payload, offset) {
+                    if r1.len() >= 2 {
+                        chunks.push_back(DesyncChunk {
+                            data: r1[..1].to_vec(),
+                            ttl: Some(1),
+                            use_oob: false,
+                            use_fake_tls_ttl: None,
+                            pause_after: Duration::from_millis(3),
+                        });
+                        chunks.push_back(DesyncChunk {
+                            data: r1[1..].to_vec(),
+                            ttl: None,
+                            use_oob: false,
+                            use_fake_tls_ttl: None,
+                            pause_after: Duration::from_millis(2),
+                        });
+                    } else {
+                        chunks.push_back(DesyncChunk {
+                            data: r1,
+                            ttl: Some(1),
+                            use_oob: false,
+                            use_fake_tls_ttl: None,
+                            pause_after: Duration::from_millis(3),
+                        });
+                    }
+                    chunks.push_back(DesyncChunk {
+                        data: r2,
+                        ttl: None,
+                        use_oob: false,
+                        use_fake_tls_ttl: None,
+                        pause_after: Duration::ZERO,
+                    });
+                    return chunks;
+                }
+            }
+        }
+        DesyncStrategy::MultiDisorderSni => {
+            if let Some(exp) =
+                tls_client_hello_expected_len(payload).filter(|&e| e <= payload.len())
+            {
+                if let Some((sni_start, sni_mid, _)) = find_tls_sni_bounds(&payload[5..exp]) {
+                    let c1 = (5 + sni_start + 1).clamp(2, payload.len().saturating_sub(2));
+                    let c2 = (5 + sni_mid).clamp(c1 + 1, payload.len().saturating_sub(1));
+                    chunks.push_back(DesyncChunk {
+                        data: payload[..1].to_vec(),
+                        ttl: Some(1),
+                        use_oob: false,
+                        use_fake_tls_ttl: None,
+                        pause_after: Duration::from_millis(3),
+                    });
+                    chunks.push_back(DesyncChunk {
+                        data: payload[1..c1].to_vec(),
+                        ttl: None,
+                        use_oob: false,
+                        use_fake_tls_ttl: None,
+                        pause_after: Duration::from_millis(2),
+                    });
+                    chunks.push_back(DesyncChunk {
+                        data: payload[c1..c2].to_vec(),
+                        ttl: Some(1),
+                        use_oob: false,
+                        use_fake_tls_ttl: None,
+                        pause_after: Duration::from_millis(3),
+                    });
+                    chunks.push_back(DesyncChunk {
+                        data: payload[c2..].to_vec(),
+                        ttl: None,
+                        use_oob: false,
+                        use_fake_tls_ttl: None,
+                        pause_after: Duration::ZERO,
+                    });
+                    return chunks;
+                }
+            }
+        }
+        DesyncStrategy::HostFakeSplit => {
+            if let Some(exp) =
+                tls_client_hello_expected_len(payload).filter(|&e| e <= payload.len())
+            {
+                if let Some((sni_start, sni_mid, sni_end)) = find_tls_sni_bounds(&payload[5..exp]) {
+                    let prefix_end = (5 + sni_start + 1).clamp(2, payload.len().saturating_sub(4));
+                    let wire_sni_end = (5 + sni_end).clamp(prefix_end + 1, payload.len());
+                    let wire_sni_mid = (5 + sni_mid).clamp(prefix_end + 1, wire_sni_end);
+                    let fake_end = if payload.len().saturating_sub(wire_sni_end) >= 4 {
+                        wire_sni_end
+                    } else if payload.len().saturating_sub(wire_sni_mid) >= 4 {
+                        wire_sni_mid
+                    } else {
+                        (prefix_end + 1).min(payload.len().saturating_sub(3))
+                    };
+                    if fake_end > prefix_end && fake_end < payload.len() {
+                        chunks.push_back(DesyncChunk {
+                            data: payload[..prefix_end].to_vec(),
+                            ttl: None,
+                            use_oob: false,
+                            use_fake_tls_ttl: None,
+                            pause_after: Duration::from_millis(2),
+                        });
+                        chunks.push_back(DesyncChunk {
+                            data: payload[prefix_end..fake_end].to_vec(),
+                            ttl: None,
+                            use_oob: false,
+                            use_fake_tls_ttl: Some((3, FakePayloadKind::MidSniDecoy)),
+                            pause_after: Duration::from_millis(5),
+                        });
+                        let tail = &payload[fake_end..];
+                        let parts = 4usize.min(tail.len());
+                        let mut prev = 0usize;
+                        for part_idx in 0..parts {
+                            let next = if part_idx + 1 == parts {
+                                tail.len()
+                            } else {
+                                ((part_idx + 1) * tail.len()) / parts
+                            };
+                            if next > prev {
+                                chunks.push_back(DesyncChunk {
+                                    data: tail[prev..next].to_vec(),
+                                    ttl: None,
+                                    use_oob: false,
+                                    use_fake_tls_ttl: None,
+                                    pause_after: if part_idx + 1 < parts {
+                                        Duration::from_millis(2)
+                                    } else {
+                                        Duration::ZERO
+                                    },
+                                });
+                                prev = next;
+                            }
+                        }
+                        return chunks;
+                    }
+                }
+            }
+        }
+        DesyncStrategy::FakeTtl3TlsRecOob => {
+            if let Some(recs) = split_tls_client_hello_multi_record(payload, 4, false) {
+                let mut pieces = recs;
+                if pieces.len() <= 4 {
+                    if let Some(last) = pieces.pop() {
+                        if last.len() >= 8 {
+                            let mid = last.len() / 2;
+                            pieces.push(last[..mid].to_vec());
+                            pieces.push(last[mid..].to_vec());
+                        } else {
+                            pieces.push(last);
+                        }
+                    }
+                }
+                let total = pieces.len();
+                for (idx, r) in pieces.into_iter().enumerate() {
+                    let pause = if idx == 0 {
+                        Duration::from_millis(4)
+                    } else if idx + 1 < total {
+                        Duration::from_millis(2)
+                    } else {
+                        Duration::ZERO
+                    };
+                    if idx == 0 {
+                        chunks.push_back(DesyncChunk {
+                            data: r,
+                            ttl: None,
+                            use_oob: false,
+                            use_fake_tls_ttl: Some((3, FakePayloadKind::FullTlsHello)),
+                            pause_after: pause,
+                        });
+                    } else if idx == 1 {
+                        push_oob(&mut chunks, &r, None, pause);
+                    } else {
+                        chunks.push_back(DesyncChunk {
+                            data: r,
+                            ttl: None,
+                            use_oob: false,
+                            use_fake_tls_ttl: None,
+                            pause_after: pause,
+                        });
+                    }
+                }
+                return chunks;
+            }
+        }
+        DesyncStrategy::WinClampMssDisorder => {
+            if let Some(recs) = split_tls_client_hello_multi_record(payload, 3, false) {
+                let total = recs.len();
+                for (idx, r) in recs.into_iter().enumerate() {
+                    chunks.push_back(DesyncChunk {
+                        data: r,
+                        ttl: if idx == 0 { Some(1) } else { None },
+                        use_oob: false,
+                        use_fake_tls_ttl: None,
+                        pause_after: if idx == 0 {
+                            Duration::from_millis(3)
+                        } else if idx + 1 < total {
+                            Duration::from_millis(2)
+                        } else {
+                            Duration::ZERO
+                        },
+                    });
+                }
+                return chunks;
+            }
+        }
+        DesyncStrategy::RawSplitSni
+        | DesyncStrategy::MssSplitSni
+        | DesyncStrategy::RawOobSni
+        | DesyncStrategy::HybridMssOob
+        | DesyncStrategy::RawDisorderSni
+        | DesyncStrategy::Ttl2DisorderMss
+        | DesyncStrategy::Ttl3DisorderOob => {
+            if let Some(cut) = find_raw_tls_sni_split_offset(payload, fallback_pos) {
+                let (p1, p2) = payload.split_at(cut);
+                let ttl = strategy_preferred_ttl(strategy);
+                if strategy_prefers_oob(strategy) {
+                    let pause = if ttl.is_some() {
+                        Duration::from_millis(3)
+                    } else {
+                        extra_delay.max(Duration::from_millis(2))
+                    };
+                    push_oob(&mut chunks, p1, ttl, pause);
+                } else {
+                    chunks.push_back(DesyncChunk {
+                        data: p1.to_vec(),
+                        ttl,
+                        use_oob: false,
+                        use_fake_tls_ttl: None,
+                        pause_after: if strategy == DesyncStrategy::Ttl2DisorderMss {
+                            Duration::from_millis(3)
+                        } else {
+                            step_delay
+                        },
+                    });
+                }
+                chunks.push_back(DesyncChunk {
+                    data: p2.to_vec(),
+                    ttl: None,
+                    use_oob: false,
+                    use_fake_tls_ttl: None,
+                    pause_after: Duration::ZERO,
+                });
+                return chunks;
+            }
+        }
+        DesyncStrategy::MultiSplitSniTlsRec
+        | DesyncStrategy::DisorderTlsRec
+        | DesyncStrategy::DisOobTlsRec
+        | DesyncStrategy::OobTlsRec => {}
+    }
+
+    // 2. Classic 2-record TLS ClientHello strategies
+    if profile.tls_record_split {
+        if let Some((r1, r2)) = split_tls_client_hello_record(payload, fallback_pos) {
+            let sni_bounds = tls_client_hello_expected_len(payload)
+                .filter(|&exp| exp <= payload.len())
+                .and_then(|exp| find_tls_sni_bounds(&payload[5..exp]));
+            match strategy {
+                DesyncStrategy::DisorderTlsRec | DesyncStrategy::RawDisorderSni => {
+                    let cut = profile
+                        .tcp_split_pos
+                        .unwrap_or(2)
+                        .clamp(1, r1.len().saturating_sub(1));
+                    chunks.push_back(DesyncChunk {
+                        data: r1[..cut].to_vec(),
+                        ttl: Some(1),
+                        use_oob: false,
+                        use_fake_tls_ttl: None,
+                        pause_after: step_delay,
+                    });
+                    if cut < r1.len() {
+                        chunks.push_back(DesyncChunk {
+                            data: r1[cut..].to_vec(),
+                            ttl: None,
+                            use_oob: false,
+                            use_fake_tls_ttl: None,
+                            pause_after: extra_delay,
+                        });
+                    }
+                    chunks.push_back(DesyncChunk {
+                        data: r2,
+                        ttl: None,
+                        use_oob: false,
+                        use_fake_tls_ttl: None,
+                        pause_after: Duration::ZERO,
+                    });
+                }
+                DesyncStrategy::DisOobTlsRec | DesyncStrategy::Ttl3DisorderOob => {
+                    let ttl = strategy_preferred_ttl(strategy).or(Some(1));
+                    push_oob(&mut chunks, &r1, ttl, step_delay);
+                    chunks.push_back(DesyncChunk {
+                        data: r2,
+                        ttl: None,
+                        use_oob: false,
+                        use_fake_tls_ttl: None,
+                        pause_after: Duration::ZERO,
+                    });
+                }
+                DesyncStrategy::OobTlsRec | DesyncStrategy::RawOobSni => {
+                    push_oob(&mut chunks, &r1, None, extra_delay);
+                    chunks.push_back(DesyncChunk {
+                        data: r2,
+                        ttl: None,
+                        use_oob: false,
+                        use_fake_tls_ttl: None,
+                        pause_after: Duration::ZERO,
+                    });
+                }
+                _ => {
+                    let owned_pieces = build_multi_split_sni_chunks(&r1, &r2, sni_bounds);
+                    let total = owned_pieces.len();
+                    for (idx, piece) in owned_pieces.into_iter().enumerate() {
+                        chunks.push_back(DesyncChunk {
+                            data: piece,
+                            ttl: None,
+                            use_oob: false,
+                            use_fake_tls_ttl: None,
+                            pause_after: if idx + 1 < total {
+                                extra_delay
+                            } else {
+                                Duration::ZERO
+                            },
+                        });
+                    }
+                }
+            }
+            return chunks;
+        }
+    }
+
+    // 3. Fallback when TLS record splitting is disabled on TLS ClientHello
+    if let Some(cut) = find_raw_tls_sni_split_offset(payload, fallback_pos) {
+        let (p1, p2) = payload.split_at(cut);
+        let ttl = strategy_preferred_ttl(strategy);
+        if strategy_prefers_oob(strategy) {
+            push_oob(&mut chunks, p1, ttl, step_delay);
+        } else {
+            chunks.push_back(DesyncChunk {
+                data: p1.to_vec(),
+                ttl,
+                use_oob: false,
+                use_fake_tls_ttl: None,
+                pause_after: step_delay,
+            });
+        }
+        chunks.push_back(DesyncChunk {
+            data: p2.to_vec(),
+            ttl: None,
+            use_oob: false,
+            use_fake_tls_ttl: None,
+            pause_after: Duration::ZERO,
+        });
+        return chunks;
+    }
+
+    // 4. Plain HTTP Host header splitting
+    if profile.http_host_mix {
+        if let Some(owned) = split_http_host_chunks(payload, true) {
+            if matches!(
+                strategy,
+                DesyncStrategy::RawMultiSplitSni
+                    | DesyncStrategy::MssSplitSni
+                    | DesyncStrategy::SniMicroLadder
+                    | DesyncStrategy::OobMultiSplit
+            ) {
+                let total = owned.len();
+                for (idx, piece) in owned.into_iter().enumerate() {
+                    chunks.push_back(DesyncChunk {
+                        data: piece,
+                        ttl: None,
+                        use_oob: strategy_prefers_oob(strategy) && idx == 1,
+                        use_fake_tls_ttl: None,
+                        pause_after: if idx + 1 < total {
+                            step_delay
+                        } else {
+                            Duration::ZERO
+                        },
+                    });
+                }
+                return chunks;
+            }
+        }
+        if let Some((h1, h2)) = split_http_host_request(payload, true) {
+            let ttl = strategy_preferred_ttl(strategy);
+            if strategy_prefers_oob(strategy) {
+                push_oob(&mut chunks, &h1, ttl, step_delay);
+            } else {
+                chunks.push_back(DesyncChunk {
+                    data: h1,
+                    ttl,
+                    use_oob: false,
+                    use_fake_tls_ttl: None,
+                    pause_after: step_delay,
+                });
+            }
+            chunks.push_back(DesyncChunk {
+                data: h2,
+                ttl: None,
+                use_oob: false,
+                use_fake_tls_ttl: None,
+                pause_after: Duration::ZERO,
+            });
+            return chunks;
+        }
+    }
+
+    // 5. Non-TLS / raw MTProto obfuscated2 64B multi-segment + OOB / TTL-disorder fallback
+    if payload.len() >= 16 {
+        let cuts = if payload.len() >= 48 {
+            &[2usize, 16, 36][..]
+        } else {
+            &[2usize, payload.len() / 2][..]
+        };
+        let ttl = strategy_preferred_ttl(strategy);
+        let oob = strategy_prefers_oob(strategy);
+        let mut prev = 0usize;
+        for (idx, &c) in cuts.iter().enumerate() {
+            if c > prev && c < payload.len() {
+                let seg = &payload[prev..c];
+                if oob && idx == 1 {
+                    push_oob(&mut chunks, seg, ttl, step_delay);
+                } else {
+                    chunks.push_back(DesyncChunk {
+                        data: seg.to_vec(),
+                        ttl: if idx == 0 { ttl } else { None },
+                        use_oob: false,
+                        use_fake_tls_ttl: None,
+                        pause_after: step_delay,
+                    });
+                }
+                prev = c;
+            }
+        }
+        chunks.push_back(DesyncChunk {
+            data: payload[prev..].to_vec(),
+            ttl: None,
+            use_oob: false,
+            use_fake_tls_ttl: None,
+            pause_after: Duration::ZERO,
+        });
+        return chunks;
     }
 
     if let Some(pos) = profile.tcp_split_pos {
         if pos > 0 && pos < payload.len() {
             let (first, second) = payload.split_at(pos);
-            stream.write_all(first).await?;
-            stream.flush().await?;
-            stream.write_all(second).await?;
-            return stream.flush().await;
+            let ttl = strategy_preferred_ttl(strategy);
+            chunks.push_back(DesyncChunk {
+                data: first.to_vec(),
+                ttl,
+                use_oob: false,
+                use_fake_tls_ttl: None,
+                pause_after: step_delay,
+            });
+            chunks.push_back(DesyncChunk {
+                data: second.to_vec(),
+                ttl: None,
+                use_oob: false,
+                use_fake_tls_ttl: None,
+                pause_after: Duration::ZERO,
+            });
+            return chunks;
         }
     }
 
-    stream.write_all(payload).await
+    chunks.push_back(DesyncChunk {
+        data: payload.to_vec(),
+        ttl: None,
+        use_oob: false,
+        use_fake_tls_ttl: None,
+        pause_after: Duration::ZERO,
+    });
+    chunks
+}
+
+/// Non-root zero-copy memfd state backing `FakeTtl*` TCP fast-retransmit desync on Linux/Android.
+#[cfg_attr(not(any(target_os = "linux", target_os = "android")), allow(dead_code))]
+struct FakeMemfdState {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    memfd: std::os::fd::OwnedFd,
+    real_data: Vec<u8>,
+    sent_offset: usize,
+    swapped_to_real: bool,
+}
+
+impl FakeMemfdState {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn new(fake_data: &[u8], real_data: &[u8]) -> Option<Self> {
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+        if real_data.is_empty() || fake_data.len() != real_data.len() {
+            return None;
+        }
+        // SAFETY: syscall creates an anonymous close-on-exec memfd; positive fd is wrapped immediately.
+        let raw_fd = unsafe {
+            libc::syscall(
+                libc::SYS_memfd_create,
+                c"bf_fake".as_ptr().cast::<libc::c_char>(),
+                libc::MFD_CLOEXEC,
+            )
+        };
+        if raw_fd < 0 {
+            return None;
+        }
+        // SAFETY: `raw_fd` was just returned as a brand new open fd by memfd_create.
+        let memfd = unsafe { OwnedFd::from_raw_fd(raw_fd as i32) };
+        let fd = memfd.as_raw_fd();
+        // SAFETY: `fd` is our freshly opened writable memfd.
+        if unsafe { libc::ftruncate(fd, fake_data.len() as libc::off_t) } < 0 {
+            return None;
+        }
+        if !pwrite_all_at_zero(fd, fake_data) {
+            return None;
+        }
+        Some(Self {
+            memfd,
+            real_data: real_data.to_vec(),
+            sent_offset: 0,
+            swapped_to_real: false,
+        })
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    fn new(_fake_data: &[u8], _real_data: &[u8]) -> Option<Self> {
+        None
+    }
+
+    fn swap_to_real(&mut self) {
+        if self.swapped_to_real {
+            return;
+        }
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            use std::os::fd::AsRawFd;
+            let _ = pwrite_all_at_zero(self.memfd.as_raw_fd(), &self.real_data);
+        }
+        self.swapped_to_real = true;
+    }
+
+    #[cfg_attr(not(any(target_os = "linux", target_os = "android")), allow(dead_code))]
+    fn is_done(&self) -> bool {
+        self.sent_offset >= self.real_data.len()
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn pwrite_all_at_zero(fd: i32, data: &[u8]) -> bool {
+    let mut written = 0usize;
+    while written < data.len() {
+        let slice = &data[written..];
+        // SAFETY: `fd` is a valid memfd descriptor and `slice` points to initialized memory.
+        let rc = unsafe {
+            libc::pwrite(
+                fd,
+                slice.as_ptr().cast::<libc::c_void>(),
+                slice.len(),
+                written as libc::off_t,
+            )
+        };
+        if rc <= 0 {
+            if rc < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return false;
+        }
+        written += rc as usize;
+    }
+    true
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn sendfile_step_poll(
+    stream: &mut TcpStream,
+    cx: &mut Context<'_>,
+    state: &mut FakeMemfdState,
+) -> Poll<io::Result<usize>> {
+    use std::os::fd::AsRawFd;
+    match stream.poll_write_ready(cx) {
+        Poll::Pending => return Poll::Pending,
+        Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+        Poll::Ready(Ok(())) => {}
+    }
+    let sock_fd = stream.as_raw_fd();
+    let in_fd = state.memfd.as_raw_fd();
+    let rem = state.real_data.len().saturating_sub(state.sent_offset);
+    let mut off = state.sent_offset as libc::off_t;
+    let res = stream.try_io(tokio::io::Interest::WRITABLE, || {
+        // SAFETY: both `sock_fd` (non-blocking TCP socket) and `in_fd` (memfd) are open valid descriptors.
+        let rc = unsafe { libc::sendfile(sock_fd, in_fd, &mut off, rem) };
+        if rc < 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(rc as usize)
+        }
+    });
+    match res {
+        Ok(0) => Poll::Ready(Err(io::Error::new(
+            io::ErrorKind::WriteZero,
+            "sendfile returned 0 bytes",
+        ))),
+        Ok(n) => {
+            state.sent_offset = off as usize;
+            Poll::Ready(Ok(n))
+        }
+        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+            cx.waker().wake_by_ref();
+            Poll::Pending
+        }
+        Err(e) => Poll::Ready(Err(e)),
+    }
+}
+
+async fn send_fake_chunk_async(
+    stream: &mut TcpStream,
+    real_data: &[u8],
+    fake_ttl: u32,
+    fake_kind: FakePayloadKind,
+    pause_after: Duration,
+    kept_memfds: &mut Vec<FakeMemfdState>,
+) -> io::Result<()> {
+    let is_loopback = stream.peer_addr().is_ok_and(|sa| is_loopback_ip(sa.ip()));
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    if !is_loopback && !real_data.is_empty() {
+        let fake = match fake_kind {
+            FakePayloadKind::FullTlsHello => build_fake_tls_client_hello(real_data.len()),
+            FakePayloadKind::MidSniDecoy => build_fake_sni_slice(real_data.len()),
+        };
+        if let Some(mut state) = FakeMemfdState::new(&fake, real_data) {
+            let orig_ttl = set_tcp_ttl(stream, fake_ttl);
+            let mut sf_ok = true;
+            while !state.is_done() {
+                if stream.writable().await.is_err() {
+                    sf_ok = false;
+                    break;
+                }
+                let mut off = state.sent_offset as libc::off_t;
+                let rem = state.real_data.len() - state.sent_offset;
+                let res = {
+                    use std::os::fd::AsRawFd;
+                    let sock_fd = stream.as_raw_fd();
+                    let in_fd = state.memfd.as_raw_fd();
+                    stream.try_io(tokio::io::Interest::WRITABLE, || {
+                        // SAFETY: `sock_fd` and `in_fd` are open valid fds for this synchronous nonblocking call.
+                        let rc = unsafe { libc::sendfile(sock_fd, in_fd, &mut off, rem) };
+                        if rc < 0 {
+                            Err(io::Error::last_os_error())
+                        } else {
+                            Ok(rc as usize)
+                        }
+                    })
+                };
+                match res {
+                    Ok(0) => {
+                        sf_ok = false;
+                        break;
+                    }
+                    Ok(_) => state.sent_offset = off as usize,
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
+                    Err(_) => {
+                        sf_ok = false;
+                        break;
+                    }
+                }
+            }
+            if sf_ok {
+                let pause = pause_after.max(Duration::from_millis(4));
+                tokio::time::sleep(pause).await;
+                state.swap_to_real();
+                restore_tcp_ttl(stream, orig_ttl);
+                kept_memfds.push(state);
+                return Ok(());
+            }
+            restore_tcp_ttl(stream, orig_ttl);
+            if state.sent_offset < real_data.len() {
+                stream.write_all(&real_data[state.sent_offset..]).await?;
+                return stream.flush().await;
+            }
+            return Ok(());
+        }
+    }
+    let _ = (fake_ttl, fake_kind, pause_after, is_loopback, kept_memfds);
+    stream.write_all(real_data).await?;
+    stream.flush().await
+}
+
+/// Writes the first TCP payload chunk using userspace-safe non-root desync across all Wave 1 &
+/// Wave 2 strategies, optionally overriding the `AUTO_CHAIN` strategy.
+pub async fn write_tcp_initial_with_strategy(
+    stream: &mut TcpStream,
+    payload: &[u8],
+    profile: &LocalCompatProfile,
+    strategy_override: Option<DesyncStrategy>,
+) -> io::Result<()> {
+    let _ = stream.set_nodelay(true);
+    let strategy = resolve_strategy(profile.desync_mode, strategy_override);
+    let chunks = build_desync_chunks(payload, profile, strategy);
+    let mut kept_memfds = Vec::new();
+
+    for chunk in chunks {
+        if let Some((fake_ttl, fake_kind)) = chunk.use_fake_tls_ttl {
+            send_fake_chunk_async(
+                stream,
+                &chunk.data,
+                fake_ttl,
+                fake_kind,
+                chunk.pause_after,
+                &mut kept_memfds,
+            )
+            .await?;
+            continue;
+        }
+        let orig_ttl = chunk.ttl.and_then(|t| set_tcp_ttl(stream, t));
+        let send_res = if chunk.use_oob {
+            send_tcp_oob(stream, &chunk.data).await
+        } else {
+            async {
+                stream.write_all(&chunk.data).await?;
+                stream.flush().await
+            }
+            .await
+        };
+        if orig_ttl.is_some() && !chunk.pause_after.is_zero() {
+            tokio::time::sleep(chunk.pause_after).await;
+        }
+        restore_tcp_ttl(stream, orig_ttl);
+        send_res?;
+        if orig_ttl.is_none() && !chunk.pause_after.is_zero() {
+            tokio::time::sleep(chunk.pause_after).await;
+        }
+    }
+    Ok(())
+}
+
+/// Writes the first TCP payload chunk using the profile's configured local compatibility settings.
+pub async fn write_tcp_initial_with_compat(
+    stream: &mut TcpStream,
+    payload: &[u8],
+    profile: &LocalCompatProfile,
+) -> io::Result<()> {
+    write_tcp_initial_with_strategy(stream, payload, profile, None).await
+}
+
+fn build_multi_split_sni_chunks(
+    r1: &[u8],
+    r2: &[u8],
+    sni_bounds: Option<(usize, usize, usize)>,
+) -> Vec<Vec<u8>> {
+    let mut pieces = Vec::with_capacity(6);
+    if let Some((sni_start, _, sni_end)) = sni_bounds {
+        let c1a = 1usize.min(r1.len());
+        let sni_cut_r1 = (5 + sni_start + 6).min(r1.len());
+        if c1a > 0 {
+            pieces.push(r1[..c1a].to_vec());
+        }
+        if sni_cut_r1 > c1a && sni_cut_r1 < r1.len() {
+            pieces.push(r1[c1a..sni_cut_r1].to_vec());
+            pieces.push(r1[sni_cut_r1..].to_vec());
+        } else if c1a < r1.len() {
+            pieces.push(r1[c1a..].to_vec());
+        }
+
+        let p1_payload_len = r1.len().saturating_sub(5);
+        let rem_sni_end = 5 + sni_end.saturating_sub(p1_payload_len);
+        let c2a = 1usize.min(r2.len());
+        if c2a > 0 {
+            pieces.push(r2[..c2a].to_vec());
+        }
+        if rem_sni_end > c2a + 2 && rem_sni_end < r2.len() {
+            let c2b = rem_sni_end - 2;
+            pieces.push(r2[c2a..c2b].to_vec());
+            pieces.push(r2[c2b..].to_vec());
+        } else if c2a < r2.len() {
+            pieces.push(r2[c2a..].to_vec());
+        }
+    } else {
+        pieces.push(r1.to_vec());
+        pieces.push(r2.to_vec());
+    }
+    pieces
+}
+
+pub const WIN_CLAMP_RESTORE_BYTES: usize = 6144;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FakePayloadKind {
+    FullTlsHello,
+    MidSniDecoy,
+}
+
+struct DesyncChunk {
+    data: Vec<u8>,
+    ttl: Option<u32>,
+    use_oob: bool,
+    use_fake_tls_ttl: Option<(u32, FakePayloadKind)>,
+    pause_after: Duration,
+}
+
+#[cfg_attr(not(any(target_os = "linux", target_os = "android")), allow(dead_code))]
+enum FakePollStage {
+    Sending {
+        state: FakeMemfdState,
+        orig_ttl: Option<u32>,
+    },
+    Sleeping {
+        state: FakeMemfdState,
+        orig_ttl: Option<u32>,
+        sleep: Pin<Box<tokio::time::Sleep>>,
+    },
+}
+
+enum FirstWritePhase {
+    Ready,
+    Writing {
+        chunks: VecDeque<DesyncChunk>,
+        offset: usize,
+        delay: Option<Pin<Box<tokio::time::Sleep>>>,
+        orig_ttl: Option<u32>,
+        ttl_lowered: bool,
+        fake_stage: Option<FakePollStage>,
+        consumed_len: usize,
+    },
+    Done,
+}
+
+/// Wraps a `TcpStream` so a TLS client (`tokio_rustls`) sends its first TLS ClientHello
+/// with the selected Wave 1/Wave 2 desync strategy, restores optional `TCP_WINDOW_CLAMP` after
+/// the server responds, and streams subsequent bytes untouched.
+pub struct DesyncFirstWriteStream {
+    inner: TcpStream,
+    compat: LocalCompatProfile,
+    strategy: DesyncStrategy,
+    phase: FirstWritePhase,
+    win_clamp_restored: bool,
+    win_clamp_rx_bytes: usize,
+    #[allow(dead_code)]
+    kept_memfds: Vec<FakeMemfdState>,
+}
+
+impl DesyncFirstWriteStream {
+    pub fn new(inner: TcpStream, compat: LocalCompatProfile) -> Self {
+        let strategy = resolve_strategy(compat.desync_mode, None);
+        Self::with_strategy(inner, compat, strategy)
+    }
+
+    pub fn with_strategy(
+        inner: TcpStream,
+        compat: LocalCompatProfile,
+        strategy: DesyncStrategy,
+    ) -> Self {
+        let _ = inner.set_nodelay(true);
+        let win_clamp_restored = strategy_tcp_window_clamp(strategy).is_none();
+        Self {
+            inner,
+            compat,
+            strategy,
+            phase: FirstWritePhase::Ready,
+            win_clamp_restored,
+            win_clamp_rx_bytes: 0,
+            kept_memfds: Vec::new(),
+        }
+    }
+
+    fn drive_writing(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<usize>> {
+        let inner = &mut self.inner;
+        let kept_memfds = &mut self.kept_memfds;
+        loop {
+            let FirstWritePhase::Writing {
+                chunks,
+                offset,
+                delay,
+                orig_ttl,
+                ttl_lowered,
+                fake_stage,
+                consumed_len,
+            } = &mut self.phase
+            else {
+                return Poll::Ready(Ok(0));
+            };
+
+            if let Some(sleep_fut) = delay.as_mut() {
+                match sleep_fut.as_mut().poll(cx) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(()) => {
+                        *delay = None;
+                        if *ttl_lowered {
+                            restore_tcp_ttl(inner, *orig_ttl);
+                            *orig_ttl = None;
+                            *ttl_lowered = false;
+                        }
+                    }
+                }
+            }
+
+            if let Some(stage) = fake_stage.as_mut() {
+                match stage {
+                    FakePollStage::Sleeping {
+                        orig_ttl: _f_ttl,
+                        sleep,
+                        ..
+                    } => match sleep.as_mut().poll(cx) {
+                        Poll::Pending => return Poll::Pending,
+                        Poll::Ready(()) => {
+                            let Some(FakePollStage::Sleeping {
+                                mut state,
+                                orig_ttl: saved_ttl,
+                                ..
+                            }) = fake_stage.take()
+                            else {
+                                unreachable!();
+                            };
+                            state.swap_to_real();
+                            restore_tcp_ttl(inner, saved_ttl);
+                            kept_memfds.push(state);
+                            chunks.pop_front();
+                            *offset = 0;
+                            continue;
+                        }
+                    },
+                    FakePollStage::Sending { .. } => {
+                        #[cfg(any(target_os = "linux", target_os = "android"))]
+                        {
+                            let FakePollStage::Sending {
+                                state,
+                                orig_ttl: _f_ttl,
+                            } = stage
+                            else {
+                                unreachable!();
+                            };
+                            match sendfile_step_poll(inner, cx, state) {
+                                Poll::Pending => return Poll::Pending,
+                                Poll::Ready(Ok(_)) => {
+                                    if state.is_done() {
+                                        let Some(FakePollStage::Sending {
+                                            state,
+                                            orig_ttl: saved_ttl,
+                                        }) = fake_stage.take()
+                                        else {
+                                            unreachable!();
+                                        };
+                                        let pause = chunks
+                                            .front()
+                                            .map(|c| c.pause_after)
+                                            .unwrap_or(Duration::from_millis(4))
+                                            .max(Duration::from_millis(4));
+                                        *fake_stage = Some(FakePollStage::Sleeping {
+                                            state,
+                                            orig_ttl: saved_ttl,
+                                            sleep: Box::pin(tokio::time::sleep(pause)),
+                                        });
+                                    }
+                                    continue;
+                                }
+                                Poll::Ready(Err(_)) => {
+                                    let Some(FakePollStage::Sending {
+                                        state,
+                                        orig_ttl: saved_ttl,
+                                    }) = fake_stage.take()
+                                    else {
+                                        unreachable!();
+                                    };
+                                    restore_tcp_ttl(inner, saved_ttl);
+                                    *offset = state.sent_offset;
+                                    if let Some(front) = chunks.front_mut() {
+                                        front.use_fake_tls_ttl = None;
+                                    }
+                                    continue;
+                                }
+                            }
+                        }
+                        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+                        {
+                            let _ = stage;
+                            *fake_stage = None;
+                        }
+                    }
+                }
+            }
+
+            let Some(front) = chunks.front_mut() else {
+                let total = *consumed_len;
+                restore_tcp_ttl(inner, *orig_ttl);
+                self.phase = FirstWritePhase::Done;
+                return Poll::Ready(Ok(total));
+            };
+
+            if *offset == 0 {
+                if let Some((fake_ttl, fake_kind)) = front.use_fake_tls_ttl.take() {
+                    let is_loopback = inner.peer_addr().is_ok_and(|sa| is_loopback_ip(sa.ip()));
+                    if !is_loopback && !front.data.is_empty() {
+                        let fake = match fake_kind {
+                            FakePayloadKind::FullTlsHello => {
+                                build_fake_tls_client_hello(front.data.len())
+                            }
+                            FakePayloadKind::MidSniDecoy => build_fake_sni_slice(front.data.len()),
+                        };
+                        if let Some(state) = FakeMemfdState::new(&fake, &front.data) {
+                            let saved = set_tcp_ttl(inner, fake_ttl);
+                            *fake_stage = Some(FakePollStage::Sending {
+                                state,
+                                orig_ttl: saved,
+                            });
+                            continue;
+                        }
+                    }
+                }
+                if !*ttl_lowered {
+                    if let Some(t) = front.ttl {
+                        *orig_ttl = set_tcp_ttl(inner, t);
+                        *ttl_lowered = orig_ttl.is_some();
+                    }
+                }
+            }
+
+            let slice = &front.data[*offset..];
+            let write_poll = if front.use_oob {
+                write_chunk_oob_step(inner, cx, slice)
+            } else {
+                Pin::new(&mut *inner).poll_write(cx, slice)
+            };
+
+            match write_poll {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(e)) => {
+                    restore_tcp_ttl(inner, *orig_ttl);
+                    self.phase = FirstWritePhase::Done;
+                    return Poll::Ready(Err(e));
+                }
+                Poll::Ready(Ok(0)) => {
+                    restore_tcp_ttl(inner, *orig_ttl);
+                    self.phase = FirstWritePhase::Done;
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "TLS desync write returned 0 bytes",
+                    )));
+                }
+                Poll::Ready(Ok(n)) => {
+                    let front_len = front.data.len();
+                    let pause = front.pause_after;
+                    *offset += n;
+                    if *offset >= front_len {
+                        let need_ttl_restore = *ttl_lowered;
+                        chunks.pop_front();
+                        *offset = 0;
+                        if !pause.is_zero() {
+                            *delay = Some(Box::pin(tokio::time::sleep(pause)));
+                        } else if need_ttl_restore {
+                            restore_tcp_ttl(inner, *orig_ttl);
+                            *orig_ttl = None;
+                            *ttl_lowered = false;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn write_chunk_oob_step(
+    inner: &mut TcpStream,
+    cx: &mut Context<'_>,
+    chunk: &[u8],
+) -> Poll<io::Result<usize>> {
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        ready_to_write_oob(inner, cx, inner.as_raw_fd(), chunk)
+    }
+    #[cfg(not(unix))]
+    {
+        let plain = chunk.strip_suffix(b"a").unwrap_or(chunk);
+        if plain.is_empty() {
+            return Poll::Ready(Ok(chunk.len()));
+        }
+        Pin::new(inner).poll_write(cx, plain)
+    }
+}
+
+#[cfg(unix)]
+fn ready_to_write_oob(
+    stream: &mut TcpStream,
+    cx: &mut Context<'_>,
+    fd: i32,
+    chunk: &[u8],
+) -> Poll<io::Result<usize>> {
+    match stream.poll_write_ready(cx) {
+        Poll::Pending => return Poll::Pending,
+        Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+        Poll::Ready(Ok(())) => {}
+    }
+    let res = stream.try_io(tokio::io::Interest::WRITABLE, || {
+        // SAFETY: `fd` belongs to `stream` and `chunk` is a valid non-empty slice for this call.
+        let rc = unsafe {
+            libc::send(
+                fd,
+                chunk.as_ptr().cast::<libc::c_void>(),
+                chunk.len(),
+                libc::MSG_OOB,
+            )
+        };
+        if rc < 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(rc as usize)
+        }
+    });
+    match res {
+        Ok(n) => Poll::Ready(Ok(n)),
+        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+            cx.waker().wake_by_ref();
+            Poll::Pending
+        }
+        Err(e)
+            if e.raw_os_error() == Some(libc::EOPNOTSUPP)
+                || e.raw_os_error() == Some(libc::EINVAL) =>
+        {
+            let plain = chunk.strip_suffix(b"a").unwrap_or(chunk);
+            if plain.is_empty() {
+                Poll::Ready(Ok(chunk.len()))
+            } else {
+                Pin::new(stream).poll_write(cx, plain)
+            }
+        }
+        Err(e) => Poll::Ready(Err(e)),
+    }
+}
+
+impl AsyncRead for DesyncFirstWriteStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let prev_len = buf.filled().len();
+        let res = Pin::new(&mut self.inner).poll_read(cx, buf);
+        if !self.win_clamp_restored
+            && matches!(res, Poll::Ready(Ok(())))
+            && buf.filled().len() > prev_len
+        {
+            self.win_clamp_rx_bytes = self
+                .win_clamp_rx_bytes
+                .saturating_add(buf.filled().len() - prev_len);
+            if self.win_clamp_rx_bytes >= WIN_CLAMP_RESTORE_BYTES {
+                restore_tcp_window_clamp(&self.inner);
+                self.win_clamp_restored = true;
+            }
+        }
+        res
+    }
+}
+
+impl AsyncWrite for DesyncFirstWriteStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        match &self.phase {
+            FirstWritePhase::Done => Pin::new(&mut self.inner).poll_write(cx, buf),
+            FirstWritePhase::Writing { .. } => self.drive_writing(cx),
+            FirstWritePhase::Ready => {
+                let chunks = build_desync_chunks(buf, &self.compat, self.strategy);
+                self.phase = FirstWritePhase::Writing {
+                    chunks,
+                    offset: 0,
+                    delay: None,
+                    orig_ttl: None,
+                    ttl_lowered: false,
+                    fake_stage: None,
+                    consumed_len: buf.len(),
+                };
+                self.drive_writing(cx)
+            }
+        }
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if matches!(self.phase, FirstWritePhase::Writing { .. }) {
+            match self.drive_writing(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Ready(Ok(_)) => {}
+            }
+        }
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
 }
 
 /// Builds a 1200-byte forged QUIC v2 Long Header decoy sharing DCID/SCID with a QUIC v1 Initial.
@@ -130,7 +2608,33 @@ pub fn build_quic_v2_upgrade_decoy(real_quic_initial: &[u8]) -> Option<Vec<u8>> 
     Some(out)
 }
 
-/// Sends userspace UDP compatibility datagrams strictly on QUIC Initial packets so ordinary UDP protocols are untouched.
+fn build_pseudo_quic_decoy(seed: u8, len: usize) -> Vec<u8> {
+    let mut decoy = Vec::with_capacity(len.max(64));
+    decoy.extend_from_slice(&[0xc3, 0x00, 0x00, 0x00, 0x01, 0x08]);
+    for i in 0..8u8 {
+        decoy.push(0x41u8.wrapping_add(seed).wrapping_add(i));
+    }
+    decoy.push(0x00);
+    while decoy.len() < len.max(64) {
+        let idx = decoy.len() as u8;
+        decoy.push(idx.wrapping_mul(37) ^ seed.wrapping_add(0x5a));
+    }
+    decoy
+}
+
+fn build_stun_voice_decoy(seed: u8) -> Vec<u8> {
+    let mut decoy = Vec::with_capacity(48);
+    // STUN Binding Request header + magic cookie 0x2112a442
+    decoy.extend_from_slice(&[0x00, 0x01, 0x00, 0x1c, 0x21, 0x12, 0xa4, 0x42]);
+    for i in 0..40u8 {
+        decoy.push(0x73u8.wrapping_add(i.wrapping_mul(13)) ^ seed);
+    }
+    decoy
+}
+
+/// Sends userspace UDP compatibility datagrams on QUIC Initial packets and (optionally)
+/// voice ICE/STUN/Discord discovery handshakes using TTL-bounded realistic decoys so active
+/// media RTP packets stay untouched.
 pub async fn send_udp_with_compat(
     sock: &UdpSocket,
     target: SocketAddr,
@@ -140,18 +2644,36 @@ pub async fn send_udp_with_compat(
     let is_quic_v1_initial = payload.len() >= 120
         && (payload[0] & 0xf0) == 0xc0
         && payload[1..5] == [0x00, 0x00, 0x00, 0x01];
+    let is_voice_handshake = profile.udp_voice_compat && is_voice_discovery_udp(payload);
+    let decoy_count = profile.udp_decoy_count.min(8);
+    let need_decoys = (profile.quic_upgrade_v2 && is_quic_v1_initial)
+        || ((is_quic_v1_initial || is_voice_handshake) && decoy_count > 0);
 
-    if profile.quic_upgrade_v2 && is_quic_v1_initial {
-        if let Some(decoy) = build_quic_v2_upgrade_decoy(payload) {
-            let _ = sock.send_to(&decoy, target).await;
-        }
-    }
+    if need_decoys {
+        let orig_ttl = if profile.fake_ttl > 0 {
+            set_udp_ttl(sock, target, u32::from(profile.fake_ttl.clamp(1, 32)))
+        } else {
+            None
+        };
 
-    if is_quic_v1_initial && profile.udp_decoy_count > 0 {
-        let decoy = vec![0u8; 64.min(payload.len())];
-        for _ in 0..profile.udp_decoy_count {
-            let _ = sock.send_to(&decoy, target).await;
+        if profile.quic_upgrade_v2 && is_quic_v1_initial {
+            if let Some(decoy) = build_quic_v2_upgrade_decoy(payload) {
+                let _ = sock.send_to(&decoy, target).await;
+            }
         }
+
+        if (is_quic_v1_initial || is_voice_handshake) && decoy_count > 0 {
+            for round in 0..decoy_count {
+                let decoy = if is_voice_handshake && !is_quic_v1_initial {
+                    build_stun_voice_decoy(round)
+                } else {
+                    build_pseudo_quic_decoy(round, 64.min(payload.len()))
+                };
+                let _ = sock.send_to(&decoy, target).await;
+            }
+        }
+
+        restore_udp_ttl(sock, target, orig_ttl);
     }
 
     if is_quic_v1_initial
@@ -164,5 +2686,349 @@ pub async fn send_udp_with_compat(
         sock.send_to(&padded, target).await
     } else {
         sock.send_to(payload, target).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    fn sample_tls_client_hello(sni: &str) -> Vec<u8> {
+        let host_bytes = sni.as_bytes();
+        let sni_entry_len = 3 + host_bytes.len();
+        let sni_list_len = sni_entry_len;
+        let ext_payload_len = 2 + sni_list_len;
+        let ext_total_len = 4 + ext_payload_len;
+
+        let mut body = Vec::with_capacity(64 + ext_total_len);
+        body.extend_from_slice(&[0x03, 0x03]); // TLS 1.2 legacy version
+        body.extend_from_slice(&[0x11; 32]); // random
+        body.push(0x00); // session id len
+        body.extend_from_slice(&[0x00, 0x02, 0x13, 0x01]); // cipher suites
+        body.extend_from_slice(&[0x01, 0x00]); // compression
+        body.extend_from_slice(&(ext_total_len as u16).to_be_bytes());
+        body.extend_from_slice(&0x0000u16.to_be_bytes()); // SNI ext type
+        body.extend_from_slice(&(ext_payload_len as u16).to_be_bytes());
+        body.extend_from_slice(&(sni_list_len as u16).to_be_bytes());
+        body.push(0x00);
+        body.extend_from_slice(&(host_bytes.len() as u16).to_be_bytes());
+        body.extend_from_slice(host_bytes);
+
+        let hs_len = body.len();
+        let mut hs = Vec::with_capacity(4 + hs_len);
+        hs.push(0x01); // ClientHello
+        hs.push(((hs_len >> 16) & 0xff) as u8);
+        hs.push(((hs_len >> 8) & 0xff) as u8);
+        hs.push((hs_len & 0xff) as u8);
+        hs.extend_from_slice(&body);
+
+        let mut rec = Vec::with_capacity(5 + hs.len());
+        rec.extend_from_slice(&[0x16, 0x03, 0x01]);
+        rec.extend_from_slice(&(hs.len() as u16).to_be_bytes());
+        rec.extend_from_slice(&hs);
+        rec
+    }
+
+    #[tokio::test]
+    async fn desync_first_write_stream_supports_all_auto_chain_strategies() -> io::Result<()> {
+        let hello = sample_tls_client_hello("www.youtube.com");
+        let compat = LocalCompatProfile {
+            tls_record_split: true,
+            tcp_split_pos: Some(2),
+            split_delay_ms: 1,
+            ..LocalCompatProfile::default()
+        };
+
+        for strat in AUTO_CHAIN {
+            let listener = TcpListener::bind("127.0.0.1:0").await?;
+            let addr = listener.local_addr()?;
+
+            let srv = tokio::spawn(async move {
+                let (mut sock, _) = listener.accept().await?;
+                let mut buf = Vec::new();
+                sock.read_to_end(&mut buf).await?;
+                Ok::<Vec<u8>, io::Error>(buf)
+            });
+
+            let tcp = TcpStream::connect(addr).await?;
+            let mut wrapped = DesyncFirstWriteStream::with_strategy(tcp, compat.clone(), strat);
+            wrapped.write_all(&hello).await?;
+            wrapped.flush().await?;
+            wrapped.shutdown().await?;
+
+            let received = srv.await.map_err(io::Error::other)??;
+            assert!(
+                received.len() >= hello.len() && received[0] == 0x16 && received[1] == 0x03,
+                "expected valid TLS ClientHello bytes for {strat:?}, got {} bytes",
+                received.len()
+            );
+            if matches!(
+                strat,
+                DesyncStrategy::RawSplitSni
+                    | DesyncStrategy::RawMultiSplitSni
+                    | DesyncStrategy::MssSplitSni
+                    | DesyncStrategy::RawOobSni
+                    | DesyncStrategy::RawDisorderSni
+            ) {
+                assert_eq!(
+                    received, hello,
+                    "raw strategy {strat:?} must preserve record bytes"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn post_quantum_client_hello_sni_split_preserves_payload() -> io::Result<()> {
+        // Build an ~1850-byte Post-Quantum-sized TLS ClientHello with trailing key_share padding + SNI.
+        let sni = b"rr3---sn-axq7en7e.googlevideo.com";
+        let sni_ext_len = 2 + 3 + sni.len();
+        let padding_len = 1720usize;
+        let all_exts_len = 4 + padding_len + 4 + sni_ext_len;
+        let mut body = Vec::with_capacity(64 + all_exts_len);
+        body.extend_from_slice(&[0x03, 0x03]);
+        body.extend_from_slice(&[0x22; 32]);
+        body.push(0x00);
+        body.extend_from_slice(&[0x00, 0x02, 0x13, 0x01]);
+        body.extend_from_slice(&[0x01, 0x00]);
+        body.extend_from_slice(&(all_exts_len as u16).to_be_bytes());
+        body.extend_from_slice(&0x0033u16.to_be_bytes()); // key_share-like extension before SNI
+        body.extend_from_slice(&(padding_len as u16).to_be_bytes());
+        body.resize(body.len() + padding_len, 0xab);
+        body.extend_from_slice(&0x0000u16.to_be_bytes()); // SNI extension
+        body.extend_from_slice(&(sni_ext_len as u16).to_be_bytes());
+        body.extend_from_slice(&((3 + sni.len()) as u16).to_be_bytes());
+        body.push(0x00);
+        body.extend_from_slice(&(sni.len() as u16).to_be_bytes());
+        body.extend_from_slice(sni);
+
+        let hs_len = body.len();
+        let mut pq = vec![
+            0x16,
+            0x03,
+            0x01,
+            (((hs_len + 4) >> 8) & 0xff) as u8,
+            ((hs_len + 4) & 0xff) as u8,
+            0x01,
+            ((hs_len >> 16) & 0xff) as u8,
+            ((hs_len >> 8) & 0xff) as u8,
+            (hs_len & 0xff) as u8,
+        ];
+        pq.extend_from_slice(&body);
+        assert!(pq.len() > 1800);
+
+        let cut = find_raw_tls_sni_split_offset(&pq, 5).unwrap_or(0);
+        assert!(
+            cut > 1700 && cut < pq.len(),
+            "SNI midpoint cut {cut} should fall inside trailing SNI of {}B PQ ClientHello",
+            pq.len()
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let srv = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await?;
+            let mut buf = Vec::new();
+            sock.read_to_end(&mut buf).await?;
+            Ok::<Vec<u8>, io::Error>(buf)
+        });
+        let mut client = TcpStream::connect(addr).await?;
+        write_tcp_initial_with_strategy(
+            &mut client,
+            &pq,
+            &LocalCompatProfile::default(),
+            Some(DesyncStrategy::RawSplitSni),
+        )
+        .await?;
+        client.shutdown().await?;
+        let received = srv.await.map_err(io::Error::other)??;
+        assert_eq!(received, pq);
+        Ok(())
+    }
+
+    #[test]
+    fn sni_extraction_hostlists_and_raw_multisplit_chunks_work() {
+        let hello = sample_tls_client_hello("rr4---sn-axq.googlevideo.com");
+        assert_eq!(
+            extract_tls_sni_host(&hello).as_deref(),
+            Some("rr4---sn-axq.googlevideo.com")
+        );
+        assert_eq!(
+            classify_sni_category("rr4---sn-axq.googlevideo.com"),
+            "youtube"
+        );
+        assert_eq!(classify_sni_category("gateway.discord.gg"), "discord");
+        assert_eq!(classify_sni_category("kws2.web.telegram.org"), "telegram");
+        assert_eq!(classify_sni_category("e1.whatsapp.net"), "whatsapp");
+        assert_eq!(classify_sni_category("github.com"), "other");
+
+        let map = BTreeMap::from([
+            ("youtube".to_string(), TcpDesyncMode::RawMultiSplit),
+            ("googlevideo.com".to_string(), TcpDesyncMode::MssSplit),
+            ("discord.com".to_string(), TcpDesyncMode::RawSplit),
+        ]);
+        assert_eq!(
+            resolve_sni_override_mode(Some("rr4---sn-axq.googlevideo.com"), &map),
+            Some(TcpDesyncMode::MssSplit)
+        );
+        assert_eq!(
+            resolve_sni_override_mode(Some("m.youtube.com"), &map),
+            Some(TcpDesyncMode::RawMultiSplit)
+        );
+        assert_eq!(
+            resolve_sni_override_mode(Some("discord.com"), &map),
+            Some(TcpDesyncMode::RawSplit)
+        );
+        assert_eq!(resolve_sni_override_mode(Some("example.org"), &map), None);
+
+        let chunks = build_raw_multi_split_sni_chunks(&hello, 2).unwrap_or_default();
+        assert!(chunks.len() >= 3);
+        let reassembled: Vec<u8> = chunks.into_iter().flatten().collect();
+        assert_eq!(reassembled, hello);
+
+        let cache = DesyncStrategyCache::default();
+        let ip1 = "142.250.1.1"
+            .parse::<IpAddr>()
+            .unwrap_or(IpAddr::from([127, 0, 0, 1]));
+        let ip2 = "142.250.1.2"
+            .parse::<IpAddr>()
+            .unwrap_or(IpAddr::from([127, 0, 0, 1]));
+        cache.record_success_for_flow(1, ip1, Some("youtube"), 2);
+        assert_eq!(cache.preferred_for_flow(1, ip2, Some("youtube")), 2);
+    }
+
+    #[tokio::test]
+    async fn wave2_multi_record_ladder_and_mtproto_strategies_preserve_payloads() -> io::Result<()>
+    {
+        let hello = sample_tls_client_hello("kws2.web.telegram.org");
+
+        // Multi-record 3- and 4-slice ClientHello reassembles to exact inner handshake payload.
+        for (cuts, fuzz) in [(3usize, false), (4usize, true)] {
+            let recs = split_tls_client_hello_multi_record(&hello, cuts, fuzz)
+                .ok_or_else(|| io::Error::other("multi-record split returned None"))?;
+            assert!(recs.len() >= 3);
+            let mut inner = Vec::new();
+            for (idx, r) in recs.iter().enumerate() {
+                assert_eq!(r[0], 0x16);
+                assert_eq!(r[1], 0x03);
+                if fuzz {
+                    assert_eq!(r[2], if idx % 2 == 0 { 0x01 } else { 0x03 });
+                }
+                let rlen = u16::from_be_bytes([r[3], r[4]]) as usize;
+                assert_eq!(r.len(), 5 + rlen);
+                inner.extend_from_slice(&r[5..]);
+            }
+            assert_eq!(inner, &hello[5..]);
+        }
+
+        // SNI micro-ladder reassembles byte-for-byte with hello.
+        let ladder = build_sni_micro_ladder_chunks(&hello)
+            .ok_or_else(|| io::Error::other("micro-ladder returned None"))?;
+        assert!(ladder.len() >= 6);
+        let reassembled_ladder: Vec<u8> = ladder.into_iter().flatten().collect();
+        assert_eq!(reassembled_ladder, hello);
+
+        // Every Wave 2 strategy delivers valid TLS bytes over loopback.
+        let compat = LocalCompatProfile::default();
+        for strat in WAVE2_STRATEGIES {
+            let mode = strategy_to_desync_mode(strat);
+            assert_eq!(resolve_strategy(mode, None), strat);
+
+            let listener = TcpListener::bind("127.0.0.1:0").await?;
+            let addr = listener.local_addr()?;
+            let srv = tokio::spawn(async move {
+                let (mut sock, _) = listener.accept().await?;
+                let mut buf = Vec::new();
+                sock.read_to_end(&mut buf).await?;
+                Ok::<Vec<u8>, io::Error>(buf)
+            });
+
+            let tcp = TcpStream::connect(addr).await?;
+            let mut wrapped = DesyncFirstWriteStream::with_strategy(tcp, compat.clone(), strat);
+            wrapped.write_all(&hello).await?;
+            wrapped.flush().await?;
+            wrapped.shutdown().await?;
+
+            let received = srv.await.map_err(io::Error::other)??;
+            assert!(received.len() >= hello.len());
+            assert_eq!(received[0], 0x16);
+        }
+
+        // 64-byte non-TLS MTProto obfuscated2 stream preserves payload under OOB/hybrid split.
+        let mtproto_init: Vec<u8> = (0u8..64u8).collect();
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let srv = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await?;
+            let mut buf = Vec::new();
+            sock.read_to_end(&mut buf).await?;
+            Ok::<Vec<u8>, io::Error>(buf)
+        });
+        let mut client = TcpStream::connect(addr).await?;
+        write_tcp_initial_with_strategy(
+            &mut client,
+            &mtproto_init,
+            &compat,
+            Some(DesyncStrategy::RawSplitSni),
+        )
+        .await?;
+        client.shutdown().await?;
+        let rx_mt = srv.await.map_err(io::Error::other)??;
+        assert_eq!(rx_mt, mtproto_init);
+
+        // Verify fake ClientHello builder exact sizing and new mobile strategies over loopback.
+        for len in [8usize, 40, 75, 76, 78, 79, 185, 512] {
+            let fake = build_fake_tls_client_hello(len);
+            assert_eq!(fake.len(), len);
+            if len >= 75 {
+                assert_eq!(extract_tls_sni_host(&fake).as_deref(), Some("ya.ru"));
+            }
+        }
+        assert_eq!(build_fake_sni_slice(19).len(), 19);
+        assert!(build_fake_sni_slice(19).starts_with(b"ya.ru"));
+        for strat in [
+            DesyncStrategy::Split1OobSni,
+            DesyncStrategy::OobPos1,
+            DesyncStrategy::FakeTtlTlsRec,
+            DesyncStrategy::FakeTtlOob,
+            DesyncStrategy::Split1DisorderSni,
+            DesyncStrategy::Disorder1TlsRecSni,
+            DesyncStrategy::HostFakeSplit,
+            DesyncStrategy::FakeTtl3TlsRecOob,
+            DesyncStrategy::MultiDisorderSni,
+            DesyncStrategy::WinClampMssDisorder,
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await?;
+            let addr = listener.local_addr()?;
+            let srv = tokio::spawn(async move {
+                let (mut sock, _) = listener.accept().await?;
+                let mut buf = Vec::new();
+                sock.read_to_end(&mut buf).await?;
+                Ok::<Vec<u8>, io::Error>(buf)
+            });
+            let tcp = TcpStream::connect(addr).await?;
+            let mut wrapped = DesyncFirstWriteStream::with_strategy(tcp, compat.clone(), strat);
+            wrapped.write_all(&hello).await?;
+            wrapped.flush().await?;
+            wrapped.shutdown().await?;
+            let rx = srv.await.map_err(io::Error::other)??;
+            if matches!(
+                strat,
+                DesyncStrategy::Split1DisorderSni
+                    | DesyncStrategy::HostFakeSplit
+                    | DesyncStrategy::MultiDisorderSni
+            ) {
+                assert_eq!(
+                    rx, hello,
+                    "raw strategy {strat:?} must preserve exact bytes"
+                );
+            } else {
+                assert!(rx.len() >= hello.len() && rx[0] == 0x16);
+            }
+        }
+        Ok(())
     }
 }

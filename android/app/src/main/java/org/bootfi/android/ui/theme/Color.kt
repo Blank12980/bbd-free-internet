@@ -5,19 +5,25 @@ import kotlin.math.min
 import kotlin.math.pow
 import kotlin.math.roundToInt
 
+const val DEFAULT_ACCENT_HEX = "#6366F1"
+
 enum class BootfiThemeMode(
     val id: String,
     val isDark: Boolean,
     val isHighContrast: Boolean,
 ) {
+    SYSTEM("system", isDark = false, isHighContrast = false),
     LIGHT("light", isDark = false, isHighContrast = false),
     LIGHT_HIGH_CONTRAST("light-hc", isDark = false, isHighContrast = true),
     DARK("dark", isDark = true, isHighContrast = false),
     DARK_HIGH_CONTRAST("dark-hc", isDark = true, isHighContrast = true);
 
+    fun resolve(systemIsDark: Boolean): BootfiThemeMode =
+        if (this == SYSTEM) (if (systemIsDark) DARK else LIGHT) else this
+
     companion object {
         fun fromId(id: String?): BootfiThemeMode =
-            entries.firstOrNull { it.id == id } ?: DARK
+            entries.firstOrNull { it.id == id } ?: SYSTEM
     }
 }
 
@@ -51,7 +57,7 @@ data class SolvedAccentTokens(
  */
 object BootfiContrastSolver {
     fun normalizeHex(raw: String?): String {
-        if (raw.isNullOrBlank()) return "#2563EB"
+        if (raw.isNullOrBlank()) return DEFAULT_ACCENT_HEX
         var h = raw.trim()
         if (!h.startsWith('#')) h = "#$h"
         if (h.length == 4 && h.drop(1).all { it.isHexDigit() }) {
@@ -60,7 +66,7 @@ object BootfiContrastSolver {
         return if (h.length == 7 && h.drop(1).all { it.isHexDigit() }) {
             h.uppercase()
         } else {
-            "#2563EB"
+            DEFAULT_ACCENT_HEX
         }
     }
 
@@ -98,15 +104,15 @@ object BootfiContrastSolver {
         return (hi + 0.05) / (lo + 0.05)
     }
 
-    fun baseBgArgb(mode: BootfiThemeMode): Int = when (mode) {
-        BootfiThemeMode.LIGHT -> 0xFFFFFFFF.toInt()
+    fun baseBgArgb(mode: BootfiThemeMode): Int = when (mode.resolve(systemIsDark = false)) {
+        BootfiThemeMode.SYSTEM, BootfiThemeMode.LIGHT -> 0xFFFFFFFF.toInt()
         BootfiThemeMode.LIGHT_HIGH_CONTRAST -> 0xFFFFFFFF.toInt()
         BootfiThemeMode.DARK -> 0xFF0E1013.toInt()
         BootfiThemeMode.DARK_HIGH_CONTRAST -> 0xFF000000.toInt()
     }
 
-    fun baseSurfaceArgb(mode: BootfiThemeMode): Int = when (mode) {
-        BootfiThemeMode.LIGHT -> 0xFFF6F7F9.toInt()
+    fun baseSurfaceArgb(mode: BootfiThemeMode): Int = when (mode.resolve(systemIsDark = false)) {
+        BootfiThemeMode.SYSTEM, BootfiThemeMode.LIGHT -> 0xFFF6F7F9.toInt()
         BootfiThemeMode.LIGHT_HIGH_CONTRAST -> 0xFFFFFFFF.toInt()
         BootfiThemeMode.DARK -> 0xFF15181D.toInt()
         BootfiThemeMode.DARK_HIGH_CONTRAST -> 0xFF000000.toInt()
@@ -167,18 +173,19 @@ object BootfiContrastSolver {
     }
 
     fun solveAccentTokens(mode: BootfiThemeMode, rawHex: String): SolvedAccentTokens {
-        val isDark = mode.isDark
-        val isHc = mode.isHighContrast
+        val resolvedMode = mode.resolve(systemIsDark = false)
+        val isDark = resolvedMode.isDark
+        val isHc = resolvedMode.isHighContrast
         val minRatio = if (isHc) 7.0 else 4.5
-        val bg = baseBgArgb(mode)
-        val surface = baseSurfaceArgb(mode)
+        val bg = baseBgArgb(resolvedMode)
+        val surface = baseSurfaceArgb(resolvedMode)
         val hex = normalizeHex(rawHex)
         val argb = hexToArgb(hex)
         val (hue, sat, lit) = argbToHsl(argb)
 
         if (sat < 8.0 || hex == "#71717A") {
-            return when (mode) {
-                BootfiThemeMode.LIGHT -> SolvedAccentTokens(
+            return when (resolvedMode) {
+                BootfiThemeMode.SYSTEM, BootfiThemeMode.LIGHT -> SolvedAccentTokens(
                     accentArgb = 0xFF18181B.toInt(),
                     onAccentArgb = 0xFFFFFFFF.toInt(),
                     accentFgArgb = 0xFF18181B.toInt(),

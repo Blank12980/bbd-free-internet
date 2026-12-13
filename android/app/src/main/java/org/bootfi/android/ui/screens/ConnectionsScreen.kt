@@ -3,9 +3,13 @@ package org.bootfi.android.ui.screens
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -52,6 +56,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
@@ -59,6 +64,7 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import org.bootfi.android.R
+import org.bootfi.android.data.BootfiErrorTranslator
 import org.bootfi.android.model.NodeConfig
 import org.bootfi.android.model.NodeHealthBadge
 import org.bootfi.android.model.NodeKind
@@ -80,7 +86,7 @@ import java.util.UUID
 
 private enum class NewNodeType { WIREGUARD, SOCKS5, HTTPS, HTTP }
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun ConnectionsScreen(
     state: MainUiState,
@@ -95,6 +101,7 @@ fun ConnectionsScreen(
 ) {
     val colors = LocalBootfiColors.current
     val context = LocalContext.current
+    val isRussian = LocalConfiguration.current.locales[0].language.equals("ru", ignoreCase = true)
 
     var detailNodeId by remember { mutableStateOf<String?>(null) }
     var editingNode by remember { mutableStateOf<NodeConfig?>(null) }
@@ -132,28 +139,32 @@ fun ConnectionsScreen(
             .padding(horizontal = 18.dp, vertical = 18.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp),
     ) {
-        QuietSectionHeader(
-            title = stringResource(R.string.home_nodes_card),
-            trailing = {
-                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                    TextButton(
-                        onClick = { showImportSheet = true },
-                        modifier = Modifier.heightIn(min = 44.dp),
-                    ) {
-                        Text(stringResource(R.string.action_import_uri), color = colors.accentFg)
-                    }
-                    TextButton(
-                        onClick = {
-                            editingNode = null
-                            showEditorSheet = true
-                        },
-                        modifier = Modifier.heightIn(min = 44.dp),
-                    ) {
-                        Text("+ ${stringResource(R.string.action_add_node)}", color = colors.accentFg)
-                    }
-                }
-            },
-        )
+        QuietSectionHeader(title = stringResource(R.string.home_nodes_card))
+        FlowRow(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            OutlinedButton(
+                onClick = { showImportSheet = true },
+                shape = RoundedCornerShape(999.dp),
+                border = BorderStroke(colors.borderWidth, colors.borderStrong),
+                modifier = Modifier.heightIn(min = 44.dp),
+            ) {
+                Text(stringResource(R.string.action_import_uri), color = colors.accentFg, maxLines = 1)
+            }
+            OutlinedButton(
+                onClick = {
+                    editingNode = null
+                    showEditorSheet = true
+                },
+                shape = RoundedCornerShape(999.dp),
+                border = BorderStroke(colors.borderWidth, colors.accentBorder),
+                modifier = Modifier.heightIn(min = 44.dp),
+            ) {
+                Text("+ ${stringResource(R.string.action_add_node)}", color = colors.accentFg, maxLines = 1)
+            }
+        }
 
         if (state.isSkeletonForced) {
             NodesSkeleton(
@@ -182,8 +193,23 @@ fun ConnectionsScreen(
                     val (subStatus, tone) = when {
                         probing -> stringResource(R.string.probing) to SemanticTone.DIRECT
                         !node.enabled -> stringResource(R.string.disabled) to SemanticTone.NEUTRAL
-                        probe != null && probe.ok -> "${probe.rttMs ?: 0} ms" to SemanticTone.PROTECTED
-                        probe != null && !probe.ok -> (probe.error ?: stringResource(R.string.probe_failed)) to SemanticTone.BLOCKED
+                        probe != null && probe.serviceChecks.isNotEmpty() -> {
+                            val okCount = probe.serviceChecks.count { it.ok }
+                            val total = probe.serviceChecks.size
+                            when {
+                                okCount == total -> {
+                                    val rttPart = probe.rttMs?.let { " · ${it} ms" }.orEmpty()
+                                    "${stringResource(R.string.node_reach_ok)}$rttPart" to SemanticTone.PROTECTED
+                                }
+                                okCount > 0 -> stringResource(R.string.node_reach_partial_fmt, okCount, total) to SemanticTone.WARNING
+                                else -> stringResource(R.string.node_reach_blocked) to SemanticTone.BLOCKED
+                            }
+                        }
+                        probe != null && probe.ok -> "${stringResource(R.string.node_reach_ok)} · ${probe.rttMs ?: 0} ms" to SemanticTone.PROTECTED
+                        probe != null && !probe.ok -> BootfiErrorTranslator.translateError(
+                            probe.error ?: stringResource(R.string.probe_failed),
+                            isRussian,
+                        ) to SemanticTone.BLOCKED
                         healthBadge == NodeHealthBadge.HEALTHY -> (diag?.lastRttMs?.let { "$it ms" } ?: stringResource(R.string.health_healthy)) to SemanticTone.PROTECTED
                         healthBadge == NodeHealthBadge.COOLDOWN -> (cooldownUntil ?: stringResource(R.string.health_cooldown)) to SemanticTone.WARNING
                         healthBadge == NodeHealthBadge.NEEDS_FIX -> stringResource(R.string.health_needs_fix) to SemanticTone.BLOCKED
@@ -200,7 +226,7 @@ fun ConnectionsScreen(
                     ) {
                         Column(
                             modifier = Modifier.weight(1f).padding(end = 12.dp),
-                            verticalArrangement = Arrangement.spacedBy(3.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
                         ) {
                             Text(
                                 text = "#${node.priority} ${node.name}",
@@ -233,6 +259,35 @@ fun ConnectionsScreen(
                                     },
                                     style = BootfiMonoStyle,
                                 )
+                            }
+                            if (probe != null && probe.serviceChecks.isNotEmpty()) {
+                                FlowRow(
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                                ) {
+                                    probe.serviceChecks.forEach { chk ->
+                                        val svcText = if (chk.ok) {
+                                            "${chk.service} ✓ ${chk.rttMs ?: 0}ms"
+                                        } else {
+                                            "${chk.service} ✗"
+                                        }
+                                        Row(
+                                            modifier = Modifier
+                                                .background(colors.surface, RoundedCornerShape(6.dp))
+                                                .border(colors.borderWidth, colors.border, RoundedCornerShape(6.dp))
+                                                .padding(horizontal = 6.dp, vertical = 3.dp),
+                                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                        ) {
+                                            StatusDot(tone = if (chk.ok) SemanticTone.PROTECTED else SemanticTone.BLOCKED)
+                                            Text(
+                                                text = svcText,
+                                                style = BootfiMonoStyle,
+                                                color = if (chk.ok) colors.fg else colors.errFg,
+                                            )
+                                        }
+                                    }
+                                }
                             }
                         }
                         Switch(
@@ -328,6 +383,18 @@ fun ConnectionsScreen(
                             )
                         },
                     )
+                    (selectedNode.kind as? NodeKind.WireGuard)?.obfuscation?.let { awg ->
+                        QuietRow(
+                            title = stringResource(R.string.wg_awg_detail_label),
+                            trailing = {
+                                Text(
+                                    text = "Jc=${awg.jc} (${awg.jmin}–${awg.jmax}) · S1=${awg.s1} S2=${awg.s2} · H=${awg.h1}/${awg.h2}/${awg.h3}/${awg.h4}",
+                                    style = BootfiMonoStyle,
+                                    color = colors.accentFg,
+                                )
+                            },
+                        )
+                    }
                     diag?.capabilities?.declared?.let { decl ->
                         QuietRow(
                             title = stringResource(R.string.caps_declared, buildCapSummary(decl.tcp, decl.udp, decl.ipv6, decl.encryptedToNode)),
@@ -340,6 +407,40 @@ fun ConnectionsScreen(
                             showDivider = false,
                             trailing = null,
                         )
+                    }
+                }
+
+                val selectedProbe = state.probeResults[selectedNode.id]
+                if (selectedProbe != null && selectedProbe.serviceChecks.isNotEmpty()) {
+                    QuietSectionHeader(title = stringResource(R.string.node_services_title), showTopDivider = true)
+                    Column {
+                        selectedProbe.serviceChecks.forEachIndexed { cIdx, chk ->
+                            val detailLine = buildString {
+                                append(chk.host)
+                                chk.strategy?.let { append(" · $it") }
+                                chk.detail?.let { rawDet ->
+                                    append("\n")
+                                    append(BootfiErrorTranslator.translateError(rawDet, isRussian))
+                                }
+                            }
+                            QuietRow(
+                                title = chk.service,
+                                subtitle = detailLine,
+                                monoSubtitle = true,
+                                showDivider = cIdx < selectedProbe.serviceChecks.lastIndex,
+                                trailing = {
+                                    InlineStatusTag(
+                                        text = if (chk.ok) {
+                                            chk.rttMs?.let { "${it} ms" } ?: stringResource(R.string.node_reach_ok)
+                                        } else {
+                                            stringResource(R.string.node_reach_blocked)
+                                        },
+                                        tone = if (chk.ok) SemanticTone.PROTECTED else SemanticTone.BLOCKED,
+                                        mono = true,
+                                    )
+                                },
+                            )
+                        }
                     }
                 }
 
@@ -545,6 +646,8 @@ private fun NodeEditorSheetContent(
     onSave: (NodeConfig, Map<String, String>) -> Unit,
 ) {
     val colors = LocalBootfiColors.current
+    val context = LocalContext.current
+    val isRussian = LocalConfiguration.current.locales[0].language.equals("ru", ignoreCase = true)
     val initType = when (initial?.kind) {
         is NodeKind.WireGuard -> NewNodeType.WIREGUARD
         is NodeKind.Socks5 -> NewNodeType.SOCKS5
@@ -585,6 +688,18 @@ private fun NodeEditorSheetContent(
     var wgKeepalive by remember { mutableStateOf((initWg?.keepaliveSecs ?: 25).toString()) }
     var wgMtu by remember { mutableStateOf((initWg?.mtu ?: 1280).toString()) }
     var showWgAdvanced by remember { mutableStateOf(false) }
+
+    val initAwg = initWg?.obfuscation
+    var awgEnabled by remember { mutableStateOf(initAwg != null) }
+    var awgJc by remember { mutableStateOf((initAwg?.jc ?: 4).toString()) }
+    var awgJmin by remember { mutableStateOf((initAwg?.jmin ?: 40).toString()) }
+    var awgJmax by remember { mutableStateOf((initAwg?.jmax ?: 70).toString()) }
+    var awgS1 by remember { mutableStateOf((initAwg?.s1 ?: 30).toString()) }
+    var awgS2 by remember { mutableStateOf((initAwg?.s2 ?: 45).toString()) }
+    var awgH1 by remember { mutableStateOf((initAwg?.h1 ?: 101_010L).toString()) }
+    var awgH2 by remember { mutableStateOf((initAwg?.h2 ?: 202_020L).toString()) }
+    var awgH3 by remember { mutableStateOf((initAwg?.h3 ?: 303_030L).toString()) }
+    var awgH4 by remember { mutableStateOf((initAwg?.h4 ?: 404_040L).toString()) }
 
     val initUser = when (val k = initial?.kind) {
         is NodeKind.Socks5 -> k.username.orEmpty()
@@ -798,6 +913,117 @@ private fun NodeEditorSheetContent(
                     )
                 }
             }
+            QuietSwitchRow(
+                title = stringResource(R.string.wg_awg_toggle),
+                checked = awgEnabled,
+                onCheckedChange = { awgEnabled = it },
+                showDivider = awgEnabled,
+            )
+            if (awgEnabled) {
+                Text(
+                    text = stringResource(R.string.wg_awg_note),
+                    style = MaterialTheme.typography.labelMedium,
+                    color = colors.fgMuted,
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(
+                        value = awgJc,
+                        onValueChange = { awgJc = it },
+                        label = { Text("Jc") },
+                        textStyle = BootfiMonoStyle,
+                        modifier = Modifier.weight(1f),
+                        singleLine = true,
+                    )
+                    OutlinedTextField(
+                        value = awgJmin,
+                        onValueChange = { awgJmin = it },
+                        label = { Text("Jmin") },
+                        textStyle = BootfiMonoStyle,
+                        modifier = Modifier.weight(1f),
+                        singleLine = true,
+                    )
+                    OutlinedTextField(
+                        value = awgJmax,
+                        onValueChange = { awgJmax = it },
+                        label = { Text("Jmax") },
+                        textStyle = BootfiMonoStyle,
+                        modifier = Modifier.weight(1f),
+                        singleLine = true,
+                    )
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(
+                        value = awgS1,
+                        onValueChange = { awgS1 = it },
+                        label = { Text("S1") },
+                        textStyle = BootfiMonoStyle,
+                        modifier = Modifier.weight(1f),
+                        singleLine = true,
+                    )
+                    OutlinedTextField(
+                        value = awgS2,
+                        onValueChange = { awgS2 = it },
+                        label = { Text("S2") },
+                        textStyle = BootfiMonoStyle,
+                        modifier = Modifier.weight(1f),
+                        singleLine = true,
+                    )
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(
+                        value = awgH1,
+                        onValueChange = { awgH1 = it },
+                        label = { Text("H1") },
+                        textStyle = BootfiMonoStyle,
+                        modifier = Modifier.weight(1f),
+                        singleLine = true,
+                    )
+                    OutlinedTextField(
+                        value = awgH2,
+                        onValueChange = { awgH2 = it },
+                        label = { Text("H2") },
+                        textStyle = BootfiMonoStyle,
+                        modifier = Modifier.weight(1f),
+                        singleLine = true,
+                    )
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(
+                        value = awgH3,
+                        onValueChange = { awgH3 = it },
+                        label = { Text("H3") },
+                        textStyle = BootfiMonoStyle,
+                        modifier = Modifier.weight(1f),
+                        singleLine = true,
+                    )
+                    OutlinedTextField(
+                        value = awgH4,
+                        onValueChange = { awgH4 = it },
+                        label = { Text("H4") },
+                        textStyle = BootfiMonoStyle,
+                        modifier = Modifier.weight(1f),
+                        singleLine = true,
+                    )
+                }
+                TextButton(
+                    onClick = {
+                        val gen = NodeKind.AmneziaWgConfig.generateRandom()
+                        awgJc = gen.jc.toString()
+                        awgJmin = gen.jmin.toString()
+                        awgJmax = gen.jmax.toString()
+                        awgS1 = gen.s1.toString()
+                        awgS2 = gen.s2.toString()
+                        awgH1 = gen.h1.toString()
+                        awgH2 = gen.h2.toString()
+                        awgH3 = gen.h3.toString()
+                        awgH4 = gen.h4.toString()
+                        validationError = null
+                    },
+                    modifier = Modifier.heightIn(min = 44.dp),
+                ) {
+                    Text(stringResource(R.string.wg_awg_randomize), color = colors.accentFg)
+                }
+            }
         } else {
             if (type == NewNodeType.HTTPS) {
                 OutlinedTextField(
@@ -889,6 +1115,43 @@ private fun NodeEditorSheetContent(
                     validationError = errWgPub
                     return@Button
                 }
+                val parsedAwg = if (type == NewNodeType.WIREGUARD && awgEnabled) {
+                    val jcVal = awgJc.trim().toIntOrNull()
+                    val jminVal = awgJmin.trim().toIntOrNull()
+                    val jmaxVal = awgJmax.trim().toIntOrNull()
+                    val s1Val = awgS1.trim().toIntOrNull()
+                    val s2Val = awgS2.trim().toIntOrNull()
+                    val h1Val = awgH1.trim().toLongOrNull()
+                    val h2Val = awgH2.trim().toLongOrNull()
+                    val h3Val = awgH3.trim().toLongOrNull()
+                    val h4Val = awgH4.trim().toLongOrNull()
+                    if (jcVal == null || jminVal == null || jmaxVal == null ||
+                        s1Val == null || s2Val == null ||
+                        h1Val == null || h2Val == null || h3Val == null || h4Val == null
+                    ) {
+                        validationError = context.getString(R.string.field_err_awg_invalid, "Jc/Jmin/Jmax/S1/S2/H1-H4")
+                        return@Button
+                    }
+                    val candidate = NodeKind.AmneziaWgConfig(
+                        jc = jcVal,
+                        jmin = jminVal,
+                        jmax = jmaxVal,
+                        s1 = s1Val,
+                        s2 = s2Val,
+                        h1 = h1Val,
+                        h2 = h2Val,
+                        h3 = h3Val,
+                        h4 = h4Val,
+                    )
+                    val err = candidate.validate()
+                    if (err != null) {
+                        validationError = context.getString(R.string.field_err_awg_invalid, err)
+                        return@Button
+                    }
+                    candidate
+                } else {
+                    null
+                }
                 validationError = null
 
                 val id = initial?.id ?: ("node_" + UUID.randomUUID().toString().take(8))
@@ -918,6 +1181,7 @@ private fun NodeEditorSheetContent(
                             allowedIps = allowed,
                             keepaliveSecs = wgKeepalive.toIntOrNull()?.takeIf { it > 0 },
                             mtu = wgMtu.toIntOrNull()?.coerceIn(1280, 1500) ?: 1280,
+                            obfuscation = parsedAwg,
                         )
                     }
                     NewNodeType.SOCKS5 -> {
@@ -993,10 +1257,23 @@ private fun NodeEditorSheetContent(
 
 private fun describeNode(node: NodeConfig): String = when (val k = node.kind) {
     NodeKind.Direct -> "Direct egress"
-    is NodeKind.LocalCompat ->
-        "Userspace split=${k.tcpSplitPos ?: 0}, tlsrec=${k.tlsRecordSplit}, quicv2=${k.quicUpgradeV2}"
-    is NodeKind.WireGuard ->
-        "WireGuard ${k.endpointHost}:${k.endpointPort} · ${k.localIpv4 ?: k.localIpv6.orEmpty()}"
+    is NodeKind.LocalCompat -> buildList {
+        add("split=${k.tcpSplitPos ?: 0}")
+        if (k.tlsRecordSplit) add("tlsrec")
+        if (k.blockQuic443) add("noQUIC443")
+        if (k.udpVoiceCompat) add("voiceUDP")
+        if (k.httpHostMix) add("httpMix")
+        if (k.quicUpgradeV2) add("quicv2")
+        if (k.splitDelayMs > 0) add("delay=${k.splitDelayMs}ms")
+    }.joinToString(" · ")
+    is NodeKind.WireGuard -> {
+        val awg = k.obfuscation
+        if (awg != null) {
+            "AmneziaWG ${k.endpointHost}:${k.endpointPort} · Jc=${awg.jc} S=${awg.s1}/${awg.s2}"
+        } else {
+            "WireGuard ${k.endpointHost}:${k.endpointPort} · ${k.localIpv4 ?: k.localIpv6.orEmpty()}"
+        }
+    }
     is NodeKind.Socks5 ->
         "SOCKS5 ${k.host}:${k.port} (UDP=${k.udpAssociate}, RemoteDNS=${k.remoteDns})"
     is NodeKind.HttpProxy -> "HTTP CONNECT ${k.host}:${k.port}"

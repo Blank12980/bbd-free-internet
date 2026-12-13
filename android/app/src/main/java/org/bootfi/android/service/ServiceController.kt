@@ -29,4 +29,31 @@ class ServiceController(private val context: Context) {
             )
         }
     }
+
+    fun triggerAutoTuneNow() {
+        if (BootfiVpnService.globalState.value.sessionId != null) {
+            context.startService(
+                Intent(context, BootfiVpnService::class.java)
+                    .setAction(BootfiVpnService.ACTION_AUTOTUNE_NOW),
+            )
+        }
+    }
+
+    fun cancelAutoTuneNow() {
+        if (BootfiVpnService.globalState.value.sessionId != null) {
+            context.startService(
+                Intent(context, BootfiVpnService::class.java)
+                    .setAction(BootfiVpnService.ACTION_CANCEL_AUTOTUNE),
+            )
+        }
+    }
+
+    fun syncStrategyControlMode() {
+        if (BootfiVpnService.globalState.value.sessionId != null) {
+            context.startService(
+                Intent(context, BootfiVpnService::class.java)
+                    .setAction(BootfiVpnService.ACTION_SYNC_STRATEGY_MODE),
+            )
+        }
+    }
 }

@@ -9,7 +9,7 @@
 | Инструменты сборки | Cargo workspace, Gradle `8.13`, AGP `8.7.3`, NDK `27.2.12479018` | Требуется JDK 17/21 (`JAVA_HOME`) |
 | Целевые ABI | `arm64-v8a`, `x86_64`, `armeabi-v7a` | 64-битные цели линкуются с `-Wl,-z,max-page-size=16384` (страницы 16 KB) |
 | Упаковка и FGS | `useLegacyPackaging = false`, `systemExempted` FGS | Прямая публикация (GitHub Releases / sideload / F-Droid), `dependenciesInfo` отключён |
-| Лицензия | `MIT OR Apache-2.0` | Контроль через `deny.toml` (запрет GPL/LGPL/AGPL) |
+| Лицензия | `Apache-2.0` | Контроль через `deny.toml` (запрет GPL/LGPL/AGPL) |
 
 ## Карта директорий
 

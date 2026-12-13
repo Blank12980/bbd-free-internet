@@ -1,13 +1,19 @@
 package org.bootfi.android
 
 import android.content.Intent
+import org.bootfi.android.data.AppLanguage
+import org.bootfi.android.data.BootfiDefaultPresets
+import org.bootfi.android.data.BootfiErrorTranslator
 import org.bootfi.android.data.BootfiJson
+import org.bootfi.android.data.CfProxyDomainUpdater
 import org.bootfi.android.data.ConfigParsers
 import org.bootfi.android.data.DryRunDestination
 import org.bootfi.android.data.DryRunProtocol
 import org.bootfi.android.data.DryRunVerdictTone
 import org.bootfi.android.data.InMemoryProfileStorage
 import org.bootfi.android.data.InMemorySecretBackend
+import org.bootfi.android.data.LearnedNetworkStrategy
+import org.bootfi.android.data.NetworkStrategyKey
 import org.bootfi.android.data.PolicyDryRunEvaluator
 import org.bootfi.android.data.ProfileRepository
 import org.bootfi.android.data.ProfileSanitizer
@@ -17,25 +23,44 @@ import org.bootfi.android.data.Sha256ChecksumsParser
 import org.bootfi.android.data.TunSignatureHash
 import org.bootfi.android.model.AppRule
 import org.bootfi.android.model.AppRuleKind
+import org.bootfi.android.model.AutoTunePhase
+import org.bootfi.android.model.AutoTuneSnapshot
+import org.bootfi.android.model.AvailabilityDiagMode
+import org.bootfi.android.model.AvailabilityDiagReportDto
+import org.bootfi.android.model.AvailabilityDiagRequestDto
+import org.bootfi.android.model.AvailabilityDiagSummaryDto
 import org.bootfi.android.model.CaptivePortalPolicy
+import org.bootfi.android.model.DiagProgressEventDto
 import org.bootfi.android.model.DnsConfig
 import org.bootfi.android.model.KillSwitchMode
+import org.bootfi.android.model.LocalCompatFormatters
 import org.bootfi.android.model.MtuConfig
 import org.bootfi.android.model.NodeConfig
 import org.bootfi.android.model.NodeKind
+import org.bootfi.android.model.NodeServiceCheckDto
+import org.bootfi.android.model.ProbeNodeResponseDto
 import org.bootfi.android.model.ProfileConfig
 import org.bootfi.android.model.ScopeConfig
+import org.bootfi.android.model.ServiceCheckStatus
+import org.bootfi.android.model.ServiceTargetReportDto
+import org.bootfi.android.model.StrategyControlMode
+import org.bootfi.android.model.TcpDesyncMode
+import org.bootfi.android.service.AdaptiveMtuPolicy
+import org.bootfi.android.service.AutonomousStrategyPlanner
 import org.bootfi.android.service.BootAutostartPolicy
+import org.bootfi.android.service.Ipv6LinkDetector
 import org.bootfi.android.service.PrivateDnsDetector
 import org.bootfi.android.service.QuickTilePolicy
 import org.bootfi.android.ui.theme.BootfiContrastSolver
 import org.bootfi.android.ui.theme.BootfiThemeMode
+import org.bootfi.android.ui.theme.DEFAULT_ACCENT_HEX
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.net.InetAddress
 
 class BootfiUnitTests {
     @Test
@@ -240,13 +265,18 @@ class BootfiUnitTests {
 
     @Test
     fun contrastSolver_guaranteesWcagAAAndAAAAcrossAllFourThemesAndExtremeAccents() {
-        val sampleAccents = listOf("#2563EB", "#FACC15", "#10B981", "#71717A", "#EC4899")
+        assertEquals(BootfiThemeMode.DARK, BootfiThemeMode.SYSTEM.resolve(true))
+        assertEquals(BootfiThemeMode.LIGHT, BootfiThemeMode.SYSTEM.resolve(false))
+        assertEquals("#6366F1", DEFAULT_ACCENT_HEX)
+
+        val sampleAccents = listOf(DEFAULT_ACCENT_HEX, "#2563EB", "#FACC15", "#10B981", "#71717A", "#EC4899")
         for (mode in BootfiThemeMode.entries) {
-            val minRequired = if (mode.isHighContrast) 7.0 else 4.5
-            val bg = BootfiContrastSolver.baseBgArgb(mode)
-            val surface = BootfiContrastSolver.baseSurfaceArgb(mode)
+            val resolved = mode.resolve(systemIsDark = true)
+            val minRequired = if (resolved.isHighContrast) 7.0 else 4.5
+            val bg = BootfiContrastSolver.baseBgArgb(resolved)
+            val surface = BootfiContrastSolver.baseSurfaceArgb(resolved)
             for (raw in sampleAccents) {
-                val solved = BootfiContrastSolver.solveAccentTokens(mode, raw)
+                val solved = BootfiContrastSolver.solveAccentTokens(resolved, raw)
                 val fgBgRatio = BootfiContrastSolver.contrastRatio(solved.accentFgArgb, bg)
                 val fgSurfaceRatio = BootfiContrastSolver.contrastRatio(solved.accentFgArgb, surface)
                 val buttonRatio = BootfiContrastSolver.contrastRatio(solved.onAccentArgb, solved.accentArgb)
@@ -260,16 +290,22 @@ class BootfiUnitTests {
     @Test
     fun profileRepository_persistsThemeAccentAndDevMode() {
         val repo = ProfileRepository(InMemoryProfileStorage(), "org.bootfi.android")
-        assertEquals("dark", repo.getThemeMode())
-        assertEquals("#2563EB", repo.getAccentHex())
+        assertEquals("system", repo.getThemeMode())
+        assertEquals("#6366F1", repo.getAccentHex())
+        assertTrue(repo.isAutoCheckUpdatesEnabled())
+        assertEquals(AppLanguage.SYSTEM, repo.getAppLanguage())
         assertFalse(repo.isDevModeEnabled(false))
 
         repo.setThemeMode("dark-hc")
         repo.setAccentHex("#10B981")
+        repo.setAutoCheckUpdatesEnabled(false)
+        repo.setAppLanguage(AppLanguage.EN)
         repo.setDevModeEnabled(true)
 
         assertEquals("dark-hc", repo.getThemeMode())
         assertEquals("#10B981", repo.getAccentHex())
+        assertFalse(repo.isAutoCheckUpdatesEnabled())
+        assertEquals(AppLanguage.EN, repo.getAppLanguage())
         assertTrue(repo.isDevModeEnabled(false))
     }
 
@@ -349,5 +385,1076 @@ class BootfiUnitTests {
         assertTrue(sigBase.startsWith("sig-"))
         assertFalse(sigBase == TunSignatureHash.compute(changedMtu))
         assertFalse(sigBase == TunSignatureHash.compute(changedScope))
+    }
+
+    @Test
+    fun configParsers_parseAmneziaWgConfAndValidateConstraints() {
+        val awgConf = """
+            [Interface]
+            PrivateKey = AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+            Address = 10.9.0.2/24
+            MTU = 1340
+            Jc = 5
+            Jmin = 42
+            Jmax = 96
+            S1 = 30
+            S2 = 60
+            H1 = 100001
+            H2 = 200002
+            H3 = 300003
+            H4 = 3141592653
+
+            [Peer]
+            PublicKey = BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=
+            Endpoint = awg.example.net:51821
+            AllowedIPs = 0.0.0.0/0
+        """.trimIndent()
+
+        val parsed = ConfigParsers.parseImportText(awgConf).getOrThrow()
+        assertTrue(parsed.node.name.startsWith("AWG "))
+        val wg = parsed.node.kind as NodeKind.WireGuard
+        val awg = wg.obfuscation!!
+        assertEquals(5, awg.jc)
+        assertEquals(42, awg.jmin)
+        assertEquals(96, awg.jmax)
+        assertEquals(30, awg.s1)
+        assertEquals(60, awg.s2)
+        assertEquals(100_001L, awg.h1)
+        assertEquals(200_002L, awg.h2)
+        assertEquals(300_003L, awg.h3)
+        assertEquals(3_141_592_653L, awg.h4)
+        assertNull(awg.validate())
+
+        // JSON serialization roundtrip preserves unsigned 32-bit H4 & all fields.
+        val jsonStr = BootfiJson.encodeToString(ProfileConfig.serializer(), ProfileConfig(nodes = listOf(parsed.node)))
+        val decoded = BootfiJson.decodeFromString(ProfileConfig.serializer(), jsonStr)
+        assertEquals(awg, (decoded.nodes.first().kind as NodeKind.WireGuard).obfuscation)
+
+        // Legacy v0.1.0 / v0.2.0 WireGuard JSON without "obfuscation" field decodes cleanly.
+        val legacyJson = """
+            {
+              "type": "wire_guard",
+              "endpoint_host": "vpn.example.com",
+              "endpoint_port": 51820,
+              "peer_public_key_b64": "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=",
+              "private_key_ref": "wg_priv"
+            }
+        """.trimIndent()
+        val legacyWg = BootfiJson.decodeFromString(NodeKind.WireGuard.serializer(), legacyJson)
+        assertNull(legacyWg.obfuscation)
+
+        // Invalid AmneziaWG constraints must fail closed.
+        val invalidConfs = listOf(
+            // S1 + 56 == S2 collision
+            awgConf.replace("S2 = 60", "S2 = 86"),
+            // Duplicate magic header H1 == H2
+            awgConf.replace("H2 = 200002", "H2 = 100001"),
+            // Jmin > Jmax
+            awgConf.replace("Jmin = 42", "Jmin = 120"),
+            // Zero magic header H1 = 0
+            awgConf.replace("H1 = 100001", "H1 = 0"),
+            // Non-numeric H3
+            awgConf.replace("H3 = 300003", "H3 = invalid"),
+        )
+        for (badConf in invalidConfs) {
+            assertTrue("Expected failure for invalid AWG conf", ConfigParsers.parseImportText(badConf).isFailure)
+        }
+
+        // Randomizer always yields valid AWG 1.0 parameters.
+        repeat(50) {
+            assertNull(NodeKind.AmneziaWgConfig.generateRandom().validate())
+        }
+    }
+
+    @Test
+    fun defaultPresets_coverYoutubeTelegramDiscordWhatsappWithoutProxies() {
+        val presets = BootfiDefaultPresets.allPresets()
+        assertEquals(3, presets.size)
+
+        for (spec in presets) {
+            val nodes = spec.profile.nodes
+            assertTrue("Preset ${spec.id} must have local nodes", nodes.isNotEmpty())
+            assertTrue(
+                "Preset ${spec.id} must NOT contain SOCKS5/HTTP/HTTPS/WireGuard proxies",
+                nodes.all { it.kind is NodeKind.Direct || it.kind is NodeKind.LocalCompat },
+            )
+            assertTrue("Preset ${spec.id} must use DoH", spec.profile.dns is DnsConfig.DoH)
+            val doh = spec.profile.dns as DnsConfig.DoH
+            assertTrue(doh.bootstrapIps.isNotEmpty())
+        }
+
+        // Fresh install repository loads YouTube · Telegram · Discord · WhatsApp preset by default.
+        val freshRepo = ProfileRepository(InMemoryProfileStorage(), "org.bootfi.android")
+        val freshProfile = freshRepo.loadActive()
+        assertEquals(BootfiDefaultPresets.PRESET_SERVICES_ID, freshProfile.profileId)
+        val doh = freshProfile.dns as DnsConfig.DoH
+        assertTrue(doh.url.contains("dns.quad9.net"))
+        val ytRule = freshProfile.appRules["com.google.android.youtube"]!!
+        assertEquals(AppRuleKind.MANDATORY_NODE, ytRule.kind)
+        assertFalse(ytRule.allowDirect)
+        val tgNode = freshProfile.nodes.first { it.id == "compat_messengers" }.kind as NodeKind.LocalCompat
+        assertEquals(TcpDesyncMode.AUTO, tgNode.desyncMode)
+        assertTrue(tgNode.telegramWsBridge)
+        assertEquals(6, tgNode.fakeTtl)
+
+        // Verify per-service routing and clean Direct separation for banking/local apps.
+        val ytVerdict = PolicyDryRunEvaluator.evaluate(
+            profile = freshProfile,
+            isVpnActive = true,
+            isLockdownEnabled = false,
+            baseNetworkLost = false,
+            nodeStatuses = emptyMap(),
+            packageName = "com.google.android.youtube",
+            protocol = DryRunProtocol.TCP,
+            destination = DryRunDestination.PUBLIC,
+        )
+        assertEquals("AllowedViaLocalCompat", ytVerdict.code)
+        assertTrue(ytVerdict.title.contains("YouTube"))
+
+        val discordVerdict = PolicyDryRunEvaluator.evaluate(
+            profile = freshProfile,
+            isVpnActive = true,
+            isLockdownEnabled = false,
+            baseNetworkLost = false,
+            nodeStatuses = emptyMap(),
+            packageName = "com.discord",
+            protocol = DryRunProtocol.UDP,
+            destination = DryRunDestination.PUBLIC,
+        )
+        assertEquals("AllowedViaLocalCompat", discordVerdict.code)
+        assertTrue(discordVerdict.title.contains("Discord"))
+
+        val tgVerdict = PolicyDryRunEvaluator.evaluate(
+            profile = freshProfile,
+            isVpnActive = true,
+            isLockdownEnabled = false,
+            baseNetworkLost = false,
+            nodeStatuses = emptyMap(),
+            packageName = "org.telegram.messenger",
+            protocol = DryRunProtocol.TCP,
+            destination = DryRunDestination.PUBLIC,
+        )
+        assertEquals("AllowedViaLocalCompat", tgVerdict.code)
+        assertTrue(tgVerdict.title.contains("Telegram"))
+
+        val waVerdict = PolicyDryRunEvaluator.evaluate(
+            profile = freshProfile,
+            isVpnActive = true,
+            isLockdownEnabled = false,
+            baseNetworkLost = false,
+            nodeStatuses = emptyMap(),
+            packageName = "com.whatsapp",
+            protocol = DryRunProtocol.UDP,
+            destination = DryRunDestination.PUBLIC,
+        )
+        assertEquals("AllowedViaLocalCompat", waVerdict.code)
+        assertTrue(waVerdict.title.contains("WhatsApp"))
+
+        val bankVerdict = PolicyDryRunEvaluator.evaluate(
+            profile = freshProfile,
+            isVpnActive = true,
+            isLockdownEnabled = false,
+            baseNetworkLost = false,
+            nodeStatuses = emptyMap(),
+            packageName = "ru.sberbankmobile",
+            protocol = DryRunProtocol.TCP,
+            destination = DryRunDestination.PUBLIC,
+        )
+        assertEquals("AppRuleDirectOnly", bankVerdict.code)
+
+        // JSON serialization roundtrip preserves all LocalCompat fields including v2 desync settings.
+        val encoded = BootfiJson.encodeToString(ProfileConfig.serializer(), freshProfile)
+        val decoded = BootfiJson.decodeFromString(ProfileConfig.serializer(), encoded)
+        val videoCompat = decoded.nodes.first { it.id == "compat_video" }.kind as NodeKind.LocalCompat
+        assertEquals(2, videoCompat.splitDelayMs)
+        assertTrue(videoCompat.blockQuic443)
+        assertFalse(videoCompat.udpVoiceCompat)
+        assertTrue(videoCompat.httpHostMix)
+        assertEquals(TcpDesyncMode.AUTO, videoCompat.desyncMode)
+        assertEquals(6, videoCompat.fakeTtl)
+        assertFalse(videoCompat.telegramWsBridge)
+    }
+
+    @Test
+    fun profileRepository_migratesLegacyV1PresetToV2OnceAndPreservesCustomWireGuard() {
+        // 1. Legacy v1 built-in preset (AUTO rules with allowDirect = true, no external nodes) -> auto-upgraded to v2.
+        val legacyStorage = InMemoryProfileStorage()
+        val legacyV1 = ProfileConfig(
+            profileId = BootfiDefaultPresets.PRESET_SERVICES_ID,
+            name = "YouTube · Telegram · Discord · WhatsApp",
+            revision = 3L,
+            killSwitch = KillSwitchMode.AUTO_DIRECT_ALLOWED,
+            appRules = mapOf(
+                "com.google.android.youtube" to AppRule(
+                    kind = AppRuleKind.AUTO,
+                    allowDirect = true,
+                    allowedNodes = listOf("compat_video"),
+                ),
+            ),
+            nodes = listOf(
+                NodeConfig(
+                    id = "compat_video",
+                    name = "YouTube & Видео",
+                    kind = NodeKind.LocalCompat(),
+                ),
+                NodeConfig.directDefault(),
+            ),
+            dns = DnsConfig.DoH(url = "https://dns.google/dns-query", bootstrapIps = listOf("8.8.8.8")),
+        )
+        legacyStorage.putString("active_profile_v1", BootfiJson.encodeToString(ProfileConfig.serializer(), legacyV1))
+        val repo = ProfileRepository(legacyStorage, "org.bootfi.android")
+        val migrated = repo.loadActive()
+        assertEquals(BootfiDefaultPresets.PRESET_SERVICES_ID, migrated.profileId)
+        assertEquals(4L, migrated.revision)
+        assertEquals(
+            AppRuleKind.MANDATORY_NODE,
+            migrated.appRules["com.google.android.youtube"]?.kind,
+        )
+        assertFalse(migrated.appRules["com.google.android.youtube"]?.allowDirect ?: true)
+        assertEquals(
+            "https://dns.quad9.net/dns-query",
+            (migrated.dns as DnsConfig.DoH).url,
+        )
+        assertEquals("3", legacyStorage.getString("preset_migration_ver"))
+
+        // 2. Profile containing external WireGuard node MUST NEVER be overwritten even if sharing profileId.
+        val customStorage = InMemoryProfileStorage()
+        val customWg = ProfileConfig(
+            profileId = BootfiDefaultPresets.PRESET_SERVICES_ID,
+            name = "Custom WG",
+            revision = 5L,
+            nodes = listOf(
+                NodeConfig(
+                    id = "wg1",
+                    name = "My WG",
+                    kind = NodeKind.WireGuard(
+                        endpointHost = "1.2.3.4",
+                        endpointPort = 51820,
+                        peerPublicKeyB64 = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+                        privateKeyRef = "k1",
+                    ),
+                ),
+                NodeConfig.directDefault(),
+            ),
+        )
+        customStorage.putString("active_profile_v1", BootfiJson.encodeToString(ProfileConfig.serializer(), customWg))
+        val customRepo = ProfileRepository(customStorage, "org.bootfi.android")
+        val loadedCustom = customRepo.loadActive()
+        assertEquals("Custom WG", loadedCustom.name)
+        assertTrue(loadedCustom.nodes.any { it.kind is NodeKind.WireGuard })
+    }
+
+    @Test
+    fun availabilityDiagnosticsDtos_roundtripRustWireFormat() {
+        val req = AvailabilityDiagRequestDto(
+            mode = AvailabilityDiagMode.FULL,
+            compatProfile = NodeKind.LocalCompat(desyncMode = TcpDesyncMode.SPLIT),
+        )
+        val reqJson = BootfiJson.encodeToString(AvailabilityDiagRequestDto.serializer(), req)
+        assertTrue(reqJson.contains("\"mode\":\"full\""))
+        assertTrue(reqJson.contains("\"desync_mode\":\"split\""))
+
+        val rustReportJson = """
+            {
+              "ok": true,
+              "mode": "full",
+              "elapsed_ms": 3180,
+              "summary": {
+                "base_internet_ok": true,
+                "working_doh_servers": ["9.9.9.9 (42 ms)"],
+                "quic_blocked": true,
+                "telegram_ip_blocked": true,
+                "recommended_desync_mode": "split",
+                "recommended_strategy_label": "split",
+                "direct_ok_count": 1,
+                "bypass_ok_count": 2,
+                "blocked_count": 1,
+                "verdict_code": "desync_recommended"
+              },
+              "targets": [
+                {
+                  "id": "youtube_web",
+                  "category": "youtube",
+                  "label": "YouTube Web",
+                  "host": "www.youtube.com",
+                  "port": 443,
+                  "status": "ok_with_desync",
+                  "resolved_ip": "142.251.154.4",
+                  "dns_ms": 12,
+                  "dns_hijacked": false,
+                  "tcp_ok": true,
+                  "tcp_rtt_ms": 24,
+                  "tls_ok": false,
+                  "http_status": 301,
+                  "http_dpi_redirect": false,
+                  "body_probe_kb": 20,
+                  "quic_ok": false,
+                  "best_desync": "split",
+                  "strategies": [
+                    {"strategy": "split", "ok": true, "tls_rtt_ms": 95, "body_ok": true}
+                  ],
+                  "detail": "Bypassed with split"
+                }
+              ]
+            }
+        """.trimIndent()
+
+        val parsed = BootfiJson.decodeFromString<AvailabilityDiagReportDto>(rustReportJson)
+        assertTrue(parsed.ok)
+        assertEquals(AvailabilityDiagMode.FULL, parsed.mode)
+        assertEquals(TcpDesyncMode.SPLIT, parsed.summary.recommendedDesyncMode)
+        assertEquals(1, parsed.targets.size)
+        assertEquals(ServiceCheckStatus.OK_WITH_DESYNC, parsed.targets[0].status)
+        assertEquals("split", parsed.targets[0].bestDesync)
+        assertTrue(parsed.targets[0].strategies[0].ok)
+
+        val rawSplitReq = BootfiJson.encodeToString(
+            AvailabilityDiagRequestDto.serializer(),
+            AvailabilityDiagRequestDto(
+                mode = AvailabilityDiagMode.QUICK,
+                compatProfile = NodeKind.LocalCompat(desyncMode = TcpDesyncMode.RAW_SPLIT),
+            ),
+        )
+        assertTrue(rawSplitReq.contains("\"desync_mode\":\"raw_split\""))
+    }
+
+    @Test
+    fun ipv6LinkDetector_rejectsLinkLocalAndRequiresDefaultRoute() {
+        val linkLocal = InetAddress.getByName("fe80::1")
+        val loopback = InetAddress.getByName("::1")
+        val global = InetAddress.getByName("2001:4860:4860::8888")
+
+        assertFalse(Ipv6LinkDetector.hasGlobalRoutableIpv6(listOf(linkLocal, loopback), hasDefaultIpv6Route = true))
+        assertFalse(Ipv6LinkDetector.hasGlobalRoutableIpv6(listOf(global), hasDefaultIpv6Route = false))
+        assertTrue(Ipv6LinkDetector.hasGlobalRoutableIpv6(listOf(linkLocal, global), hasDefaultIpv6Route = true))
+    }
+
+    @Test
+    fun localCompatV3Fields_andCategoryRecommendations_roundtripJson() {
+        val compat = NodeKind.LocalCompat(
+            desyncMode = TcpDesyncMode.RAW_MULTI_SPLIT,
+            tcpMss = 88,
+            sniStrategyMap = mapOf(
+                "youtube" to TcpDesyncMode.MSS_SPLIT,
+                "discord.com" to TcpDesyncMode.RAW_SPLIT,
+            ),
+            telegramDcIps = mapOf(
+                2 to "149.154.167.220",
+                5 to "91.108.56.130",
+            ),
+        )
+        val profile = ProfileConfig(
+            nodes = listOf(
+                NodeConfig(id = "lc", name = "LC", kind = compat),
+                NodeConfig.directDefault(),
+            ),
+        )
+        val json = BootfiJson.encodeToString(ProfileConfig.serializer(), profile)
+        assertTrue(json.contains("\"desync_mode\":\"raw_multisplit\""))
+        assertTrue(json.contains("\"tcp_mss\":88"))
+        assertTrue(json.contains("\"mss_split\""))
+        assertTrue(json.contains("\"telegram_dc_ips\""))
+
+        val decoded = BootfiJson.decodeFromString(ProfileConfig.serializer(), json)
+        val decodedCompat = decoded.nodes.first().kind as NodeKind.LocalCompat
+        assertEquals(TcpDesyncMode.RAW_MULTI_SPLIT, decodedCompat.desyncMode)
+        assertEquals(88, decodedCompat.tcpMss)
+        assertEquals(TcpDesyncMode.MSS_SPLIT, decodedCompat.sniStrategyMap["youtube"])
+        assertEquals("149.154.167.220", decodedCompat.telegramDcIps[2])
+
+        val reportJson = """
+            {
+              "ok": true,
+              "mode": "full",
+              "elapsed_ms": 2100,
+              "summary": {
+                "base_internet_ok": true,
+                "recommended_desync_mode": "raw_multisplit",
+                "recommended_strategy_label": "raw_multisplit",
+                "recommended_category_modes": {
+                  "youtube": "mss_split",
+                  "discord": "raw_split"
+                },
+                "verdict_code": "desync_recommended"
+              },
+              "targets": []
+            }
+        """.trimIndent()
+        val parsedReport = BootfiJson.decodeFromString(AvailabilityDiagReportDto.serializer(), reportJson)
+        assertEquals(TcpDesyncMode.RAW_MULTI_SPLIT, parsedReport.summary.recommendedDesyncMode)
+        assertEquals(TcpDesyncMode.MSS_SPLIT, parsedReport.summary.recommendedCategoryModes["youtube"])
+        assertEquals(TcpDesyncMode.RAW_SPLIT, parsedReport.summary.recommendedCategoryModes["discord"])
+    }
+
+    @Test
+    fun localCompatFormatters_parseAndFormatTelegramDcIps() {
+        val parsed = LocalCompatFormatters.parseTelegramDcIps(
+            " 5 : 91.108.56.130 ; 2:149.154.167.220, 0:1.1.1.1, 6:2.2.2.2, bad:3.3.3.3, 4:bad ip, 3: ",
+        )
+        assertEquals(2, parsed.size)
+        assertEquals("149.154.167.220", parsed[2])
+        assertEquals("91.108.56.130", parsed[5])
+        assertEquals("2:149.154.167.220, 5:91.108.56.130", LocalCompatFormatters.formatTelegramDcIps(parsed))
+    }
+
+    @Test
+    fun profileRepository_learnedNetworkStrategy_isolatedPerNetworkAndBounded() {
+        assertNull(NetworkStrategyKey.fromNetworkState("other", emptyList()))
+        assertNull(NetworkStrategyKey.fromNetworkState("", listOf("1.1.1.1")))
+
+        val wifiKeyA = NetworkStrategyKey.fromNetworkState("wifi", listOf("192.168.1.1", "8.8.8.8"))!!
+        val wifiKeyAReordered = NetworkStrategyKey.fromNetworkState("WIFI", listOf("8.8.8.8", "192.168.1.1"))!!
+        val cellKey = NetworkStrategyKey.fromNetworkState("cellular", listOf("192.168.1.1", "8.8.8.8"))!!
+        assertEquals(wifiKeyA, wifiKeyAReordered)
+        assertTrue(wifiKeyA != cellKey)
+
+        val repo = ProfileRepository(InMemoryProfileStorage(), "org.bootfi.android")
+        val wifiStrategy = LearnedNetworkStrategy(
+            desyncMode = TcpDesyncMode.RAW_MULTI_SPLIT,
+            categoryModes = mapOf("youtube" to TcpDesyncMode.MSS_SPLIT),
+            tcpMss = 88,
+        )
+        val cellStrategy = LearnedNetworkStrategy(
+            desyncMode = TcpDesyncMode.OOB,
+            categoryModes = mapOf("discord" to TcpDesyncMode.OOB),
+            tcpMss = null,
+        )
+        repo.saveLearnedNetworkStrategy(wifiKeyA, wifiStrategy)
+        repo.saveLearnedNetworkStrategy(cellKey, cellStrategy)
+        assertEquals(wifiStrategy, repo.loadLearnedNetworkStrategy(wifiKeyA))
+        assertEquals(cellStrategy, repo.loadLearnedNetworkStrategy(cellKey))
+
+        for (i in 1..20) {
+            val k = NetworkStrategyKey.fromNetworkState("wifi", listOf("10.0.0.$i"))!!
+            repo.saveLearnedNetworkStrategy(k, LearnedNetworkStrategy(desyncMode = TcpDesyncMode.RAW_SPLIT))
+        }
+        // Earliest inserted keys beyond 16-entry LRU capacity are evicted.
+        assertNull(repo.loadLearnedNetworkStrategy(wifiKeyA))
+        val newest = NetworkStrategyKey.fromNetworkState("wifi", listOf("10.0.0.20"))!!
+        assertNotNull(repo.loadLearnedNetworkStrategy(newest))
+    }
+
+    @Test
+    fun adaptiveCellularMtuPreservesWifiAndClampsCellular() {
+        assertEquals(1420, AdaptiveMtuPolicy.effectiveTunMtu(1420, "wifi", hasIpv6 = true, hasNat64 = false))
+        assertEquals(1420, AdaptiveMtuPolicy.effectiveTunMtu(1420, "ethernet", hasIpv6 = false, hasNat64 = false))
+        assertEquals(1360, AdaptiveMtuPolicy.effectiveTunMtu(1420, "cellular", hasIpv6 = false, hasNat64 = false))
+        assertEquals(1280, AdaptiveMtuPolicy.effectiveTunMtu(1420, "cellular", hasIpv6 = true, hasNat64 = false))
+        assertEquals(1280, AdaptiveMtuPolicy.effectiveTunMtu(1420, "cellular", hasIpv6 = false, hasNat64 = true))
+        assertEquals(1240, AdaptiveMtuPolicy.effectiveTunMtu(1240, "cellular", hasIpv6 = true, hasNat64 = false))
+    }
+
+    @Test
+    fun autonomousPlannerResetsStaleModeAndAppliesReportWithMss() {
+        val base = BootfiDefaultPresets.defaultServicesProfile()
+        assertTrue(AutonomousStrategyPlanner.hasManagedLocalCompat(base))
+
+        val explicitNodes = base.nodes.map { n ->
+            val k = n.kind as? NodeKind.LocalCompat ?: return@map n
+            n.copy(kind = k.copy(desyncMode = TcpDesyncMode.OOB, tcpMss = 88))
+        }
+        val explicitProf = base.copy(nodes = explicitNodes)
+        val resetNodes = AutonomousStrategyPlanner.resetLocalCompatToAuto(explicitProf)
+        resetNodes.mapNotNull { it.kind as? NodeKind.LocalCompat }.forEach {
+            assertEquals(TcpDesyncMode.AUTO, it.desyncMode)
+            assertTrue(it.sniStrategyMap.isEmpty())
+            assertNull(it.tcpMss)
+        }
+
+        val report = AvailabilityDiagReportDto(
+            ok = true,
+            mode = AvailabilityDiagMode.FULL,
+            elapsedMs = 3100,
+            summary = AvailabilityDiagSummaryDto(
+                baseInternetOk = true,
+                recommendedDesyncMode = TcpDesyncMode.MSS_SPLIT,
+                recommendedStrategyLabel = "mss_split",
+                recommendedCategoryModes = mapOf(
+                    "youtube" to TcpDesyncMode.MSS_SPLIT,
+                    "telegram" to TcpDesyncMode.OOB,
+                ),
+                directOkCount = 1,
+                bypassOkCount = 2,
+                blockedCount = 1,
+            ),
+            targets = listOf(
+                ServiceTargetReportDto(
+                    id = "youtube_web",
+                    category = "youtube",
+                    label = "YouTube",
+                    host = "www.youtube.com",
+                    port = 443,
+                    status = ServiceCheckStatus.OK_WITH_DESYNC,
+                    bestDesync = "mss_split",
+                    tlsRttMs = 95,
+                ),
+                ServiceTargetReportDto(
+                    id = "telegram_dc2_ip",
+                    category = "telegram",
+                    label = "Telegram DC2 IP",
+                    host = "149.154.167.50",
+                    port = 443,
+                    status = ServiceCheckStatus.IP_TCP_BLOCKED,
+                ),
+                ServiceTargetReportDto(
+                    id = "telegram_ws2",
+                    category = "telegram",
+                    label = "Telegram WS Gateway",
+                    host = "kws2.web.telegram.org",
+                    port = 443,
+                    status = ServiceCheckStatus.OK_WITH_DESYNC,
+                    bestDesync = "raw_oob",
+                    tlsRttMs = 120,
+                ),
+            ),
+        )
+        val (appliedNodes, learned) = AutonomousStrategyPlanner.buildLearnedAndNodesFromReport(
+            profile = explicitProf,
+            report = report,
+            nowMs = 1_700_000_000_000L,
+        )
+        assertEquals(TcpDesyncMode.MSS_SPLIT, learned.desyncMode)
+        assertEquals(88, learned.tcpMss)
+        // Raw telegram_dc2_ip IP block is ignored because telegram_ws2 succeeded.
+        assertEquals(0, learned.blockedCount)
+        assertEquals("mss_split", learned.serviceStatuses["youtube"])
+        assertEquals("raw_oob", learned.serviceStatuses["telegram"])
+        val firstCompat = appliedNodes.first().kind as NodeKind.LocalCompat
+        assertEquals(TcpDesyncMode.MSS_SPLIT, firstCompat.desyncMode)
+        assertEquals(88, firstCompat.tcpMss)
+    }
+
+    @Test
+    fun profileRepositoryPersistsStrategyControlModeAndLearnedMetadata() {
+        val repo = ProfileRepository(InMemoryProfileStorage(), "org.bootfi.android")
+        assertEquals(StrategyControlMode.AUTONOMOUS, repo.getStrategyControlMode())
+        repo.setStrategyControlMode(StrategyControlMode.MANUAL)
+        assertEquals(StrategyControlMode.MANUAL, repo.getStrategyControlMode())
+        repo.setStrategyControlMode(StrategyControlMode.AUTONOMOUS)
+        assertEquals(StrategyControlMode.AUTONOMOUS, repo.getStrategyControlMode())
+
+        val strategy = LearnedNetworkStrategy(
+            desyncMode = TcpDesyncMode.OOB,
+            categoryModes = mapOf("youtube" to TcpDesyncMode.RAW_SPLIT),
+            updatedAtMs = 123456L,
+            elapsedMs = 2400,
+            bypassOkCount = 4,
+            serviceStatuses = mapOf("youtube" to "raw_split", "telegram" to "ws"),
+        )
+        repo.saveLearnedNetworkStrategy("cellular:abc123", strategy)
+        assertEquals(1, repo.listLearnedNetworkStrategies().size)
+        assertEquals("ws", repo.loadLearnedNetworkStrategy("cellular:abc123")?.serviceStatuses?.get("telegram"))
+        repo.clearLearnedNetworkStrategies()
+        assertTrue(repo.listLearnedNetworkStrategies().isEmpty())
+    }
+
+    @Test
+    fun errorTranslator_localizesValidationAndTransportErrorsInRussianAndEnglish() {
+        val ruInvalidMtu = BootfiErrorTranslator.translateValidation("invalid_mtu", "MTU must be 1280..9000", isRussian = true)
+        assertTrue(ruInvalidMtu.contains("MTU"))
+        assertTrue(ruInvalidMtu.contains("1280"))
+
+        val enInvalidMtu = BootfiErrorTranslator.translateValidation("invalid_mtu", "MTU must be 1280..9000", isRussian = false)
+        assertEquals("MTU must be 1280..9000", enInvalidMtu)
+
+        assertEquals(
+            "Все целевые сервисы заблокированы сетью",
+            BootfiErrorTranslator.translateError("all_services_blocked", isRussian = true),
+        )
+        assertEquals(
+            "All target services are unreachable",
+            BootfiErrorTranslator.translateError("all_services_blocked", isRussian = false),
+        )
+        assertEquals(
+            "Частичная доступность (2/4 сервисов)",
+            BootfiErrorTranslator.translateError("partial:2/4", isRussian = true),
+        )
+        assertEquals(
+            "Partial access (2/4 services)",
+            BootfiErrorTranslator.translateError("partial:2/4", isRussian = false),
+        )
+        assertTrue(
+            BootfiErrorTranslator.translateError("Bypassed with hybrid_mss_oob", isRussian = true)
+                .contains("hybrid_mss_oob"),
+        )
+        assertTrue(
+            BootfiErrorTranslator.translateError("TLS handshake failed: unexpected EOF", isRussian = true)
+                .contains("TLS"),
+        )
+    }
+
+    @Test
+    fun autoTunePlanner_appliesProgressEventsAndNeverLoopsOnCarrierPartial() {
+        val initial = AutoTuneSnapshot(
+            controlMode = StrategyControlMode.AUTONOMOUS,
+            phase = AutoTunePhase.PROBING,
+        )
+        val afterYoutube = AutonomousStrategyPlanner.applyProgressEvent(
+            initial,
+            DiagProgressEventDto(
+                stage = "wave2_service",
+                progressPct = 42,
+                elapsedMs = 3100,
+                category = "youtube",
+                targetId = "youtube_web",
+                status = "ok_desync",
+                strategy = "hybrid_mss_oob",
+                rttMs = 88,
+                detail = "Bypassed with hybrid_mss_oob",
+            ),
+        )
+        assertEquals(42, afterYoutube.progressPct)
+        assertEquals("wave2_service", afterYoutube.currentStage)
+        assertEquals(3100, afterYoutube.probingElapsedMs)
+        val ytBadge = afterYoutube.services.first { it.category == "youtube" }
+        assertEquals("hybrid_mss_oob", ytBadge.status)
+        assertFalse(ytBadge.isProbing)
+        assertEquals(88, ytBadge.rttMs)
+
+        // Later raw block on another target in the same passing category must NOT clobber the passing badge.
+        val afterSecondaryBlock = AutonomousStrategyPlanner.applyProgressEvent(
+            afterYoutube,
+            DiagProgressEventDto(
+                stage = "wave2_service",
+                progressPct = 55,
+                elapsedMs = 4200,
+                category = "youtube",
+                targetId = "youtube_googlevideo",
+                status = "blocked",
+            ),
+        )
+        assertEquals("hybrid_mss_oob", afterSecondaryBlock.services.first { it.category == "youtube" }.status)
+
+        val partialCarrierReport = AvailabilityDiagReportDto(
+            ok = true,
+            summary = AvailabilityDiagSummaryDto(baseInternetOk = true, blockedCount = 1),
+        )
+        assertFalse(AutonomousStrategyPlanner.shouldAutoRetryAfterReport(partialCarrierReport))
+
+        val offlineReport = AvailabilityDiagReportDto(
+            ok = true,
+            summary = AvailabilityDiagSummaryDto(baseInternetOk = false, blockedCount = 4),
+        )
+        assertTrue(AutonomousStrategyPlanner.shouldAutoRetryAfterReport(offlineReport))
+
+        val cancelled = AutonomousStrategyPlanner.applyProgressEvent(
+            afterSecondaryBlock,
+            DiagProgressEventDto(stage = "cancelled", progressPct = 55, elapsedMs = 4300),
+        )
+        assertEquals(AutoTunePhase.IDLE, cancelled.phase)
+    }
+
+    @Test
+    fun autoTunePlanner_propagatesRecommendedTelegramDcIpsAndMss() {
+        val prof = BootfiDefaultPresets.defaultServicesProfile()
+        val report = AvailabilityDiagReportDto(
+            ok = true,
+            mode = AvailabilityDiagMode.QUICK,
+            elapsedMs = 4200,
+            summary = AvailabilityDiagSummaryDto(
+                baseInternetOk = true,
+                recommendedDesyncMode = TcpDesyncMode.TTL2_DISORDER_MSS,
+                recommendedCategoryModes = mapOf(
+                    "youtube" to TcpDesyncMode.HYBRID_MSS_OOB,
+                    "telegram" to TcpDesyncMode.OOB,
+                ),
+                recommendedTelegramDcIps = mapOf(2 to "149.154.167.220", 4 to "149.154.167.220"),
+                bypassOkCount = 2,
+            ),
+            targets = listOf(
+                ServiceTargetReportDto(
+                    id = "youtube_web",
+                    category = "youtube",
+                    label = "YouTube",
+                    host = "www.youtube.com",
+                    port = 443,
+                    status = ServiceCheckStatus.OK_WITH_DESYNC,
+                    bestDesync = "hybrid_mss_oob",
+                ),
+                ServiceTargetReportDto(
+                    id = "telegram_ws2",
+                    category = "telegram",
+                    label = "Telegram WS",
+                    host = "kws2.web.telegram.org",
+                    port = 443,
+                    status = ServiceCheckStatus.OK_WITH_DESYNC,
+                    bestDesync = "raw_oob",
+                ),
+            ),
+        )
+        val (nodes, learned) = AutonomousStrategyPlanner.buildLearnedAndNodesFromReport(
+            profile = prof,
+            report = report,
+            nowMs = 1_700_000_000_500L,
+        )
+        assertEquals(104, learned.tcpMss)
+        assertEquals(mapOf(2 to "149.154.167.220", 4 to "149.154.167.220"), learned.telegramDcIps)
+        val firstCompat = nodes.first().kind as NodeKind.LocalCompat
+        assertEquals("149.154.167.220", firstCompat.telegramDcIps[2])
+        assertEquals(104, firstCompat.tcpMss)
+    }
+
+    @Test
+    fun probeNodeResponse_parsesRealServiceReachabilityChecks() {
+        val rawJson = """
+            {
+              "ok": true,
+              "rtt_ms": 94,
+              "tcp": true,
+              "udp": false,
+              "ipv4": true,
+              "ipv6": false,
+              "encrypted": false,
+              "remote_dns": false,
+              "service_checks": [
+                {"service": "YouTube", "host": "www.youtube.com", "ok": true, "rtt_ms": 94, "strategy": "hybrid_mss_oob", "detail": "Bypassed with hybrid_mss_oob"},
+                {"service": "Telegram WS", "host": "kws2.web.telegram.org", "ok": false, "detail": "All Telegram WS gateway endpoints unreachable"}
+              ]
+            }
+        """.trimIndent()
+        val decoded = BootfiJson.decodeFromString(ProbeNodeResponseDto.serializer(), rawJson)
+        assertTrue(decoded.ok)
+        assertEquals(94, decoded.rttMs)
+        assertEquals(2, decoded.serviceChecks.size)
+        assertEquals("YouTube", decoded.serviceChecks[0].service)
+        assertTrue(decoded.serviceChecks[0].ok)
+        assertEquals("hybrid_mss_oob", decoded.serviceChecks[0].strategy)
+        assertFalse(decoded.serviceChecks[1].ok)
+    }
+
+    @Test
+    fun mobileDesyncModes_partialFallbackPreservesCategoryWinnersAndTranslatesTelegramBlocks() {
+        for (mode in listOf(
+            TcpDesyncMode.SPLIT1_OOB_SNI,
+            TcpDesyncMode.OOB_POS1,
+            TcpDesyncMode.FAKE_TTL_TLSREC,
+            TcpDesyncMode.FAKE_TTL_OOB,
+            TcpDesyncMode.SPLIT1_DISORDER_SNI,
+            TcpDesyncMode.DISORDER1_TLSREC_SNI,
+            TcpDesyncMode.HOST_FAKE_SPLIT,
+            TcpDesyncMode.FAKE_TTL3_TLSREC_OOB,
+            TcpDesyncMode.MULTI_DISORDER_SNI,
+            TcpDesyncMode.WINCLAMP_MSS_DISORDER,
+        )) {
+            val encoded = BootfiJson.encodeToString(TcpDesyncMode.serializer(), mode)
+            val decoded = BootfiJson.decodeFromString(TcpDesyncMode.serializer(), encoded)
+            assertEquals(mode, decoded)
+        }
+
+        val winClampReport = AvailabilityDiagReportDto(
+            ok = true,
+            mode = AvailabilityDiagMode.QUICK,
+            elapsedMs = 4200,
+            summary = AvailabilityDiagSummaryDto(
+                baseInternetOk = true,
+                recommendedDesyncMode = TcpDesyncMode.WINCLAMP_MSS_DISORDER,
+                recommendedCategoryModes = mapOf("youtube" to TcpDesyncMode.WINCLAMP_MSS_DISORDER),
+                bypassOkCount = 1,
+                blockedCount = 0,
+            ),
+            targets = listOf(
+                ServiceTargetReportDto(
+                    id = "youtube_web",
+                    category = "youtube",
+                    label = "YouTube",
+                    host = "www.youtube.com",
+                    port = 443,
+                    status = ServiceCheckStatus.OK_WITH_DESYNC,
+                    bestDesync = "winclamp_mss_disorder",
+                ),
+            ),
+        )
+        val (winNodes, winLearned) = AutonomousStrategyPlanner.buildLearnedAndNodesFromReport(
+            profile = BootfiDefaultPresets.defaultServicesProfile(),
+            report = winClampReport,
+            nowMs = 1_700_000_000_800L,
+        )
+        assertEquals(88, winLearned.tcpMss)
+        assertEquals(88, (winNodes.first().kind as NodeKind.LocalCompat).tcpMss)
+
+        val prof = BootfiDefaultPresets.defaultServicesProfile()
+        val partialReport = AvailabilityDiagReportDto(
+            ok = true,
+            mode = AvailabilityDiagMode.QUICK,
+            elapsedMs = 9200,
+            summary = AvailabilityDiagSummaryDto(
+                baseInternetOk = true,
+                recommendedDesyncMode = TcpDesyncMode.OOB,
+                recommendedCategoryModes = mapOf(
+                    "youtube" to TcpDesyncMode.OOB,
+                ),
+                bypassOkCount = 1,
+                blockedCount = 2,
+            ),
+            targets = listOf(
+                ServiceTargetReportDto(
+                    id = "youtube_web",
+                    category = "youtube",
+                    label = "YouTube",
+                    host = "www.youtube.com",
+                    port = 443,
+                    status = ServiceCheckStatus.OK_WITH_DESYNC,
+                    bestDesync = "raw_oob",
+                ),
+                ServiceTargetReportDto(
+                    id = "discord_web",
+                    category = "discord",
+                    label = "Discord",
+                    host = "discord.com",
+                    port = 443,
+                    status = ServiceCheckStatus.DPI_TLS_BLOCK,
+                ),
+                ServiceTargetReportDto(
+                    id = "telegram_ws2",
+                    category = "telegram",
+                    label = "Telegram WS",
+                    host = "kws2.web.telegram.org",
+                    port = 443,
+                    status = ServiceCheckStatus.IP_TCP_BLOCKED,
+                    detail = "Carrier IP-blocked all Telegram DC subnets (443/5222/80) — external node required",
+                ),
+            ),
+        )
+        val (nodes, learned) = AutonomousStrategyPlanner.buildLearnedAndNodesFromReport(
+            profile = prof,
+            report = partialReport,
+            nowMs = 1_700_000_000_900L,
+        )
+        assertEquals(TcpDesyncMode.AUTO, learned.desyncMode)
+        assertEquals(TcpDesyncMode.OOB, learned.categoryModes["youtube"])
+        assertEquals(TcpDesyncMode.AUTO, (nodes.first().kind as NodeKind.LocalCompat).desyncMode)
+        assertEquals(TcpDesyncMode.OOB, (nodes.first().kind as NodeKind.LocalCompat).sniStrategyMap["youtube"])
+
+        val ruBlock = BootfiErrorTranslator.translateError(
+            "Carrier IP-blocked all Telegram DC subnets (443/5222/80) — set Telegram WS Relay (CF Worker) or external node",
+            isRussian = true,
+        )
+        assertTrue(ruBlock.contains("443/5222/80"))
+        assertTrue(ruBlock.contains("Telegram WS Relay"))
+
+        val ruAltPort = BootfiErrorTranslator.translateError(
+            "TCP 443 blocked; Telegram MTProto port 5222 reachable (149.154.167.50)",
+            isRussian = true,
+        )
+        assertTrue(ruAltPort.contains("5222"))
+
+        // Home Wi-Fi regression: all 4 core categories pass -> secondary skipped/failed targets
+        // (e.g. youtube_cdn/whatsapp_web/github_web) MUST NOT cause PARTIAL or force global AUTO.
+        val homeAllCategoriesPassReport = AvailabilityDiagReportDto(
+            ok = true,
+            mode = AvailabilityDiagMode.FULL,
+            elapsedMs = 10920,
+            summary = AvailabilityDiagSummaryDto(
+                baseInternetOk = true,
+                recommendedDesyncMode = TcpDesyncMode.OOB,
+                recommendedCategoryModes = mapOf(
+                    "youtube" to TcpDesyncMode.OOB,
+                    "discord" to TcpDesyncMode.SPLIT,
+                ),
+                directOkCount = 2,
+                bypassOkCount = 2,
+                blockedCount = 2,
+            ),
+            targets = listOf(
+                ServiceTargetReportDto(
+                    id = "youtube_web",
+                    category = "youtube",
+                    label = "YouTube",
+                    host = "www.youtube.com",
+                    port = 443,
+                    status = ServiceCheckStatus.OK_WITH_DESYNC,
+                    bestDesync = "raw_oob",
+                ),
+                ServiceTargetReportDto(
+                    id = "youtube_thumbs",
+                    category = "youtube",
+                    label = "YouTube Thumbs",
+                    host = "i.ytimg.com",
+                    port = 443,
+                    status = ServiceCheckStatus.DPI_TLS_BLOCK,
+                ),
+                ServiceTargetReportDto(
+                    id = "telegram_ws2",
+                    category = "telegram",
+                    label = "Telegram WS",
+                    host = "kws2.web.telegram.org",
+                    port = 443,
+                    status = ServiceCheckStatus.OK_DIRECT,
+                ),
+                ServiceTargetReportDto(
+                    id = "discord_web",
+                    category = "discord",
+                    label = "Discord",
+                    host = "discord.com",
+                    port = 443,
+                    status = ServiceCheckStatus.OK_WITH_DESYNC,
+                    bestDesync = "split",
+                ),
+                ServiceTargetReportDto(
+                    id = "discord_gw",
+                    category = "discord",
+                    label = "Discord GW",
+                    host = "gateway.discord.gg",
+                    port = 443,
+                    status = ServiceCheckStatus.DPI_TLS_BLOCK,
+                ),
+                ServiceTargetReportDto(
+                    id = "whatsapp_chat",
+                    category = "whatsapp",
+                    label = "WhatsApp",
+                    host = "e1.whatsapp.net",
+                    port = 443,
+                    status = ServiceCheckStatus.OK_DIRECT,
+                ),
+                ServiceTargetReportDto(
+                    id = "github_web",
+                    category = "reference",
+                    label = "GitHub",
+                    host = "github.com",
+                    port = 443,
+                    status = ServiceCheckStatus.DPI_TLS_BLOCK,
+                ),
+            ),
+        )
+        assertEquals(0, AutonomousStrategyPlanner.effectiveBlockedCount(homeAllCategoriesPassReport))
+        val (homeNodes, homeLearned) = AutonomousStrategyPlanner.buildLearnedAndNodesFromReport(
+            profile = prof,
+            report = homeAllCategoriesPassReport,
+            nowMs = 1_700_000_001_000L,
+        )
+        assertEquals(0, homeLearned.blockedCount)
+        assertEquals(TcpDesyncMode.OOB, homeLearned.desyncMode)
+        assertEquals(TcpDesyncMode.OOB, (homeNodes.first().kind as NodeKind.LocalCompat).desyncMode)
+
+        // Verify telegram_ws_relay_url JSON serialization roundtrip on NodeKind.LocalCompat
+        val relayCompat = NodeKind.LocalCompat(
+            telegramWsBridge = true,
+            telegramWsRelayUrl = "https://tg.example.workers.dev",
+        )
+        val relayJson = BootfiJson.encodeToString(NodeKind.serializer(), relayCompat)
+        assertTrue(relayJson.contains("telegram_ws_relay_url"))
+        val decodedRelay = BootfiJson.decodeFromString(NodeKind.serializer(), relayJson) as NodeKind.LocalCompat
+        assertEquals("https://tg.example.workers.dev", decodedRelay.telegramWsRelayUrl)
+    }
+
+    @Test
+    fun cfProxyDomainUpdater_decoderListParserFormattersAndAutoTuneIntegration() {
+        assertEquals("pclead.co.uk", CfProxyDomainUpdater.decodeShiftedCfDomain("virkgj.com"))
+        assertEquals("offshor.co.uk", CfProxyDomainUpdater.decodeShiftedCfDomain("vmmzovy.com"))
+
+        val parsedUpstream = CfProxyDomainUpdater.parseUpstreamDomainList(
+            """
+            # comment
+            virkgj.com
+            https://Custom-Edge.example.org/apiws
+            kws2.web.telegram.org
+            162.159.136.232
+            virkgj.com
+            """.trimIndent(),
+        )
+        assertEquals(listOf("pclead.co.uk", "custom-edge.example.org"), parsedUpstream)
+
+        val formatted = LocalCompatFormatters.formatCfProxyDomains(
+            LocalCompatFormatters.parseCfProxyDomains(" Custom.CO.UK, web.telegram.org ; https://edge2.example.net/ws "),
+        )
+        assertEquals("custom.co.uk, edge2.example.net", formatted)
+
+        // Backward compatibility: legacy LocalCompat JSON without new CF proxy keys defaults safely.
+        val legacyJson = """{"type":"local_compat","telegram_ws_bridge":true}"""
+        val legacyCompat = BootfiJson.decodeFromString(NodeKind.serializer(), legacyJson) as NodeKind.LocalCompat
+        assertTrue(legacyCompat.telegramWsBridge)
+        assertTrue(legacyCompat.telegramCfProxyEnabled)
+        assertTrue(legacyCompat.telegramCfProxyWs80)
+        assertTrue(legacyCompat.telegramCfProxyDomains.isEmpty())
+
+        // AutoTunePlanner marks Telegram GREEN with cf_ws80 when direct DC IP is L3-blocked.
+        val prof = ProfileConfig(
+            nodes = listOf(
+                NodeConfig(
+                    id = "compat_messengers",
+                    name = "Messengers",
+                    enabled = true,
+                    priority = 30,
+                    kind = NodeKind.LocalCompat(telegramWsBridge = true),
+                ),
+            ),
+        )
+        val cfWinningReport = AvailabilityDiagReportDto(
+            ok = true,
+            mode = AvailabilityDiagMode.QUICK,
+            elapsedMs = 4200,
+            summary = AvailabilityDiagSummaryDto(
+                baseInternetOk = true,
+                telegramIpBlocked = false,
+                directOkCount = 1,
+                bypassOkCount = 3,
+                blockedCount = 1,
+            ),
+            targets = listOf(
+                ServiceTargetReportDto(
+                    id = "youtube_web",
+                    category = "youtube",
+                    label = "YouTube",
+                    host = "www.youtube.com",
+                    port = 443,
+                    status = ServiceCheckStatus.OK_WITH_DESYNC,
+                    bestDesync = "raw_oob",
+                ),
+                ServiceTargetReportDto(
+                    id = "telegram_dc2_ip",
+                    category = "telegram",
+                    label = "Telegram DC2 IP",
+                    host = "149.154.167.50",
+                    port = 443,
+                    status = ServiceCheckStatus.IP_TCP_BLOCKED,
+                ),
+                ServiceTargetReportDto(
+                    id = "telegram_ws2",
+                    category = "telegram",
+                    label = "Telegram WS",
+                    host = "kws2.pclead.co.uk",
+                    port = 80,
+                    status = ServiceCheckStatus.OK_WITH_DESYNC,
+                    resolvedIp = "162.159.136.232",
+                    tlsRttMs = 295,
+                    bestDesync = "cf_ws80",
+                    detail = "CF Proxy WS/80 101 OK (pclead.co.uk @ 162.159.136.232)",
+                ),
+                ServiceTargetReportDto(
+                    id = "discord_web",
+                    category = "discord",
+                    label = "Discord",
+                    host = "discord.com",
+                    port = 443,
+                    status = ServiceCheckStatus.OK_WITH_DESYNC,
+                    bestDesync = "split1_oob_sni",
+                ),
+                ServiceTargetReportDto(
+                    id = "whatsapp_chat",
+                    category = "whatsapp",
+                    label = "WhatsApp",
+                    host = "e1.whatsapp.net",
+                    port = 443,
+                    status = ServiceCheckStatus.OK_DIRECT,
+                ),
+            ),
+        )
+        assertEquals(0, AutonomousStrategyPlanner.effectiveBlockedCount(cfWinningReport))
+        val badges = AutonomousStrategyPlanner.buildServiceBadges(cfWinningReport, null, prof)
+        val tgBadge = badges.first { it.category == "telegram" }
+        assertEquals("cf_ws80", tgBadge.status)
+        assertEquals("162.159.136.232", tgBadge.gatewayIp)
+        val (_, learned) = AutonomousStrategyPlanner.buildLearnedAndNodesFromReport(
+            profile = prof,
+            report = cfWinningReport,
+            nowMs = 1_700_000_002_000L,
+        )
+        assertTrue(learned.telegramDcIps.isEmpty())
+        assertTrue(
+            BootfiErrorTranslator.translateError(
+                "CF Proxy WS/80 101 OK (pclead.co.uk @ 162.159.136.232)",
+                isRussian = true,
+            ).contains("Cloudflare Proxy работает"),
+        )
     }
 }

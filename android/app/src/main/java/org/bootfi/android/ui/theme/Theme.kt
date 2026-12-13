@@ -3,6 +3,7 @@ package org.bootfi.android.ui.theme
 import android.app.Activity
 import android.content.Context
 import android.content.ContextWrapper
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
@@ -56,7 +57,7 @@ private fun buildExtendedColors(mode: BootfiThemeMode, accentHex: String): Bootf
     val accentBorder = Color(solved.accentBorderArgb)
 
     return when (mode) {
-        BootfiThemeMode.LIGHT -> BootfiExtendedColors(
+        BootfiThemeMode.SYSTEM, BootfiThemeMode.LIGHT -> BootfiExtendedColors(
             mode = mode,
             rawAccentHex = normAccent,
             isDark = false,
@@ -168,16 +169,17 @@ private fun buildExtendedColors(mode: BootfiThemeMode, accentHex: String): Bootf
 }
 
 val LocalBootfiColors = staticCompositionLocalOf {
-    buildExtendedColors(BootfiThemeMode.DARK, "#2563EB")
+    buildExtendedColors(BootfiThemeMode.DARK, DEFAULT_ACCENT_HEX)
 }
 
 @Composable
 fun BootfiTheme(
-    themeMode: BootfiThemeMode = BootfiThemeMode.DARK,
-    accentHex: String = "#2563EB",
+    themeMode: BootfiThemeMode = BootfiThemeMode.SYSTEM,
+    accentHex: String = DEFAULT_ACCENT_HEX,
     content: @Composable () -> Unit,
 ) {
-    val extended = buildExtendedColors(themeMode, accentHex)
+    val resolvedMode = themeMode.resolve(isSystemInDarkTheme())
+    val extended = buildExtendedColors(resolvedMode, accentHex)
     val colorScheme = if (extended.isDark) {
         darkColorScheme(
             primary = extended.accent,

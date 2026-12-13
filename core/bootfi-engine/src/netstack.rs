@@ -7,6 +7,7 @@ use smoltcp::wire::{
     HardwareAddress, IpAddress, IpCidr, IpListenEndpoint, Ipv4Address, Ipv6Address,
 };
 use std::collections::{HashMap, VecDeque};
+use std::net::Ipv4Addr;
 use tokio::sync::mpsc;
 
 const PER_FLOW_BUF_BYTES: usize = 65_536;
@@ -115,24 +116,36 @@ pub struct TcpUserspaceStack {
 
 impl TcpUserspaceStack {
     pub fn new(mtu: usize, max_flows: usize, max_total_queue_bytes: usize, now_ms: u64) -> Self {
+        Self::new_with_tun_dns(
+            mtu,
+            max_flows,
+            max_total_queue_bytes,
+            Ipv4Addr::new(10, 88, 0, 2),
+            now_ms,
+        )
+    }
+
+    pub fn new_with_tun_dns(
+        mtu: usize,
+        max_flows: usize,
+        max_total_queue_bytes: usize,
+        tun_dns_v4: Ipv4Addr,
+        now_ms: u64,
+    ) -> Self {
         let mut device = VirtualTunDevice::new(mtu);
         let mut cfg = Config::new(HardwareAddress::Ip);
         cfg.random_seed = rand::random::<u64>();
         let mut iface = Interface::new(cfg, &mut device, Instant::from_millis(now_ms as i64));
         iface.set_any_ip(true);
+        let dns_v4: Ipv4Address = tun_dns_v4;
         iface.update_ip_addrs(|addrs| {
-            let _ = addrs.push(IpCidr::new(
-                IpAddress::Ipv4(Ipv4Address::new(10, 88, 0, 2)),
-                24,
-            ));
+            let _ = addrs.push(IpCidr::new(IpAddress::Ipv4(dns_v4), 24));
             let _ = addrs.push(IpCidr::new(
                 IpAddress::Ipv6(Ipv6Address::new(0xfd00, 0xb007, 0, 0, 0, 0, 0, 2)),
                 64,
             ));
         });
-        let _ = iface
-            .routes_mut()
-            .add_default_ipv4_route(Ipv4Address::new(10, 88, 0, 2));
+        let _ = iface.routes_mut().add_default_ipv4_route(dns_v4);
         let _ = iface
             .routes_mut()
             .add_default_ipv6_route(Ipv6Address::new(0xfd00, 0xb007, 0, 0, 0, 0, 0, 2));
@@ -191,6 +204,7 @@ impl TcpUserspaceStack {
         let rx_buf = SocketBuffer::new(vec![0u8; PER_FLOW_BUF_BYTES]);
         let tx_buf = SocketBuffer::new(vec![0u8; PER_FLOW_BUF_BYTES]);
         let mut sock = TcpSocket::new(rx_buf, tx_buf);
+        sock.set_ack_delay(None);
         sock.set_timeout(Some(smoltcp::time::Duration::from_secs(120)));
         sock.set_keep_alive(Some(smoltcp::time::Duration::from_secs(30)));
 
@@ -203,8 +217,8 @@ impl TcpUserspaceStack {
         }
 
         let handle = self.sockets.add(sock);
-        let (to_up_tx, to_up_rx) = mpsc::channel(32);
-        let (from_up_tx, from_up_rx) = mpsc::channel(32);
+        let (to_up_tx, to_up_rx) = mpsc::channel(64);
+        let (from_up_tx, from_up_rx) = mpsc::channel(64);
         self.allocated_queue_bytes += per_flow_alloc;
 
         self.flows.insert(

@@ -94,7 +94,7 @@ fun AppsScreen(
         is ScopeConfig.AllowList -> ScopeTab.ALLOW
     }
     val externalNodes = state.profile.nodes.filter {
-        it.enabled && it.kind !is NodeKind.Direct && it.kind !is NodeKind.LocalCompat
+        it.enabled && it.kind !is NodeKind.Direct
     }
 
     val filtered = remember(state.installedApps, state.profile.appRules, query, ruleFilter) {
@@ -220,7 +220,16 @@ fun AppsScreen(
                 val inScope = app.packageName in scopePackages
 
                 val (ruleText, tone) = when (kind) {
-                    AppRuleKind.AUTO -> stringResource(R.string.rule_default) to SemanticTone.NEUTRAL
+                    AppRuleKind.AUTO -> {
+                        val pinnedName = rule?.allowedNodes?.firstOrNull()?.let { nid ->
+                            state.profile.nodes.firstOrNull { it.id == nid }?.name
+                        }
+                        if (pinnedName != null) {
+                            pinnedName to SemanticTone.DIRECT
+                        } else {
+                            stringResource(R.string.rule_default) to SemanticTone.NEUTRAL
+                        }
+                    }
                     AppRuleKind.DIRECT_ONLY -> stringResource(R.string.rule_direct) to SemanticTone.DIRECT
                     AppRuleKind.MANDATORY_TUNNEL -> stringResource(R.string.rule_tunnel) to SemanticTone.PROTECTED
                     AppRuleKind.MANDATORY_NODE -> {

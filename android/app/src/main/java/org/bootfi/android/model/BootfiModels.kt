@@ -125,6 +125,90 @@ data class NodeConfig(
 }
 
 @Serializable
+enum class TcpDesyncMode {
+    @SerialName("auto")
+    AUTO,
+
+    @SerialName("raw_split")
+    RAW_SPLIT,
+
+    @SerialName("raw_multisplit")
+    RAW_MULTI_SPLIT,
+
+    @SerialName("mss_split")
+    MSS_SPLIT,
+
+    @SerialName("disorder")
+    DISORDER,
+
+    @SerialName("split")
+    SPLIT,
+
+    @SerialName("oob")
+    OOB,
+
+    @SerialName("dis_oob")
+    DIS_OOB,
+
+    @SerialName("hybrid_tlsrec_oob")
+    HYBRID_TLSREC_OOB,
+
+    @SerialName("hybrid_mss_oob")
+    HYBRID_MSS_OOB,
+
+    @SerialName("hybrid_disorder_tlsrec")
+    HYBRID_DISORDER_TLSREC,
+
+    @SerialName("oob_multisplit")
+    OOB_MULTISPLIT,
+
+    @SerialName("ttl2_disorder_mss")
+    TTL2_DISORDER_MSS,
+
+    @SerialName("ttl3_disorder_oob")
+    TTL3_DISORDER_OOB,
+
+    @SerialName("tlsrec_ver_fuzz")
+    TLSREC_VER_FUZZ,
+
+    @SerialName("sni_micro_ladder")
+    SNI_MICRO_LADDER,
+
+    @SerialName("hybrid_winclamp_oob")
+    HYBRID_WINCLAMP_OOB,
+
+    @SerialName("split1_oob_sni")
+    SPLIT1_OOB_SNI,
+
+    @SerialName("oob_pos1")
+    OOB_POS1,
+
+    @SerialName("fake_ttl_tlsrec")
+    FAKE_TTL_TLSREC,
+
+    @SerialName("fake_ttl_oob")
+    FAKE_TTL_OOB,
+
+    @SerialName("split1_disorder_sni")
+    SPLIT1_DISORDER_SNI,
+
+    @SerialName("disorder1_tlsrec_sni")
+    DISORDER1_TLSREC_SNI,
+
+    @SerialName("host_fake_split")
+    HOST_FAKE_SPLIT,
+
+    @SerialName("fake_ttl3_tlsrec_oob")
+    FAKE_TTL3_TLSREC_OOB,
+
+    @SerialName("multi_disorder_sni")
+    MULTI_DISORDER_SNI,
+
+    @SerialName("winclamp_mss_disorder")
+    WINCLAMP_MSS_DISORDER,
+}
+
+@Serializable
 sealed class NodeKind {
     @Serializable
     @SerialName("direct")
@@ -139,7 +223,80 @@ sealed class NodeKind {
         @SerialName("quic_upgrade_v2") val quicUpgradeV2: Boolean = false,
         @SerialName("udplen_padding") val udplenPadding: Int = 0,
         @SerialName("prefer_ipv4") val preferIpv4: Boolean = false,
+        @SerialName("split_delay_ms") val splitDelayMs: Int = 0,
+        @SerialName("block_quic_443") val blockQuic443: Boolean = false,
+        @SerialName("udp_voice_compat") val udpVoiceCompat: Boolean = false,
+        @SerialName("http_host_mix") val httpHostMix: Boolean = false,
+        @SerialName("desync_mode") val desyncMode: TcpDesyncMode = TcpDesyncMode.AUTO,
+        @SerialName("fake_ttl") val fakeTtl: Int = 6,
+        @SerialName("telegram_ws_bridge") val telegramWsBridge: Boolean = false,
+        @SerialName("tcp_mss") val tcpMss: Int? = null,
+        @SerialName("sni_strategy_map") val sniStrategyMap: Map<String, TcpDesyncMode> = emptyMap(),
+        @SerialName("telegram_dc_ips") val telegramDcIps: Map<Int, String> = emptyMap(),
+        @SerialName("telegram_ws_relay_url") val telegramWsRelayUrl: String? = null,
+        @SerialName("telegram_cf_proxy_enabled") val telegramCfProxyEnabled: Boolean = true,
+        @SerialName("telegram_cf_proxy_ws80") val telegramCfProxyWs80: Boolean = true,
+        @SerialName("telegram_cf_proxy_domains") val telegramCfProxyDomains: List<String> = emptyList(),
     ) : NodeKind()
+
+    @Serializable
+    data class AmneziaWgConfig(
+        val jc: Int = 4,
+        val jmin: Int = 40,
+        val jmax: Int = 70,
+        val s1: Int = 0,
+        val s2: Int = 0,
+        val h1: Long = 1L,
+        val h2: Long = 2L,
+        val h3: Long = 3L,
+        val h4: Long = 4L,
+    ) {
+        fun validate(): String? {
+            if (jc !in 0..128) return "Jc must be 0..128"
+            if (jmin !in 0..1280 || jmax !in 0..1280 || jmin > jmax) {
+                return "Jmin/Jmax must satisfy 0 <= Jmin <= Jmax <= 1280"
+            }
+            if (jc > 0 && jmax < 1) return "Jmax must be >= 1 when Jc > 0"
+            if (s1 !in 0..1132) return "S1 must be 0..1132"
+            if (s2 !in 0..1188) return "S2 must be 0..1188"
+            if (s1 + 56 == s2) return "S1 + 56 must not equal S2"
+            val headers = listOf(h1, h2, h3, h4)
+            if (headers.any { it !in 1L..4_294_967_295L }) {
+                return "H1-H4 must be between 1 and 4294967295"
+            }
+            if (headers.toSet().size != 4) return "H1-H4 must be distinct"
+            return null
+        }
+
+        companion object {
+            fun generateRandom(rng: java.util.Random = java.security.SecureRandom()): AmneziaWgConfig {
+                val jc = 3 + rng.nextInt(5)
+                val jmin = 40 + rng.nextInt(21)
+                val jmax = jmin + 30 + rng.nextInt(71)
+                val s1 = 15 + rng.nextInt(136)
+                var s2 = 15 + rng.nextInt(136)
+                while (s1 + 56 == s2) {
+                    s2 = 15 + rng.nextInt(136)
+                }
+                val hs = linkedSetOf<Long>()
+                while (hs.size < 4) {
+                    hs += (5L + rng.nextInt(Int.MAX_VALUE - 5).toLong())
+                }
+                val list = hs.toList()
+                return AmneziaWgConfig(
+                    jc = jc,
+                    jmin = jmin,
+                    jmax = jmax,
+                    s1 = s1,
+                    s2 = s2,
+                    h1 = list[0],
+                    h2 = list[1],
+                    h3 = list[2],
+                    h4 = list[3],
+                )
+            }
+        }
+    }
 
     @Serializable
     @SerialName("wire_guard")
@@ -154,6 +311,7 @@ sealed class NodeKind {
         @SerialName("allowed_ips") val allowedIps: List<String> = listOf("0.0.0.0/0"),
         @SerialName("keepalive_secs") val keepaliveSecs: Int? = 25,
         val mtu: Int = 1280,
+        val obfuscation: AmneziaWgConfig? = null,
     ) : NodeKind()
 
     @Serializable
@@ -298,6 +456,16 @@ data class UpdatePolicyResponseDto(
 )
 
 @Serializable
+data class NodeServiceCheckDto(
+    val service: String,
+    val host: String,
+    val ok: Boolean,
+    @SerialName("rtt_ms") val rttMs: Int? = null,
+    val strategy: String? = null,
+    val detail: String? = null,
+)
+
+@Serializable
 data class ProbeNodeResponseDto(
     val ok: Boolean,
     @SerialName("rtt_ms") val rttMs: Int? = null,
@@ -309,6 +477,7 @@ data class ProbeNodeResponseDto(
     @SerialName("remote_dns") val remoteDns: Boolean = false,
     @SerialName("failure_class") val failureClass: String? = null,
     val error: String? = null,
+    @SerialName("service_checks") val serviceChecks: List<NodeServiceCheckDto> = emptyList(),
 )
 
 enum class NodeHealthBadge {
@@ -417,4 +586,233 @@ data class DiagnosticSnapshotDto(
 data class NamedProfileSummary(
     val id: String,
     val name: String,
+)
+
+@Serializable
+enum class AvailabilityDiagMode {
+    @SerialName("quick")
+    QUICK,
+
+    @SerialName("full")
+    FULL,
+}
+
+@Serializable
+data class AvailabilityDiagRequestDto(
+    val mode: AvailabilityDiagMode = AvailabilityDiagMode.QUICK,
+    @SerialName("compat_profile") val compatProfile: NodeKind.LocalCompat = NodeKind.LocalCompat(),
+)
+
+@Serializable
+enum class ServiceCheckStatus {
+    @SerialName("ok_direct")
+    OK_DIRECT,
+
+    @SerialName("ok_with_desync")
+    OK_WITH_DESYNC,
+
+    @SerialName("dpi_tls_block")
+    DPI_TLS_BLOCK,
+
+    @SerialName("dpi_throttle_16k")
+    DPI_THROTTLE_16K,
+
+    @SerialName("ip_tcp_blocked")
+    IP_TCP_BLOCKED,
+
+    @SerialName("dns_blocked")
+    DNS_BLOCKED,
+
+    @SerialName("cert_mitm")
+    CERT_MITM,
+
+    @SerialName("network_offline")
+    NETWORK_OFFLINE,
+}
+
+@Serializable
+data class StrategyProbeResultDto(
+    val strategy: String,
+    val ok: Boolean,
+    @SerialName("tls_rtt_ms") val tlsRttMs: Int? = null,
+    @SerialName("body_ok") val bodyOk: Boolean? = null,
+    val error: String? = null,
+)
+
+@Serializable
+data class ServiceTargetReportDto(
+    val id: String,
+    val category: String,
+    val label: String,
+    val host: String,
+    val port: Int,
+    val status: ServiceCheckStatus,
+    @SerialName("resolved_ip") val resolvedIp: String? = null,
+    @SerialName("dns_ms") val dnsMs: Int? = null,
+    @SerialName("dns_hijacked") val dnsHijacked: Boolean = false,
+    @SerialName("tcp_ok") val tcpOk: Boolean = false,
+    @SerialName("tcp_rtt_ms") val tcpRttMs: Int? = null,
+    @SerialName("tls_ok") val tlsOk: Boolean? = null,
+    @SerialName("tls_rtt_ms") val tlsRttMs: Int? = null,
+    @SerialName("http_status") val httpStatus: Int? = null,
+    @SerialName("http_dpi_redirect") val httpDpiRedirect: Boolean = false,
+    @SerialName("body_probe_kb") val bodyProbeKb: Int? = null,
+    @SerialName("quic_ok") val quicOk: Boolean? = null,
+    @SerialName("quic_rtt_ms") val quicRttMs: Int? = null,
+    @SerialName("best_desync") val bestDesync: String? = null,
+    val strategies: List<StrategyProbeResultDto> = emptyList(),
+    val detail: String? = null,
+)
+
+@Serializable
+data class AvailabilityDiagSummaryDto(
+    @SerialName("base_internet_ok") val baseInternetOk: Boolean = false,
+    @SerialName("working_doh_servers") val workingDohServers: List<String> = emptyList(),
+    @SerialName("quic_blocked") val quicBlocked: Boolean = false,
+    @SerialName("telegram_ip_blocked") val telegramIpBlocked: Boolean = false,
+    @SerialName("recommended_desync_mode") val recommendedDesyncMode: TcpDesyncMode? = null,
+    @SerialName("recommended_strategy_label") val recommendedStrategyLabel: String? = null,
+    @SerialName("recommended_category_modes") val recommendedCategoryModes: Map<String, TcpDesyncMode> = emptyMap(),
+    @SerialName("recommended_telegram_dc_ips") val recommendedTelegramDcIps: Map<Int, String> = emptyMap(),
+    @SerialName("direct_ok_count") val directOkCount: Int = 0,
+    @SerialName("bypass_ok_count") val bypassOkCount: Int = 0,
+    @SerialName("blocked_count") val blockedCount: Int = 0,
+    @SerialName("verdict_code") val verdictCode: String = "",
+)
+
+@Serializable
+data class DiagProgressEventDto(
+    val event: String = "diag_progress",
+    val stage: String = "",
+    @SerialName("progress_pct") val progressPct: Int = 0,
+    @SerialName("elapsed_ms") val elapsedMs: Int = 0,
+    val category: String? = null,
+    @SerialName("target_id") val targetId: String? = null,
+    @SerialName("target_label") val targetLabel: String? = null,
+    val status: String? = null,
+    val strategy: String? = null,
+    @SerialName("rtt_ms") val rttMs: Int? = null,
+    val detail: String? = null,
+)
+
+@Serializable
+data class AvailabilityDiagReportDto(
+    val ok: Boolean = false,
+    val mode: AvailabilityDiagMode = AvailabilityDiagMode.QUICK,
+    @SerialName("elapsed_ms") val elapsedMs: Int = 0,
+    val summary: AvailabilityDiagSummaryDto = AvailabilityDiagSummaryDto(),
+    val targets: List<ServiceTargetReportDto> = emptyList(),
+    val error: String? = null,
+)
+
+/**
+ * Pure formatters for `LocalCompat` map/override UI fields (JVM-testable).
+ */
+object LocalCompatFormatters {
+    fun parseTelegramDcIps(raw: String): Map<Int, String> {
+        val out = linkedMapOf<Int, String>()
+        for (token in raw.split(',', '\n', ';')) {
+            val trimmed = token.trim()
+            if (trimmed.isEmpty()) continue
+            val colonIdx = trimmed.indexOf(':')
+            if (colonIdx <= 0) continue
+            val dc = trimmed.substring(0, colonIdx).trim().toIntOrNull() ?: continue
+            val ip = trimmed.substring(colonIdx + 1).trim()
+            if (dc in 1..5 && ip.isNotEmpty() && !ip.any { it.isWhitespace() }) {
+                out[dc] = ip
+            }
+        }
+        return out
+    }
+
+    fun formatTelegramDcIps(map: Map<Int, String>): String =
+        map.entries
+            .sortedBy { it.key }
+            .joinToString(", ") { (dc, ip) -> "$dc:$ip" }
+
+    private val ipv4LiteralRegex = Regex("""^\d{1,3}(\.\d{1,3}){3}$""")
+
+    fun normalizeCfProxyDomain(raw: String): String? {
+        var s = raw.trim().lowercase()
+        if (s.isEmpty() || s.any { it.isWhitespace() || it.code < 0x20 }) return null
+        if (s.startsWith("https://")) s = s.removePrefix("https://")
+        else if (s.startsWith("http://")) s = s.removePrefix("http://")
+        else if ("://" in s) return null
+        s = s.substringBefore('/').substringBefore('?').substringBefore('#').trimEnd('.')
+        if (s.isEmpty() || s.length > 253 || ':' in s || '@' in s) return null
+        if (ipv4LiteralRegex.matches(s)) return null
+        if (s == "web.telegram.org" || s.endsWith(".web.telegram.org")) return null
+        val labels = s.split('.')
+        if (labels.size < 2) return null
+        val valid = labels.all { label ->
+            label.isNotEmpty() &&
+                label.length <= 63 &&
+                !label.startsWith('-') &&
+                !label.endsWith('-') &&
+                label.all { ch -> (ch in 'a'..'z') || (ch in '0'..'9') || ch == '-' }
+        }
+        return if (valid) s else null
+    }
+
+    fun parseCfProxyDomains(raw: String): List<String> {
+        val out = linkedSetOf<String>()
+        for (token in raw.split(',', ';', '\n', '\r', ' ', '\t')) {
+            normalizeCfProxyDomain(token)?.let { out += it }
+        }
+        return out.toList()
+    }
+
+    fun formatCfProxyDomains(domains: List<String>): String =
+        domains.mapNotNull(::normalizeCfProxyDomain).distinct().joinToString(", ")
+}
+
+@Serializable
+enum class StrategyControlMode {
+    @SerialName("autonomous")
+    AUTONOMOUS,
+
+    @SerialName("manual")
+    MANUAL,
+}
+
+enum class AutoTunePhase {
+    IDLE,
+    PROBING,
+    APPLIED,
+    PARTIAL,
+    RESTORED_CACHE,
+    DEGRADED_RETRY,
+    MANUAL_OVERRIDE,
+    OFFLINE,
+    EXTERNAL_PROXY,
+}
+
+data class AutoTuneServiceBadge(
+    val category: String,
+    val label: String,
+    val status: String,
+    val strategy: String? = null,
+    val rttMs: Int? = null,
+    val isProbing: Boolean = false,
+    val detail: String? = null,
+    val gatewayIp: String? = null,
+)
+
+data class AutoTuneSnapshot(
+    val controlMode: StrategyControlMode = StrategyControlMode.AUTONOMOUS,
+    val phase: AutoTunePhase = AutoTunePhase.IDLE,
+    val networkTransport: String = "other",
+    val networkKey: String? = null,
+    val activeGlobalMode: TcpDesyncMode = TcpDesyncMode.AUTO,
+    val activeCategoryModes: Map<String, TcpDesyncMode> = emptyMap(),
+    val services: List<AutoTuneServiceBadge> = emptyList(),
+    val lastRunElapsedMs: Int? = null,
+    val lastUpdatedMs: Long = 0L,
+    val lastReport: AvailabilityDiagReportDto? = null,
+    val nextRetryAtMs: Long? = null,
+    val learnedNetworksCount: Int = 0,
+    val progressPct: Int = 0,
+    val currentStage: String = "",
+    val probingElapsedMs: Int = 0,
+    val discoveredTelegramDcIps: Map<Int, String> = emptyMap(),
 )

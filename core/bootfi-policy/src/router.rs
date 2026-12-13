@@ -24,6 +24,8 @@ pub struct RouteSample {
 
 #[derive(Debug, Clone)]
 struct NodeRuntime {
+    is_direct: bool,
+    is_local_only: bool,
     health: NodeHealthState,
     capabilities: CapabilityState,
     consecutive_failures: u32,
@@ -81,6 +83,8 @@ impl NodeRuntime {
             },
         };
         Self {
+            is_direct: matches!(cfg.kind, NodeKind::Direct),
+            is_local_only: matches!(cfg.kind, NodeKind::Direct | NodeKind::LocalCompat(_)),
             health: NodeHealthState::Unknown,
             capabilities: CapabilityState {
                 declared,
@@ -436,56 +440,76 @@ impl RouteEngine {
             };
         }
 
+        let has_non_direct = eligible
+            .iter()
+            .any(|(id, _)| !self.nodes.get(id).is_some_and(|rt| rt.is_direct));
+
         // Prefer previously working route unless a challenger achieves >=15% improvement over two windows.
+        // Never allow a Direct node in last_good to hijack traffic when a LocalCompat or external node is eligible.
         let key = (quality, proto, requested_family);
         if let Some(prev_id) = self.last_good.get(&key) {
-            if let Some((_, prev_fam)) = eligible.iter().find(|(id, _)| id == prev_id) {
-                let prev_score = self
-                    .nodes
-                    .get(prev_id)
-                    .and_then(|rt| rt.metric_for(quality));
+            let prev_is_direct = self.nodes.get(prev_id).is_some_and(|rt| rt.is_direct);
+            if !(has_non_direct && prev_is_direct) {
+                if let Some((_, prev_fam)) = eligible.iter().find(|(id, _)| id == prev_id) {
+                    let prev_score = self
+                        .nodes
+                        .get(prev_id)
+                        .and_then(|rt| rt.metric_for(quality));
 
-                if let Some(base) = prev_score {
-                    let challenger = eligible.iter().find(|(id, _)| {
-                        if id == prev_id {
-                            return false;
+                    if let Some(base) = prev_score {
+                        let challenger = eligible.iter().find(|(id, _)| {
+                            if id == prev_id {
+                                return false;
+                            }
+                            if has_non_direct && self.nodes.get(id).is_some_and(|rt| rt.is_direct) {
+                                return false;
+                            }
+                            if let Some((w1, w2)) = self
+                                .nodes
+                                .get(id)
+                                .and_then(|rt| rt.two_window_metrics(quality))
+                            {
+                                let thresh = base.saturating_mul(HYSTERESIS_IMPROVEMENT_NUM);
+                                w1.saturating_mul(HYSTERESIS_IMPROVEMENT_DEN) <= thresh
+                                    && w2.saturating_mul(HYSTERESIS_IMPROVEMENT_DEN) <= thresh
+                            } else {
+                                false
+                            }
+                        });
+                        if let Some((better_id, better_fam)) = challenger {
+                            let better_id = better_id.clone();
+                            let better_fam = *better_fam;
+                            self.last_good.insert(key, better_id.clone());
+                            return RouteSelection {
+                                action: DecisionAction::Allow { node_id: better_id },
+                                reason: DecisionReason::AutoQualityWinner,
+                                effective_family: better_fam,
+                            };
                         }
-                        if let Some((w1, w2)) = self
-                            .nodes
-                            .get(id)
-                            .and_then(|rt| rt.two_window_metrics(quality))
-                        {
-                            let thresh = base.saturating_mul(HYSTERESIS_IMPROVEMENT_NUM);
-                            w1.saturating_mul(HYSTERESIS_IMPROVEMENT_DEN) <= thresh
-                                && w2.saturating_mul(HYSTERESIS_IMPROVEMENT_DEN) <= thresh
-                        } else {
-                            false
-                        }
-                    });
-                    if let Some((better_id, better_fam)) = challenger {
-                        let better_id = better_id.clone();
-                        let better_fam = *better_fam;
-                        self.last_good.insert(key, better_id.clone());
-                        return RouteSelection {
-                            action: DecisionAction::Allow { node_id: better_id },
-                            reason: DecisionReason::AutoQualityWinner,
-                            effective_family: better_fam,
-                        };
                     }
-                }
 
-                return RouteSelection {
-                    action: DecisionAction::Allow {
-                        node_id: prev_id.clone(),
-                    },
-                    reason: DecisionReason::AutoVerifiedPreferred,
-                    effective_family: *prev_fam,
-                };
+                    return RouteSelection {
+                        action: DecisionAction::Allow {
+                            node_id: prev_id.clone(),
+                        },
+                        reason: DecisionReason::AutoVerifiedPreferred,
+                        effective_family: *prev_fam,
+                    };
+                }
             }
         }
 
-        // Prefer any healthy route before an Unknown route.
-        let best = eligible
+        // Prefer any healthy route before an Unknown route, prioritizing non-direct over Direct.
+        let pool: Vec<(NodeId, IpFamily)> = if has_non_direct {
+            eligible
+                .iter()
+                .filter(|(id, _)| !self.nodes.get(id).is_some_and(|rt| rt.is_direct))
+                .cloned()
+                .collect()
+        } else {
+            eligible
+        };
+        let best = pool
             .iter()
             .find(|(id, _)| {
                 self.nodes
@@ -493,7 +517,7 @@ impl RouteEngine {
                     .is_some_and(|rt| rt.health == NodeHealthState::Healthy)
             })
             .cloned()
-            .unwrap_or_else(|| eligible[0].clone());
+            .unwrap_or_else(|| pool[0].clone());
 
         RouteSelection {
             action: DecisionAction::Allow { node_id: best.0 },
@@ -560,25 +584,27 @@ impl RouteEngine {
             }
             Some(_) => {
                 rt.failure_count = rt.failure_count.saturating_add(1);
-                let in_same_window = rt
-                    .last_failure_window_start_ms
-                    .is_some_and(|start| now_ms.saturating_sub(start) < FAILURE_COALESCE_WINDOW_MS);
+                if !rt.is_local_only {
+                    let in_same_window = rt.last_failure_window_start_ms.is_some_and(|start| {
+                        now_ms.saturating_sub(start) < FAILURE_COALESCE_WINDOW_MS
+                    });
 
-                if !in_same_window {
-                    rt.last_failure_window_start_ms = Some(now_ms);
-                    rt.consecutive_failures = rt.consecutive_failures.saturating_add(1);
-                }
+                    if !in_same_window {
+                        rt.last_failure_window_start_ms = Some(now_ms);
+                        rt.consecutive_failures = rt.consecutive_failures.saturating_add(1);
+                    }
 
-                if rt.consecutive_failures >= 3 {
-                    let duration = if rt.escalated_once {
-                        COOLDOWN_LONG_MS
-                    } else {
-                        rt.escalated_once = true;
-                        COOLDOWN_SHORT_MS
-                    };
-                    rt.health = NodeHealthState::Cooldown {
-                        until_ms: now_ms.saturating_add(duration),
-                    };
+                    if rt.consecutive_failures >= 3 {
+                        let duration = if rt.escalated_once {
+                            COOLDOWN_LONG_MS
+                        } else {
+                            rt.escalated_once = true;
+                            COOLDOWN_SHORT_MS
+                        };
+                        rt.health = NodeHealthState::Cooldown {
+                            until_ms: now_ms.saturating_add(duration),
+                        };
+                    }
                 }
             }
         }
@@ -631,8 +657,11 @@ impl RouteEngine {
         }
         if !is_one_way && up_bytes >= BLACKHOLE_THRESHOLD_BYTES && down_bytes == 0 {
             if let Some(rt) = self.nodes.get_mut(node_id) {
-                let prev = rt.health;
                 rt.failure_count = rt.failure_count.saturating_add(1);
+                if rt.is_local_only {
+                    return (true, None);
+                }
+                let prev = rt.health;
                 rt.health = NodeHealthState::Cooldown {
                     until_ms: now_ms.saturating_add(COOLDOWN_SHORT_MS),
                 };

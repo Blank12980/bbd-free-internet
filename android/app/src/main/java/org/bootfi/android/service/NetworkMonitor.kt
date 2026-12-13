@@ -17,8 +17,30 @@ import kotlinx.coroutines.launch
 import org.bootfi.android.model.NetworkStateDto
 import java.net.Inet4Address
 import java.net.Inet6Address
+import java.net.InetAddress
 import java.security.MessageDigest
 import java.util.concurrent.atomic.AtomicLong
+
+/**
+ * Pure helper classifying global routable IPv6 availability without treating link-local `fe80::/64`
+ * as functional internet IPv6.
+ */
+object Ipv6LinkDetector {
+    fun hasGlobalRoutableIpv6(
+        addresses: List<InetAddress>,
+        hasDefaultIpv6Route: Boolean,
+    ): Boolean {
+        val hasGlobalAddr = addresses.any { addr ->
+            addr is Inet6Address &&
+                !addr.isLinkLocalAddress &&
+                !addr.isLoopbackAddress &&
+                !addr.isSiteLocalAddress &&
+                !addr.isAnyLocalAddress &&
+                !addr.isMulticastAddress
+        }
+        return hasGlobalAddr && hasDefaultIpv6Route
+    }
+}
 
 /**
  * Pure helper classifying Android Private DNS mode without leaking raw identifiers.
@@ -105,8 +127,12 @@ class NetworkMonitor(
             else -> "other"
         }
 
-        val hasIpv4 = linkProps?.linkAddresses?.any { it.address is Inet4Address } ?: false
-        val hasIpv6 = linkProps?.linkAddresses?.any { it.address is Inet6Address } ?: false
+        val linkAddresses = linkProps?.linkAddresses?.map { it.address }.orEmpty()
+        val hasIpv4 = linkAddresses.any { it is Inet4Address }
+        val hasDefaultIpv6Route = linkProps?.routes?.any {
+            it.isDefaultRoute && it.destination.address is Inet6Address
+        } ?: false
+        val hasIpv6 = Ipv6LinkDetector.hasGlobalRoutableIpv6(linkAddresses, hasDefaultIpv6Route)
         val hasNat64 = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             linkProps?.nat64Prefix != null
         } else {
