@@ -117,6 +117,33 @@ fn dns_query_build_parse_error_and_partitioned_cache() {
     assert!(cache.get(&k_net, 2_000, 0x9999).is_none());
     assert!(cache.get(&k_pol, 2_000, 0x9999).is_none());
 
+    // Zero-TTL responses must never be cached, and hard limits evict fresh entries cleanly (B06/B15).
+    let q_zero = match build_dns_query(0x5555, "zero-ttl.example.org", 1) {
+        Ok(pkt) => pkt,
+        Err(e) => panic!("build_dns_query failed: {e}"),
+    };
+    let mut zero_resp = q_zero.clone();
+    zero_resp[2] = 0x81;
+    zero_resp[3] = 0x80;
+    zero_resp[7] = 1;
+    zero_resp.extend_from_slice(&[0xc0, 0x0c, 0x00, 0x01, 0x00, 0x01]);
+    zero_resp.extend_from_slice(&0u32.to_be_bytes());
+    zero_resp.extend_from_slice(&4u16.to_be_bytes());
+    zero_resp.extend_from_slice(&[93, 184, 216, 34]);
+    assert_eq!(bootfi_transport::extract_dns_min_ttl(&zero_resp), Some(0));
+
+    let k_zero = DnsCacheKey::for_node_and_dns(1, 1, "wg1", 99, "zero-ttl.example.org", 1);
+    cache.insert(k_zero.clone(), zero_resp.clone(), 0, 1_000);
+    assert!(cache.get(&k_zero, 1_001, 0x7777).is_none());
+
+    let bounded = IsolatedDnsCache::with_limits(3, 512);
+    for idx in 0..10u16 {
+        let kb = DnsCacheKey::for_node_and_dns(1, 1, "local", 77, &format!("host{idx}.example"), 1);
+        bounded.insert(kb, zero_resp.clone(), 120, 1_000 + u64::from(idx));
+    }
+    assert!(bounded.len() <= 3);
+    assert!(bounded.total_bytes() <= 512);
+
     let chunked = b"5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n";
     assert_eq!(
         decode_http_chunked_body(chunked).ok(),

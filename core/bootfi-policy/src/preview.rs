@@ -1,0 +1,318 @@
+use crate::{evaluate_policy, FlowContext, PolicyDecision, RouteEngine, RouteQuery};
+use bootfi_model::{
+    AppOwner, DecisionAction, DecisionReason, FlowKey, IpFamily, NetworkState, NodeHealthState,
+    PolicyVersion, PreviewDestinationKind, PreviewOwnerKind, PreviewRouteRequest,
+    PreviewRouteResponse, PreviewScopeStatus, ProfileConfig, ScopeConfig,
+    SUPPORTED_PREVIEW_SCHEMA_VERSION,
+};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+fn reason_code(reason: DecisionReason) -> &'static str {
+    match reason {
+        DecisionReason::DirectAllowed => "direct_allowed",
+        DecisionReason::LocalCompatSelected => "local_compat_selected",
+        DecisionReason::ManualNodeSelected => "manual_node_selected",
+        DecisionReason::AutoVerifiedPreferred => "auto_verified_preferred",
+        DecisionReason::AutoQualityWinner => "auto_quality_winner",
+        DecisionReason::MandatoryTunnelRequired => "mandatory_tunnel_required",
+        DecisionReason::MandatoryNodeUnavailable => "mandatory_node_unavailable",
+        DecisionReason::StrictKillSwitchNoPath => "strict_kill_switch_no_path",
+        DecisionReason::ExplicitAppBlock => "explicit_app_block",
+        DecisionReason::UnknownOwnerFailClosed => "unknown_owner_fail_closed",
+        DecisionReason::CaptivePortalBlocked => "captive_portal_blocked",
+        DecisionReason::CaptivePortalBypass => "captive_portal_bypass",
+        DecisionReason::LanBlockedByPolicy => "lan_blocked_by_policy",
+        DecisionReason::PrivateDnsConflict => "private_dns_conflict",
+        DecisionReason::NoIpv6SupportOnRoute => "no_ipv6_support_on_route",
+        DecisionReason::NoUdpSupportOnRoute => "no_udp_support_on_route",
+        DecisionReason::AuthNeedsFix => "auth_needs_fix",
+        DecisionReason::TlsCertError => "tls_cert_error",
+        DecisionReason::BlackholeDetected => "blackhole_detected",
+        DecisionReason::ResourceLimitExceeded => "resource_limit_exceeded",
+    }
+}
+
+fn scope_status_for(
+    owner: &PreviewOwnerKind,
+    profile: &ProfileConfig,
+    own_pkg: &str,
+) -> PreviewScopeStatus {
+    match owner {
+        PreviewOwnerKind::UnknownUid => match &profile.scope {
+            ScopeConfig::AllowList { packages } if packages.is_empty() => {
+                PreviewScopeStatus::EmptyAllowListInvalid
+            }
+            _ => PreviewScopeStatus::CapturedByVpn,
+        },
+        PreviewOwnerKind::KnownApp {
+            package_name,
+            installed,
+        } => {
+            if !own_pkg.is_empty() && package_name == own_pkg {
+                return PreviewScopeStatus::OwnPackageExcluded;
+            }
+            if !*installed {
+                return PreviewScopeStatus::PackageNotInstalled;
+            }
+            match &profile.scope {
+                ScopeConfig::AllApps => PreviewScopeStatus::CapturedByVpn,
+                ScopeConfig::DenyList { packages } => {
+                    if packages.contains(package_name) {
+                        PreviewScopeStatus::ExcludedByScope
+                    } else {
+                        PreviewScopeStatus::CapturedByVpn
+                    }
+                }
+                ScopeConfig::AllowList { packages } => {
+                    if packages.is_empty() {
+                        PreviewScopeStatus::EmptyAllowListInvalid
+                    } else if packages.contains(package_name) {
+                        PreviewScopeStatus::CapturedByVpn
+                    } else {
+                        PreviewScopeStatus::ExcludedByScope
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn synthetic_flow_and_ctx(req: &PreviewRouteRequest) -> (FlowKey, FlowContext, IpFamily) {
+    let default_port = match req.destination {
+        PreviewDestinationKind::VirtualDns => 53,
+        _ => 443,
+    };
+    let port = req.dst_port.unwrap_or(default_port);
+    let (src_ip, dst_ip, fam, is_tun_dns) = match req.destination {
+        PreviewDestinationKind::PublicV4 => (
+            IpAddr::V4(Ipv4Addr::new(198, 18, 0, 1)),
+            IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)),
+            IpFamily::V4,
+            false,
+        ),
+        PreviewDestinationKind::PublicV6 => (
+            IpAddr::V6(Ipv6Addr::new(0xfd00, 0xb007, 0, 0, 0, 0, 0, 1)),
+            IpAddr::V6(Ipv6Addr::new(
+                0x2606, 0x2800, 0x0220, 1, 0x0248, 0x1893, 0x25c8, 0x1946,
+            )),
+            IpFamily::V6,
+            false,
+        ),
+        PreviewDestinationKind::LanV4 => (
+            IpAddr::V4(Ipv4Addr::new(198, 18, 0, 1)),
+            IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1)),
+            IpFamily::V4,
+            false,
+        ),
+        PreviewDestinationKind::LanV6 => (
+            IpAddr::V6(Ipv6Addr::new(0xfd00, 0xb007, 0, 0, 0, 0, 0, 1)),
+            IpAddr::V6(Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 1)),
+            IpFamily::V6,
+            false,
+        ),
+        PreviewDestinationKind::VirtualDns => (
+            IpAddr::V4(Ipv4Addr::new(198, 18, 0, 1)),
+            IpAddr::V4(Ipv4Addr::new(198, 18, 0, 2)),
+            IpFamily::V4,
+            true,
+        ),
+    };
+    (
+        FlowKey {
+            proto: req.proto,
+            src_ip,
+            src_port: 50000,
+            dst_ip,
+            dst_port: port,
+        },
+        FlowContext { is_tun_dns },
+        fam,
+    )
+}
+
+/// Evaluates `PreviewRouteRequest` cleanly using a read-only reference to `RouteEngine` and `ProfileConfig`.
+/// Never creates sockets, accesses secrets, reserves probes, or mutates router state (`B05`, `D9`).
+pub fn preview_route_with_engine(
+    req: &PreviewRouteRequest,
+    profile: &ProfileConfig,
+    route_engine: &RouteEngine,
+    policy_version: PolicyVersion,
+    network: &NetworkState,
+    from_live_session: bool,
+) -> PreviewRouteResponse {
+    if req.preview_schema_version != SUPPORTED_PREVIEW_SCHEMA_VERSION {
+        return PreviewRouteResponse {
+            preview_schema_version: SUPPORTED_PREVIEW_SCHEMA_VERSION,
+            ok: false,
+            error: Some(format!(
+                "unsupported_preview_schema_version:{}",
+                req.preview_schema_version
+            )),
+            scope_status: PreviewScopeStatus::CapturedByVpn,
+            policy_decision: "unavailable".to_string(),
+            eligible_node_ids: Vec::new(),
+            selected_node_id: None,
+            reason_code: "unsupported_preview_schema".to_string(),
+            evidence: "none".to_string(),
+            policy_version,
+            network_generation: network.generation,
+            profile_revision: profile.revision,
+            limitations: vec!["unsupported_preview_schema".to_string()],
+        };
+    }
+
+    let scope_status = scope_status_for(&req.owner, profile, &req.own_package_name);
+    let mut limitations = Vec::new();
+    if scope_status != PreviewScopeStatus::CapturedByVpn {
+        let reason_str = match scope_status {
+            PreviewScopeStatus::OwnPackageExcluded => "own_package_excluded",
+            PreviewScopeStatus::ExcludedByScope => {
+                limitations.push("android_scope_excludes_app".to_string());
+                "excluded_by_scope"
+            }
+            PreviewScopeStatus::PackageNotInstalled => {
+                limitations.push("package_not_installed_android".to_string());
+                "package_not_installed"
+            }
+            PreviewScopeStatus::EmptyAllowListInvalid => {
+                limitations.push("empty_allow_list_blocks_vpn_start".to_string());
+                "empty_allow_list"
+            }
+            PreviewScopeStatus::CapturedByVpn => "captured",
+        };
+        return PreviewRouteResponse {
+            preview_schema_version: SUPPORTED_PREVIEW_SCHEMA_VERSION,
+            ok: true,
+            error: None,
+            scope_status,
+            policy_decision: if scope_status == PreviewScopeStatus::EmptyAllowListInvalid {
+                "invalid_scope".to_string()
+            } else {
+                "bypass_outside_vpn".to_string()
+            },
+            eligible_node_ids: Vec::new(),
+            selected_node_id: None,
+            reason_code: reason_str.to_string(),
+            evidence: "android_scope_metadata".to_string(),
+            policy_version,
+            network_generation: network.generation,
+            profile_revision: profile.revision,
+            limitations,
+        };
+    }
+
+    if !network.has_ipv4 && !network.has_ipv6 {
+        limitations.push("base_network_lost".to_string());
+    }
+    if network.private_dns_mode == bootfi_model::SystemPrivateDnsMode::Strict {
+        limitations.push("android_private_dns_strict_bypasses_app_tunnel".to_string());
+    }
+
+    let owner = match &req.owner {
+        PreviewOwnerKind::KnownApp { package_name, .. } => AppOwner::Known {
+            uid: 10000,
+            package_name: package_name.clone(),
+        },
+        PreviewOwnerKind::UnknownUid => AppOwner::Unknown,
+    };
+    let (flow, ctx, fam) = synthetic_flow_and_ctx(req);
+    let pol = evaluate_policy(profile, &flow, &owner, network, ctx, req.now_ms);
+
+    match pol {
+        PolicyDecision::Block { reason } => PreviewRouteResponse {
+            preview_schema_version: SUPPORTED_PREVIEW_SCHEMA_VERSION,
+            ok: true,
+            error: None,
+            scope_status,
+            policy_decision: "block".to_string(),
+            eligible_node_ids: Vec::new(),
+            selected_node_id: None,
+            reason_code: reason_code(reason).to_string(),
+            evidence: if from_live_session {
+                "session_policy".to_string()
+            } else {
+                "policy_only_not_observed".to_string()
+            },
+            policy_version,
+            network_generation: network.generation,
+            profile_revision: profile.revision,
+            limitations,
+        },
+        PolicyDecision::AllowCandidates {
+            candidates,
+            quality,
+            primary_reason: _,
+            private_dns_conflict,
+        } => {
+            if private_dns_conflict {
+                limitations.push("private_dns_conflict".to_string());
+            }
+            let sel = route_engine.select_route_readonly(&RouteQuery {
+                candidates: &candidates,
+                proto: req.proto,
+                requested_family: fam,
+                quality,
+                auto_routing: profile.auto_routing,
+                allow_v6_to_v4_fallback: true,
+                now_ms: req.now_ms,
+            });
+            match sel.action {
+                DecisionAction::Allow { node_id } => {
+                    let health = route_engine.node_health(&node_id);
+                    let evidence = if !from_live_session {
+                        limitations.push("availability_not_verified".to_string());
+                        "policy_only_not_observed"
+                    } else if matches!(health, Some(NodeHealthState::Healthy)) {
+                        "session_health_snapshot"
+                    } else {
+                        limitations.push("availability_not_verified".to_string());
+                        "policy_only_not_observed"
+                    };
+                    PreviewRouteResponse {
+                        preview_schema_version: SUPPORTED_PREVIEW_SCHEMA_VERSION,
+                        ok: true,
+                        error: None,
+                        scope_status,
+                        policy_decision: "allow".to_string(),
+                        eligible_node_ids: candidates,
+                        selected_node_id: Some(node_id),
+                        reason_code: reason_code(sel.reason).to_string(),
+                        evidence: evidence.to_string(),
+                        policy_version,
+                        network_generation: network.generation,
+                        profile_revision: profile.revision,
+                        limitations,
+                    }
+                }
+                DecisionAction::Block => PreviewRouteResponse {
+                    preview_schema_version: SUPPORTED_PREVIEW_SCHEMA_VERSION,
+                    ok: true,
+                    error: None,
+                    scope_status,
+                    policy_decision: "block".to_string(),
+                    eligible_node_ids: candidates,
+                    selected_node_id: None,
+                    reason_code: reason_code(sel.reason).to_string(),
+                    evidence: if from_live_session {
+                        "session_health_snapshot".to_string()
+                    } else {
+                        "policy_only_not_observed".to_string()
+                    },
+                    policy_version,
+                    network_generation: network.generation,
+                    profile_revision: profile.revision,
+                    limitations,
+                },
+            }
+        }
+    }
+}
+
+/// Evaluates `PreviewRouteRequest` against a static/draft `ProfileConfig` without an active session.
+pub fn preview_route_static(
+    req: &PreviewRouteRequest,
+    profile: &ProfileConfig,
+) -> PreviewRouteResponse {
+    let ephemeral = RouteEngine::new(0, req.network.generation, 0, &profile.nodes);
+    preview_route_with_engine(req, profile, &ephemeral, 0, &req.network, false)
+}

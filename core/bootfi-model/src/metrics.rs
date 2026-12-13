@@ -95,6 +95,21 @@ pub struct NodeStatusSnapshot {
     pub last_rtt_ms: Option<u32>,
 }
 
+/// Observed runtime DNS resolver status without queried domain names or URL parameters (`B06`, `U08`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DnsRuntimeStatus {
+    pub transport: String,
+    pub provider_label: String,
+    pub using_fallback: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_success_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error_code: Option<String>,
+    pub policy_version: PolicyVersion,
+}
+
 /// Aggregate sanitized diagnostic report safe to preview and export.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiagnosticSnapshot {
@@ -109,4 +124,6 @@ pub struct DiagnosticSnapshot {
     pub total_down_bytes: u64,
     pub nodes: BTreeMap<NodeId, NodeStatusSnapshot>,
     pub recent_events: Vec<EngineEvent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dns_status: Option<DnsRuntimeStatus>,
 }

@@ -36,6 +36,9 @@ import androidx.compose.material.icons.outlined.Palette
 import androidx.compose.material.icons.outlined.Shield
 import androidx.compose.material.icons.outlined.Terminal
 import androidx.compose.material.icons.outlined.Tune
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -216,6 +219,50 @@ fun BootfiAppRoot(
         )
     }
 
+    if (state.pendingProbeConsentMode != null) {
+        AlertDialog(
+            onDismissRequest = vm::dismissPendingProbeConsent,
+            containerColor = colors.surface,
+            title = { Text(stringResource(R.string.probe_consent_title), color = colors.fg) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = stringResource(R.string.probe_consent_body),
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = colors.fgMuted,
+                    )
+                    Text(
+                        text = stringResource(R.string.probe_consent_details),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = colors.fg,
+                    )
+                    TextButton(
+                        onClick = {
+                            vm.dismissPendingProbeConsent()
+                            currentTab = BootfiTab.SYSTEM
+                            systemDest = SystemDestination.PRIVACY
+                        },
+                    ) {
+                        Text(stringResource(R.string.probe_consent_bg_settings), color = colors.accentFg)
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = vm::confirmPendingProbeOnce,
+                    colors = ButtonDefaults.buttonColors(containerColor = colors.accent, contentColor = colors.onAccent),
+                ) {
+                    Text(stringResource(R.string.probe_consent_once))
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = vm::dismissPendingProbeConsent) {
+                    Text(stringResource(R.string.probe_consent_not_now), color = colors.fgMuted)
+                }
+            },
+        )
+    }
+
     if (showAppearanceSheet) {
         AppearanceModalSheet(
             themeMode = state.themeMode,
@@ -292,23 +339,19 @@ fun BootfiAppRoot(
                     }
                     OnboardingScreen(
                         state = state,
-                        onSelectBuiltinPreset = vm::applyBuiltinPreset,
-                        onSelectScope = vm::setScope,
-                        onSelectKillSwitch = vm::setKillSwitch,
-                        onToggleQuad9Doh = vm::toggleOnboardingQuad9Doh,
-                        onSetAutonomousStrategy = { enabled ->
-                            vm.setStrategyControlMode(
-                                if (enabled) StrategyControlMode.AUTONOMOUS else StrategyControlMode.MANUAL,
-                            )
-                        },
-                        onOpenConnections = {
-                            vm.completeOnboarding()
+                        onOpenConnectionsAfterSkip = {
+                            vm.skipOnboarding()
                             currentTab = BootfiTab.CONNECTIONS
                         },
-                        onSkip = vm::completeOnboarding,
-                        onFinishAndStart = {
-                            vm.completeOnboarding()
-                            startOrToggleVpn()
+                        onSkip = vm::skipOnboarding,
+                        onCompleteDraft = { draftProfile, draftConsents, startVpn ->
+                            vm.completeOnboardingDraft(
+                                draftProfile = draftProfile,
+                                draftConsents = draftConsents,
+                                startVpn = startVpn,
+                            ) { intent ->
+                                vpnPermissionLauncher.launch(intent)
+                            }
                         },
                     )
                 }
@@ -574,6 +617,8 @@ fun BootfiAppRoot(
                                     onToggleScopePackage = vm::toggleScopePackage,
                                     onIncludeSystemApps = vm::setIncludeSystemApps,
                                     onSetAppRule = vm::setAppRule,
+                                    onPreviewRoute = vm::previewRoute,
+                                    onClearRoutePreview = vm::clearRoutePreview,
                                 )
                                 BootfiTab.CONNECTIONS -> ConnectionsScreen(
                                     state = state,
@@ -598,6 +643,10 @@ fun BootfiAppRoot(
                                     onSetStartOnBoot = vm::setStartOnBoot,
                                     onSetMandatoryTunnelDefault = vm::setMandatoryTunnelDefault,
                                     onNavigateConnections = { currentTab = BootfiTab.CONNECTIONS },
+                                    onOpenPrivacyCenter = {
+                                        currentTab = BootfiTab.SYSTEM
+                                        systemDest = SystemDestination.PRIVACY
+                                    },
                                 )
                                 BootfiTab.SYSTEM -> SystemScreen(
                                     state = state,
@@ -629,6 +678,7 @@ fun BootfiAppRoot(
                                     onRefreshDiagnostics = vm::refreshDiagnosticsPreview,
                                     onCancelDiagnosticReport = vm::cancelDiagnosticReport,
                                     onSaveDiagnosticArtifact = vm::saveDiagnosticArtifactToUri,
+                                    onPreviewRoute = vm::previewRoute,
                                     onRunAvailabilityDiagnostics = vm::runAvailabilityDiagnostics,
                                     onApplyRecommendedDesync = vm::applyRecommendedDesync,
                                     onProbeAllNodes = vm::probeAllNodes,
@@ -663,6 +713,15 @@ fun BootfiAppRoot(
                                     onCheckUpdates = { vm.checkForUpdates(quiet = false) },
                                     onDownloadInstallUpdate = vm::downloadAndInstallUpdate,
                                     onSetAutoCheckUpdates = vm::setAutoCheckUpdates,
+                                    onCancelUpdate = vm::cancelUpdateOperation,
+                                    onSetBackgroundAutoTuneProbes = vm::setBackgroundAutoTuneProbesConsent,
+                                    onSetAllowExternalCfProxyRelay = vm::setAllowExternalCfProxyRelay,
+                                    onSetRememberNetworkStrategies = vm::setRememberNetworkStrategies,
+                                    onSetHistoryRetentionPolicy = vm::setHistoryRetentionPolicy,
+                                    onRevokeAllOptionalConsents = vm::revokeAllOptionalBackgroundConsents,
+                                    onNavigateApps = { currentTab = BootfiTab.APPS },
+                                    onNavigateConnections = { currentTab = BootfiTab.CONNECTIONS },
+                                    onNavigateProtection = { currentTab = BootfiTab.PROTECTION },
                                 )
                             }
                         }

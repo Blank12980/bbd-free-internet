@@ -42,53 +42,8 @@ pub fn evaluate_policy(
         };
     }
 
-    // Enforce LAN private-subnet policy unless the destination is BootFI's internal TUN DNS sink.
-    if !ctx.is_tun_dns && is_private_or_lan_ip(flow.dst_ip) {
-        match profile.lan_policy {
-            LanPolicy::Block => {
-                return PolicyDecision::Block {
-                    reason: DecisionReason::LanBlockedByPolicy,
-                };
-            }
-            LanPolicy::AllowPrivateSubnets => {
-                if profile.kill_switch == KillSwitchMode::Strict {
-                    return PolicyDecision::Block {
-                        reason: DecisionReason::LanBlockedByPolicy,
-                    };
-                }
-                let mut direct_ids: Vec<NodeId> = profile
-                    .nodes
-                    .iter()
-                    .filter(|n| n.enabled && matches!(n.kind, NodeKind::Direct))
-                    .map(|n| n.id.clone())
-                    .collect();
-                if direct_ids.is_empty() {
-                    direct_ids = profile
-                        .nodes
-                        .iter()
-                        .filter(|n| n.enabled && !n.kind.is_external_node())
-                        .map(|n| n.id.clone())
-                        .collect();
-                }
-                if direct_ids.is_empty() {
-                    return PolicyDecision::Block {
-                        reason: DecisionReason::LanBlockedByPolicy,
-                    };
-                }
-                return PolicyDecision::AllowCandidates {
-                    candidates: direct_ids,
-                    quality: QualityProfile::Default,
-                    primary_reason: DecisionReason::DirectAllowed,
-                    private_dns_conflict: false,
-                };
-            }
-        }
-    }
-
-    // Fail-closed on unknown Android UID to prevent silent device-wide or direct-path leaks (S13),
-    // except:
-    // - Android `netd` DNS queries targeting BootFI's own TUN DNS sink (`ctx.is_tun_dns`)
-    // - Unconnected UDP sockets under `AutoDirectAllowed` (QUIC/Voice/STUN)
+    // Resolve owner & rule BEFORE LAN handling so explicit app blocks and Unknown-UID fail-closed
+    // invariants take precedence over permissive private-subnet shortcuts (D4).
     let auto_unknown_udp_compat = matches!(owner, AppOwner::Unknown)
         && !ctx.is_tun_dns
         && profile.kill_switch == KillSwitchMode::AutoDirectAllowed
@@ -115,6 +70,54 @@ pub fn evaluate_policy(
         return PolicyDecision::Block {
             reason: DecisionReason::ExplicitAppBlock,
         };
+    }
+
+    // Enforce LAN private-subnet policy unless targeting BootFI's internal TUN DNS sink.
+    // MandatoryTunnel / MandatoryNode / allow_direct=false must NOT escape into Direct LAN.
+    if !ctx.is_tun_dns && is_private_or_lan_ip(flow.dst_ip) {
+        match profile.lan_policy {
+            LanPolicy::Block => {
+                return PolicyDecision::Block {
+                    reason: DecisionReason::LanBlockedByPolicy,
+                };
+            }
+            LanPolicy::AllowPrivateSubnets => {
+                if profile.kill_switch == KillSwitchMode::Strict {
+                    return PolicyDecision::Block {
+                        reason: DecisionReason::LanBlockedByPolicy,
+                    };
+                }
+                let direct_lan_permitted = matches!(rule.kind, AppRuleKind::DirectOnly)
+                    || (rule.kind == AppRuleKind::Auto && rule.allow_direct);
+                if direct_lan_permitted {
+                    let mut direct_ids: Vec<NodeId> = profile
+                        .nodes
+                        .iter()
+                        .filter(|n| n.enabled && matches!(n.kind, NodeKind::Direct))
+                        .map(|n| n.id.clone())
+                        .collect();
+                    if direct_ids.is_empty() {
+                        direct_ids = profile
+                            .nodes
+                            .iter()
+                            .filter(|n| n.enabled && !n.kind.is_external_node())
+                            .map(|n| n.id.clone())
+                            .collect();
+                    }
+                    if direct_ids.is_empty() {
+                        return PolicyDecision::Block {
+                            reason: DecisionReason::LanBlockedByPolicy,
+                        };
+                    }
+                    return PolicyDecision::AllowCandidates {
+                        candidates: direct_ids,
+                        quality: QualityProfile::Default,
+                        primary_reason: DecisionReason::DirectAllowed,
+                        private_dns_conflict: false,
+                    };
+                }
+            }
+        }
     }
 
     // Captive portal handling: never silently drop Kill Switch; require explicit temporary action.

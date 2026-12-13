@@ -3,6 +3,7 @@ package org.bootfi.android.data
 import org.bootfi.android.model.AppRule
 import org.bootfi.android.model.AppRuleKind
 import org.bootfi.android.model.DnsConfig
+import org.bootfi.android.model.DnsFallbackMode
 import org.bootfi.android.model.KillSwitchMode
 import org.bootfi.android.model.LanPolicy
 import org.bootfi.android.model.ProfileConfig
@@ -141,10 +142,46 @@ object PolicyStrictnessGuard {
         return false
     }
 
+    private fun dnsFallbackRank(dns: DnsConfig): Int = when (dns) {
+        is DnsConfig.DoH -> when (dns.fallbackMode) {
+            DnsFallbackMode.STRICT -> 2
+            DnsFallbackMode.BALANCED -> 1
+            DnsFallbackMode.MAX_AVAILABILITY -> 0
+        }
+        is DnsConfig.DoT -> when (dns.fallbackMode) {
+            DnsFallbackMode.STRICT -> 2
+            DnsFallbackMode.BALANCED -> 1
+            DnsFallbackMode.MAX_AVAILABILITY -> 0
+        }
+        else -> 0
+    }
+
+    private fun dnsPlainFallbackAllowed(dns: DnsConfig): Boolean = when (dns) {
+        is DnsConfig.DoH -> dns.fallbackMode == DnsFallbackMode.MAX_AVAILABILITY && dns.allowPlainUdpFallback
+        is DnsConfig.DoT -> dns.fallbackMode == DnsFallbackMode.MAX_AVAILABILITY && dns.allowPlainUdpFallback
+        else -> false
+    }
+
     private fun dnsWeakened(candidate: DnsConfig, baseline: DnsConfig): Boolean {
         val baseEncrypted = baseline is DnsConfig.DoH || baseline is DnsConfig.DoT
         val candPlain = candidate is DnsConfig.PlainUdp || candidate is DnsConfig.SystemTunnel
-        return (baseEncrypted && candPlain) || (baseEncrypted && candidate != baseline)
+        if (baseEncrypted && candPlain) return true
+        if (baseEncrypted && (candidate is DnsConfig.DoH || candidate is DnsConfig.DoT)) {
+            if (dnsFallbackRank(candidate) < dnsFallbackRank(baseline)) return true
+            if (!dnsPlainFallbackAllowed(baseline) && dnsPlainFallbackAllowed(candidate)) return true
+            val baseTarget = when (baseline) {
+                is DnsConfig.DoH -> baseline.url
+                is DnsConfig.DoT -> "${baseline.host}:${baseline.port}"
+                else -> ""
+            }
+            val candTarget = when (candidate) {
+                is DnsConfig.DoH -> candidate.url
+                is DnsConfig.DoT -> "${candidate.host}:${candidate.port}"
+                else -> ""
+            }
+            if (baseTarget != candTarget) return true
+        }
+        return false
     }
 
     private fun describeScope(scope: ScopeConfig): String = when (scope) {

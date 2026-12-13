@@ -49,7 +49,9 @@ import org.bootfi.android.model.AppRule
 import org.bootfi.android.model.AppRuleKind
 import org.bootfi.android.model.NodeConfig
 import org.bootfi.android.model.NodeKind
+import org.bootfi.android.model.PreviewDestinationKindDto
 import org.bootfi.android.model.QualityProfile
+import org.bootfi.android.model.RoutePreviewState
 import org.bootfi.android.model.ScopeConfig
 import org.bootfi.android.ui.MainUiState
 import org.bootfi.android.ui.components.AppsSkeleton
@@ -58,15 +60,22 @@ import org.bootfi.android.ui.components.QuietAlertStrip
 import org.bootfi.android.ui.components.QuietChip
 import org.bootfi.android.ui.components.QuietEmptyState
 import org.bootfi.android.ui.components.QuietRow
+import org.bootfi.android.ui.components.QuietSectionHeader
 import org.bootfi.android.ui.components.QuietSegmentedRow
 import org.bootfi.android.ui.components.QuietSwitchRow
 import org.bootfi.android.ui.components.SemanticTone
 import org.bootfi.android.ui.theme.BootfiMonoStyle
 import org.bootfi.android.ui.theme.LocalBootfiColors
 
-private enum class RuleFilter { ALL, TUNNEL, DIRECT, BLOCKED }
+private enum class RuleFilter { ALL, TUNNEL, DIRECT, BLOCKED, OUTSIDE_VPN, CUSTOM }
 
 private enum class ScopeTab { ALL, DENY, ALLOW }
+
+private fun isCapturedByScope(packageName: String, scope: ScopeConfig): Boolean = when (scope) {
+    ScopeConfig.AllApps -> true
+    is ScopeConfig.DenyList -> packageName !in scope.packages
+    is ScopeConfig.AllowList -> packageName in scope.packages
+}
 
 @OptIn(ExperimentalLayoutApi::class, ExperimentalMaterial3Api::class)
 @Composable
@@ -76,6 +85,8 @@ fun AppsScreen(
     onToggleScopePackage: (String, Boolean) -> Unit,
     onIncludeSystemApps: (Boolean) -> Unit,
     onSetAppRule: (String, AppRule?) -> Unit,
+    onPreviewRoute: (String?, String, PreviewDestinationKindDto, Boolean) -> Unit,
+    onClearRoutePreview: () -> Unit,
 ) {
     val colors = LocalBootfiColors.current
     var query by remember { mutableStateOf("") }
@@ -97,17 +108,35 @@ fun AppsScreen(
         it.enabled && it.kind !is NodeKind.Direct
     }
 
-    val filtered = remember(state.installedApps, state.profile.appRules, query, ruleFilter) {
+    val installedSet = remember(state.installedApps) {
+        state.installedApps.mapTo(hashSetOf()) { it.packageName }
+    }
+    val (matchedInstalledCount, missingConfiguredCount) = remember(state.installedApps, scope) {
+        when (scope) {
+            ScopeConfig.AllApps -> state.installedApps.size to 0
+            is ScopeConfig.DenyList ->
+                state.installedApps.count { it.packageName !in scope.packages } to
+                    scope.packages.count { it !in installedSet }
+            is ScopeConfig.AllowList ->
+                state.installedApps.count { it.packageName in scope.packages } to
+                    scope.packages.count { it !in installedSet }
+        }
+    }
+
+    val filtered = remember(state.installedApps, state.profile.appRules, scope, query, ruleFilter) {
         state.installedApps.filter { app ->
             val matchesQuery = query.isBlank() ||
                 app.label.contains(query, ignoreCase = true) ||
                 app.packageName.contains(query, ignoreCase = true)
             val rule = state.profile.appRules[app.packageName]
+            val captured = isCapturedByScope(app.packageName, scope)
             val matchesFilter = when (ruleFilter) {
                 RuleFilter.ALL -> true
                 RuleFilter.TUNNEL -> rule?.kind == AppRuleKind.MANDATORY_TUNNEL || rule?.kind == AppRuleKind.MANDATORY_NODE
                 RuleFilter.DIRECT -> rule?.kind == AppRuleKind.DIRECT_ONLY
                 RuleFilter.BLOCKED -> rule?.kind == AppRuleKind.BLOCKED
+                RuleFilter.OUTSIDE_VPN -> !captured
+                RuleFilter.CUSTOM -> rule != null
             }
             matchesQuery && matchesFilter
         }
@@ -136,6 +165,24 @@ fun AppsScreen(
                         }
                     },
                 )
+
+                Text(
+                    text = stringResource(
+                        R.string.apps_scope_stats_fmt,
+                        matchedInstalledCount,
+                        missingConfiguredCount.coerceAtLeast(state.service.missingScopePackages),
+                    ),
+                    style = BootfiMonoStyle,
+                    color = colors.fgMuted,
+                )
+
+                if (scope is ScopeConfig.AllowList && scope.packages.isEmpty()) {
+                    QuietAlertStrip(
+                        title = stringResource(R.string.banner_validation_title),
+                        body = stringResource(R.string.onb_scope_allow_sub),
+                        tone = SemanticTone.BLOCKED,
+                    )
+                }
 
                 if (state.service.isLockdownEnabled && scope !is ScopeConfig.AllApps) {
                     QuietAlertStrip(
@@ -174,6 +221,12 @@ fun AppsScreen(
                         QuietChip(stringResource(R.string.rule_tunnel), ruleFilter == RuleFilter.TUNNEL) { ruleFilter = RuleFilter.TUNNEL }
                         QuietChip(stringResource(R.string.rule_direct), ruleFilter == RuleFilter.DIRECT) { ruleFilter = RuleFilter.DIRECT }
                         QuietChip(stringResource(R.string.rule_block), ruleFilter == RuleFilter.BLOCKED) { ruleFilter = RuleFilter.BLOCKED }
+                        QuietChip(stringResource(R.string.apps_filter_outside_vpn), ruleFilter == RuleFilter.OUTSIDE_VPN) {
+                            ruleFilter = RuleFilter.OUTSIDE_VPN
+                        }
+                        QuietChip(stringResource(R.string.apps_filter_custom), ruleFilter == RuleFilter.CUSTOM) {
+                            ruleFilter = RuleFilter.CUSTOM
+                        }
                     }
                     Text(
                         text = "${filtered.size}",
@@ -219,8 +272,10 @@ fun AppsScreen(
                 val quality = rule?.quality ?: QualityProfile.DEFAULT
                 val inScope = app.packageName in scopePackages
 
-                val (ruleText, tone) = when (kind) {
-                    AppRuleKind.AUTO -> {
+                val captured = isCapturedByScope(app.packageName, scope)
+                val (ruleText, tone) = when {
+                    !captured -> stringResource(R.string.apps_badge_outside_vpn) to SemanticTone.NEUTRAL
+                    kind == AppRuleKind.AUTO -> {
                         val pinnedName = rule?.allowedNodes?.firstOrNull()?.let { nid ->
                             state.profile.nodes.firstOrNull { it.id == nid }?.name
                         }
@@ -230,14 +285,14 @@ fun AppsScreen(
                             stringResource(R.string.rule_default) to SemanticTone.NEUTRAL
                         }
                     }
-                    AppRuleKind.DIRECT_ONLY -> stringResource(R.string.rule_direct) to SemanticTone.DIRECT
-                    AppRuleKind.MANDATORY_TUNNEL -> stringResource(R.string.rule_tunnel) to SemanticTone.PROTECTED
-                    AppRuleKind.MANDATORY_NODE -> {
+                    kind == AppRuleKind.DIRECT_ONLY -> stringResource(R.string.rule_direct) to SemanticTone.DIRECT
+                    kind == AppRuleKind.MANDATORY_TUNNEL -> stringResource(R.string.rule_tunnel) to SemanticTone.PROTECTED
+                    kind == AppRuleKind.MANDATORY_NODE -> {
                         val nodeName = state.profile.nodes.firstOrNull { it.id == rule?.allowedNodes?.firstOrNull() }?.name
                             ?: stringResource(R.string.rule_pin_node)
                         nodeName to SemanticTone.PROTECTED
                     }
-                    AppRuleKind.BLOCKED -> stringResource(R.string.rule_block) to SemanticTone.BLOCKED
+                    else -> stringResource(R.string.rule_block) to SemanticTone.BLOCKED
                 }
 
                 val sub = buildString {
@@ -276,7 +331,10 @@ fun AppsScreen(
         val currentRule = state.profile.appRules[activeApp.packageName]
         val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
         ModalBottomSheet(
-            onDismissRequest = { editingApp = null },
+            onDismissRequest = {
+                editingApp = null
+                onClearRoutePreview()
+            },
             sheetState = sheetState,
             containerColor = colors.bg,
             contentColor = colors.fg,
@@ -285,11 +343,20 @@ fun AppsScreen(
                 app = activeApp,
                 scope = scope,
                 inScope = activeApp.packageName in scopePackages,
+                capturedByVpn = isCapturedByScope(activeApp.packageName, scope),
                 rule = currentRule,
                 externalNodes = externalNodes,
+                sessionActive = state.service.sessionId != null,
+                routePreview = state.routePreview,
                 onToggleScope = { checked -> onToggleScopePackage(activeApp.packageName, checked) },
                 onSetRule = { nextRule -> onSetAppRule(activeApp.packageName, nextRule) },
-                onDone = { editingApp = null },
+                onPreviewRoute = { dest, useActive ->
+                    onPreviewRoute(activeApp.packageName, "tcp", dest, useActive)
+                },
+                onDone = {
+                    editingApp = null
+                    onClearRoutePreview()
+                },
             )
         }
     }
@@ -301,15 +368,25 @@ private fun AppRuleSheetContent(
     app: InstalledAppEntry,
     scope: ScopeConfig,
     inScope: Boolean,
+    capturedByVpn: Boolean,
     rule: AppRule?,
     externalNodes: List<NodeConfig>,
+    sessionActive: Boolean,
+    routePreview: RoutePreviewState,
     onToggleScope: (Boolean) -> Unit,
     onSetRule: (AppRule?) -> Unit,
+    onPreviewRoute: (PreviewDestinationKindDto, Boolean) -> Unit,
     onDone: () -> Unit,
 ) {
     val colors = LocalBootfiColors.current
     val kind = rule?.kind ?: AppRuleKind.AUTO
     val quality = rule?.quality ?: QualityProfile.DEFAULT
+    var previewDest by remember { mutableStateOf(PreviewDestinationKindDto.PUBLIC_V4) }
+    var previewUseActive by remember { mutableStateOf(sessionActive) }
+
+    val pinnedNodeId = rule?.allowedNodes?.firstOrNull()
+    val pinnedNodeMissing = kind == AppRuleKind.MANDATORY_NODE &&
+        externalNodes.none { it.id == pinnedNodeId }
 
     Column(
         modifier = Modifier
@@ -428,6 +505,91 @@ private fun AppRuleSheetContent(
                         },
                     )
                 }
+            }
+        }
+
+        if (!capturedByVpn && rule != null) {
+            QuietAlertStrip(
+                title = stringResource(R.string.apps_badge_outside_vpn),
+                body = stringResource(R.string.apps_rule_inactive_outside_vpn),
+                tone = SemanticTone.DEGRADED,
+            )
+        }
+        if (pinnedNodeMissing) {
+            QuietAlertStrip(
+                title = stringResource(R.string.banner_validation_title),
+                body = stringResource(R.string.apps_rule_missing_node),
+                tone = SemanticTone.BLOCKED,
+            )
+        }
+
+        QuietSectionHeader(title = stringResource(R.string.apps_what_happens), showTopDivider = true)
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            QuietChip("Internet", previewDest == PreviewDestinationKindDto.PUBLIC_V4) {
+                previewDest = PreviewDestinationKindDto.PUBLIC_V4
+                onPreviewRoute(PreviewDestinationKindDto.PUBLIC_V4, previewUseActive)
+            }
+            QuietChip("LAN", previewDest == PreviewDestinationKindDto.LAN_V4) {
+                previewDest = PreviewDestinationKindDto.LAN_V4
+                onPreviewRoute(PreviewDestinationKindDto.LAN_V4, previewUseActive)
+            }
+            if (sessionActive) {
+                QuietChip(stringResource(R.string.apps_preview_source_active), previewUseActive) {
+                    previewUseActive = true
+                    onPreviewRoute(previewDest, true)
+                }
+            }
+            QuietChip(stringResource(R.string.apps_preview_source_saved), !previewUseActive) {
+                previewUseActive = false
+                onPreviewRoute(previewDest, false)
+            }
+        }
+        OutlinedButton(
+            onClick = { onPreviewRoute(previewDest, previewUseActive) },
+            shape = RoundedCornerShape(999.dp),
+            border = BorderStroke(colors.borderWidth, colors.borderStrong),
+            modifier = Modifier.fillMaxWidth().heightIn(min = 44.dp),
+        ) {
+            Text(stringResource(R.string.dev_dry_run_btn), color = colors.fg)
+        }
+        when (routePreview) {
+            RoutePreviewState.Idle -> Unit
+            is RoutePreviewState.Unavailable -> {
+                QuietAlertStrip(
+                    title = stringResource(R.string.apps_preview_unavailable, routePreview.reasonCode),
+                    body = routePreview.detail ?: routePreview.reasonCode,
+                    tone = SemanticTone.DEGRADED,
+                )
+            }
+            is RoutePreviewState.Ready -> {
+                val r = routePreview.response
+                val previewTone = when (r.policyDecision) {
+                    "block", "invalid_scope" -> SemanticTone.BLOCKED
+                    "bypass_outside_vpn" -> SemanticTone.DIRECT
+                    "allow" -> if (r.selectedNodeId != null && r.selectedNodeId != "direct" && !r.selectedNodeId.startsWith("compat_")) {
+                        SemanticTone.PROTECTED
+                    } else {
+                        SemanticTone.DIRECT
+                    }
+                    else -> SemanticTone.NEUTRAL
+                }
+                QuietAlertStrip(
+                    title = buildString {
+                        append(r.policyDecision.uppercase())
+                        r.selectedNodeId?.let { append(" -> $it") }
+                        append(" [${r.reasonCode}]")
+                    },
+                    body = buildString {
+                        append("${r.scopeStatus.name.lowercase()} · ${r.evidence}")
+                        if (r.limitations.isNotEmpty()) {
+                            append(" (${r.limitations.joinToString(", ")})")
+                        }
+                    },
+                    tone = previewTone,
+                )
             }
         }
 

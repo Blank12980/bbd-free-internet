@@ -3,11 +3,105 @@ package org.bootfi.android.data
 import org.bootfi.android.model.AppRuleKind
 import org.bootfi.android.model.KillSwitchMode
 import org.bootfi.android.model.LanPolicy
+import org.bootfi.android.model.NetworkStateDto
 import org.bootfi.android.model.NodeHealthBadge
 import org.bootfi.android.model.NodeKind
 import org.bootfi.android.model.NodeStatusSnapshotDto
+import org.bootfi.android.model.PreviewDestinationKindDto
+import org.bootfi.android.model.PreviewOwnerKindDto
+import org.bootfi.android.model.PreviewRouteRequestDto
+import org.bootfi.android.model.PreviewRouteResponseDto
+import org.bootfi.android.model.PreviewSourceDto
 import org.bootfi.android.model.ProfileConfig
+import org.bootfi.android.model.RoutePreviewState
+import org.bootfi.android.model.SUPPORTED_PREVIEW_SCHEMA_VERSION
 import org.bootfi.android.model.ScopeConfig
+import org.bootfi.android.nativebridge.NativeEngine
+
+/**
+ * Returns true when at least one in-TUN policy rule requires BootFI to inspect LAN destinations
+ * inside Rust rather than excluding private subnets from Android `VpnService.Builder` (D4).
+ */
+fun ProfileConfig.requiresInTunLanEnforcement(): Boolean {
+    if (killSwitch == KillSwitchMode.STRICT) return true
+    if (!defaultRule.allowDirect ||
+        defaultRule.kind == AppRuleKind.BLOCKED ||
+        defaultRule.kind == AppRuleKind.MANDATORY_TUNNEL ||
+        defaultRule.kind == AppRuleKind.MANDATORY_NODE
+    ) {
+        return true
+    }
+    return appRules.values.any { rule ->
+        !rule.allowDirect ||
+            rule.kind == AppRuleKind.BLOCKED ||
+            rule.kind == AppRuleKind.MANDATORY_TUNNEL ||
+            rule.kind == AppRuleKind.MANDATORY_NODE
+    }
+}
+
+fun interface RoutePreviewBridge {
+    fun preview(sessionId: Long, requestJson: String): String?
+}
+
+object NativeRoutePreviewBridge : RoutePreviewBridge {
+    override fun preview(sessionId: Long, requestJson: String): String? =
+        runCatching { NativeEngine.nativePreviewRoute(sessionId, requestJson) }.getOrNull()
+}
+
+/**
+ * Side-effect-free client for Rust `PreviewRoute`. Never invents an `ALLOW` fallback verdict
+ * when JNI or schema support is unavailable (`D9`).
+ */
+object RoutePreviewEvaluator {
+    fun preview(
+        bridge: RoutePreviewBridge,
+        sessionId: Long?,
+        ownPackageName: String,
+        source: PreviewSourceDto,
+        profile: ProfileConfig,
+        networkState: NetworkStateDto,
+        owner: PreviewOwnerKindDto,
+        protocol: String,
+        destination: PreviewDestinationKindDto,
+        nowMs: Long = System.currentTimeMillis(),
+    ): RoutePreviewState {
+        if (source == PreviewSourceDto.ACTIVE_SESSION && (sessionId == null || sessionId <= 0L)) {
+            return RoutePreviewState.Unavailable("no_active_session")
+        }
+        val normalizedNet = if (networkState.transport == "none") {
+            networkState.copy(transport = "other", hasIpv4 = false, hasIpv6 = false)
+        } else {
+            networkState
+        }
+        val request = PreviewRouteRequestDto(
+            previewSchemaVersion = SUPPORTED_PREVIEW_SCHEMA_VERSION,
+            source = source,
+            ownPackageName = ownPackageName,
+            owner = owner,
+            proto = protocol.lowercase(),
+            destination = destination,
+            nowMs = nowMs,
+            profile = if (source == PreviewSourceDto.DRAFT_PROFILE) profile else null,
+            network = normalizedNet,
+        )
+        val rawJson = BootfiJson.encodeToString(PreviewRouteRequestDto.serializer(), request)
+        val rawResp = bridge.preview(sessionId ?: 0L, rawJson)
+            ?: return RoutePreviewState.Unavailable("jni_unavailable")
+
+        val parsed = runCatching {
+            BootfiJson.decodeFromString(PreviewRouteResponseDto.serializer(), rawResp)
+        }.getOrNull() ?: return RoutePreviewState.Unavailable("invalid_preview_response")
+
+        if (!parsed.ok || parsed.previewSchemaVersion != SUPPORTED_PREVIEW_SCHEMA_VERSION) {
+            return RoutePreviewState.Unavailable(parsed.reasonCode, parsed.error)
+        }
+        return RoutePreviewState.Ready(
+            response = parsed,
+            requestedProfileRevision = profile.revision,
+            requestedSource = source,
+        )
+    }
+}
 
 enum class TunReconfigAction {
     NO_OP,
@@ -38,7 +132,7 @@ object TunSignatureHash {
             is ScopeConfig.AllowList -> "AllowList" to s.packages.sorted()
         }
         val lanCidrs = if (profile.lanPolicy == LanPolicy.ALLOW_PRIVATE_SUBNETS &&
-            profile.killSwitch != KillSwitchMode.STRICT &&
+            !profile.requiresInTunLanEnforcement() &&
             apiLevel >= 33
         ) {
             buildList {
@@ -152,13 +246,11 @@ object PolicyDryRunEvaluator {
                 detail = "Физический интерфейс недоступен · соединение отклонено.",
             )
         }
-        val defaultMandatory = profile.defaultRule.kind == AppRuleKind.MANDATORY_TUNNEL ||
-            profile.defaultRule.kind == AppRuleKind.MANDATORY_NODE
         if (packageName == null) {
-            return if (profile.killSwitch == KillSwitchMode.STRICT || defaultMandatory) {
+            return if (profile.killSwitch != KillSwitchMode.AUTO_DIRECT_ALLOWED) {
                 DryRunResult(
                     tone = DryRunVerdictTone.BLOCKED,
-                    title = "BLOCK (Strict Fail-Closed)",
+                    title = "BLOCK (${profile.killSwitch.name} Fail-Closed)",
                     code = "UnknownOwnerFailClosed",
                     detail = "UID не определён ConnectivityManager — выход без владельца запрещён.",
                 )
@@ -167,7 +259,7 @@ object PolicyDryRunEvaluator {
                     tone = DryRunVerdictTone.DIRECT,
                     title = "DIRECT (${profile.killSwitch.name})",
                     code = "UnknownOwnerAllowed",
-                    detail = "Неизвестный UID разрешён напрямую, т.к. Kill Switch не STRICT.",
+                    detail = "Неизвестный UID разрешён напрямую в режиме AUTO_DIRECT_ALLOWED.",
                 )
             }
         }
@@ -201,27 +293,6 @@ object PolicyDryRunEvaluator {
             )
         }
 
-        if (destination == DryRunDestination.LAN) {
-            val lanDenied = profile.lanPolicy != LanPolicy.ALLOW_PRIVATE_SUBNETS ||
-                profile.killSwitch == KillSwitchMode.STRICT ||
-                isLockdownEnabled
-            return if (lanDenied) {
-                DryRunResult(
-                    tone = DryRunVerdictTone.BLOCKED,
-                    title = "BLOCK (LAN запрещён)",
-                    code = if (profile.killSwitch == KillSwitchMode.STRICT) "LanBlockedByStrict" else "LanPolicyDeny",
-                    detail = "Доступ к 192.168.1.1 запрещён политикой ${profile.killSwitch.name}.",
-                )
-            } else {
-                DryRunResult(
-                    tone = DryRunVerdictTone.DIRECT,
-                    title = "DIRECT (LAN)",
-                    code = "LanAllowedDirect",
-                    detail = "$packageName → 192.168.1.1 напрямую.",
-                )
-            }
-        }
-
         val rule = profile.appRules[packageName] ?: profile.defaultRule
         if (rule.kind == AppRuleKind.BLOCKED) {
             return DryRunResult(
@@ -230,6 +301,32 @@ object PolicyDryRunEvaluator {
                 code = "AppRuleBlocked",
                 detail = "Для $packageName установлено правило BLOCKED.",
             )
+        }
+
+        if (destination == DryRunDestination.LAN) {
+            val directLanAllowed = profile.lanPolicy == LanPolicy.ALLOW_PRIVATE_SUBNETS &&
+                profile.killSwitch != KillSwitchMode.STRICT &&
+                !isLockdownEnabled &&
+                (rule.kind == AppRuleKind.DIRECT_ONLY || (rule.kind == AppRuleKind.AUTO && rule.allowDirect))
+            if (profile.lanPolicy != LanPolicy.ALLOW_PRIVATE_SUBNETS ||
+                profile.killSwitch == KillSwitchMode.STRICT ||
+                isLockdownEnabled
+            ) {
+                return DryRunResult(
+                    tone = DryRunVerdictTone.BLOCKED,
+                    title = "BLOCK (LAN запрещён)",
+                    code = if (profile.killSwitch == KillSwitchMode.STRICT) "LanBlockedByStrict" else "LanPolicyDeny",
+                    detail = "Доступ к 192.168.1.1 запрещён политикой ${profile.killSwitch.name}.",
+                )
+            }
+            if (directLanAllowed) {
+                return DryRunResult(
+                    tone = DryRunVerdictTone.DIRECT,
+                    title = "DIRECT (LAN)",
+                    code = "LanAllowedDirect",
+                    detail = "$packageName → 192.168.1.1 напрямую.",
+                )
+            }
         }
         if (rule.kind == AppRuleKind.DIRECT_ONLY) {
             return if (profile.killSwitch == KillSwitchMode.STRICT) {
@@ -322,7 +419,7 @@ object PolicyDryRunEvaluator {
 
         if (rule.kind == AppRuleKind.MANDATORY_TUNNEL ||
             profile.killSwitch == KillSwitchMode.STRICT ||
-            (profile.killSwitch == KillSwitchMode.SELECTIVE && defaultMandatory)
+            (profile.killSwitch == KillSwitchMode.SELECTIVE && !rule.allowDirect)
         ) {
             return DryRunResult(
                 tone = DryRunVerdictTone.BLOCKED,

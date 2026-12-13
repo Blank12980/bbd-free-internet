@@ -40,6 +40,7 @@ import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.Description
 import androidx.compose.material.icons.outlined.Download
 import androidx.compose.material.icons.outlined.Language
+import androidx.compose.material.icons.outlined.Lock
 import androidx.compose.material.icons.outlined.MonitorHeart
 import androidx.compose.material.icons.outlined.Palette
 import androidx.compose.material.icons.outlined.Refresh
@@ -79,14 +80,17 @@ import org.bootfi.android.data.BootfiDefaultPresets
 import org.bootfi.android.data.BootfiErrorTranslator
 import org.bootfi.android.data.BootfiJson
 import org.bootfi.android.data.ImportApplyMode
+import org.bootfi.android.data.UpdateStatus
 import org.bootfi.android.data.formatBytesHuman
 import org.bootfi.android.model.AvailabilityDiagMode
 import org.bootfi.android.model.AvailabilityDiagReportDto
 import org.bootfi.android.model.DiagnosticExportState
 import org.bootfi.android.model.DiagnosticReportLevel
 import org.bootfi.android.model.EngineEventDto
+import org.bootfi.android.model.HistoryRetentionPolicy
 import org.bootfi.android.model.LocalCompatFormatters
 import org.bootfi.android.model.NodeKind
+import org.bootfi.android.model.PreviewDestinationKindDto
 import org.bootfi.android.model.ServiceCheckStatus
 import org.bootfi.android.model.ServiceTargetReportDto
 import org.bootfi.android.model.StrategyControlMode
@@ -115,7 +119,7 @@ import org.bootfi.android.ui.theme.LocalBootfiColors
 import java.text.DateFormat
 import java.util.Date
 
-enum class SystemDestination { HUB, NET, DIAGNOSTICS, PROFILES, UPDATES, DEV }
+enum class SystemDestination { HUB, NET, DIAGNOSTICS, PROFILES, PRIVACY, UPDATES, DEV }
 
 private enum class EventFilter { ALL, BLOCKED }
 
@@ -142,6 +146,7 @@ fun SystemScreen(
     onRefreshDiagnostics: (DiagnosticReportLevel) -> Unit,
     onCancelDiagnosticReport: () -> Unit,
     onSaveDiagnosticArtifact: (Uri, String) -> Unit,
+    onPreviewRoute: (String?, String, PreviewDestinationKindDto, Boolean) -> Unit,
     onRunAvailabilityDiagnostics: (AvailabilityDiagMode) -> Unit,
     onApplyRecommendedDesync: (TcpDesyncMode, Map<String, TcpDesyncMode>) -> Unit,
     onProbeAllNodes: () -> Unit,
@@ -176,6 +181,15 @@ fun SystemScreen(
     onCheckUpdates: () -> Unit,
     onDownloadInstallUpdate: () -> Unit,
     onSetAutoCheckUpdates: (Boolean) -> Unit,
+    onCancelUpdate: () -> Unit = {},
+    onSetBackgroundAutoTuneProbes: (Boolean) -> Unit = {},
+    onSetAllowExternalCfProxyRelay: (Boolean) -> Unit = {},
+    onSetRememberNetworkStrategies: (Boolean) -> Unit = {},
+    onSetHistoryRetentionPolicy: (HistoryRetentionPolicy) -> Unit = {},
+    onRevokeAllOptionalConsents: () -> Unit = {},
+    onNavigateApps: () -> Unit = {},
+    onNavigateConnections: () -> Unit = {},
+    onNavigateProtection: () -> Unit = {},
 ) {
     val colors = LocalBootfiColors.current
     var showLanguageDialog by remember { mutableStateOf(false) }
@@ -203,6 +217,7 @@ fun SystemScreen(
         SystemDestination.NET -> stringResource(R.string.settings_hub_net_title)
         SystemDestination.DIAGNOSTICS -> stringResource(R.string.settings_hub_diag_title)
         SystemDestination.PROFILES -> stringResource(R.string.settings_hub_profiles_title)
+        SystemDestination.PRIVACY -> stringResource(R.string.settings_hub_privacy_title)
         SystemDestination.UPDATES -> stringResource(R.string.settings_hub_updates_title)
         SystemDestination.DEV -> stringResource(R.string.settings_hub_dev_title)
     }
@@ -217,6 +232,7 @@ fun SystemScreen(
                 onRefreshDiagnostics = onRefreshDiagnostics,
                 onCancelDiagnosticReport = onCancelDiagnosticReport,
                 onSaveDiagnosticArtifact = onSaveDiagnosticArtifact,
+                onPreviewRoute = onPreviewRoute,
                 onRunAvailabilityDiagnostics = onRunAvailabilityDiagnostics,
                 onApplyRecommendedDesync = onApplyRecommendedDesync,
                 onProbeAllNodes = onProbeAllNodes,
@@ -257,6 +273,22 @@ fun SystemScreen(
                 onApplyBuiltinPreset = onApplyBuiltinPreset,
                 onPushToast = onPushToast,
             )
+            SystemDestination.PRIVACY -> PrivacyCenterScreen(
+                state = state,
+                onSetAutoCheckUpdates = onSetAutoCheckUpdates,
+                onSetBackgroundAutoTuneProbes = onSetBackgroundAutoTuneProbes,
+                onSetAllowExternalCfProxyRelay = onSetAllowExternalCfProxyRelay,
+                onSetRememberNetworkStrategies = onSetRememberNetworkStrategies,
+                onSetHistoryRetentionPolicy = onSetHistoryRetentionPolicy,
+                onRevokeAllOptionalConsents = onRevokeAllOptionalConsents,
+                onClearLearnedNetworks = onClearLearnedNetworks,
+                onOpenUpdates = { onSelectDestination(SystemDestination.UPDATES) },
+                onOpenNetworkSettings = { onSelectDestination(SystemDestination.NET) },
+                onOpenDiagnostics = { onSelectDestination(SystemDestination.DIAGNOSTICS) },
+                onNavigateApps = onNavigateApps,
+                onNavigateConnections = onNavigateConnections,
+                onNavigateProtection = onNavigateProtection,
+            )
             SystemDestination.UPDATES -> UpdatesSubSection(
                 state = state,
                 onVersionTapped = {
@@ -269,6 +301,7 @@ fun SystemScreen(
                 onCheckUpdates = onCheckUpdates,
                 onDownloadInstallUpdate = onDownloadInstallUpdate,
                 onSetAutoCheckUpdates = onSetAutoCheckUpdates,
+                onCancelUpdate = onCancelUpdate,
             )
             SystemDestination.DEV -> DeveloperSection(
                 state = state,
@@ -285,6 +318,7 @@ fun SystemScreen(
                 onClearProbes = onClearProbes,
                 onPushToast = onPushToast,
                 onBuildDiagnosticsReport = onRefreshDiagnostics,
+                onPreviewRoute = onPreviewRoute,
             )
         }
     }
@@ -484,7 +518,20 @@ private fun SettingsHubMenu(
     }
 
     QuietSectionHeader(title = stringResource(R.string.settings_cat_app), showTopDivider = true)
+    val enabledBgCount = listOf(
+        state.privacyConsents.autoCheckUpdates,
+        state.privacyConsents.backgroundAutoTuneProbes,
+        state.privacyConsents.allowExternalCfProxyRelay,
+    ).count { it }
     Column {
+        SettingsHubRow(
+            icon = Icons.Outlined.Lock,
+            title = stringResource(R.string.settings_hub_privacy_title),
+            subtitle = stringResource(R.string.settings_hub_privacy_sub_fmt, enabledBgCount),
+            selected = selectedDestination == SystemDestination.PRIVACY,
+            showDivider = true,
+            onClick = { onSelectDestination(SystemDestination.PRIVACY) },
+        )
         SettingsHubRow(
             icon = Icons.Outlined.SystemUpdate,
             title = stringResource(R.string.settings_hub_updates_title),
@@ -643,6 +690,7 @@ private fun LogSubSection(
     onRefreshDiagnostics: (DiagnosticReportLevel) -> Unit,
     onCancelDiagnosticReport: () -> Unit,
     onSaveDiagnosticArtifact: (Uri, String) -> Unit,
+    onPreviewRoute: (String?, String, PreviewDestinationKindDto, Boolean) -> Unit,
     onRunAvailabilityDiagnostics: (AvailabilityDiagMode) -> Unit,
     onApplyRecommendedDesync: (TcpDesyncMode, Map<String, TcpDesyncMode>) -> Unit,
     onProbeAllNodes: () -> Unit,
@@ -1892,9 +1940,37 @@ private fun UpdatesSubSection(
     onCheckUpdates: () -> Unit,
     onDownloadInstallUpdate: () -> Unit,
     onSetAutoCheckUpdates: (Boolean) -> Unit,
+    onCancelUpdate: () -> Unit,
 ) {
     val colors = LocalBootfiColors.current
     val context = LocalContext.current
+    val statusText = when (state.updateStatus) {
+        UpdateStatus.NOT_CHECKED -> stringResource(R.string.upd_status_not_checked)
+        UpdateStatus.CHECKING -> stringResource(R.string.upd_status_checking)
+        UpdateStatus.UP_TO_DATE -> stringResource(R.string.upd_status_up_to_date)
+        UpdateStatus.AVAILABLE -> stringResource(R.string.upd_status_available)
+        UpdateStatus.DOWNLOADING -> stringResource(R.string.upd_status_downloading)
+        UpdateStatus.VERIFYING -> stringResource(R.string.upd_status_verifying)
+        UpdateStatus.READY_TO_INSTALL -> stringResource(R.string.upd_status_ready_install)
+        UpdateStatus.CANCELLED -> stringResource(R.string.upd_status_cancelled)
+        UpdateStatus.FAILED -> stringResource(R.string.upd_status_failed)
+    }
+    val statusTone = when (state.updateStatus) {
+        UpdateStatus.UP_TO_DATE,
+        UpdateStatus.AVAILABLE,
+        UpdateStatus.READY_TO_INSTALL,
+        -> SemanticTone.PROTECTED
+        UpdateStatus.FAILED -> SemanticTone.BLOCKED
+        UpdateStatus.CHECKING,
+        UpdateStatus.DOWNLOADING,
+        UpdateStatus.VERIFYING,
+        UpdateStatus.CANCELLED,
+        UpdateStatus.NOT_CHECKED,
+        -> SemanticTone.NEUTRAL
+    }
+    val lastCheckText = state.privacyConsents.lastAutoUpdateCheckMs?.let {
+        DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT).format(Date(it))
+    } ?: stringResource(R.string.privacy_last_unknown)
 
     QuietSectionHeader(title = stringResource(R.string.adv_updates_title))
     Column {
@@ -1911,6 +1987,12 @@ private fun UpdatesSubSection(
             showDivider = false,
         )
     }
+
+    QuietAlertStrip(
+        title = "${stringResource(R.string.upd_status_prefix)}: $statusText",
+        body = "${stringResource(R.string.privacy_last_observed_fmt, lastCheckText)}\n${stringResource(R.string.upd_security_note)}",
+        tone = statusTone,
+    )
 
     Row(
         modifier = Modifier.fillMaxWidth(),
@@ -1929,14 +2011,25 @@ private fun UpdatesSubSection(
             }
             Text(if (state.updateChecking) stringResource(R.string.probing) else stringResource(R.string.action_check_updates))
         }
-        val releaseUrl = state.updateInfo?.htmlUrl ?: "https://github.com/${BuildConfig.GITHUB_REPO}/releases"
-        OutlinedButton(
-            onClick = { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(releaseUrl))) },
-            shape = RoundedCornerShape(999.dp),
-            border = BorderStroke(colors.borderWidth, colors.borderStrong),
-            modifier = Modifier.weight(1f).heightIn(min = 48.dp),
-        ) {
-            Text(stringResource(R.string.action_open_release), color = colors.fg)
+        if (state.updateChecking || state.updateDownloading) {
+            OutlinedButton(
+                onClick = onCancelUpdate,
+                shape = RoundedCornerShape(999.dp),
+                border = BorderStroke(colors.borderWidth, colors.borderStrong),
+                modifier = Modifier.weight(1f).heightIn(min = 48.dp),
+            ) {
+                Text(stringResource(R.string.upd_action_cancel), color = colors.fg)
+            }
+        } else {
+            val releaseUrl = state.updateInfo?.htmlUrl ?: "https://github.com/${BuildConfig.GITHUB_REPO}/releases"
+            OutlinedButton(
+                onClick = { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(releaseUrl))) },
+                shape = RoundedCornerShape(999.dp),
+                border = BorderStroke(colors.borderWidth, colors.borderStrong),
+                modifier = Modifier.weight(1f).heightIn(min = 48.dp),
+            ) {
+                Text(stringResource(R.string.action_open_release), color = colors.fg)
+            }
         }
     }
 
@@ -1962,7 +2055,7 @@ private fun UpdatesSubSection(
                 progress = prog?.fraction,
                 reducedMotion = state.dev.reducedMotion,
             )
-        } else {
+        } else if (state.updateStatus == UpdateStatus.UP_TO_DATE) {
             Text(stringResource(R.string.adv_update_latest), style = MaterialTheme.typography.labelMedium, color = colors.fgMuted)
         }
     }
@@ -1972,9 +2065,14 @@ private fun UpdatesSubSection(
             "UP_TO_DATE" -> stringResource(R.string.adv_update_latest)
             "INSTALL_LAUNCHED" -> stringResource(R.string.adv_update_verified)
             "INSTALL_PERM_NEEDED" -> stringResource(R.string.adv_update_perm_needed)
+            "CANCELLED" -> stringResource(R.string.upd_status_cancelled)
             else -> msg
         }
-        Text(text, style = MaterialTheme.typography.labelMedium, color = colors.fgMuted)
+        Text(
+            text = text,
+            style = MaterialTheme.typography.labelMedium,
+            color = if (state.updateStatus == UpdateStatus.FAILED) colors.errFg else colors.fgMuted,
+        )
     }
 
     QuietSectionHeader(title = stringResource(R.string.appearance_title), showTopDivider = true)

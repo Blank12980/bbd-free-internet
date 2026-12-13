@@ -413,7 +413,12 @@ pub fn validate_profile(profile: &ProfileConfig, own_package_name: &str) -> Vali
                 }
             }
         }
-        crate::config::DnsConfig::DoH { url, bootstrap_ips } => {
+        crate::config::DnsConfig::DoH {
+            url,
+            bootstrap_ips,
+            backup_doh,
+            ..
+        } => {
             if !url.starts_with("https://") {
                 errors.push(ValidationError {
                     path: "dns.url".to_string(),
@@ -430,11 +435,31 @@ pub fn validate_profile(profile: &ProfileConfig, own_package_name: &str) -> Vali
                     });
                 }
             }
+            for (idx, ep) in backup_doh.iter().enumerate() {
+                if !ep.url.starts_with("https://") {
+                    errors.push(ValidationError {
+                        path: format!("dns.backup_doh[{idx}].url"),
+                        code: ValidationCode::InvalidAddress,
+                        message: "Backup DoH URL must start with https://".to_string(),
+                    });
+                }
+                for ip in &ep.bootstrap_ips {
+                    if ip.parse::<IpAddr>().is_err() {
+                        errors.push(ValidationError {
+                            path: format!("dns.backup_doh[{idx}].bootstrap_ips"),
+                            code: ValidationCode::InvalidAddress,
+                            message: format!("Invalid backup bootstrap IP '{ip}'"),
+                        });
+                    }
+                }
+            }
         }
         crate::config::DnsConfig::DoT {
             host,
             port,
             bootstrap_ips,
+            backup_doh,
+            ..
         } => {
             if host.trim().is_empty() || *port == 0 {
                 errors.push(ValidationError {
@@ -450,6 +475,24 @@ pub fn validate_profile(profile: &ProfileConfig, own_package_name: &str) -> Vali
                         code: ValidationCode::InvalidAddress,
                         message: format!("Invalid bootstrap IP '{ip}'"),
                     });
+                }
+            }
+            for (idx, ep) in backup_doh.iter().enumerate() {
+                if !ep.url.starts_with("https://") {
+                    errors.push(ValidationError {
+                        path: format!("dns.backup_doh[{idx}].url"),
+                        code: ValidationCode::InvalidAddress,
+                        message: "Backup DoH URL must start with https://".to_string(),
+                    });
+                }
+                for ip in &ep.bootstrap_ips {
+                    if ip.parse::<IpAddr>().is_err() {
+                        errors.push(ValidationError {
+                            path: format!("dns.backup_doh[{idx}].bootstrap_ips"),
+                            code: ValidationCode::InvalidAddress,
+                            message: format!("Invalid backup bootstrap IP '{ip}'"),
+                        });
+                    }
                 }
             }
         }

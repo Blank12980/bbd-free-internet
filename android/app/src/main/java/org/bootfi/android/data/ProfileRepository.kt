@@ -9,9 +9,11 @@ import kotlinx.serialization.json.Json
 import org.bootfi.android.model.CURRENT_CONTAINER_VERSION
 import org.bootfi.android.model.CURRENT_PRESET_BASE_VERSION
 import org.bootfi.android.model.ConfirmedProfileSnapshot
+import org.bootfi.android.model.HistoryRetentionPolicy
 import org.bootfi.android.model.NodeKind
 import org.bootfi.android.model.OperationJournalEntry
 import org.bootfi.android.model.PresetUpgradeProposal
+import org.bootfi.android.model.PrivacyConsentState
 import org.bootfi.android.model.ProfileConfig
 import org.bootfi.android.model.ProfileContainerV2
 import org.bootfi.android.model.ProfileLoadResult
@@ -47,6 +49,28 @@ object ProfileSanitizer {
             ScopeConfig.AllApps -> ScopeConfig.AllApps
         }
         return profile.copy(scope = scope)
+    }
+
+    /**
+     * Masks external CF proxy relay usage unless local consent explicitly allows it (`B07`).
+     * Does not mutate stored profiles or imported drafts on disk.
+     */
+    fun applyConsentMask(profile: ProfileConfig, consents: PrivacyConsentState): ProfileConfig {
+        if (consents.allowExternalCfProxyRelay) return profile
+        val needsMask = profile.nodes.any {
+            (it.kind as? NodeKind.LocalCompat)?.telegramCfProxyEnabled == true
+        }
+        if (!needsMask) return profile
+        return profile.copy(
+            nodes = profile.nodes.map { node ->
+                val compat = node.kind as? NodeKind.LocalCompat ?: return@map node
+                if (!compat.telegramCfProxyEnabled) {
+                    node
+                } else {
+                    node.copy(kind = compat.copy(telegramCfProxyEnabled = false))
+                }
+            },
+        )
     }
 
     fun collectSecretRefs(profile: ProfileConfig): Set<String> {
@@ -883,10 +907,44 @@ class ProfileRepository(
         storage.putBoolean(KEY_START_ON_BOOT, enabled)
     }
 
-    fun isAutoCheckUpdatesEnabled(): Boolean = storage.getBoolean(KEY_AUTO_CHECK_UPDATES, true)
+    fun getPrivacyConsents(): PrivacyConsentState {
+        val raw = storage.getString(KEY_PRIVACY_CONSENTS_V1)
+        if (!raw.isNullOrBlank()) {
+            val decoded = runCatching { BootfiJson.decodeFromString<PrivacyConsentState>(raw) }.getOrNull()
+            if (decoded != null) return decoded
+        }
+        val legacyAutoUpdates = storage.getBoolean(KEY_AUTO_CHECK_UPDATES, true)
+        val initial = PrivacyConsentState(autoCheckUpdates = legacyAutoUpdates)
+        savePrivacyConsents(initial)
+        return initial
+    }
+
+    fun savePrivacyConsents(state: PrivacyConsentState) {
+        storage.putString(KEY_PRIVACY_CONSENTS_V1, BootfiJson.encodeToString(state))
+        storage.putBoolean(KEY_AUTO_CHECK_UPDATES, state.autoCheckUpdates)
+    }
+
+    fun updatePrivacyConsents(transform: (PrivacyConsentState) -> PrivacyConsentState): PrivacyConsentState {
+        val current = getPrivacyConsents()
+        val updatedRaw = transform(current)
+        val policyChanged = updatedRaw.autoCheckUpdates != current.autoCheckUpdates ||
+            updatedRaw.backgroundAutoTuneProbes != current.backgroundAutoTuneProbes ||
+            updatedRaw.allowExternalCfProxyRelay != current.allowExternalCfProxyRelay ||
+            updatedRaw.rememberNetworkStrategies != current.rememberNetworkStrategies ||
+            updatedRaw.historyRetention != current.historyRetention
+        val finalState = if (policyChanged && updatedRaw.consentRevision == current.consentRevision) {
+            updatedRaw.copy(consentRevision = current.consentRevision + 1L)
+        } else {
+            updatedRaw
+        }
+        savePrivacyConsents(finalState)
+        return finalState
+    }
+
+    fun isAutoCheckUpdatesEnabled(): Boolean = getPrivacyConsents().autoCheckUpdates
 
     fun setAutoCheckUpdatesEnabled(enabled: Boolean) {
-        storage.putBoolean(KEY_AUTO_CHECK_UPDATES, enabled)
+        updatePrivacyConsents { it.copy(autoCheckUpdates = enabled) }
     }
 
     fun getThemeMode(): String = storage.getString(KEY_THEME_MODE) ?: "system"
@@ -1022,6 +1080,7 @@ class ProfileRepository(
         const val KEY_ONBOARDING_DONE = "onboarding_done_v1"
         const val KEY_START_ON_BOOT = "start_on_boot_v1"
         const val KEY_AUTO_CHECK_UPDATES = "auto_check_updates_v1"
+        const val KEY_PRIVACY_CONSENTS_V1 = "privacy_consents_v1"
         const val KEY_SAVED_PROFILES_LIST = "saved_profiles_v1"
         const val KEY_THEME_MODE = "ui_theme_mode_v1"
         const val KEY_ACCENT_HEX = "ui_accent_hex_v1"

@@ -46,6 +46,7 @@ import org.bootfi.android.data.SecretStore
 import org.bootfi.android.data.TunReconfigAction
 import org.bootfi.android.data.TunRebuildClassifier
 import org.bootfi.android.data.TunSignatureHash
+import org.bootfi.android.data.requiresInTunLanEnforcement
 import org.bootfi.android.model.AutoTunePhase
 import org.bootfi.android.model.AutoTuneSnapshot
 import org.bootfi.android.model.AvailabilityDiagMode
@@ -90,6 +91,7 @@ data class ServiceSnapshot(
     val profileSyncSeq: Long = 0L,
     val autoTune: AutoTuneSnapshot = AutoTuneSnapshot(),
     val applyStatus: ApplyStatusSnapshot = ApplyStatusSnapshot(),
+    val missingScopePackages: Int = 0,
 )
 
 private sealed class VpnCommand(val commandId: Long) {
@@ -554,7 +556,9 @@ class BootfiVpnService : VpnService() {
             return false
         }
 
-        val cfgJson = BootfiJson.encodeToString(profile)
+        val consents = profileRepo.getPrivacyConsents()
+        val runtimeProfile = ProfileSanitizer.applyConsentMask(profile, consents)
+        val cfgJson = BootfiJson.encodeToString(runtimeProfile)
         val callbacks = object : NativeCallbacks {
             override fun protectSocket(fd: Int): Boolean = protect(fd)
 
@@ -609,7 +613,7 @@ class BootfiVpnService : VpnService() {
             }
 
             activeSessionId = resp.sessionId
-            activeSessionProfile = profile
+            activeSessionProfile = runtimeProfile
             activeTunSignature = tunSig
             applyTracker.onApplySucceeded(attempt, policyVersion = 1L)
             lifecycleState = if (isReconfigure) {
@@ -719,7 +723,7 @@ class BootfiVpnService : VpnService() {
 
     private fun handleReloadCommand() {
         val sid = activeSessionId
-        val readyProfile = loadReadyProfileForVpn().getOrElse { err ->
+        val readyProfileRaw = loadReadyProfileForVpn().getOrElse { err ->
             val reason = (err as? VpnPreflightException)?.stopReason ?: VpnStopReason.RECOVERY_REQUIRED
             applyTracker.onRecoveryRequired()
             updateGlobalState {
@@ -731,6 +735,10 @@ class BootfiVpnService : VpnService() {
             }
             return
         }
+        val readyProfile = ProfileSanitizer.applyConsentMask(
+            readyProfileRaw,
+            profileRepo.getPrivacyConsents(),
+        )
 
         if (sid == null) {
             applyTracker.onDesiredProfileChanged(readyProfile, serviceRunning = false)
@@ -869,9 +877,9 @@ class BootfiVpnService : VpnService() {
             builder.addDnsServer("fd00:b007::2")
         }
 
-        // Never exclude LAN subnets when KillSwitchMode.STRICT is enabled.
+        // Exclude LAN subnets ONLY when no in-TUN rule requires Rust interception (D4).
         if (profile.lanPolicy == LanPolicy.ALLOW_PRIVATE_SUBNETS &&
-            profile.killSwitch != KillSwitchMode.STRICT &&
+            !profile.requiresInTunLanEnforcement() &&
             Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
         ) {
             val lanPrefixes = buildList {
@@ -899,30 +907,41 @@ class BootfiVpnService : VpnService() {
             runCatching { builder.setUnderlyingNetworks(nets) }
         }
 
+        var missingCount = 0
         when (val scope = profile.scope) {
             ScopeConfig.AllApps -> {
                 runCatching { builder.addDisallowedApplication(packageName) }
             }
             is ScopeConfig.DenyList -> {
-                (scope.packages + packageName).forEach { pkg ->
-                    runCatching { builder.addDisallowedApplication(pkg) }
+                runCatching { builder.addDisallowedApplication(packageName) }
+                scope.packages.filter { it != packageName }.forEach { pkg ->
+                    if (runCatching { builder.addDisallowedApplication(pkg) }.isFailure) {
+                        missingCount += 1
+                    }
                 }
             }
             is ScopeConfig.AllowList -> {
                 val allowedTargets = scope.packages.filter { it != packageName }
-                if (allowedTargets.isEmpty()) return null
+                if (allowedTargets.isEmpty()) {
+                    updateGlobalState { it.copy(missingScopePackages = scope.packages.size) }
+                    return null
+                }
                 var appliedCount = 0
                 allowedTargets.forEach { pkg ->
                     if (runCatching { builder.addAllowedApplication(pkg) }.isSuccess) {
                         appliedCount += 1
+                    } else {
+                        missingCount += 1
                     }
                 }
                 if (appliedCount == 0) {
+                    updateGlobalState { it.copy(missingScopePackages = missingCount) }
                     // Fail closed: never let an empty AllowList quietly fall back to AllApps!
                     return null
                 }
             }
         }
+        updateGlobalState { it.copy(missingScopePackages = missingCount) }
 
         return runCatching { builder.establish() }.getOrNull()
     }
@@ -1104,11 +1123,16 @@ class BootfiVpnService : VpnService() {
                 prevCompatSuccessCount = 0L
             }
 
-            val learned = netKey?.let { profileRepo.loadLearnedNetworkStrategy(it) }
+            val consents = profileRepo.getPrivacyConsents()
+            val learned = if (consents.rememberNetworkStrategies) {
+                netKey?.let { profileRepo.loadLearnedNetworkStrategy(it) }
+            } else {
+                null
+            }
             val nowMs = System.currentTimeMillis()
             var workingProfile = profile
 
-            // 1. Instant phase: apply learned strategy for known network, or reset stale foreign mode to AUTO.
+            // 1. Instant phase: apply learned strategy for known network (if remembered), or reset stale mode to AUTO.
             if (!forceProbe && learned != null) {
                 val restoredNodes = AutonomousStrategyPlanner.applyLearnedStrategy(workingProfile, learned)
                 if (restoredNodes != workingProfile.nodes) {
@@ -1121,7 +1145,8 @@ class BootfiVpnService : VpnService() {
                 val compatNow = workingProfile.nodes.sortedBy { it.priority }.firstNotNullOfOrNull {
                     it.kind as? NodeKind.LocalCompat
                 }
-                val needsBgRefresh = AutonomousStrategyPlanner.shouldRefreshCachedStrategy(learned, nowMs)
+                val needsBgRefresh = consents.backgroundAutoTuneProbes &&
+                    AutonomousStrategyPlanner.shouldRefreshCachedStrategy(learned, nowMs)
                 updateGlobalState { cur ->
                     cur.copy(
                         autoTune = cur.autoTune.copy(
@@ -1153,12 +1178,40 @@ class BootfiVpnService : VpnService() {
                 commandChannel.trySend(VpnCommand.ReloadPolicy(commandSeq.incrementAndGet()))
             }
 
+            if (!forceProbe && !consents.backgroundAutoTuneProbes) {
+                val compatIdle = workingProfile.nodes.sortedBy { it.priority }.firstNotNullOfOrNull {
+                    it.kind as? NodeKind.LocalCompat
+                }
+                updateGlobalState { cur ->
+                    cur.copy(
+                        autoTune = cur.autoTune.copy(
+                            controlMode = controlMode,
+                            phase = AutoTunePhase.IDLE,
+                            networkTransport = net.transport,
+                            networkKey = netKey,
+                            activeGlobalMode = compatIdle?.desyncMode ?: TcpDesyncMode.AUTO,
+                            activeCategoryModes = compatIdle?.sniStrategyMap.orEmpty(),
+                            services = AutonomousStrategyPlanner.buildServiceBadges(
+                                cur.autoTune.lastReport,
+                                learned,
+                                workingProfile,
+                            ),
+                            nextRetryAtMs = null,
+                            learnedNetworksCount = learnedCount,
+                        ),
+                    )
+                }
+                return@launch
+            }
+
             if (!forceProbe && netKey != null) {
                 val lastProbeAt = lastAutoProbeMsByKey[netKey] ?: 0L
                 if (nowMs - lastProbeAt < AutonomousStrategyPlanner.MIN_RETUNE_COOLDOWN_MS) {
                     return@launch
                 }
             }
+
+            profileRepo.updatePrivacyConsents { it.copy(lastActiveProbeMs = nowMs) }
 
             // 2. Single-flight background FULL DPI probing & autonomous strategy update.
             val probeCompat = workingProfile.nodes.sortedBy { it.priority }
@@ -1286,7 +1339,7 @@ class BootfiVpnService : VpnService() {
                 report = parsed,
                 nowMs = finishedAtMs,
             )
-            if (netKey != null) {
+            if (netKey != null && profileRepo.getPrivacyConsents().rememberNetworkStrategies) {
                 profileRepo.saveLearnedNetworkStrategy(netKey, newLearned)
             }
             var finalProfile = latestProfile

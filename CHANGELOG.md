@@ -17,6 +17,14 @@
 - **Безопасный экспорт диагностики и обновление списков CF Proxy без побочных эффектов (`DiagnosticReportBuilder`, `CfProxyDomainUpdater`):**
   - Удалена подмена диагностического отчёта экспортом полного профиля; добавлен pipeline сборки обезличенных диагностических отчётов по белому списку (`MINIMAL` / `STANDARD` / `EXTENDED`, `<= 64 KiB`) с защитой от гонок (`DiagnosticExportCoordinator`) и разделением UI-действий.
   - Обновление списка доменов CF Proxy теперь загружает черновик `CfProxyRefreshDraft` с diff-предпросмотром (`+N / -M`) без автоматического включения моста, создания узлов или запуска `AutoTune`.
+- **Единый приоритет политики, честный предпросмотр маршрутов и защита LAN (`bootfi-policy`, `nativePreviewRoute`, `AppsScreen`):**
+  - В `evaluate_policy()` зафиксирован порядок приоритетов: запрет IPv6, явные `Blocked`/`UnknownOwnerFailClosed` и несовместимый с `MandatoryTunnel`/`allow_direct=false` выход проверяются **до** исключения частных подсетей LAN; в `BootfiVpnService` глобальный LAN `excludeRoute` подавляется при `requiresInTunLanEnforcement()`.
+  - Добавлен общий read-only движок предпросмотра (`select_route_readonly`, `PreviewRouteRequest`/`Response`, `nativePreviewRoute`), убраны ложные fallback-вердикты `ALLOW` при недоступном JNI и доработан `AppsScreen` (статистика охвата, фильтры `Вне VPN`/`Свои правила`, индикация конфликтов и кнопка «Что произойдёт?»).
+- **Управляемый DNS failover, ограниченный DNS-кэш и статус резолвера (`DnsFallbackMode`, `IsolatedDnsCache`, `DnsRuntimeStatus`, `ProtectionScreen`):**
+  - Разделены режимы резервного DNS (`Strict`, `Balanced` по умолчанию с шифрованными backup DoH и без открытого UDP, `MaxAvailability` с явным opt-in для UDP), добавлено немедленное прерывание при `TlsCert`, ограниченный `IsolatedDnsCache` (2048 записей / 2 МиБ, пропуск `TTL=0`), изоляция кэша по `dns_fingerprint` и эпохе `live_context_epoch` и вывод `DnsRuntimeStatus` в `ProtectionScreen`.
+- **Центр приватности, локальные согласия, черновиковый онбординг и усиленный `GitHubUpdater` (`PrivacyCenterScreen`, `OnboardingScreen`, `OutboundEndpointRegistry`):**
+  - Вынесено локальное состояние согласий `PrivacyConsentState` (`privacy_consents_v1`: автообновления включены по умолчанию, фоновые DPI-пробы, внешний CF Proxy, память сетей и история отключены/ограничены сессией до явного согласия), реестр получателей `OutboundEndpointRegistry`, маскирование runtime CF Proxy (`applyConsentMask`) и немедленный отзыв без смены `StrategyControlMode`.
+  - Онбординг переведён на локальный черновик с офлайн-завершением («Сохранить и запустить» / «Сохранить без запуска») и диалогом подтверждения разовой проверки (`ActiveProbeConsentDialog`); `GitHubUpdater` усилен проверкой хостов HTTPS GitHub, ограничением редиректов/размеров, отменой и верификацией пакета, версии и подписи APK.
 
 ## [0.3.0] - 2026-12-13
 

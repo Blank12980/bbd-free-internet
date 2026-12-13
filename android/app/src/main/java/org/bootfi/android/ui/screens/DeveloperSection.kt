@@ -49,13 +49,12 @@ import org.bootfi.android.BuildConfig
 import org.bootfi.android.R
 import org.bootfi.android.data.DryRunDestination
 import org.bootfi.android.data.DryRunProtocol
-import org.bootfi.android.data.DryRunResult
-import org.bootfi.android.data.DryRunVerdictTone
-import org.bootfi.android.data.PolicyDryRunEvaluator
 import org.bootfi.android.data.TunSignatureHash
 import org.bootfi.android.model.DiagnosticExportState
 import org.bootfi.android.model.DiagnosticReportLevel
 import org.bootfi.android.model.NodeHealthBadge
+import org.bootfi.android.model.PreviewDestinationKindDto
+import org.bootfi.android.model.RoutePreviewState
 import org.bootfi.android.service.BootfiSurfaceProjection
 import org.bootfi.android.service.QuickTilePolicy
 import org.bootfi.android.service.VpnRunState
@@ -91,6 +90,7 @@ fun DeveloperSection(
     onClearProbes: () -> Unit,
     onPushToast: (title: String, detail: String?, tone: ToastTone, actionLabel: String?, onAction: (() -> Unit)?) -> Unit,
     onBuildDiagnosticsReport: (DiagnosticReportLevel) -> Unit,
+    onPreviewRoute: (String?, String, PreviewDestinationKindDto, Boolean) -> Unit,
 ) {
     val colors = LocalBootfiColors.current
     val context = LocalContext.current
@@ -99,7 +99,6 @@ fun DeveloperSection(
     var dryPkg by remember { mutableStateOf<String?>(state.installedApps.firstOrNull()?.packageName) }
     var dryProto by remember { mutableStateOf(DryRunProtocol.TCP) }
     var dryDest by remember { mutableStateOf(DryRunDestination.PUBLIC) }
-    var dryResult by remember { mutableStateOf<DryRunResult?>(null) }
     var appMenuOpen by remember { mutableStateOf(false) }
 
     val wcagRatio = BootfiContrastSolver.contrastRatio(colors.accentFg.toArgb(), colors.bg.toArgb())
@@ -326,16 +325,18 @@ fun DeveloperSection(
             )
             Button(
                 onClick = {
-                    dryResult = PolicyDryRunEvaluator.evaluate(
-                        profile = state.profile,
-                        isVpnActive = isRun,
-                        isLockdownEnabled = state.service.isLockdownEnabled,
-                        baseNetworkLost = d.simulateOffline,
-                        nodeStatuses = state.service.diagnostics.nodes,
-                        packageName = dryPkg,
-                        protocol = dryProto,
-                        destination = dryDest,
-                    )
+                    val destDto = when (dryDest) {
+                        DryRunDestination.PUBLIC -> PreviewDestinationKindDto.PUBLIC_V4
+                        DryRunDestination.LAN -> PreviewDestinationKindDto.LAN_V4
+                        DryRunDestination.IPV6 -> PreviewDestinationKindDto.PUBLIC_V6
+                    }
+                    val protoDto = if (dryProto == DryRunProtocol.UDP || dryProto == DryRunProtocol.DNS) "udp" else "tcp"
+                    val finalDest = if (dryProto == DryRunProtocol.DNS) {
+                        PreviewDestinationKindDto.VIRTUAL_DNS
+                    } else {
+                        destDto
+                    }
+                    onPreviewRoute(dryPkg, protoDto, finalDest, isRun)
                 },
                 shape = RoundedCornerShape(999.dp),
                 colors = ButtonDefaults.buttonColors(containerColor = colors.accent, contentColor = colors.onAccent),
@@ -344,18 +345,41 @@ fun DeveloperSection(
                 Text(stringResource(R.string.dev_dry_run_btn))
             }
 
-            dryResult?.let { res ->
-                val tone = when (res.tone) {
-                    DryRunVerdictTone.PROTECTED -> SemanticTone.PROTECTED
-                    DryRunVerdictTone.DIRECT -> SemanticTone.DIRECT
-                    DryRunVerdictTone.BLOCKED -> SemanticTone.BLOCKED
-                    DryRunVerdictTone.NEUTRAL -> SemanticTone.NEUTRAL
+            when (val preview = state.routePreview) {
+                RoutePreviewState.Idle -> Unit
+                is RoutePreviewState.Unavailable -> {
+                    QuietAlertStrip(
+                        title = stringResource(R.string.apps_preview_unavailable, preview.reasonCode),
+                        body = preview.detail ?: preview.reasonCode,
+                        tone = SemanticTone.DEGRADED,
+                    )
                 }
-                QuietAlertStrip(
-                    title = "${res.title} [${res.code}]",
-                    body = res.detail,
-                    tone = tone,
-                )
+                is RoutePreviewState.Ready -> {
+                    val r = preview.response
+                    val tone = when (r.policyDecision) {
+                        "block", "invalid_scope" -> SemanticTone.BLOCKED
+                        "bypass_outside_vpn" -> SemanticTone.DIRECT
+                        "allow" -> if (r.selectedNodeId != null && r.selectedNodeId != "direct" && !r.selectedNodeId.startsWith("compat_")) {
+                            SemanticTone.PROTECTED
+                        } else {
+                            SemanticTone.DIRECT
+                        }
+                        else -> SemanticTone.NEUTRAL
+                    }
+                    val title = buildString {
+                        append(r.policyDecision.uppercase())
+                        r.selectedNodeId?.let { append(" -> $it") }
+                        append(" [${r.reasonCode}]")
+                    }
+                    val body = buildString {
+                        append("scope=${r.scopeStatus.name.lowercase()} · evidence=${r.evidence} · rev=${r.profileRevision} · pol=${r.policyVersion}")
+                        if (r.limitations.isNotEmpty()) {
+                            append("\n")
+                            append(r.limitations.joinToString(", "))
+                        }
+                    }
+                    QuietAlertStrip(title = title, body = body, tone = tone)
+                }
             }
         }
 

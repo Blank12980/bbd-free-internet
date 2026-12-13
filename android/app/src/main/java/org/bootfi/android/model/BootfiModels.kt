@@ -351,6 +351,39 @@ sealed class NodeKind {
     ) : NodeKind()
 }
 
+@Serializable
+enum class DnsFallbackMode {
+    @SerialName("strict")
+    STRICT,
+
+    @SerialName("balanced")
+    BALANCED,
+
+    @SerialName("max_availability")
+    MAX_AVAILABILITY,
+}
+
+@Serializable
+data class DnsBackupEndpoint(
+    val url: String,
+    @SerialName("bootstrap_ips") val bootstrapIps: List<String> = emptyList(),
+)
+
+fun defaultBackupDohEndpoints(): List<DnsBackupEndpoint> = listOf(
+    DnsBackupEndpoint(
+        url = "https://dns.quad9.net/dns-query",
+        bootstrapIps = listOf("9.9.9.9", "149.112.112.112"),
+    ),
+    DnsBackupEndpoint(
+        url = "https://one.one.one.one/dns-query",
+        bootstrapIps = listOf("1.1.1.1", "1.0.0.1"),
+    ),
+    DnsBackupEndpoint(
+        url = "https://dns.google/dns-query",
+        bootstrapIps = listOf("8.8.8.8", "8.8.4.4"),
+    ),
+)
+
 @OptIn(ExperimentalSerializationApi::class)
 @Serializable
 @JsonClassDiscriminator("mode")
@@ -364,6 +397,9 @@ sealed class DnsConfig {
     data class DoH(
         val url: String,
         @SerialName("bootstrap_ips") val bootstrapIps: List<String> = emptyList(),
+        @SerialName("fallback_mode") val fallbackMode: DnsFallbackMode = DnsFallbackMode.BALANCED,
+        @SerialName("backup_doh") val backupDoh: List<DnsBackupEndpoint> = defaultBackupDohEndpoints(),
+        @SerialName("allow_plain_udp_fallback") val allowPlainUdpFallback: Boolean = false,
     ) : DnsConfig()
 
     @Serializable
@@ -372,6 +408,9 @@ sealed class DnsConfig {
         val host: String,
         val port: Int = 853,
         @SerialName("bootstrap_ips") val bootstrapIps: List<String> = emptyList(),
+        @SerialName("fallback_mode") val fallbackMode: DnsFallbackMode = DnsFallbackMode.BALANCED,
+        @SerialName("backup_doh") val backupDoh: List<DnsBackupEndpoint> = defaultBackupDohEndpoints(),
+        @SerialName("allow_plain_udp_fallback") val allowPlainUdpFallback: Boolean = false,
     ) : DnsConfig()
 
     @Serializable
@@ -568,6 +607,17 @@ data class EngineEventDto(
 }
 
 @Serializable
+data class DnsRuntimeStatusDto(
+    val transport: String = "unknown",
+    @SerialName("provider_label") val providerLabel: String = "",
+    @SerialName("using_fallback") val usingFallback: Boolean = false,
+    @SerialName("fallback_reason") val fallbackReason: String? = null,
+    @SerialName("last_success_ms") val lastSuccessMs: Long? = null,
+    @SerialName("last_error_code") val lastErrorCode: String? = null,
+    @SerialName("policy_version") val policyVersion: Long = 0L,
+)
+
+@Serializable
 data class DiagnosticSnapshotDto(
     @SerialName("session_id") val sessionId: Long = 0,
     val active: Boolean = false,
@@ -580,6 +630,7 @@ data class DiagnosticSnapshotDto(
     @SerialName("total_down_bytes") val totalDownBytes: Long = 0,
     val nodes: Map<String, NodeStatusSnapshotDto> = emptyMap(),
     @SerialName("recent_events") val recentEvents: List<EngineEventDto> = emptyList(),
+    @SerialName("dns_status") val dnsStatus: DnsRuntimeStatusDto? = null,
 )
 
 @Serializable

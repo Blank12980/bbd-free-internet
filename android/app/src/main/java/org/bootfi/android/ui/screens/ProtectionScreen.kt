@@ -37,10 +37,13 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import org.bootfi.android.R
 import org.bootfi.android.model.AppRuleKind
+import org.bootfi.android.model.DnsBackupEndpoint
 import org.bootfi.android.model.DnsConfig
+import org.bootfi.android.model.DnsFallbackMode
 import org.bootfi.android.model.KillSwitchMode
 import org.bootfi.android.model.LanPolicy
 import org.bootfi.android.model.NodeKind
+import org.bootfi.android.model.defaultBackupDohEndpoints
 import org.bootfi.android.ui.MainUiState
 import org.bootfi.android.ui.components.InlineStatusTag
 import org.bootfi.android.ui.components.QuietAlertStrip
@@ -64,6 +67,7 @@ fun ProtectionScreen(
     onSetStartOnBoot: (Boolean) -> Unit,
     onSetMandatoryTunnelDefault: (Boolean) -> Unit,
     onNavigateConnections: () -> Unit,
+    onOpenPrivacyCenter: () -> Unit = {},
 ) {
     val colors = LocalBootfiColors.current
     val context = LocalContext.current
@@ -92,6 +96,30 @@ fun ProtectionScreen(
     var plainServers by remember(state.profile.dns) {
         val list = (state.profile.dns as? DnsConfig.PlainUdp)?.servers ?: listOf("1.1.1.1")
         mutableStateOf(list.joinToString(", "))
+    }
+    var fallbackMode by remember(state.profile.dns) {
+        val mode = when (val d = state.profile.dns) {
+            is DnsConfig.DoH -> d.fallbackMode
+            is DnsConfig.DoT -> d.fallbackMode
+            else -> DnsFallbackMode.BALANCED
+        }
+        mutableStateOf(mode)
+    }
+    var backupDoh by remember(state.profile.dns) {
+        val list: List<DnsBackupEndpoint> = when (val d = state.profile.dns) {
+            is DnsConfig.DoH -> d.backupDoh
+            is DnsConfig.DoT -> d.backupDoh
+            else -> defaultBackupDohEndpoints()
+        }
+        mutableStateOf(list)
+    }
+    var allowPlainFallback by remember(state.profile.dns) {
+        val allow = when (val d = state.profile.dns) {
+            is DnsConfig.DoH -> d.allowPlainUdpFallback
+            is DnsConfig.DoT -> d.allowPlainUdpFallback
+            else -> false
+        }
+        mutableStateOf(allow)
     }
     var dnsValidationErr by remember { mutableStateOf<String?>(null) }
 
@@ -198,6 +226,9 @@ fun ProtectionScreen(
                         DnsConfig.DoH(
                             url = dohUrl.trim(),
                             bootstrapIps = dnsBootstrap.split(',').map { it.trim() }.filter { it.isNotEmpty() },
+                            fallbackMode = fallbackMode,
+                            backupDoh = backupDoh,
+                            allowPlainUdpFallback = allowPlainFallback,
                         ),
                     )
                     DnsTab.DOT -> onSetDns(
@@ -205,6 +236,9 @@ fun ProtectionScreen(
                             host = dotHost.trim(),
                             port = dotPort.toIntOrNull() ?: 853,
                             bootstrapIps = dnsBootstrap.split(',').map { it.trim() }.filter { it.isNotEmpty() },
+                            fallbackMode = fallbackMode,
+                            backupDoh = backupDoh,
+                            allowPlainUdpFallback = allowPlainFallback,
                         ),
                     )
                     DnsTab.PLAIN -> onSetDns(
@@ -247,6 +281,9 @@ fun ProtectionScreen(
                                 DnsConfig.DoH(
                                     url = trimmed,
                                     bootstrapIps = dnsBootstrap.split(',').map { it.trim() }.filter { it.isNotEmpty() },
+                                    fallbackMode = fallbackMode,
+                                    backupDoh = backupDoh,
+                                    allowPlainUdpFallback = allowPlainFallback,
                                 ),
                             )
                         }
@@ -298,6 +335,9 @@ fun ProtectionScreen(
                                     host = dotHost.trim(),
                                     port = portNum,
                                     bootstrapIps = dnsBootstrap.split(',').map { it.trim() }.filter { it.isNotEmpty() },
+                                    fallbackMode = fallbackMode,
+                                    backupDoh = backupDoh,
+                                    allowPlainUdpFallback = allowPlainFallback,
                                 ),
                             )
                         }
@@ -310,6 +350,11 @@ fun ProtectionScreen(
                 }
             }
             is DnsConfig.PlainUdp -> {
+                QuietAlertStrip(
+                    title = stringResource(R.string.dns_plain_primary_warn),
+                    body = plainServers,
+                    tone = SemanticTone.DEGRADED,
+                )
                 OutlinedTextField(
                     value = plainServers,
                     onValueChange = { plainServers = it },
@@ -335,6 +380,98 @@ fun ProtectionScreen(
                 }
             }
             DnsConfig.SystemTunnel -> Unit
+        }
+
+        if (state.profile.dns is DnsConfig.DoH || state.profile.dns is DnsConfig.DoT) {
+            Text(
+                text = stringResource(R.string.dns_fallback_title),
+                style = MaterialTheme.typography.labelMedium,
+                color = colors.fgMuted,
+            )
+            QuietSegmentedRow(
+                items = listOf(
+                    DnsFallbackMode.STRICT to stringResource(R.string.dns_fb_strict),
+                    DnsFallbackMode.BALANCED to stringResource(R.string.dns_fb_balanced),
+                    DnsFallbackMode.MAX_AVAILABILITY to stringResource(R.string.dns_fb_max),
+                ),
+                selected = fallbackMode,
+                onSelect = { nextMode ->
+                    fallbackMode = nextMode
+                    val updatedPlain = if (nextMode == DnsFallbackMode.MAX_AVAILABILITY) allowPlainFallback else false
+                    allowPlainFallback = updatedPlain
+                    when (val cur = state.profile.dns) {
+                        is DnsConfig.DoH -> onSetDns(cur.copy(fallbackMode = nextMode, allowPlainUdpFallback = updatedPlain))
+                        is DnsConfig.DoT -> onSetDns(cur.copy(fallbackMode = nextMode, allowPlainUdpFallback = updatedPlain))
+                        else -> Unit
+                    }
+                },
+            )
+            Text(
+                text = when (fallbackMode) {
+                    DnsFallbackMode.STRICT -> stringResource(R.string.dns_fb_strict_desc)
+                    DnsFallbackMode.BALANCED -> stringResource(R.string.dns_fb_balanced_desc)
+                    DnsFallbackMode.MAX_AVAILABILITY -> stringResource(R.string.dns_fb_max_desc)
+                },
+                style = MaterialTheme.typography.bodySmall,
+                color = colors.fgMuted,
+            )
+            if (fallbackMode != DnsFallbackMode.STRICT && backupDoh.isNotEmpty()) {
+                val hostsText = backupDoh.joinToString(", ") {
+                    it.url.removePrefix("https://").substringBefore('/')
+                }
+                Text(
+                    text = stringResource(R.string.dns_backups_list_fmt, hostsText),
+                    style = BootfiMonoStyle,
+                    color = colors.fgMuted,
+                )
+            }
+            if (fallbackMode == DnsFallbackMode.MAX_AVAILABILITY) {
+                QuietSwitchRow(
+                    title = stringResource(R.string.dns_allow_plain_fallback),
+                    subtitle = stringResource(R.string.dns_allow_plain_fallback_sub),
+                    checked = allowPlainFallback,
+                    onCheckedChange = { checked ->
+                        allowPlainFallback = checked
+                        when (val cur = state.profile.dns) {
+                            is DnsConfig.DoH -> onSetDns(cur.copy(fallbackMode = fallbackMode, allowPlainUdpFallback = checked))
+                            is DnsConfig.DoT -> onSetDns(cur.copy(fallbackMode = fallbackMode, allowPlainUdpFallback = checked))
+                            else -> Unit
+                        }
+                    },
+                    showDivider = false,
+                )
+            }
+        }
+
+        val dnsStatus = state.service.diagnostics.dnsStatus
+        QuietSectionHeader(title = stringResource(R.string.dns_runtime_title), showTopDivider = true)
+        if (dnsStatus == null) {
+            Text(
+                text = stringResource(R.string.dns_runtime_none),
+                style = MaterialTheme.typography.bodySmall,
+                color = colors.fgMuted,
+            )
+        } else {
+            QuietAlertStrip(
+                title = stringResource(R.string.dns_runtime_provider_fmt, dnsStatus.providerLabel, dnsStatus.transport),
+                body = buildString {
+                    if (dnsStatus.usingFallback) {
+                        append(stringResource(R.string.dns_runtime_using_backup_fmt, dnsStatus.fallbackReason ?: "backup"))
+                    }
+                    dnsStatus.lastErrorCode?.let { err ->
+                        if (isNotEmpty()) append("\n")
+                        append(stringResource(R.string.dns_runtime_error_fmt, err))
+                    }
+                    if (isEmpty()) {
+                        append("policy v${dnsStatus.policyVersion}")
+                    }
+                },
+                tone = when {
+                    dnsStatus.lastErrorCode != null -> SemanticTone.BLOCKED
+                    dnsStatus.usingFallback -> SemanticTone.DEGRADED
+                    else -> SemanticTone.PROTECTED
+                },
+            )
         }
 
         if (state.service.networkState.privateDnsMode == "strict") {
@@ -378,6 +515,12 @@ fun ProtectionScreen(
                 color = colors.warnFg,
             )
         }
+        QuietRow(
+            title = stringResource(R.string.privacy_center_open),
+            subtitle = stringResource(R.string.privacy_center_open_sub),
+            onClick = onOpenPrivacyCenter,
+            showDivider = false,
+        )
         Text(
             text = stringResource(R.string.prot_privacy_note),
             style = MaterialTheme.typography.labelMedium,

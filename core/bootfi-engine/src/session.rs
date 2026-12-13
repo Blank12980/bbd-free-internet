@@ -5,23 +5,25 @@ use crate::ip_parse::{
 use crate::netstack::TcpUserspaceStack;
 use crate::tun_io::TunHandle;
 use bootfi_model::{
-    AppOwner, CaptivePortalPolicy, DecisionAction, DecisionReason, DiagnosticSnapshot, DnsConfig,
-    EngineEvent, EngineEventKind, EventRingBuffer, FailureClass, FlowKey, IpFamily, LanPolicy,
-    LocalCompatProfile, NetworkGeneration, NetworkState, NodeConfig, NodeHealthState, NodeId,
-    NodeKind, PolicyVersion, ProfileConfig, QualityProfile, SecretBundle, SessionId, TcpDesyncMode,
-    TransportProto,
+    AppOwner, CaptivePortalPolicy, DecisionAction, DecisionReason, DiagnosticSnapshot,
+    DnsBackupEndpoint, DnsConfig, DnsFallbackMode, DnsRuntimeStatus, EngineEvent, EngineEventKind,
+    EventRingBuffer, FailureClass, FlowKey, IpFamily, LanPolicy, LocalCompatProfile,
+    NetworkGeneration, NetworkState, NodeConfig, NodeHealthState, NodeId, NodeKind, PolicyVersion,
+    PreviewRouteRequest, PreviewRouteResponse, ProfileConfig, QualityProfile, SecretBundle,
+    SessionId, TcpDesyncMode, TransportProto,
 };
 use bootfi_policy::{
-    evaluate_policy, Clock, FlowContext, FlowTransferStats, IngressStormSampler, PolicyDecision,
-    RouteEngine, RouteOutcome, RouteQuery, RouteSample, SystemClock,
+    evaluate_policy, preview_route_with_engine, Clock, FlowContext, FlowTransferStats,
+    IngressStormSampler, PolicyDecision, RouteEngine, RouteOutcome, RouteQuery, RouteSample,
+    SystemClock,
 };
 use bootfi_transport::{
     bind_udp_protected, build_dns_error_response, build_dns_nodata_response, classify_sni_category,
     connect_tcp_protected, connect_tcp_protected_with_opts, dns_response_rcode,
-    extract_tls_sni_host, has_dns_rebinding_answer, http_connect, https_connect,
-    is_quic_443_datagram, is_telegram_dc_ip, parse_and_patch_mtproto_init, parse_dns_question,
-    resolve_dns_doh, resolve_dns_doh_desync, resolve_dns_doh_over_stream, resolve_dns_dot,
-    resolve_dns_dot_over_stream, resolve_dns_tcp_over_stream, resolve_dns_udp,
+    extract_dns_min_ttl, extract_tls_sni_host, has_dns_rebinding_answer, http_connect,
+    https_connect, is_quic_443_datagram, is_telegram_dc_ip, parse_and_patch_mtproto_init,
+    parse_dns_question, resolve_dns_doh, resolve_dns_doh_desync, resolve_dns_doh_over_stream,
+    resolve_dns_dot, resolve_dns_dot_over_stream, resolve_dns_tcp_over_stream, resolve_dns_udp,
     resolve_sni_override_mode, resolve_strategy, restore_tcp_window_clamp, send_udp_with_compat,
     socks5_connect, socks5_udp_associate, strategy_tcp_mss, strategy_tcp_window_clamp,
     telegram_dc_mtproto_fallback_addrs, telegram_ip_to_dc, tls_client_hello_expected_len,
@@ -33,12 +35,12 @@ use bootfi_transport::{
 use parking_lot::Mutex;
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, oneshot, Notify};
-use tokio::task::JoinSet;
 
 const TCP_READ_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 const TCP_HALF_CLOSE_TIMEOUT: Duration = Duration::from_secs(15);
@@ -117,6 +119,10 @@ enum SessionCmd {
         reply: oneshot::Sender<()>,
     },
     GetStatus(oneshot::Sender<DiagnosticSnapshot>),
+    PreviewRoute {
+        request: Box<PreviewRouteRequest>,
+        reply: oneshot::Sender<PreviewRouteResponse>,
+    },
     Stop(oneshot::Sender<()>),
 }
 
@@ -193,6 +199,22 @@ impl BootfiSessionHandle {
             .map_err(|_| "session command channel closed".to_string())?;
         rx.await
             .map_err(|_| "session dropped before status reply".to_string())
+    }
+
+    pub async fn preview_route(
+        &self,
+        request: PreviewRouteRequest,
+    ) -> Result<PreviewRouteResponse, String> {
+        let (tx, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(SessionCmd::PreviewRoute {
+                request: Box::new(request),
+                reply: tx,
+            })
+            .await
+            .map_err(|_| "session command channel closed".to_string())?;
+        rx.await
+            .map_err(|_| "session dropped before preview reply".to_string())
     }
 
     /// Idempotent bounded shutdown waiting for the TUN loop and sockets to terminate.
@@ -332,6 +354,7 @@ struct SessionState {
     tls_extra_roots_pem: Vec<Vec<u8>>,
     connect_addr_map: HashMap<IpAddr, IpAddr>,
     policy_version: PolicyVersion,
+    live_context_epoch: Arc<AtomicU64>,
     route_engine: RouteEngine,
     netstack: TcpUserspaceStack,
     netstack_wake: Arc<Notify>,
@@ -342,6 +365,7 @@ struct SessionState {
     udp_nat: HashMap<FlowKey, UdpNatEntry>,
     dns_cache: Arc<IsolatedDnsCache>,
     doh_cache: Arc<DohWinnerCache>,
+    dns_status: Arc<Mutex<Option<DnsRuntimeStatus>>>,
     desync_cache: Arc<DesyncStrategyCache>,
     tg_ws_cache: Arc<TelegramWsFailCache>,
     storm_sampler: IngressStormSampler<DecisionReason>,
@@ -458,6 +482,7 @@ impl SessionState {
             total_down_bytes: self.total_down_bytes,
             nodes: self.route_engine.snapshot(),
             recent_events: self.events.snapshot(),
+            dns_status: self.dns_status.lock().clone(),
         }
     }
 
@@ -915,10 +940,12 @@ impl SessionState {
         } else {
             node.id.as_str()
         };
-        let cache_key = DnsCacheKey::for_node(
+        let dns_fp = self.profile.dns.config_fingerprint();
+        let cache_key = DnsCacheKey::for_node_and_dns(
             self.network.generation,
             self.policy_version,
             node_cache_id,
+            dns_fp,
             &qname,
             qtype,
         );
@@ -987,12 +1014,16 @@ impl SessionState {
         let extra_roots = self.tls_extra_roots_pem.clone();
         let cache = Arc::clone(&self.dns_cache);
         let doh_cache = Arc::clone(&self.doh_cache);
+        let dns_status = Arc::clone(&self.dns_status);
+        let live_epoch = Arc::clone(&self.live_context_epoch);
+        let expected_epoch = self.live_context_epoch.load(Ordering::Acquire);
         let net_gen = self.network.generation;
+        let policy_ver = self.policy_version;
         let tun_out = self.tun_out_tx.clone();
         let block_rebinding = self.profile.lan_policy == LanPolicy::Block;
 
         tokio::spawn(async move {
-            let res = resolve_dns_over_node(
+            let outcome = resolve_dns_over_node_checked(
                 &node,
                 &dns_cfg,
                 &query,
@@ -1001,7 +1032,10 @@ impl SessionState {
                 timeout,
                 &extra_roots,
                 net_gen,
+                policy_ver,
                 doh_cache.as_ref(),
+                &live_epoch,
+                expected_epoch,
                 Arc::clone(&protector),
             )
             .await;
@@ -1009,9 +1043,13 @@ impl SessionState {
             let reply_bytes = finalize_dns_reply(
                 &query,
                 &qname,
-                res,
+                outcome,
                 cache_key,
                 cache.as_ref(),
+                dns_status.as_ref(),
+                &live_epoch,
+                expected_epoch,
+                policy_ver,
                 block_rebinding,
                 now_ms,
             );
@@ -1043,10 +1081,14 @@ impl SessionState {
         let extra_roots = self.tls_extra_roots_pem.clone();
         let cache = Arc::clone(&self.dns_cache);
         let doh_cache = Arc::clone(&self.doh_cache);
+        let dns_status = Arc::clone(&self.dns_status);
+        let live_epoch = Arc::clone(&self.live_context_epoch);
+        let expected_epoch = self.live_context_epoch.load(Ordering::Acquire);
         let net_gen = self.network.generation;
         let policy_ver = self.policy_version;
         let block_rebinding = self.profile.lan_policy == LanPolicy::Block;
         let netstack_wake = Arc::clone(&self.netstack_wake);
+        let dns_fp = dns_cfg.config_fingerprint();
 
         tokio::spawn(async move {
             let mut buf = Vec::with_capacity(512);
@@ -1074,12 +1116,18 @@ impl SessionState {
                         } else {
                             node.id.as_str()
                         };
-                    let key =
-                        DnsCacheKey::for_node(net_gen, policy_ver, node_cache_id, &qname, qtype);
+                    let key = DnsCacheKey::for_node_and_dns(
+                        net_gen,
+                        policy_ver,
+                        node_cache_id,
+                        dns_fp,
+                        &qname,
+                        qtype,
+                    );
                     let reply = if let Some(hit) = cache.get(&key, now_ms, qid) {
                         hit
                     } else {
-                        let res = resolve_dns_over_node(
+                        let outcome = resolve_dns_over_node_checked(
                             &node,
                             &dns_cfg,
                             &query,
@@ -1088,16 +1136,23 @@ impl SessionState {
                             timeout,
                             &extra_roots,
                             net_gen,
+                            policy_ver,
                             doh_cache.as_ref(),
+                            &live_epoch,
+                            expected_epoch,
                             Arc::clone(&protector),
                         )
                         .await;
                         finalize_dns_reply(
                             &query,
                             &qname,
-                            res,
+                            outcome,
                             key,
                             cache.as_ref(),
+                            dns_status.as_ref(),
+                            &live_epoch,
+                            expected_epoch,
+                            policy_ver,
                             block_rebinding,
                             now_ms,
                         )
@@ -1676,23 +1731,47 @@ fn parse_cidr_ip(raw: &str) -> Option<IpAddr> {
     raw.trim().parse::<IpAddr>().ok()
 }
 
-fn parse_doh_url(url: &str) -> (&str, &str) {
+fn parse_doh_url(url: &str) -> (&str, u16, &str) {
     let trimmed = url.strip_prefix("https://").unwrap_or(url);
-    let host = trimmed.split('/').next().unwrap_or("dns.google");
+    let authority = trimmed.split('/').next().unwrap_or("dns.google");
     let path = trimmed
         .find('/')
         .map(|i| &trimmed[i..])
         .unwrap_or("/dns-query");
-    (host, path)
+    if let Some(rest) = authority.strip_prefix('[') {
+        if let Some(end) = rest.find(']') {
+            let host = &rest[..end];
+            let port = rest[end + 1..]
+                .strip_prefix(':')
+                .and_then(|p| p.parse::<u16>().ok())
+                .filter(|&p| p > 0)
+                .unwrap_or(443);
+            return (host, port, path);
+        }
+    }
+    if let Some((host, port_str)) = authority.rsplit_once(':') {
+        if !host.is_empty() && !host.contains(':') {
+            if let Ok(port) = port_str.parse::<u16>() {
+                if port > 0 {
+                    return (host, port, path);
+                }
+            }
+        }
+    }
+    (authority, 443, path)
 }
 
 #[derive(Debug, Clone)]
 struct CachedDohEndpoint {
     net_gen: NetworkGeneration,
+    policy_ver: PolicyVersion,
+    node_id: String,
+    dns_fingerprint: u64,
     addr: SocketAddr,
     host: String,
     path: String,
     use_desync: bool,
+    is_backup: bool,
 }
 
 #[derive(Debug, Default)]
@@ -1701,9 +1780,23 @@ struct DohWinnerCache {
 }
 
 impl DohWinnerCache {
-    fn get(&self, net_gen: NetworkGeneration) -> Option<CachedDohEndpoint> {
+    fn get(
+        &self,
+        net_gen: NetworkGeneration,
+        policy_ver: PolicyVersion,
+        node_id: &str,
+        dns_fingerprint: u64,
+    ) -> Option<CachedDohEndpoint> {
         let guard = self.winner.lock();
-        guard.as_ref().filter(|ep| ep.net_gen == net_gen).cloned()
+        guard
+            .as_ref()
+            .filter(|ep| {
+                ep.net_gen == net_gen
+                    && ep.policy_ver == policy_ver
+                    && ep.node_id == node_id
+                    && ep.dns_fingerprint == dns_fingerprint
+            })
+            .cloned()
     }
 
     fn set(&self, ep: CachedDohEndpoint) {
@@ -1713,6 +1806,150 @@ impl DohWinnerCache {
     fn clear(&self) {
         *self.winner.lock() = None;
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DnsPlanStep {
+    DoH {
+        host: String,
+        port: u16,
+        path: String,
+        bootstrap_ips: Vec<String>,
+        is_backup: bool,
+        allow_system_bootstrap: bool,
+    },
+    DoT {
+        host: String,
+        port: u16,
+        bootstrap_ips: Vec<String>,
+        allow_system_bootstrap: bool,
+    },
+    PlainUdp {
+        server: SocketAddr,
+        is_backup: bool,
+    },
+}
+
+fn push_backup_doh_steps(
+    plan: &mut Vec<DnsPlanStep>,
+    backup_doh: &[DnsBackupEndpoint],
+    primary_url_or_host: &str,
+) {
+    for ep in backup_doh {
+        let (bhost, bport, bpath) = parse_doh_url(&ep.url);
+        if bhost.eq_ignore_ascii_case(primary_url_or_host)
+            || ep.url.eq_ignore_ascii_case(primary_url_or_host)
+        {
+            continue;
+        }
+        plan.push(DnsPlanStep::DoH {
+            host: bhost.to_string(),
+            port: bport,
+            path: bpath.to_string(),
+            bootstrap_ips: ep.bootstrap_ips.clone(),
+            is_backup: true,
+            allow_system_bootstrap: false,
+        });
+    }
+}
+
+/// Pure ordered attempt planner implementing B06 / D5 isolation rules.
+fn build_dns_attempt_plan(
+    dns_cfg: &DnsConfig,
+    fallback_dns: SocketAddr,
+    allow_plain_for_node: bool,
+) -> Vec<DnsPlanStep> {
+    let mut plan = Vec::new();
+    match dns_cfg {
+        DnsConfig::DoH {
+            url,
+            bootstrap_ips,
+            fallback_mode,
+            backup_doh,
+            allow_plain_udp_fallback,
+        } => {
+            let (host, port, path) = parse_doh_url(url);
+            let allow_sys = *fallback_mode == DnsFallbackMode::MaxAvailability
+                && *allow_plain_udp_fallback
+                && allow_plain_for_node;
+            plan.push(DnsPlanStep::DoH {
+                host: host.to_string(),
+                port,
+                path: path.to_string(),
+                bootstrap_ips: bootstrap_ips.clone(),
+                is_backup: false,
+                allow_system_bootstrap: allow_sys,
+            });
+            if *fallback_mode != DnsFallbackMode::Strict {
+                push_backup_doh_steps(&mut plan, backup_doh, url);
+            }
+            if *fallback_mode == DnsFallbackMode::MaxAvailability
+                && *allow_plain_udp_fallback
+                && allow_plain_for_node
+            {
+                plan.push(DnsPlanStep::PlainUdp {
+                    server: fallback_dns,
+                    is_backup: true,
+                });
+            }
+        }
+        DnsConfig::DoT {
+            host,
+            port,
+            bootstrap_ips,
+            fallback_mode,
+            backup_doh,
+            allow_plain_udp_fallback,
+        } => {
+            let allow_sys = *fallback_mode == DnsFallbackMode::MaxAvailability
+                && *allow_plain_udp_fallback
+                && allow_plain_for_node;
+            plan.push(DnsPlanStep::DoT {
+                host: host.clone(),
+                port: *port,
+                bootstrap_ips: bootstrap_ips.clone(),
+                allow_system_bootstrap: allow_sys,
+            });
+            if *fallback_mode != DnsFallbackMode::Strict {
+                push_backup_doh_steps(&mut plan, backup_doh, host);
+            }
+            if *fallback_mode == DnsFallbackMode::MaxAvailability
+                && *allow_plain_udp_fallback
+                && allow_plain_for_node
+            {
+                plan.push(DnsPlanStep::PlainUdp {
+                    server: fallback_dns,
+                    is_backup: true,
+                });
+            }
+        }
+        DnsConfig::PlainUdp { servers } => {
+            let sa = servers
+                .first()
+                .and_then(|ip| ip.parse::<IpAddr>().ok())
+                .map(|ip| SocketAddr::new(ip, 53))
+                .unwrap_or(fallback_dns);
+            plan.push(DnsPlanStep::PlainUdp {
+                server: sa,
+                is_backup: false,
+            });
+        }
+        DnsConfig::SystemTunnel => {
+            plan.push(DnsPlanStep::PlainUdp {
+                server: fallback_dns,
+                is_backup: false,
+            });
+        }
+    }
+    plan
+}
+
+struct DnsResolutionOutcome {
+    result: Result<Vec<u8>, TransportError>,
+    transport: &'static str,
+    provider_label: String,
+    using_fallback: bool,
+    fallback_reason: Option<String>,
 }
 
 struct DohTarget<'a> {
@@ -1771,8 +2008,23 @@ async fn try_single_doh_endpoint(
     }
 }
 
+fn dns_transport_label(cfg: &DnsConfig) -> (&'static str, String) {
+    match cfg {
+        DnsConfig::SystemTunnel => ("system_tunnel", "system".to_string()),
+        DnsConfig::DoH { url, .. } => ("doh", parse_doh_url(url).0.to_string()),
+        DnsConfig::DoT { host, .. } => ("dot", host.clone()),
+        DnsConfig::PlainUdp { servers } => (
+            "plain_udp",
+            servers
+                .first()
+                .cloned()
+                .unwrap_or_else(|| "system".to_string()),
+        ),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-async fn resolve_dns_over_node(
+async fn resolve_dns_over_node_checked(
     node: &NodeConfig,
     dns_cfg: &DnsConfig,
     query: &[u8],
@@ -1781,15 +2033,21 @@ async fn resolve_dns_over_node(
     timeout: Duration,
     extra_roots: &[Vec<u8>],
     net_gen: NetworkGeneration,
+    policy_ver: PolicyVersion,
     doh_cache: &DohWinnerCache,
+    live_epoch: &AtomicU64,
+    expected_epoch: u64,
     protector: SharedProtector,
-) -> Result<Vec<u8>, TransportError> {
+) -> DnsResolutionOutcome {
     let tls = TlsClientProfile {
         classical_curves_only: false,
         extra_roots_pem: extra_roots.to_vec(),
         ..TlsClientProfile::default()
     };
     let prot_ref = protector.as_ref();
+    let (default_transport, default_label) = dns_transport_label(dns_cfg);
+    let dns_fp = dns_cfg.config_fingerprint();
+
     match &node.kind {
         NodeKind::Direct | NodeKind::LocalCompat(_) => {
             let prefer_v4 = matches!(node.kind, NodeKind::LocalCompat(ref c) if c.prefer_ipv4);
@@ -1798,189 +2056,286 @@ async fn resolve_dns_over_node(
                 _ => LocalCompatProfile::default(),
             };
             let per_try_timeout = timeout.min(Duration::from_millis(1800));
-            match dns_cfg {
-                DnsConfig::DoH { url, bootstrap_ips } => {
-                    // 1. Fast path: cached working DoH endpoint for current network_generation.
-                    if let Some(cached) = doh_cache.get(net_gen) {
-                        let cached_res = if cached.use_desync {
-                            resolve_dns_doh_desync(
-                                cached.addr,
-                                &cached.host,
-                                &cached.path,
-                                query,
-                                &tls,
-                                &local_compat,
-                                per_try_timeout,
-                                prot_ref,
-                            )
-                            .await
-                        } else {
-                            resolve_dns_doh(
-                                cached.addr,
-                                &cached.host,
-                                &cached.path,
-                                query,
-                                &tls,
-                                per_try_timeout,
-                                prot_ref,
-                            )
-                            .await
-                        };
-                        match cached_res {
-                            Ok(resp) => return Ok(resp),
-                            Err(err @ TransportError::TlsCert(_)) => return Err(err),
-                            Err(_) => doh_cache.clear(),
-                        }
-                    }
+            let node_cache_key = if matches!(node.kind, NodeKind::Direct | NodeKind::LocalCompat(_))
+            {
+                "local"
+            } else {
+                node.id.as_str()
+            };
 
-                    // 2. Concurrent race over configured DoH + fast resilient fallbacks (Quad9, Cloudflare, Google).
-                    let (host, path) = parse_doh_url(url);
-                    let primary_addrs = resolve_bootstrap_candidates(
-                        host,
-                        443,
-                        bootstrap_ips,
-                        prefer_v4,
-                        per_try_timeout,
-                    )
-                    .await;
-
-                    let mut targets: Vec<(SocketAddr, String, String)> = Vec::with_capacity(4);
-                    if let Some(addr) = primary_addrs.into_iter().next() {
-                        targets.push((addr, host.to_string(), path.to_string()));
-                    }
-                    const FALLBACK_DOH: [(&str, &str, &str); 3] = [
-                        ("9.9.9.9", "dns.quad9.net", "/dns-query"),
-                        ("1.1.1.1", "one.one.one.one", "/dns-query"),
-                        ("8.8.8.8", "dns.google", "/dns-query"),
-                    ];
-                    for (fb_ip, fb_host, fb_path) in FALLBACK_DOH {
-                        if let Ok(ip) = fb_ip.parse::<IpAddr>() {
-                            let sa = SocketAddr::new(ip, 443);
-                            if !targets.iter().any(|(a, _, _)| *a == sa) {
-                                targets.push((sa, fb_host.to_string(), fb_path.to_string()));
-                            }
-                        }
-                    }
-
-                    let mut set = JoinSet::new();
-                    for (sa, thost, tpath) in targets {
-                        let q_vec = query.to_vec();
-                        let tls_c = tls.clone();
-                        let compat_c = local_compat.clone();
-                        let prot_c = Arc::clone(&protector);
-                        set.spawn(async move {
-                            let (res, used_desync) = try_single_doh_endpoint(
-                                DohTarget {
-                                    addr: sa,
-                                    host: &thost,
-                                    path: &tpath,
-                                },
-                                &q_vec,
-                                &tls_c,
-                                &compat_c,
-                                per_try_timeout,
-                                prot_c.as_ref(),
-                            )
-                            .await;
-                            (sa, thost, tpath, used_desync, res)
-                        });
-                    }
-
-                    let mut last_err = None;
-                    while let Some(joined) = set.join_next().await {
-                        if let Ok((sa, thost, tpath, used_desync, res)) = joined {
-                            match res {
-                                Ok(resp) => {
-                                    set.abort_all();
-                                    doh_cache.set(CachedDohEndpoint {
-                                        net_gen,
-                                        addr: sa,
-                                        host: thost,
-                                        path: tpath,
-                                        use_desync: used_desync,
-                                    });
-                                    return Ok(resp);
-                                }
-                                Err(err @ TransportError::TlsCert(_)) => {
-                                    last_err = Some(err);
-                                }
-                                Err(err) => {
-                                    last_err = Some(err);
-                                }
-                            }
-                        }
-                    }
-
-                    if let Ok(resp) =
-                        resolve_dns_udp(fallback_dns, query, Duration::from_millis(1200), prot_ref)
-                            .await
-                    {
-                        return Ok(resp);
-                    }
-                    Err(last_err.unwrap_or_else(TransportError::node_unavailable_stub))
-                }
-                DnsConfig::DoT {
-                    host,
-                    port,
-                    bootstrap_ips,
-                } => {
-                    let candidates = resolve_bootstrap_candidates(
-                        host,
-                        *port,
-                        bootstrap_ips,
-                        prefer_v4,
-                        per_try_timeout,
-                    )
-                    .await;
-                    let mut last_err = None;
-                    for addr in candidates.into_iter().take(2) {
-                        match resolve_dns_dot(addr, host, query, &tls, per_try_timeout, prot_ref)
-                            .await
-                        {
-                            Ok(resp) => return Ok(resp),
-                            Err(err @ TransportError::TlsCert(_)) => return Err(err),
-                            Err(err) => last_err = Some(err),
-                        }
-                    }
-                    if let Ok(ip) = "9.9.9.9".parse::<IpAddr>() {
-                        if let Ok(resp) = resolve_dns_doh(
-                            SocketAddr::new(ip, 443),
-                            "dns.quad9.net",
-                            "/dns-query",
+            if matches!(dns_cfg, DnsConfig::DoH { .. }) {
+                if let Some(cached) = doh_cache.get(net_gen, policy_ver, node_cache_key, dns_fp) {
+                    let cached_res = if cached.use_desync {
+                        resolve_dns_doh_desync(
+                            cached.addr,
+                            &cached.host,
+                            &cached.path,
+                            query,
+                            &tls,
+                            &local_compat,
+                            per_try_timeout,
+                            prot_ref,
+                        )
+                        .await
+                    } else {
+                        resolve_dns_doh(
+                            cached.addr,
+                            &cached.host,
+                            &cached.path,
                             query,
                             &tls,
                             per_try_timeout,
                             prot_ref,
                         )
                         .await
-                        {
-                            return Ok(resp);
+                    };
+                    match cached_res {
+                        Ok(resp) => {
+                            return DnsResolutionOutcome {
+                                result: Ok(resp),
+                                transport: "doh",
+                                provider_label: cached.host,
+                                using_fallback: cached.is_backup,
+                                fallback_reason: cached
+                                    .is_backup
+                                    .then(|| "cached_backup_doh".to_string()),
+                            };
+                        }
+                        Err(err @ TransportError::TlsCert(_)) => {
+                            return DnsResolutionOutcome {
+                                result: Err(err),
+                                transport: "doh",
+                                provider_label: cached.host,
+                                using_fallback: cached.is_backup,
+                                fallback_reason: Some("tls_cert_error".to_string()),
+                            };
+                        }
+                        Err(_) => {
+                            if live_epoch.load(Ordering::Acquire) == expected_epoch {
+                                doh_cache.clear();
+                            }
                         }
                     }
-                    if let Ok(resp) =
-                        resolve_dns_udp(fallback_dns, query, per_try_timeout, prot_ref).await
-                    {
-                        return Ok(resp);
+                }
+            }
+
+            let plan = build_dns_attempt_plan(dns_cfg, fallback_dns, true);
+            let mut last_err: Option<TransportError> = None;
+            let mut last_fail_reason: Option<String> = None;
+
+            for step in plan {
+                if live_epoch.load(Ordering::Acquire) != expected_epoch {
+                    return DnsResolutionOutcome {
+                        result: Err(TransportError::Protocol(
+                            "policy_or_network_changed".to_string(),
+                        )),
+                        transport: default_transport,
+                        provider_label: default_label,
+                        using_fallback: false,
+                        fallback_reason: Some("context_invalidated".to_string()),
+                    };
+                }
+                match step {
+                    DnsPlanStep::DoH {
+                        host,
+                        port,
+                        path,
+                        bootstrap_ips,
+                        is_backup,
+                        allow_system_bootstrap,
+                    } => {
+                        let addrs = resolve_bootstrap_candidates(
+                            &host,
+                            port,
+                            &bootstrap_ips,
+                            prefer_v4,
+                            per_try_timeout,
+                            allow_system_bootstrap,
+                        )
+                        .await;
+                        if addrs.is_empty() {
+                            last_err = Some(TransportError::InvalidConfig(
+                                "strict_dns_missing_bootstrap".to_string(),
+                            ));
+                            last_fail_reason = Some("missing_bootstrap".to_string());
+                            continue;
+                        }
+                        for addr in addrs.into_iter().take(2) {
+                            let (res, used_desync) = try_single_doh_endpoint(
+                                DohTarget {
+                                    addr,
+                                    host: &host,
+                                    path: &path,
+                                },
+                                query,
+                                &tls,
+                                &local_compat,
+                                per_try_timeout,
+                                prot_ref,
+                            )
+                            .await;
+                            match res {
+                                Ok(resp) => {
+                                    if live_epoch.load(Ordering::Acquire) == expected_epoch
+                                        && matches!(dns_cfg, DnsConfig::DoH { .. })
+                                    {
+                                        doh_cache.set(CachedDohEndpoint {
+                                            net_gen,
+                                            policy_ver,
+                                            node_id: node_cache_key.to_string(),
+                                            dns_fingerprint: dns_fp,
+                                            addr,
+                                            host: host.clone(),
+                                            path: path.clone(),
+                                            use_desync: used_desync,
+                                            is_backup,
+                                        });
+                                    }
+                                    return DnsResolutionOutcome {
+                                        result: Ok(resp),
+                                        transport: "doh",
+                                        provider_label: host,
+                                        using_fallback: is_backup,
+                                        fallback_reason: if is_backup {
+                                            last_fail_reason
+                                                .or_else(|| Some("primary_unavailable".to_string()))
+                                        } else {
+                                            None
+                                        },
+                                    };
+                                }
+                                Err(err @ TransportError::TlsCert(_)) => {
+                                    // B06: Never downgrade protection on TLS certificate trust error.
+                                    return DnsResolutionOutcome {
+                                        result: Err(err),
+                                        transport: "doh",
+                                        provider_label: host,
+                                        using_fallback: is_backup,
+                                        fallback_reason: Some("tls_cert_error".to_string()),
+                                    };
+                                }
+                                Err(err) => {
+                                    last_fail_reason = Some(
+                                        format!("{:?}", err.failure_class()).to_ascii_lowercase(),
+                                    );
+                                    last_err = Some(err);
+                                }
+                            }
+                        }
                     }
-                    Err(last_err.unwrap_or_else(TransportError::node_unavailable_stub))
+                    DnsPlanStep::DoT {
+                        host,
+                        port,
+                        bootstrap_ips,
+                        allow_system_bootstrap,
+                    } => {
+                        let candidates = resolve_bootstrap_candidates(
+                            &host,
+                            port,
+                            &bootstrap_ips,
+                            prefer_v4,
+                            per_try_timeout,
+                            allow_system_bootstrap,
+                        )
+                        .await;
+                        if candidates.is_empty() {
+                            last_err = Some(TransportError::InvalidConfig(
+                                "strict_dns_missing_bootstrap".to_string(),
+                            ));
+                            last_fail_reason = Some("missing_bootstrap".to_string());
+                            continue;
+                        }
+                        for addr in candidates.into_iter().take(2) {
+                            match resolve_dns_dot(
+                                addr,
+                                &host,
+                                query,
+                                &tls,
+                                per_try_timeout,
+                                prot_ref,
+                            )
+                            .await
+                            {
+                                Ok(resp) => {
+                                    return DnsResolutionOutcome {
+                                        result: Ok(resp),
+                                        transport: "dot",
+                                        provider_label: host,
+                                        using_fallback: false,
+                                        fallback_reason: None,
+                                    };
+                                }
+                                Err(err @ TransportError::TlsCert(_)) => {
+                                    return DnsResolutionOutcome {
+                                        result: Err(err),
+                                        transport: "dot",
+                                        provider_label: host,
+                                        using_fallback: false,
+                                        fallback_reason: Some("tls_cert_error".to_string()),
+                                    };
+                                }
+                                Err(err) => {
+                                    last_fail_reason = Some(
+                                        format!("{:?}", err.failure_class()).to_ascii_lowercase(),
+                                    );
+                                    last_err = Some(err);
+                                }
+                            }
+                        }
+                    }
+                    DnsPlanStep::PlainUdp { server, is_backup } => {
+                        match resolve_dns_udp(server, query, per_try_timeout, prot_ref).await {
+                            Ok(resp) => {
+                                return DnsResolutionOutcome {
+                                    result: Ok(resp),
+                                    transport: if is_backup {
+                                        "plain_udp_fallback"
+                                    } else {
+                                        default_transport
+                                    },
+                                    provider_label: server.ip().to_string(),
+                                    using_fallback: is_backup,
+                                    fallback_reason: if is_backup {
+                                        last_fail_reason.or_else(|| {
+                                            Some("encrypted_dns_unavailable".to_string())
+                                        })
+                                    } else {
+                                        None
+                                    },
+                                };
+                            }
+                            Err(err) => {
+                                last_fail_reason =
+                                    Some(format!("{:?}", err.failure_class()).to_ascii_lowercase());
+                                last_err = Some(err);
+                            }
+                        }
+                    }
                 }
-                DnsConfig::PlainUdp { servers } => {
-                    let sa = servers
-                        .first()
-                        .and_then(|ip| ip.parse::<IpAddr>().ok())
-                        .map(|ip| SocketAddr::new(ip, 53))
-                        .unwrap_or(fallback_dns);
-                    resolve_dns_udp(sa, query, timeout, prot_ref).await
-                }
-                DnsConfig::SystemTunnel => {
-                    resolve_dns_udp(fallback_dns, query, timeout, prot_ref).await
-                }
+            }
+
+            DnsResolutionOutcome {
+                result: Err(last_err.unwrap_or_else(TransportError::node_unavailable_stub)),
+                transport: default_transport,
+                provider_label: default_label,
+                using_fallback: false,
+                fallback_reason: last_fail_reason,
             }
         }
         NodeKind::Socks5(s5) => {
-            let proxy_sa = resolve_host_port(&s5.host, s5.port, s5.allow_ipv6, false, timeout)
-                .await
-                .ok_or_else(TransportError::node_unavailable_stub)?;
+            let proxy_sa =
+                match resolve_host_port(&s5.host, s5.port, s5.allow_ipv6, false, timeout).await {
+                    Some(sa) => sa,
+                    None => {
+                        return DnsResolutionOutcome {
+                            result: Err(TransportError::node_unavailable_stub()),
+                            transport: default_transport,
+                            provider_label: default_label,
+                            using_fallback: false,
+                            fallback_reason: Some("proxy_unreachable".to_string()),
+                        };
+                    }
+                };
             let auth = s5.username.as_deref().map(|u| ProxyAuth {
                 username: u,
                 password: s5
@@ -1991,24 +2346,68 @@ async fn resolve_dns_over_node(
                     .unwrap_or(""),
                 allow_plaintext_auth: s5.allow_insecure_plaintext_auth,
             });
-            match dns_cfg {
-                DnsConfig::DoH { url, bootstrap_ips } => {
-                    let (host, path) = parse_doh_url(url);
-                    let target =
-                        dns_proxy_target(host, 443, bootstrap_ips, s5.remote_dns, timeout).await?;
-                    let tcp = socks5_connect(proxy_sa, &target, auth, timeout, prot_ref).await?;
-                    resolve_dns_doh_over_stream(tcp, host, path, query, &tls, timeout).await
+            let res = match dns_cfg {
+                DnsConfig::DoH {
+                    url,
+                    bootstrap_ips,
+                    fallback_mode,
+                    ..
+                } => {
+                    let (host, port, path) = parse_doh_url(url);
+                    let strict = *fallback_mode == DnsFallbackMode::Strict;
+                    match dns_proxy_target(
+                        host,
+                        port,
+                        bootstrap_ips,
+                        s5.remote_dns,
+                        !strict,
+                        timeout,
+                    )
+                    .await
+                    {
+                        Ok(target) => {
+                            match socks5_connect(proxy_sa, &target, auth, timeout, prot_ref).await {
+                                Ok(tcp) => {
+                                    resolve_dns_doh_over_stream(
+                                        tcp, host, path, query, &tls, timeout,
+                                    )
+                                    .await
+                                }
+                                Err(e) => Err(e),
+                            }
+                        }
+                        Err(e) => Err(e),
+                    }
                 }
                 DnsConfig::DoT {
                     host,
                     port,
                     bootstrap_ips,
+                    fallback_mode,
+                    ..
                 } => {
-                    let target =
-                        dns_proxy_target(host, *port, bootstrap_ips, s5.remote_dns, timeout)
-                            .await?;
-                    let tcp = socks5_connect(proxy_sa, &target, auth, timeout, prot_ref).await?;
-                    resolve_dns_dot_over_stream(tcp, host, query, &tls, timeout).await
+                    let strict = *fallback_mode == DnsFallbackMode::Strict;
+                    match dns_proxy_target(
+                        host,
+                        *port,
+                        bootstrap_ips,
+                        s5.remote_dns,
+                        !strict,
+                        timeout,
+                    )
+                    .await
+                    {
+                        Ok(target) => {
+                            match socks5_connect(proxy_sa, &target, auth, timeout, prot_ref).await {
+                                Ok(tcp) => {
+                                    resolve_dns_dot_over_stream(tcp, host, query, &tls, timeout)
+                                        .await
+                                }
+                                Err(e) => Err(e),
+                            }
+                        }
+                        Err(e) => Err(e),
+                    }
                 }
                 DnsConfig::PlainUdp { servers } => {
                     let target_ip = servers
@@ -2017,54 +2416,107 @@ async fn resolve_dns_over_node(
                         .unwrap_or_else(|| fallback_dns.ip());
                     let target_sa = SocketAddr::new(target_ip, 53);
                     if s5.udp_associate {
-                        let sess = socks5_udp_associate(proxy_sa, auth, timeout, prot_ref).await?;
-                        sess.send_to(&ProxyTarget::SocketAddr(target_sa), query)
-                            .await?;
-                        let mut buf = vec![0u8; 4096];
-                        match tokio::time::timeout(timeout, sess.recv_from(&mut buf)).await {
-                            Ok(Ok((_, n))) => Ok(buf[..n].to_vec()),
-                            _ => Err(TransportError::Timeout("SOCKS5 DNS timeout".into())),
+                        match socks5_udp_associate(proxy_sa, auth, timeout, prot_ref).await {
+                            Ok(sess) => {
+                                if let Err(e) = sess
+                                    .send_to(&ProxyTarget::SocketAddr(target_sa), query)
+                                    .await
+                                {
+                                    Err(e)
+                                } else {
+                                    let mut buf = vec![0u8; 4096];
+                                    match tokio::time::timeout(timeout, sess.recv_from(&mut buf))
+                                        .await
+                                    {
+                                        Ok(Ok((_, n))) => Ok(buf[..n].to_vec()),
+                                        _ => Err(TransportError::Timeout(
+                                            "SOCKS5 DNS timeout".into(),
+                                        )),
+                                    }
+                                }
+                            }
+                            Err(e) => Err(e),
                         }
                     } else {
-                        let mut tcp = socks5_connect(
+                        match socks5_connect(
                             proxy_sa,
                             &ProxyTarget::SocketAddr(target_sa),
                             auth,
                             timeout,
                             prot_ref,
                         )
-                        .await?;
-                        resolve_dns_tcp_over_stream(&mut tcp, query, timeout).await
+                        .await
+                        {
+                            Ok(mut tcp) => {
+                                resolve_dns_tcp_over_stream(&mut tcp, query, timeout).await
+                            }
+                            Err(e) => Err(e),
+                        }
                     }
                 }
                 DnsConfig::SystemTunnel => {
                     if s5.udp_associate {
-                        let sess = socks5_udp_associate(proxy_sa, auth, timeout, prot_ref).await?;
-                        sess.send_to(&ProxyTarget::SocketAddr(fallback_dns), query)
-                            .await?;
-                        let mut buf = vec![0u8; 4096];
-                        match tokio::time::timeout(timeout, sess.recv_from(&mut buf)).await {
-                            Ok(Ok((_, n))) => Ok(buf[..n].to_vec()),
-                            _ => Err(TransportError::Timeout("SOCKS5 DNS timeout".into())),
+                        match socks5_udp_associate(proxy_sa, auth, timeout, prot_ref).await {
+                            Ok(sess) => {
+                                if let Err(e) = sess
+                                    .send_to(&ProxyTarget::SocketAddr(fallback_dns), query)
+                                    .await
+                                {
+                                    Err(e)
+                                } else {
+                                    let mut buf = vec![0u8; 4096];
+                                    match tokio::time::timeout(timeout, sess.recv_from(&mut buf))
+                                        .await
+                                    {
+                                        Ok(Ok((_, n))) => Ok(buf[..n].to_vec()),
+                                        _ => Err(TransportError::Timeout(
+                                            "SOCKS5 DNS timeout".into(),
+                                        )),
+                                    }
+                                }
+                            }
+                            Err(e) => Err(e),
                         }
                     } else {
-                        let mut tcp = socks5_connect(
+                        match socks5_connect(
                             proxy_sa,
                             &ProxyTarget::SocketAddr(fallback_dns),
                             auth,
                             timeout,
                             prot_ref,
                         )
-                        .await?;
-                        resolve_dns_tcp_over_stream(&mut tcp, query, timeout).await
+                        .await
+                        {
+                            Ok(mut tcp) => {
+                                resolve_dns_tcp_over_stream(&mut tcp, query, timeout).await
+                            }
+                            Err(e) => Err(e),
+                        }
                     }
                 }
+            };
+            DnsResolutionOutcome {
+                result: res,
+                transport: default_transport,
+                provider_label: default_label,
+                using_fallback: false,
+                fallback_reason: None,
             }
         }
         NodeKind::HttpProxy(hp) => {
-            let proxy_sa = resolve_host_port(&hp.host, hp.port, hp.allow_ipv6, false, timeout)
-                .await
-                .ok_or_else(TransportError::node_unavailable_stub)?;
+            let proxy_sa =
+                match resolve_host_port(&hp.host, hp.port, hp.allow_ipv6, false, timeout).await {
+                    Some(sa) => sa,
+                    None => {
+                        return DnsResolutionOutcome {
+                            result: Err(TransportError::node_unavailable_stub()),
+                            transport: default_transport,
+                            provider_label: default_label,
+                            using_fallback: false,
+                            fallback_reason: Some("proxy_unreachable".to_string()),
+                        };
+                    }
+                };
             let auth = hp.username.as_deref().map(|u| ProxyAuth {
                 username: u,
                 password: hp
@@ -2075,7 +2527,7 @@ async fn resolve_dns_over_node(
                     .unwrap_or(""),
                 allow_plaintext_auth: hp.allow_insecure_plaintext_auth,
             });
-            resolve_dns_via_connect_proxy(
+            let res = resolve_dns_via_connect_proxy(
                 proxy_sa,
                 None,
                 auth,
@@ -2086,12 +2538,36 @@ async fn resolve_dns_over_node(
                 timeout,
                 prot_ref,
             )
-            .await
+            .await;
+            DnsResolutionOutcome {
+                result: res,
+                transport: default_transport,
+                provider_label: default_label,
+                using_fallback: false,
+                fallback_reason: None,
+            }
         }
         NodeKind::HttpsProxy(hsp) => {
-            let proxy_sa = resolve_host_port(&hsp.host, hsp.port, hsp.allow_ipv6, false, timeout)
-                .await
-                .ok_or_else(TransportError::node_unavailable_stub)?;
+            let proxy_sa = match resolve_host_port(
+                &hsp.host,
+                hsp.port,
+                hsp.allow_ipv6,
+                false,
+                timeout,
+            )
+            .await
+            {
+                Some(sa) => sa,
+                None => {
+                    return DnsResolutionOutcome {
+                        result: Err(TransportError::node_unavailable_stub()),
+                        transport: default_transport,
+                        provider_label: default_label,
+                        using_fallback: false,
+                        fallback_reason: Some("proxy_unreachable".to_string()),
+                    };
+                }
+            };
             let sni = hsp.sni_override.as_deref().unwrap_or(&hsp.host);
             let pw = hsp
                 .password_ref
@@ -2104,7 +2580,7 @@ async fn resolve_dns_over_node(
                 password: pw,
                 allow_plaintext_auth: true,
             });
-            resolve_dns_via_connect_proxy(
+            let res = resolve_dns_via_connect_proxy(
                 proxy_sa,
                 Some((sni, &tls)),
                 auth,
@@ -2115,9 +2591,22 @@ async fn resolve_dns_over_node(
                 timeout,
                 prot_ref,
             )
-            .await
+            .await;
+            DnsResolutionOutcome {
+                result: res,
+                transport: default_transport,
+                provider_label: default_label,
+                using_fallback: false,
+                fallback_reason: None,
+            }
         }
-        NodeKind::WireGuard(_) => Err(TransportError::UdpUnsupported),
+        NodeKind::WireGuard(_) => DnsResolutionOutcome {
+            result: Err(TransportError::UdpUnsupported),
+            transport: default_transport,
+            provider_label: default_label,
+            using_fallback: false,
+            fallback_reason: None,
+        },
     }
 }
 
@@ -2158,19 +2647,88 @@ async fn resolve_dns_via_connect_proxy(
     }
 
     match dns_cfg {
-        DnsConfig::DoH { url, bootstrap_ips } => {
-            let (host, path) = parse_doh_url(url);
-            let target = dns_proxy_target(host, 443, bootstrap_ips, true, timeout).await?;
-            let stream =
-                open_tunnel(proxy_sa, https_sni, auth, &target, timeout, protector).await?;
-            resolve_dns_doh_over_stream(stream, host, path, query, inner_tls, timeout).await
+        DnsConfig::DoH {
+            url,
+            bootstrap_ips,
+            fallback_mode,
+            backup_doh,
+            ..
+        } => {
+            let strict = *fallback_mode == DnsFallbackMode::Strict;
+            let (host, port, path) = parse_doh_url(url);
+            let primary_res =
+                match dns_proxy_target(host, port, bootstrap_ips, true, !strict, timeout).await {
+                    Ok(target) => match open_tunnel(
+                        proxy_sa,
+                        https_sni,
+                        auth.clone(),
+                        &target,
+                        timeout,
+                        protector,
+                    )
+                    .await
+                    {
+                        Ok(stream) => {
+                            resolve_dns_doh_over_stream(
+                                stream, host, path, query, inner_tls, timeout,
+                            )
+                            .await
+                        }
+                        Err(e) => Err(e),
+                    },
+                    Err(e) => Err(e),
+                };
+            match primary_res {
+                Ok(resp) => Ok(resp),
+                Err(err @ TransportError::TlsCert(_)) => Err(err),
+                Err(_) if strict => primary_res,
+                Err(_) => {
+                    let mut last_err = primary_res;
+                    for ep in backup_doh {
+                        let (bhost, bport, bpath) = parse_doh_url(&ep.url);
+                        if bhost.eq_ignore_ascii_case(host) {
+                            continue;
+                        }
+                        if let Ok(target) =
+                            dns_proxy_target(bhost, bport, &ep.bootstrap_ips, true, false, timeout)
+                                .await
+                        {
+                            if let Ok(stream) = open_tunnel(
+                                proxy_sa,
+                                https_sni,
+                                auth.clone(),
+                                &target,
+                                timeout,
+                                protector,
+                            )
+                            .await
+                            {
+                                match resolve_dns_doh_over_stream(
+                                    stream, bhost, bpath, query, inner_tls, timeout,
+                                )
+                                .await
+                                {
+                                    Ok(resp) => return Ok(resp),
+                                    Err(err @ TransportError::TlsCert(_)) => return Err(err),
+                                    Err(e) => last_err = Err(e),
+                                }
+                            }
+                        }
+                    }
+                    last_err
+                }
+            }
         }
         DnsConfig::DoT {
             host,
             port,
             bootstrap_ips,
+            fallback_mode,
+            ..
         } => {
-            let target = dns_proxy_target(host, *port, bootstrap_ips, true, timeout).await?;
+            let strict = *fallback_mode == DnsFallbackMode::Strict;
+            let target =
+                dns_proxy_target(host, *port, bootstrap_ips, true, !strict, timeout).await?;
             let stream =
                 open_tunnel(proxy_sa, https_sni, auth, &target, timeout, protector).await?;
             resolve_dns_dot_over_stream(stream, host, query, inner_tls, timeout).await
@@ -2202,9 +2760,13 @@ async fn dns_proxy_target(
     port: u16,
     bootstrap_ips: &[String],
     remote_dns: bool,
+    allow_system_bootstrap: bool,
     timeout: Duration,
 ) -> Result<ProxyTarget, TransportError> {
     if let Some(ip) = bootstrap_ips.iter().find_map(|s| s.parse::<IpAddr>().ok()) {
+        return Ok(ProxyTarget::SocketAddr(SocketAddr::new(ip, port)));
+    }
+    if let Ok(ip) = host.parse::<IpAddr>() {
         return Ok(ProxyTarget::SocketAddr(SocketAddr::new(ip, port)));
     }
     if remote_dns {
@@ -2213,35 +2775,87 @@ async fn dns_proxy_target(
             port,
         });
     }
+    if !allow_system_bootstrap {
+        return Err(TransportError::InvalidConfig(
+            "strict_dns_missing_bootstrap".to_string(),
+        ));
+    }
     let sa = resolve_host_port(host, port, true, false, timeout)
         .await
         .ok_or_else(TransportError::node_unavailable_stub)?;
     Ok(ProxyTarget::SocketAddr(sa))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn finalize_dns_reply(
     query: &[u8],
     qname: &str,
-    res: Result<Vec<u8>, TransportError>,
+    outcome: DnsResolutionOutcome,
     cache_key: DnsCacheKey,
     cache: &IsolatedDnsCache,
+    status_slot: &Mutex<Option<DnsRuntimeStatus>>,
+    live_epoch: &AtomicU64,
+    expected_epoch: u64,
+    policy_version: PolicyVersion,
     block_rebinding: bool,
     now_ms: u64,
 ) -> Vec<u8> {
-    match res {
+    let context_still_valid = live_epoch.load(Ordering::Acquire) == expected_epoch;
+    match outcome.result {
         Ok(resp) => {
             if block_rebinding && has_dns_rebinding_answer(&resp, qname) {
+                if context_still_valid {
+                    *status_slot.lock() = Some(DnsRuntimeStatus {
+                        transport: outcome.transport.to_string(),
+                        provider_label: outcome.provider_label,
+                        using_fallback: outcome.using_fallback,
+                        fallback_reason: outcome.fallback_reason,
+                        last_success_ms: None,
+                        last_error_code: Some("dns_rebinding_blocked".to_string()),
+                        policy_version,
+                    });
+                }
                 return build_dns_error_response(query, 5).unwrap_or_default();
             }
-            if dns_response_rcode(&resp) == Some(0) {
-                let ttl = bootfi_transport::extract_dns_answers(&resp)
-                    .map(|(_, ttl)| ttl)
-                    .unwrap_or(60);
-                cache.insert(cache_key, resp.clone(), ttl, now_ms);
+            if context_still_valid {
+                if dns_response_rcode(&resp) == Some(0) {
+                    let raw_ttl = extract_dns_min_ttl(&resp).unwrap_or(60).min(300);
+                    cache.insert(cache_key, resp.clone(), raw_ttl, now_ms);
+                }
+                *status_slot.lock() = Some(DnsRuntimeStatus {
+                    transport: outcome.transport.to_string(),
+                    provider_label: outcome.provider_label,
+                    using_fallback: outcome.using_fallback,
+                    fallback_reason: outcome.fallback_reason,
+                    last_success_ms: Some(now_ms),
+                    last_error_code: None,
+                    policy_version,
+                });
             }
             resp
         }
-        Err(_) => build_dns_error_response(query, 2).unwrap_or_default(),
+        Err(err) => {
+            if context_still_valid {
+                let err_code = match err {
+                    TransportError::TlsCert(_) => "tls_cert_error".to_string(),
+                    TransportError::InvalidConfig(ref m) if m.contains("bootstrap") => {
+                        "strict_dns_missing_bootstrap".to_string()
+                    }
+                    TransportError::Timeout(_) => "dns_timeout".to_string(),
+                    _ => format!("{:?}", err.failure_class()).to_ascii_lowercase(),
+                };
+                *status_slot.lock() = Some(DnsRuntimeStatus {
+                    transport: outcome.transport.to_string(),
+                    provider_label: outcome.provider_label,
+                    using_fallback: outcome.using_fallback,
+                    fallback_reason: outcome.fallback_reason,
+                    last_success_ms: None,
+                    last_error_code: Some(err_code),
+                    policy_version,
+                });
+            }
+            build_dns_error_response(query, 2).unwrap_or_default()
+        }
     }
 }
 
@@ -3248,6 +3862,7 @@ async fn run_session_loop(
         tls_extra_roots_pem: cfg.tls_extra_roots_pem,
         connect_addr_map: cfg.connect_addr_map,
         policy_version: 1,
+        live_context_epoch: Arc::new(AtomicU64::new(1)),
         route_engine,
         netstack,
         netstack_wake: Arc::clone(&netstack_wake),
@@ -3258,6 +3873,7 @@ async fn run_session_loop(
         udp_nat: HashMap::new(),
         dns_cache: Arc::new(IsolatedDnsCache::default()),
         doh_cache: Arc::new(DohWinnerCache::default()),
+        dns_status: Arc::new(Mutex::new(None)),
         desync_cache: Arc::new(DesyncStrategyCache::default()),
         tg_ws_cache: Arc::new(TelegramWsFailCache::default()),
         storm_sampler: IngressStormSampler::new(),
@@ -3305,8 +3921,10 @@ async fn run_session_loop(
                         let prev_profile = std::mem::replace(&mut state.profile, clean);
                         let prev_secrets = std::mem::replace(&mut state.secrets, *secrets);
                         state.policy_version = new_ver;
+                        state.live_context_epoch.fetch_add(1, Ordering::Release);
                         state.route_engine.update_policy(new_ver, &state.profile.nodes);
                         state.dns_cache.clear();
+                        state.doh_cache.clear();
 
                         // Identify changed/disabled nodes and apps whose effective rule changed.
                         let still_enabled: HashSet<NodeId> = state
@@ -3421,6 +4039,7 @@ async fn run_session_loop(
                         let ngen = net.generation;
                         let now = state.clock.now_ms();
                         state.network = net;
+                        state.live_context_epoch.fetch_add(1, Ordering::Release);
                         state.route_engine.notify_network_change(ngen);
                         state.dns_cache.clear();
                         state.doh_cache.clear();
@@ -3448,6 +4067,17 @@ async fn run_session_loop(
                     }
                     SessionCmd::GetStatus(reply) => {
                         let _ = reply.send(state.snapshot());
+                    }
+                    SessionCmd::PreviewRoute { request, reply } => {
+                        let resp = preview_route_with_engine(
+                            &request,
+                            &state.profile,
+                            &state.route_engine,
+                            state.policy_version,
+                            &state.network,
+                            true,
+                        );
+                        let _ = reply.send(resp);
                     }
                     SessionCmd::Stop(reply) => {
                         let now = state.clock.now_ms();
@@ -3763,6 +4393,7 @@ async fn resolve_bootstrap_candidates(
     bootstrap_ips: &[String],
     prefer_ipv4: bool,
     timeout: Duration,
+    allow_system_bootstrap: bool,
 ) -> Vec<SocketAddr> {
     let mut v4 = Vec::new();
     let mut v6 = Vec::new();
@@ -3784,8 +4415,12 @@ async fn resolve_bootstrap_candidates(
         combined
     };
     if out.is_empty() {
-        if let Some(sa) = resolve_host_port(host, port, true, prefer_ipv4, timeout).await {
-            out.push(sa);
+        if let Ok(ip) = host.parse::<IpAddr>() {
+            out.push(SocketAddr::new(ip, port));
+        } else if allow_system_bootstrap {
+            if let Some(sa) = resolve_host_port(host, port, true, prefer_ipv4, timeout).await {
+                out.push(sa);
+            }
         }
     }
     out
@@ -3794,7 +4429,11 @@ async fn resolve_bootstrap_candidates(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bootfi_transport::{build_dns_query, dns_response_rcode, extract_dns_answers};
+    use bootfi_transport::{
+        build_dns_query, dns_response_rcode, extract_dns_answers, NoopProtector,
+    };
+    use std::sync::atomic::AtomicUsize;
+    use tokio::net::{TcpListener, UdpSocket};
 
     #[test]
     fn prefer_ipv4_nodata_response_sets_noerror_zero_answers() -> Result<(), TransportError> {
@@ -3805,6 +4444,295 @@ mod tests {
         let (ips, _) = extract_dns_answers(&resp)
             .ok_or_else(|| TransportError::Protocol("answer parse failed".to_string()))?;
         assert!(ips.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn t06_build_dns_attempt_plan_respects_strict_balanced_and_max_availability() {
+        let fallback_sa = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 53)), 53);
+        let backups = vec![DnsBackupEndpoint {
+            url: "https://127.0.0.1:9443/dns-query".to_string(),
+            bootstrap_ips: vec!["127.0.0.1".to_string()],
+        }];
+
+        let strict_cfg = DnsConfig::DoH {
+            url: "https://dns.quad9.net/dns-query".to_string(),
+            bootstrap_ips: vec!["9.9.9.9".to_string()],
+            fallback_mode: DnsFallbackMode::Strict,
+            backup_doh: backups.clone(),
+            allow_plain_udp_fallback: true,
+        };
+        let strict_plan = build_dns_attempt_plan(&strict_cfg, fallback_sa, true);
+        assert_eq!(strict_plan.len(), 1);
+        assert!(matches!(
+            strict_plan[0],
+            DnsPlanStep::DoH {
+                is_backup: false,
+                ..
+            }
+        ));
+
+        let balanced_cfg = DnsConfig::DoH {
+            url: "https://dns.quad9.net/dns-query".to_string(),
+            bootstrap_ips: vec!["9.9.9.9".to_string()],
+            fallback_mode: DnsFallbackMode::Balanced,
+            backup_doh: backups.clone(),
+            allow_plain_udp_fallback: true,
+        };
+        let balanced_plan = build_dns_attempt_plan(&balanced_cfg, fallback_sa, true);
+        assert_eq!(balanced_plan.len(), 2);
+        assert!(matches!(
+            balanced_plan[1],
+            DnsPlanStep::DoH {
+                is_backup: true,
+                ..
+            }
+        ));
+
+        let max_no_plain = DnsConfig::DoH {
+            url: "https://dns.quad9.net/dns-query".to_string(),
+            bootstrap_ips: vec!["9.9.9.9".to_string()],
+            fallback_mode: DnsFallbackMode::MaxAvailability,
+            backup_doh: backups.clone(),
+            allow_plain_udp_fallback: false,
+        };
+        assert_eq!(
+            build_dns_attempt_plan(&max_no_plain, fallback_sa, true).len(),
+            2
+        );
+
+        let max_with_plain = DnsConfig::DoH {
+            url: "https://dns.quad9.net/dns-query".to_string(),
+            bootstrap_ips: vec!["9.9.9.9".to_string()],
+            fallback_mode: DnsFallbackMode::MaxAvailability,
+            backup_doh: backups,
+            allow_plain_udp_fallback: true,
+        };
+        let max_plan = build_dns_attempt_plan(&max_with_plain, fallback_sa, true);
+        assert_eq!(max_plan.len(), 3);
+        assert!(matches!(
+            max_plan[2],
+            DnsPlanStep::PlainUdp {
+                is_backup: true,
+                ..
+            }
+        ));
+    }
+
+    #[tokio::test]
+    async fn t06_independent_observers_verify_strict_balanced_and_stale_epoch_isolation(
+    ) -> Result<(), TransportError> {
+        async fn spawn_tcp_counter(
+        ) -> Result<(u16, Arc<AtomicUsize>, tokio::task::JoinHandle<()>), TransportError> {
+            let listener = TcpListener::bind("127.0.0.1:0").await?;
+            let port = listener.local_addr()?.port();
+            let hits = Arc::new(AtomicUsize::new(0));
+            let hits_c = Arc::clone(&hits);
+            let h = tokio::spawn(async move {
+                while let Ok((stream, _)) = listener.accept().await {
+                    hits_c.fetch_add(1, Ordering::SeqCst);
+                    drop(stream);
+                }
+            });
+            Ok((port, hits, h))
+        }
+
+        let (p_port, primary_hits, primary_task) = spawn_tcp_counter().await?;
+        let (b_port, backup_hits, backup_task) = spawn_tcp_counter().await?;
+        let udp_sock = UdpSocket::bind("127.0.0.1:0").await?;
+        let udp_addr = udp_sock.local_addr()?;
+        let udp_hits = Arc::new(AtomicUsize::new(0));
+        let udp_hits_c = Arc::clone(&udp_hits);
+        let udp_task = tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            while let Ok((n, peer)) = udp_sock.recv_from(&mut buf).await {
+                udp_hits_c.fetch_add(1, Ordering::SeqCst);
+                if let Some(err_pkt) = build_dns_error_response(&buf[..n], 3) {
+                    let _ = udp_sock.send_to(&err_pkt, peer).await;
+                }
+            }
+        });
+
+        let node = NodeConfig::direct_default();
+        let query = build_dns_query(0x3131, "example.org", 1)?;
+        let secrets = SecretBundle::default();
+        let doh_cache = DohWinnerCache::default();
+        let epoch = AtomicU64::new(1);
+        let prot: SharedProtector = Arc::new(NoopProtector);
+
+        let strict_cfg = DnsConfig::DoH {
+            url: format!("https://127.0.0.1:{p_port}/dns-query"),
+            bootstrap_ips: vec!["127.0.0.1".to_string()],
+            fallback_mode: DnsFallbackMode::Strict,
+            backup_doh: vec![DnsBackupEndpoint {
+                url: format!("https://127.0.0.1:{b_port}/dns-query"),
+                bootstrap_ips: vec!["127.0.0.1".to_string()],
+            }],
+            allow_plain_udp_fallback: true,
+        };
+        let out_strict = resolve_dns_over_node_checked(
+            &node,
+            &strict_cfg,
+            &query,
+            udp_addr,
+            &secrets,
+            Duration::from_millis(400),
+            &[],
+            1,
+            1,
+            &doh_cache,
+            &epoch,
+            1,
+            Arc::clone(&prot),
+        )
+        .await;
+        assert!(out_strict.result.is_err());
+        assert!(primary_hits.load(Ordering::SeqCst) > 0);
+        assert_eq!(backup_hits.load(Ordering::SeqCst), 0);
+        assert_eq!(udp_hits.load(Ordering::SeqCst), 0);
+
+        // Balanced mode hits backup observer, still ZERO hits to plain UDP.
+        let bal_cfg = DnsConfig::DoH {
+            url: format!("https://127.0.0.1:{p_port}/dns-query"),
+            bootstrap_ips: vec!["127.0.0.1".to_string()],
+            fallback_mode: DnsFallbackMode::Balanced,
+            backup_doh: vec![DnsBackupEndpoint {
+                url: format!("https://127.0.0.1:{b_port}/dns-query"),
+                bootstrap_ips: vec!["127.0.0.1".to_string()],
+            }],
+            allow_plain_udp_fallback: true,
+        };
+        let _ = resolve_dns_over_node_checked(
+            &node,
+            &bal_cfg,
+            &query,
+            udp_addr,
+            &secrets,
+            Duration::from_millis(400),
+            &[],
+            1,
+            2,
+            &doh_cache,
+            &epoch,
+            1,
+            Arc::clone(&prot),
+        )
+        .await;
+        assert!(backup_hits.load(Ordering::SeqCst) > 0);
+        assert_eq!(udp_hits.load(Ordering::SeqCst), 0);
+
+        // MaxAvailability + allow_plain_udp_fallback=true reaches plain UDP responder,
+        // and stale epoch prevents writing to cache/status!
+        let max_cfg = DnsConfig::DoH {
+            url: format!("https://127.0.0.1:{p_port}/dns-query"),
+            bootstrap_ips: vec!["127.0.0.1".to_string()],
+            fallback_mode: DnsFallbackMode::MaxAvailability,
+            backup_doh: vec![DnsBackupEndpoint {
+                url: format!("https://127.0.0.1:{b_port}/dns-query"),
+                bootstrap_ips: vec!["127.0.0.1".to_string()],
+            }],
+            allow_plain_udp_fallback: true,
+        };
+        let out_max = resolve_dns_over_node_checked(
+            &node,
+            &max_cfg,
+            &query,
+            udp_addr,
+            &secrets,
+            Duration::from_millis(400),
+            &[],
+            1,
+            3,
+            &doh_cache,
+            &epoch,
+            1,
+            Arc::clone(&prot),
+        )
+        .await;
+        assert!(out_max.result.is_ok());
+        assert!(out_max.using_fallback);
+        assert_eq!(udp_hits.load(Ordering::SeqCst), 1);
+
+        // Simulate epoch change before finalize_dns_reply -> status & cache must NOT be polluted.
+        epoch.store(2, Ordering::Release);
+        let cache = IsolatedDnsCache::default();
+        let status_slot = Mutex::new(None);
+        let key = DnsCacheKey::for_node_and_dns(
+            1,
+            3,
+            "local",
+            max_cfg.config_fingerprint(),
+            "example.org",
+            1,
+        );
+        let _ = finalize_dns_reply(
+            &query,
+            "example.org",
+            out_max,
+            key.clone(),
+            &cache,
+            &status_slot,
+            &epoch,
+            1,
+            3,
+            true,
+            5_000,
+        );
+        assert!(cache.is_empty());
+        assert!(status_slot.lock().is_none());
+
+        // DohWinnerCache is partitioned by policy_version and dns_fingerprint.
+        doh_cache.set(CachedDohEndpoint {
+            net_gen: 1,
+            policy_ver: 1,
+            node_id: "local".to_string(),
+            dns_fingerprint: strict_cfg.config_fingerprint(),
+            addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), p_port),
+            host: "127.0.0.1".to_string(),
+            path: "/dns-query".to_string(),
+            use_desync: false,
+            is_backup: false,
+        });
+        assert!(doh_cache
+            .get(1, 1, "local", strict_cfg.config_fingerprint())
+            .is_some());
+        assert!(doh_cache
+            .get(1, 2, "local", strict_cfg.config_fingerprint())
+            .is_none());
+        assert!(doh_cache
+            .get(1, 1, "local", max_cfg.config_fingerprint())
+            .is_none());
+
+        // Strict TlsCert failure aborts without touching cache or plain fallback.
+        let tls_fail_outcome = DnsResolutionOutcome {
+            result: Err(TransportError::TlsCert("untrusted_cert".to_string())),
+            transport: "doh",
+            provider_label: "dns.quad9.net".to_string(),
+            using_fallback: false,
+            fallback_reason: Some("tls_cert_error".to_string()),
+        };
+        let _ = finalize_dns_reply(
+            &query,
+            "example.org",
+            tls_fail_outcome,
+            key,
+            &cache,
+            &status_slot,
+            &epoch,
+            2,
+            4,
+            true,
+            6_000,
+        );
+        let st = status_slot.lock().clone();
+        assert_eq!(
+            st.and_then(|s| s.last_error_code),
+            Some("tls_cert_error".to_string())
+        );
+
+        primary_task.abort();
+        backup_task.abort();
+        udp_task.abort();
         Ok(())
     }
 }

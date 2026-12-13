@@ -29,6 +29,8 @@ object NativeEngine {
 
     external fun nativeValidateConfig(configJson: String, ownPackage: String): String
 
+    external fun nativePreviewRoute(sessionId: Long, requestJson: String): String
+
     external fun nativeStartSession(
         tunFd: Int,
         configJson: String,

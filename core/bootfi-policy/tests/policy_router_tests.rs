@@ -1000,3 +1000,203 @@ fn policy_allows_tun_dns_and_auto_unknown_udp_while_strict_selective_fail_closed
         }
     );
 }
+
+#[test]
+fn t05_d4_priority_order_blocks_explicit_app_and_prevents_mandatory_lan_escape() {
+    let mut profile = ProfileConfig {
+        kill_switch: KillSwitchMode::Selective,
+        lan_policy: LanPolicy::AllowPrivateSubnets,
+        ..Default::default()
+    };
+    profile.nodes.push(wg_node("wg1", 10, false));
+    profile.app_rules.insert(
+        "com.blocked.app".to_string(),
+        AppRule {
+            kind: AppRuleKind::Blocked,
+            quality: QualityProfile::Default,
+            allow_direct: false,
+            allowed_nodes: Vec::new(),
+        },
+    );
+    profile.app_rules.insert(
+        "com.strict.work".to_string(),
+        AppRule {
+            kind: AppRuleKind::MandatoryTunnel,
+            quality: QualityProfile::Default,
+            allow_direct: false,
+            allowed_nodes: vec!["wg1".to_string()],
+        },
+    );
+
+    let net = NetworkState::default();
+    let lan_flow = tcp_flow(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 50)), 443);
+
+    // D4: Explicit BLOCKED beats AllowPrivateSubnets on LAN.
+    assert_eq!(
+        evaluate_policy(
+            &profile,
+            &lan_flow,
+            &AppOwner::Known {
+                uid: 10020,
+                package_name: "com.blocked.app".to_string(),
+            },
+            &net,
+            FlowContext::default(),
+            1_000,
+        ),
+        PolicyDecision::Block {
+            reason: DecisionReason::ExplicitAppBlock
+        }
+    );
+
+    // D4: MandatoryTunnel app stays inside wg1 even on LAN when AllowPrivateSubnets is enabled.
+    assert_eq!(
+        evaluate_policy(
+            &profile,
+            &lan_flow,
+            &AppOwner::Known {
+                uid: 10021,
+                package_name: "com.strict.work".to_string(),
+            },
+            &net,
+            FlowContext::default(),
+            1_000,
+        ),
+        PolicyDecision::AllowCandidates {
+            candidates: vec!["wg1".to_string()],
+            quality: QualityProfile::Default,
+            primary_reason: DecisionReason::MandatoryTunnelRequired,
+            private_dns_conflict: false,
+        }
+    );
+
+    // D4: Unknown UID in Selective stays fail-closed even for LAN traffic.
+    assert_eq!(
+        evaluate_policy(
+            &profile,
+            &lan_flow,
+            &AppOwner::Unknown,
+            &net,
+            FlowContext::default(),
+            1_000,
+        ),
+        PolicyDecision::Block {
+            reason: DecisionReason::UnknownOwnerFailClosed
+        }
+    );
+}
+
+#[test]
+fn t05_preview_route_is_readonly_and_matches_engine() {
+    let mut profile = ProfileConfig {
+        kill_switch: KillSwitchMode::Selective,
+        lan_policy: LanPolicy::AllowPrivateSubnets,
+        scope: ScopeConfig::DenyList {
+            packages: ["com.bypassed".to_string()].into_iter().collect(),
+        },
+        revision: 7,
+        ..Default::default()
+    };
+    profile.nodes.push(wg_node("wg1", 10, false));
+    profile.app_rules.insert(
+        "com.blocked.app".to_string(),
+        AppRule {
+            kind: AppRuleKind::Blocked,
+            quality: QualityProfile::Default,
+            allow_direct: false,
+            allowed_nodes: Vec::new(),
+        },
+    );
+
+    let mut engine = RouteEngine::new(5, 3, 2, &profile.nodes);
+    engine.record_outcome(&RouteOutcome {
+        node_id: "wg1",
+        session_id: 5,
+        net_gen: 3,
+        policy_ver: 2,
+        proto: TransportProto::Tcp,
+        family: IpFamily::V4,
+        quality: QualityProfile::Default,
+        sample: Some(RouteSample {
+            success: true,
+            latency_ms: 20,
+            jitter_ms: 1,
+            throughput_kbps: 20_000,
+        }),
+        failure: None,
+        now_ms: 1_000,
+    });
+    let before_snap = engine.snapshot();
+    let net = NetworkState {
+        generation: 3,
+        ..Default::default()
+    };
+
+    // Repeated previews must not mutate RouteEngine state (D9).
+    for _ in 0..20 {
+        let req_unknown = PreviewRouteRequest {
+            preview_schema_version: SUPPORTED_PREVIEW_SCHEMA_VERSION,
+            source: PreviewSource::ActiveSession,
+            own_package_name: "org.bootfi.android".to_string(),
+            owner: PreviewOwnerKind::UnknownUid,
+            proto: TransportProto::Udp,
+            destination: PreviewDestinationKind::PublicV4,
+            dst_port: Some(443),
+            now_ms: 1_500,
+            profile: None,
+            network: net.clone(),
+        };
+        let resp_unknown =
+            preview_route_with_engine(&req_unknown, &profile, &engine, 2, &net, true);
+        assert_eq!(resp_unknown.policy_decision, "block");
+        assert_eq!(resp_unknown.reason_code, "unknown_owner_fail_closed");
+
+        let req_blocked_lan = PreviewRouteRequest {
+            owner: PreviewOwnerKind::KnownApp {
+                package_name: "com.blocked.app".to_string(),
+                installed: true,
+            },
+            proto: TransportProto::Tcp,
+            destination: PreviewDestinationKind::LanV4,
+            ..req_unknown.clone()
+        };
+        let resp_blocked =
+            preview_route_with_engine(&req_blocked_lan, &profile, &engine, 2, &net, true);
+        assert_eq!(resp_blocked.policy_decision, "block");
+        assert_eq!(resp_blocked.reason_code, "explicit_app_block");
+    }
+    assert_eq!(before_snap, engine.snapshot());
+
+    // Excluded by Android DenyList must explicitly state bypass_outside_vpn (never claim Rust blocks it).
+    let excluded_req = PreviewRouteRequest {
+        preview_schema_version: SUPPORTED_PREVIEW_SCHEMA_VERSION,
+        source: PreviewSource::DraftProfile,
+        own_package_name: "org.bootfi.android".to_string(),
+        owner: PreviewOwnerKind::KnownApp {
+            package_name: "com.bypassed".to_string(),
+            installed: true,
+        },
+        proto: TransportProto::Tcp,
+        destination: PreviewDestinationKind::PublicV4,
+        dst_port: Some(443),
+        now_ms: 1_500,
+        profile: Some(profile.clone()),
+        network: net.clone(),
+    };
+    let excluded_resp = preview_route_static(&excluded_req, &profile);
+    assert_eq!(
+        excluded_resp.scope_status,
+        PreviewScopeStatus::ExcludedByScope
+    );
+    assert_eq!(excluded_resp.policy_decision, "bypass_outside_vpn");
+    assert_eq!(excluded_resp.evidence, "android_scope_metadata");
+
+    // Unsupported schema version returns structured unavailability.
+    let bad_schema = PreviewRouteRequest {
+        preview_schema_version: 99,
+        ..excluded_req
+    };
+    let bad_resp = preview_route_static(&bad_schema, &profile);
+    assert!(!bad_resp.ok);
+    assert_eq!(bad_resp.reason_code, "unsupported_preview_schema");
+}

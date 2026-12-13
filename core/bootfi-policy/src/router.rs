@@ -358,9 +358,29 @@ impl RouteEngine {
         (primary, ordered)
     }
 
+    /// Side-effect-free route selection used by read-only `PreviewRoute` queries (D9/B05).
+    pub fn select_route_readonly(&self, query: &RouteQuery<'_>) -> RouteSelection {
+        self.compute_route_selection(query).0
+    }
+
     /// Selects the ordered route for `query.candidates`, checking protocol/family capabilities,
     /// cooldowns, and hysteresis stability.
     pub fn select_route(&mut self, query: &RouteQuery<'_>) -> RouteSelection {
+        let (selection, maybe_update) = self.compute_route_selection(query);
+        if let Some((key, better_id)) = maybe_update {
+            self.last_good.insert(key, better_id);
+        }
+        selection
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn compute_route_selection(
+        &self,
+        query: &RouteQuery<'_>,
+    ) -> (
+        RouteSelection,
+        Option<((QualityProfile, TransportProto, IpFamily), NodeId)>,
+    ) {
         let candidates = query.candidates;
         let proto = query.proto;
         let requested_family = query.requested_family;
@@ -424,20 +444,26 @@ impl RouteEngine {
             } else {
                 DecisionReason::MandatoryNodeUnavailable
             };
-            return RouteSelection {
-                action: DecisionAction::Block,
-                reason,
-                effective_family: requested_family,
-            };
+            return (
+                RouteSelection {
+                    action: DecisionAction::Block,
+                    reason,
+                    effective_family: requested_family,
+                },
+                None,
+            );
         }
 
         if !auto_routing {
             let (chosen, fam) = eligible[0].clone();
-            return RouteSelection {
-                action: DecisionAction::Allow { node_id: chosen },
-                reason: DecisionReason::ManualNodeSelected,
-                effective_family: fam,
-            };
+            return (
+                RouteSelection {
+                    action: DecisionAction::Allow { node_id: chosen },
+                    reason: DecisionReason::ManualNodeSelected,
+                    effective_family: fam,
+                },
+                None,
+            );
         }
 
         let has_non_direct = eligible
@@ -479,22 +505,29 @@ impl RouteEngine {
                         if let Some((better_id, better_fam)) = challenger {
                             let better_id = better_id.clone();
                             let better_fam = *better_fam;
-                            self.last_good.insert(key, better_id.clone());
-                            return RouteSelection {
-                                action: DecisionAction::Allow { node_id: better_id },
-                                reason: DecisionReason::AutoQualityWinner,
-                                effective_family: better_fam,
-                            };
+                            return (
+                                RouteSelection {
+                                    action: DecisionAction::Allow {
+                                        node_id: better_id.clone(),
+                                    },
+                                    reason: DecisionReason::AutoQualityWinner,
+                                    effective_family: better_fam,
+                                },
+                                Some((key, better_id)),
+                            );
                         }
                     }
 
-                    return RouteSelection {
-                        action: DecisionAction::Allow {
-                            node_id: prev_id.clone(),
+                    return (
+                        RouteSelection {
+                            action: DecisionAction::Allow {
+                                node_id: prev_id.clone(),
+                            },
+                            reason: DecisionReason::AutoVerifiedPreferred,
+                            effective_family: *prev_fam,
                         },
-                        reason: DecisionReason::AutoVerifiedPreferred,
-                        effective_family: *prev_fam,
-                    };
+                        None,
+                    );
                 }
             }
         }
@@ -519,11 +552,14 @@ impl RouteEngine {
             .cloned()
             .unwrap_or_else(|| pool[0].clone());
 
-        RouteSelection {
-            action: DecisionAction::Allow { node_id: best.0 },
-            reason: DecisionReason::AutoVerifiedPreferred,
-            effective_family: best.1,
-        }
+        (
+            RouteSelection {
+                action: DecisionAction::Allow { node_id: best.0 },
+                reason: DecisionReason::AutoVerifiedPreferred,
+                effective_family: best.1,
+            },
+            None,
+        )
     }
 
     /// Records a connection/probe outcome; ignores stale events from older sessions/generations.

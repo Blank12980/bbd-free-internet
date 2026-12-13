@@ -43,14 +43,17 @@ import androidx.compose.ui.unit.dp
 import org.bootfi.android.R
 import org.bootfi.android.data.BootfiDefaultPresets
 import org.bootfi.android.model.DnsConfig
+import org.bootfi.android.model.DnsFallbackMode
 import org.bootfi.android.model.KillSwitchMode
 import org.bootfi.android.model.NodeKind
+import org.bootfi.android.model.PrivacyConsentState
+import org.bootfi.android.model.ProfileConfig
 import org.bootfi.android.model.ScopeConfig
-import org.bootfi.android.model.StrategyControlMode
 import org.bootfi.android.ui.MainUiState
 import org.bootfi.android.ui.components.BootfiLogo
 import org.bootfi.android.ui.components.QuietAlertStrip
 import org.bootfi.android.ui.components.QuietRow
+import org.bootfi.android.ui.components.QuietSectionHeader
 import org.bootfi.android.ui.components.QuietSwitchRow
 import org.bootfi.android.ui.components.SemanticTone
 import org.bootfi.android.ui.theme.BootfiMonoStyle
@@ -58,25 +61,48 @@ import org.bootfi.android.ui.theme.LocalBootfiColors
 
 private const val EXTERNAL_NODE_CHOICE = "external_node"
 
+private fun buildDraftForBuiltinPreset(presetId: String, currentDraft: ProfileConfig): ProfileConfig {
+    val template = when (presetId) {
+        BootfiDefaultPresets.PRESET_BROWSERS_ID -> BootfiDefaultPresets.servicesAndBrowsersProfile()
+        BootfiDefaultPresets.PRESET_ALL_QUIC_ID -> BootfiDefaultPresets.allAppsQuicV2Profile()
+        else -> BootfiDefaultPresets.defaultServicesProfile()
+    }
+    return template.copy(
+        revision = currentDraft.revision,
+        dns = currentDraft.dns,
+        scope = currentDraft.scope,
+        killSwitch = currentDraft.killSwitch,
+    )
+}
+
 @Composable
 fun OnboardingScreen(
     state: MainUiState,
-    onSelectBuiltinPreset: (String) -> Unit,
-    onSelectScope: (ScopeConfig) -> Unit,
-    onSelectKillSwitch: (KillSwitchMode) -> Unit,
-    onToggleQuad9Doh: (Boolean) -> Unit,
-    onSetAutonomousStrategy: (Boolean) -> Unit,
-    onOpenConnections: () -> Unit,
+    onOpenConnectionsAfterSkip: () -> Unit,
     onSkip: () -> Unit,
-    onFinishAndStart: () -> Unit,
+    onCompleteDraft: (draftProfile: ProfileConfig, draftConsents: PrivacyConsentState, startVpn: Boolean) -> Unit,
 ) {
     val colors = LocalBootfiColors.current
     val isRussian = LocalConfiguration.current.locales[0].language.equals("ru", ignoreCase = true)
     var step by remember { mutableIntStateOf(0) }
-    val hasExternalNode = state.profile.nodes.any { n ->
+
+    // Single isolated draft across all steps: Back/Skip never persist partial edits or make network calls (`U03`).
+    var draftProfile by remember(state.profile.profileId) { mutableStateOf(state.profile) }
+    var draftConsents by remember {
+        mutableStateOf(
+            PrivacyConsentState(
+                autoCheckUpdates = state.privacyConsents.autoCheckUpdates,
+                backgroundAutoTuneProbes = false,
+                allowExternalCfProxyRelay = false,
+                rememberNetworkStrategies = false,
+            ),
+        )
+    }
+
+    val hasExternalNode = draftProfile.nodes.any { n ->
         n.enabled && n.kind !is NodeKind.Direct && n.kind !is NodeKind.LocalCompat
     }
-    var presetChoice by remember(state.profile.profileId, hasExternalNode) {
+    var presetChoice by remember(state.profile.profileId) {
         mutableStateOf(
             when {
                 hasExternalNode && BootfiDefaultPresets.findById(state.profile.profileId) == null ->
@@ -86,6 +112,14 @@ fun OnboardingScreen(
                 else -> BootfiDefaultPresets.PRESET_SERVICES_ID
             },
         )
+    }
+
+    val allowListEmpty = (draftProfile.scope as? ScopeConfig.AllowList)?.packages?.isEmpty() == true
+    val strictWithoutExternal = draftProfile.killSwitch == KillSwitchMode.STRICT && !hasExternalNode
+    val canAdvance = when (step) {
+        2 -> !allowListEmpty
+        3 -> !strictWithoutExternal
+        else -> true
     }
 
     Column(
@@ -105,13 +139,11 @@ fun OnboardingScreen(
                 style = BootfiMonoStyle,
                 color = colors.fgMuted,
             )
-            if (step < 4) {
-                TextButton(
-                    onClick = onSkip,
-                    modifier = Modifier.heightIn(min = 44.dp),
-                ) {
-                    Text(stringResource(R.string.onb_skip), color = colors.accentFg)
-                }
+            TextButton(
+                onClick = onSkip,
+                modifier = Modifier.heightIn(min = 44.dp),
+            ) {
+                Text(stringResource(R.string.onb_skip), color = colors.accentFg)
             }
         }
 
@@ -170,6 +202,11 @@ fun OnboardingScreen(
                         trailing = { Text("AES-GCM", style = BootfiMonoStyle, color = colors.fgMuted) },
                     )
                 }
+                Text(
+                    text = stringResource(R.string.onb_skip_confirm_note),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = colors.fgMuted,
+                )
             }
 
             1 -> {
@@ -184,7 +221,7 @@ fun OnboardingScreen(
                             subtitle = if (isRussian) bp.summaryRu else bp.summaryEn,
                             onClick = {
                                 presetChoice = bp.id
-                                onSelectBuiltinPreset(bp.id)
+                                draftProfile = buildDraftForBuiltinPreset(bp.id, draftProfile)
                             },
                             trailing = {
                                 if (selected) {
@@ -207,7 +244,7 @@ fun OnboardingScreen(
                 }
                 if (presetChoice == EXTERNAL_NODE_CHOICE || hasExternalNode) {
                     OutlinedButton(
-                        onClick = onOpenConnections,
+                        onClick = onOpenConnectionsAfterSkip,
                         shape = RoundedCornerShape(999.dp),
                         border = BorderStroke(colors.borderWidth, colors.borderStrong),
                         modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
@@ -223,19 +260,28 @@ fun OnboardingScreen(
                 Column {
                     val options = listOf(
                         Triple(
-                            state.profile.scope is ScopeConfig.AllApps,
+                            draftProfile.scope is ScopeConfig.AllApps,
                             stringResource(R.string.scope_all_apps) to stringResource(R.string.onb_scope_all_sub),
-                            { onSelectScope(ScopeConfig.AllApps) },
+                            { draftProfile = draftProfile.copy(scope = ScopeConfig.AllApps) },
                         ),
                         Triple(
-                            state.profile.scope is ScopeConfig.DenyList,
+                            draftProfile.scope is ScopeConfig.DenyList,
                             stringResource(R.string.scope_deny_list) to stringResource(R.string.onb_scope_deny_sub),
-                            { onSelectScope(ScopeConfig.DenyList(emptySet())) },
+                            {
+                                val existing = (draftProfile.scope as? ScopeConfig.DenyList)?.packages.orEmpty()
+                                draftProfile = draftProfile.copy(scope = ScopeConfig.DenyList(existing))
+                            },
                         ),
                         Triple(
-                            state.profile.scope is ScopeConfig.AllowList,
+                            draftProfile.scope is ScopeConfig.AllowList,
                             stringResource(R.string.scope_allow_list) to stringResource(R.string.onb_scope_allow_sub),
-                            { onSelectScope(ScopeConfig.AllowList(emptySet())) },
+                            {
+                                val existing = (draftProfile.scope as? ScopeConfig.AllowList)?.packages.orEmpty()
+                                val preselected = existing.ifEmpty {
+                                    state.installedApps.take(5).map { it.packageName }.toSet()
+                                }
+                                draftProfile = draftProfile.copy(scope = ScopeConfig.AllowList(preselected))
+                            },
                         ),
                     )
                     options.forEachIndexed { idx, (selected, labels, action) ->
@@ -252,6 +298,18 @@ fun OnboardingScreen(
                         )
                     }
                 }
+                Text(
+                    text = stringResource(R.string.apps_scope_stats_fmt, state.installedApps.size, 0),
+                    style = BootfiMonoStyle,
+                    color = colors.fgMuted,
+                )
+                if (allowListEmpty) {
+                    QuietAlertStrip(
+                        title = stringResource(R.string.scope_allow_list),
+                        body = stringResource(R.string.onb_allowlist_empty_warn),
+                        tone = SemanticTone.BLOCKED,
+                    )
+                }
             }
 
             3 -> {
@@ -264,12 +322,12 @@ fun OnboardingScreen(
                         Triple(KillSwitchMode.STRICT, stringResource(R.string.ks_strict), stringResource(R.string.onb_ks_strict_sub)),
                     )
                     ksOpts.forEachIndexed { idx, (mode, title, sub) ->
-                        val selected = state.profile.killSwitch == mode
+                        val selected = draftProfile.killSwitch == mode
                         QuietRow(
                             title = title,
                             subtitle = sub,
                             showDivider = idx < ksOpts.lastIndex,
-                            onClick = { onSelectKillSwitch(mode) },
+                            onClick = { draftProfile = draftProfile.copy(killSwitch = mode) },
                             trailing = {
                                 if (selected) {
                                     Icon(Icons.Outlined.Check, contentDescription = null, tint = colors.accentFg, modifier = Modifier.size(18.dp))
@@ -279,21 +337,37 @@ fun OnboardingScreen(
                     }
                 }
                 HorizontalDivider(thickness = colors.borderWidth, color = colors.border)
-                val dohEnabled = state.profile.dns is DnsConfig.DoH
+                val dohEnabled = draftProfile.dns is DnsConfig.DoH
                 QuietSwitchRow(
                     title = stringResource(R.string.onb_doh_title),
                     subtitle = stringResource(R.string.onb_doh_sub),
                     checked = dohEnabled,
-                    onCheckedChange = onToggleQuad9Doh,
+                    onCheckedChange = { enabled ->
+                        val nextDns = if (enabled) {
+                            DnsConfig.DoH(
+                                url = "https://dns.quad9.net/dns-query",
+                                bootstrapIps = listOf("9.9.9.9", "149.112.112.112"),
+                                fallbackMode = DnsFallbackMode.BALANCED,
+                            )
+                        } else {
+                            DnsConfig.SystemTunnel
+                        }
+                        draftProfile = draftProfile.copy(dns = nextDns)
+                    },
                     showDivider = false,
                 )
-                if (state.profile.killSwitch == KillSwitchMode.STRICT && !hasExternalNode) {
+                Text(
+                    text = stringResource(R.string.onb_lockdown_note),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = colors.fgMuted,
+                )
+                if (strictWithoutExternal) {
                     QuietAlertStrip(
                         title = stringResource(R.string.onb_step4_title),
                         body = stringResource(R.string.onb_strict_need_node),
                         tone = SemanticTone.DEGRADED,
                         actionLabel = stringResource(R.string.action_add_node),
-                        onAction = onOpenConnections,
+                        onAction = onOpenConnectionsAfterSkip,
                     )
                 }
             }
@@ -303,31 +377,31 @@ fun OnboardingScreen(
                 val configHuman = when {
                     presetChoice == EXTERNAL_NODE_CHOICE -> stringResource(R.string.onb_preset_external_title)
                     chosenSpec != null -> if (isRussian) chosenSpec.titleRu else chosenSpec.titleEn
-                    else -> state.profile.name
+                    else -> draftProfile.name
                 }
-                val scopeHuman = when (state.profile.scope) {
+                val scopeHuman = when (val s = draftProfile.scope) {
                     ScopeConfig.AllApps -> stringResource(R.string.scope_all_short)
-                    is ScopeConfig.DenyList -> stringResource(R.string.scope_deny_short)
-                    is ScopeConfig.AllowList -> stringResource(R.string.scope_allow_short)
+                    is ScopeConfig.DenyList -> "${stringResource(R.string.scope_deny_short)} (${s.packages.size})"
+                    is ScopeConfig.AllowList -> "${stringResource(R.string.scope_allow_short)} (${s.packages.size})"
                 }
-                val ksHuman = when (state.profile.killSwitch) {
+                val ksHuman = when (draftProfile.killSwitch) {
                     KillSwitchMode.AUTO_DIRECT_ALLOWED -> stringResource(R.string.ks_auto)
                     KillSwitchMode.SELECTIVE -> stringResource(R.string.ks_selective)
                     KillSwitchMode.STRICT -> stringResource(R.string.ks_strict)
                 }
-                val dnsHuman = when (val d = state.profile.dns) {
-                    is DnsConfig.DoH -> "Quad9 DoH"
+                val dnsHuman = when (val d = draftProfile.dns) {
+                    is DnsConfig.DoH -> "Quad9 DoH (${d.fallbackMode.name.lowercase()})"
                     is DnsConfig.DoT -> "DoT (${d.host})"
                     is DnsConfig.PlainUdp -> "UDP DNS"
                     DnsConfig.SystemTunnel -> "System"
                 }
 
                 Column(
-                    modifier = Modifier.fillMaxWidth().padding(top = 10.dp),
+                    modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    BootfiLogo(size = 84.dp, tint = colors.okFg)
+                    BootfiLogo(size = 80.dp, tint = colors.okFg)
                     Text(
                         text = stringResource(R.string.onb_step5_title),
                         style = MaterialTheme.typography.headlineMedium,
@@ -374,49 +448,106 @@ fun OnboardingScreen(
                     QuietRow(
                         title = stringResource(R.string.onb_summary_dns),
                         trailing = { Text(dnsHuman, style = BootfiMonoStyle, color = colors.fgMuted) },
-                    )
-                    QuietSwitchRow(
-                        title = stringResource(R.string.onb_autotune_toggle_title),
-                        subtitle = stringResource(R.string.onb_autotune_toggle_sub),
-                        checked = state.strategyControlMode == StrategyControlMode.AUTONOMOUS,
-                        onCheckedChange = onSetAutonomousStrategy,
                         showDivider = false,
                     )
                 }
+
+                QuietSectionHeader(title = stringResource(R.string.onb_consents_section), showTopDivider = true)
+                Column {
+                    QuietSwitchRow(
+                        title = stringResource(R.string.onb_consent_updates),
+                        checked = draftConsents.autoCheckUpdates,
+                        onCheckedChange = { draftConsents = draftConsents.copy(autoCheckUpdates = it) },
+                    )
+                    QuietSwitchRow(
+                        title = stringResource(R.string.onb_consent_bg_probes),
+                        checked = draftConsents.backgroundAutoTuneProbes,
+                        onCheckedChange = { draftConsents = draftConsents.copy(backgroundAutoTuneProbes = it) },
+                    )
+                    QuietSwitchRow(
+                        title = stringResource(R.string.onb_consent_net_mem),
+                        checked = draftConsents.rememberNetworkStrategies,
+                        onCheckedChange = { draftConsents = draftConsents.copy(rememberNetworkStrategies = it) },
+                    )
+                    QuietSwitchRow(
+                        title = stringResource(R.string.onb_consent_cf_relay),
+                        checked = draftConsents.allowExternalCfProxyRelay,
+                        onCheckedChange = { draftConsents = draftConsents.copy(allowExternalCfProxyRelay = it) },
+                        showDivider = false,
+                    )
+                }
+                Text(
+                    text = stringResource(R.string.onb_offline_notice),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = colors.fgMuted,
+                )
             }
         }
 
         Spacer(modifier = Modifier.height(6.dp))
 
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
-            if (step > 0) {
-                OutlinedButton(
-                    onClick = { step -= 1 },
+        if (step < 4) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                if (step > 0) {
+                    OutlinedButton(
+                        onClick = { step -= 1 },
+                        shape = RoundedCornerShape(999.dp),
+                        border = BorderStroke(colors.borderWidth, colors.borderStrong),
+                        modifier = Modifier.weight(1f).heightIn(min = 48.dp),
+                    ) {
+                        Text(stringResource(R.string.action_back), color = colors.fg)
+                    }
+                }
+                Button(
+                    onClick = { step += 1 },
+                    enabled = canAdvance,
                     shape = RoundedCornerShape(999.dp),
-                    border = BorderStroke(colors.borderWidth, colors.borderStrong),
+                    colors = ButtonDefaults.buttonColors(containerColor = colors.accent, contentColor = colors.onAccent),
                     modifier = Modifier.weight(1f).heightIn(min = 48.dp),
                 ) {
-                    Text(stringResource(R.string.action_back), color = colors.fg)
+                    Text(
+                        if (step == 0) {
+                            stringResource(R.string.onb_start_setup)
+                        } else {
+                            stringResource(R.string.action_next)
+                        },
+                    )
                 }
             }
-            Button(
-                onClick = {
-                    if (step < 4) step += 1 else onFinishAndStart()
-                },
-                shape = RoundedCornerShape(999.dp),
-                colors = ButtonDefaults.buttonColors(containerColor = colors.accent, contentColor = colors.onAccent),
-                modifier = Modifier.weight(1f).heightIn(min = 48.dp),
-            ) {
-                Text(
-                    when (step) {
-                        0 -> stringResource(R.string.onb_start_setup)
-                        in 1..3 -> stringResource(R.string.action_next)
-                        else -> stringResource(R.string.action_enable_bootfi)
-                    },
-                )
+        } else {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Button(
+                    onClick = { onCompleteDraft(draftProfile, draftConsents, true) },
+                    shape = RoundedCornerShape(999.dp),
+                    colors = ButtonDefaults.buttonColors(containerColor = colors.accent, contentColor = colors.onAccent),
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                ) {
+                    Text(stringResource(R.string.onb_save_and_start))
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    OutlinedButton(
+                        onClick = { step -= 1 },
+                        shape = RoundedCornerShape(999.dp),
+                        border = BorderStroke(colors.borderWidth, colors.borderStrong),
+                        modifier = Modifier.weight(1f).heightIn(min = 48.dp),
+                    ) {
+                        Text(stringResource(R.string.action_back), color = colors.fg)
+                    }
+                    OutlinedButton(
+                        onClick = { onCompleteDraft(draftProfile, draftConsents, false) },
+                        shape = RoundedCornerShape(999.dp),
+                        border = BorderStroke(colors.borderWidth, colors.borderStrong),
+                        modifier = Modifier.weight(1f).heightIn(min = 48.dp),
+                    ) {
+                        Text(stringResource(R.string.onb_save_without_start), color = colors.fg)
+                    }
+                }
             }
         }
     }

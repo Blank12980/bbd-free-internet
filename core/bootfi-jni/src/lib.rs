@@ -10,8 +10,9 @@ use bootfi_model::{
     is_private_or_lan_ip, strip_own_package_from_allow_list, validate_profile, AppOwner,
     AvailabilityDiagMode, AvailabilityDiagReport, AvailabilityDiagRequest, AvailabilityDiagSummary,
     DiagnosticSnapshot, EngineEvent, EngineEventKind, FailureClass, LocalCompatProfile,
-    NetworkState, NodeConfig, NodeKind, NodeServiceCheck, ProfileConfig, SecretBundle, SessionId,
-    TcpDesyncMode, TransportProto,
+    NetworkState, NodeConfig, NodeKind, NodeServiceCheck, PreviewRouteRequest,
+    PreviewRouteResponse, PreviewScopeStatus, PreviewSource, ProfileConfig, SecretBundle,
+    SessionId, TcpDesyncMode, TransportProto, SUPPORTED_PREVIEW_SCHEMA_VERSION,
 };
 use bootfi_transport::{
     build_dns_query, build_ws_relay_request_path, candidate_gateway_ips_with_overrides,
@@ -303,6 +304,58 @@ fn lookup_session(sid: SessionId) -> Result<Arc<RunningSession>, String> {
         .get(&sid)
         .cloned()
         .ok_or_else(|| format!("Session {sid} not active"))
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_bootfi_android_nativebridge_NativeEngine_nativePreviewRoute<
+    'local,
+>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    session_id: jlong,
+    request_json: JString<'local>,
+) -> JString<'local> {
+    let result = catch_unwind(AssertUnwindSafe(|| -> Result<String, String> {
+        let req_str = read_jstring(&mut env, &request_json)?;
+        let req: PreviewRouteRequest =
+            serde_json::from_str(&req_str).map_err(|e| format!("invalid preview request: {e}"))?;
+        let resp = if session_id > 0 && req.source == PreviewSource::ActiveSession {
+            let sess = lookup_session(session_id as u64)?;
+            sess.runtime.block_on(sess.handle.preview_route(req))?
+        } else {
+            let prof = req
+                .profile
+                .as_ref()
+                .ok_or_else(|| "missing_draft_profile".to_string())?;
+            let clean = strip_own_package_from_allow_list(prof, &req.own_package_name);
+            bootfi_policy::preview_route_static(&req, &clean)
+        };
+        serde_json::to_string(&resp).map_err(|e| e.to_string())
+    }));
+
+    let json = match result {
+        Ok(Ok(s)) => s,
+        Ok(Err(msg)) => {
+            let err_resp = PreviewRouteResponse {
+                preview_schema_version: SUPPORTED_PREVIEW_SCHEMA_VERSION,
+                ok: false,
+                error: Some(msg),
+                scope_status: PreviewScopeStatus::CapturedByVpn,
+                policy_decision: "unavailable".to_string(),
+                eligible_node_ids: Vec::new(),
+                selected_node_id: None,
+                reason_code: "preview_unavailable".to_string(),
+                evidence: "none".to_string(),
+                policy_version: 0,
+                network_generation: 0,
+                profile_revision: 0,
+                limitations: vec!["preview_unavailable".to_string()],
+            };
+            serde_json::to_string(&err_resp).unwrap_or_else(|_| "{\"ok\":false}".to_string())
+        }
+        Err(_) => "{\"ok\":false,\"reason_code\":\"native_panic\"}".to_string(),
+    };
+    new_jstring(&mut env, &json)
 }
 
 #[no_mangle]

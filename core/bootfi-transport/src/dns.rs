@@ -121,6 +121,47 @@ pub fn dns_response_rcode(resp: &[u8]) -> Option<u8> {
     (resp.len() >= 4).then(|| resp[3] & 0x0f)
 }
 
+/// Extracts raw minimum DNS RR TTL in seconds without clamping (preserving `0` for B06/T06).
+pub fn extract_dns_min_ttl(resp: &[u8]) -> Option<u32> {
+    if resp.len() < 12 {
+        return None;
+    }
+    let qdcount = u16::from_be_bytes([resp[4], resp[5]]) as usize;
+    let ancount = u16::from_be_bytes([resp[6], resp[7]]) as usize;
+    let mut offset = 12;
+    for _ in 0..qdcount {
+        let (_, next) = decode_dns_name(resp, offset)?;
+        offset = next + 4;
+        if offset > resp.len() {
+            return None;
+        }
+    }
+    let mut min_ttl: Option<u32> = None;
+    for _ in 0..ancount {
+        let (_, next) = decode_dns_name(resp, offset)?;
+        if next + 10 > resp.len() {
+            break;
+        }
+        let rtype = u16::from_be_bytes([resp[next], resp[next + 1]]);
+        let ttl = u32::from_be_bytes([
+            resp[next + 4],
+            resp[next + 5],
+            resp[next + 6],
+            resp[next + 7],
+        ]);
+        let rdlen = u16::from_be_bytes([resp[next + 8], resp[next + 9]]) as usize;
+        let rdata_start = next + 10;
+        if rdata_start + rdlen > resp.len() {
+            break;
+        }
+        if (rtype == 1 && rdlen == 4) || (rtype == 28 && rdlen == 16) {
+            min_ttl = Some(min_ttl.map_or(ttl, |cur| cur.min(ttl)));
+        }
+        offset = rdata_start + rdlen;
+    }
+    min_ttl
+}
+
 /// Extracts A/AAAA IP answers and minimum TTL (`5..=300 s`) from a raw DNS response packet.
 pub fn extract_dns_answers(resp: &[u8]) -> Option<(Vec<IpAddr>, u32)> {
     if resp.len() < 12 {
@@ -199,18 +240,24 @@ pub fn has_dns_rebinding_answer(resp: &[u8], qname: &str) -> bool {
     ips.into_iter().any(is_private_or_lan_ip)
 }
 
+const DEFAULT_MAX_DNS_CACHE_ENTRIES: usize = 2048;
+const DEFAULT_MAX_DNS_CACHE_BYTES: usize = 2 * 1024 * 1024;
+
 #[derive(Debug, Clone)]
 struct CacheEntry {
     response: Vec<u8>,
     expires_at_ms: u64,
+    approx_bytes: usize,
+    inserted_seq: u64,
 }
 
-/// Partition key isolating cached DNS records by network generation, policy version, and node ID.
+/// Partition key isolating cached DNS records by network generation, policy version, node ID, and DNS config.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct DnsCacheKey {
     pub net_gen: NetworkGeneration,
     pub policy_ver: PolicyVersion,
     pub node_id: String,
+    pub dns_fingerprint: u64,
     pub qname: String,
     pub qtype: u16,
 }
@@ -232,30 +279,93 @@ impl DnsCacheKey {
         qname: &str,
         qtype: u16,
     ) -> Self {
+        Self::for_node_and_dns(net_gen, policy_ver, node_id, 0, qname, qtype)
+    }
+
+    pub fn for_node_and_dns(
+        net_gen: NetworkGeneration,
+        policy_ver: PolicyVersion,
+        node_id: &str,
+        dns_fingerprint: u64,
+        qname: &str,
+        qtype: u16,
+    ) -> Self {
         Self {
             net_gen,
             policy_ver,
             node_id: node_id.to_string(),
+            dns_fingerprint,
             qname: qname.to_ascii_lowercase(),
             qtype,
         }
     }
 }
 
-/// Network- and policy-partitioned DNS response cache.
-#[derive(Debug, Default)]
+#[derive(Debug)]
+struct DnsCacheState {
+    entries: HashMap<DnsCacheKey, CacheEntry>,
+    total_bytes: usize,
+    next_seq: u64,
+}
+
+impl Default for DnsCacheState {
+    fn default() -> Self {
+        Self {
+            entries: HashMap::new(),
+            total_bytes: 0,
+            next_seq: 1,
+        }
+    }
+}
+
+/// Hard-bounded network-, policy-, and DNS-config-partitioned response cache (`B06`, `B15`).
+#[derive(Debug)]
 pub struct IsolatedDnsCache {
-    entries: Mutex<HashMap<DnsCacheKey, CacheEntry>>,
+    max_entries: usize,
+    max_bytes: usize,
+    state: Mutex<DnsCacheState>,
+}
+
+impl Default for IsolatedDnsCache {
+    fn default() -> Self {
+        Self::with_limits(DEFAULT_MAX_DNS_CACHE_ENTRIES, DEFAULT_MAX_DNS_CACHE_BYTES)
+    }
 }
 
 impl IsolatedDnsCache {
+    pub fn with_limits(max_entries: usize, max_bytes: usize) -> Self {
+        Self {
+            max_entries: max_entries.max(1),
+            max_bytes: max_bytes.max(128),
+            state: Mutex::new(DnsCacheState::default()),
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.state.lock().entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.state.lock().entries.is_empty()
+    }
+
+    pub fn total_bytes(&self) -> usize {
+        self.state.lock().total_bytes
+    }
+
     pub fn get(&self, key: &DnsCacheKey, now_ms: u64, query_id: u16) -> Option<Vec<u8>> {
-        let mut guard = self.entries.lock();
-        let entry = guard.get(key)?;
-        if now_ms >= entry.expires_at_ms {
-            guard.remove(key);
+        let mut guard = self.state.lock();
+        let expired = guard
+            .entries
+            .get(key)
+            .is_some_and(|e| now_ms >= e.expires_at_ms);
+        if expired {
+            if let Some(removed) = guard.entries.remove(key) {
+                guard.total_bytes = guard.total_bytes.saturating_sub(removed.approx_bytes);
+            }
             return None;
         }
+        let entry = guard.entries.get(key)?;
         let mut out = entry.response.clone();
         if out.len() >= 2 {
             out[0..2].copy_from_slice(&query_id.to_be_bytes());
@@ -264,22 +374,72 @@ impl IsolatedDnsCache {
     }
 
     pub fn insert(&self, key: DnsCacheKey, response: Vec<u8>, ttl_secs: u32, now_ms: u64) {
-        let mut guard = self.entries.lock();
-        if guard.len() > 2048 {
-            guard.retain(|_, v| now_ms < v.expires_at_ms);
+        // B06: Never cache zero-TTL records, and never extend expiration via reads.
+        if ttl_secs == 0 {
+            return;
         }
-        let ttl_ms = u64::from(ttl_secs.clamp(5, 3600)) * 1000;
-        guard.insert(
+        let entry_bytes = response
+            .len()
+            .saturating_add(key.qname.len())
+            .saturating_add(key.node_id.len())
+            .saturating_add(64);
+        if entry_bytes > self.max_bytes {
+            return;
+        }
+
+        let mut guard = self.state.lock();
+        if let Some(prev) = guard.entries.remove(&key) {
+            guard.total_bytes = guard.total_bytes.saturating_sub(prev.approx_bytes);
+        }
+
+        // Purge expired entries first.
+        let mut removed_bytes = 0usize;
+        guard.entries.retain(|_, v| {
+            if now_ms < v.expires_at_ms {
+                true
+            } else {
+                removed_bytes = removed_bytes.saturating_add(v.approx_bytes);
+                false
+            }
+        });
+        guard.total_bytes = guard.total_bytes.saturating_sub(removed_bytes);
+
+        // Enforce hard entry and byte bounds even if all remaining entries are still fresh.
+        while guard.entries.len() >= self.max_entries
+            || guard.total_bytes.saturating_add(entry_bytes) > self.max_bytes
+        {
+            let oldest_key = guard
+                .entries
+                .iter()
+                .min_by_key(|(_, v)| v.inserted_seq)
+                .map(|(k, _)| k.clone());
+            let Some(k_evict) = oldest_key else {
+                break;
+            };
+            if let Some(evicted) = guard.entries.remove(&k_evict) {
+                guard.total_bytes = guard.total_bytes.saturating_sub(evicted.approx_bytes);
+            }
+        }
+
+        let ttl_ms = u64::from(ttl_secs.min(3600)) * 1000;
+        let seq = guard.next_seq;
+        guard.next_seq = guard.next_seq.saturating_add(1);
+        guard.total_bytes = guard.total_bytes.saturating_add(entry_bytes);
+        guard.entries.insert(
             key,
             CacheEntry {
                 response,
                 expires_at_ms: now_ms.saturating_add(ttl_ms),
+                approx_bytes: entry_bytes,
+                inserted_seq: seq,
             },
         );
     }
 
     pub fn clear(&self) {
-        self.entries.lock().clear();
+        let mut guard = self.state.lock();
+        guard.entries.clear();
+        guard.total_bytes = 0;
     }
 }
 
