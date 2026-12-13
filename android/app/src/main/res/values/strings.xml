@@ -492,4 +492,91 @@
     <string name="net_tg_cf_proxy_saved">Cloudflare Proxy settings saved</string>
     <string name="net_tg_cf_proxy_refreshed_fmt">CF Proxy domains updated: %d</string>
     <string name="net_tg_cf_proxy_refresh_failed">Could not refresh CF Proxy domain list</string>
+
+    <string name="status_reconfiguring">Updating settings…</string>
+    <string name="status_stopping">Stopping…</string>
+    <string name="status_awaiting_permission">VPN permission required</string>
+    <string name="notif_reconfiguring">Updating VPN settings…</string>
+    <string name="notif_stopping">Stopping BootFI…</string>
+    <string name="notif_public_active">BootFI VPN active</string>
+    <string name="notif_public_transition">BootFI VPN updating</string>
+    <string name="notif_public_attention">BootFI requires attention</string>
+    <string name="notif_public_stopped">BootFI VPN stopped</string>
+
+    <string name="error_vpn_revoked">VPN permission was revoked by Android</string>
+    <string name="error_keystore_locked">Unlock device to access saved node keys</string>
+    <string name="error_recovery_required">Profile needs recovery before starting VPN</string>
+    <string name="action_allow_vpn">Allow VPN</string>
+    <string name="action_open_recovery">Open recovery</string>
+    <string name="action_retry">Retry</string>
+    <string name="action_compare">Compare</string>
+
+    <string name="apply_pending_title">Previous settings still active</string>
+    <string name="apply_pending_body_fmt">Active revision r%1$d differs from saved r%2$d.</string>
+    <string name="apply_phase_saved_stopped">Saved · applies on next start</string>
+    <string name="apply_phase_applying">Applying settings…</string>
+    <string name="apply_phase_unverified">Applied · not yet verified</string>
+    <string name="apply_phase_observing">Verifying stability…</string>
+    <string name="apply_phase_confirmed">Confirmed working</string>
+    <string name="apply_phase_failed">Apply failed</string>
+
+    <string name="diag_report_title">Diagnostic Report</string>
+    <string name="diag_level_minimal">Minimal</string>
+    <string name="diag_level_standard">Standard</string>
+    <string name="diag_level_extended">Extended</string>
+    <string name="diag_report_no_session">No active VPN session</string>
+    <string name="diag_report_active_session">Active VPN session</string>
+    <string name="diag_report_excludes_note">Keys, passwords, and full profile settings are never included.</string>
+    <string name="diag_report_meta_fmt">%1$s · %2$d bytes</string>
+    <string name="diag_report_truncated_fmt">Truncated %1$d older events to stay within size limit</string>
+    <string name="diag_report_building">Preparing sanitized report…</string>
+    <string name="diag_report_failed">Could not prepare report</string>
+    <string name="diag_report_cancelled">Report preparation cancelled</string>
+    <string name="diag_report_clipboard_note">Copied report is available to other apps via system clipboard</string>
+    <string name="diag_report_extended_confirm_title">Include Extended summary?</string>
+    <string name="diag_report_extended_confirm_body">Extended level includes rule counts, kill switch mode, DNS type, and MTU without keys, package names, IPs, or domain names.</string>
+
+    <string name="cf_draft_title">Directory update ready</string>
+    <string name="cf_draft_body_fmt">Source: GitHub · fetched %1$d domains (+%2$d / -%3$d)</string>
+    <string name="cf_draft_apply">Apply list</string>
+    <string name="cf_draft_stale">Profile changed since fetch; refresh list again</string>
+
+    <string name="recovery_title">Could not open profile</string>
+    <string name="recovery_title_locked">Storage temporarily locked</string>
+    <string name="recovery_title_unsupported">Unsupported profile version</string>
+    <string name="recovery_vpn_stopped">BootFI VPN is NOT running. Original stored data has been preserved untouched.</string>
+    <string name="recovery_lockdown_note">Android Lockdown is active: traffic outside an active VPN may be blocked by the OS.</string>
+    <string name="recovery_corrupt_body">The saved profile could not be verified. Choose how to proceed without losing your data.</string>
+    <string name="recovery_unsupported_body_fmt">Found version %1$d (supported up to %2$d). Update BootFI or create a separate profile.</string>
+    <string name="recovery_locked_body">Unlock your device or wait for system storage, then retry.</string>
+    <string name="recovery_col_yours">Your choice</string>
+    <string name="recovery_col_copy">Available copy</string>
+    <string name="recovery_unknown">Unknown</string>
+    <string name="recovery_restore_copy">Restore available copy</string>
+    <string name="recovery_choose_other">Choose another saved profile</string>
+    <string name="recovery_create_fresh">Create new profile separately</string>
+    <string name="recovery_leave_off">Leave VPN off</string>
+
+    <string name="secret_status_unset">Not set</string>
+    <string name="secret_status_saved">Saved in Keystore</string>
+    <string name="secret_status_replace">Will be replaced on save</string>
+    <string name="secret_status_unavailable">Unavailable / locked</string>
+    <string name="secret_missing_badge">Key required</string>
+
+    <string name="profile_badge_selected">Selected</string>
+    <string name="profile_badge_applied">Applied</string>
+    <string name="profile_badge_pending">Unsaved/pending</string>
+    <string name="import_conflict_new">Create separate profile</string>
+    <string name="import_conflict_replace">Replace active profile</string>
+    <string name="import_needs_keys_fmt">Imported without local keys. Enter keys for %1$d node(s) before starting.</string>
+    <string name="preset_diff_title">Factory preset update available</string>
+    <string name="preset_diff_keep_mine">Keep mine</string>
+    <string name="preset_diff_accept">Apply suggested</string>
+    <string name="io_too_large">Document exceeds maximum allowed size</string>
+    <string name="io_invalid_utf8">Document is not valid UTF-8 text</string>
+    <string name="io_read_cancelled">Document reading cancelled</string>
+    <string name="io_write_failed">Failed to save file</string>
+    <string name="rollback_relax_title">Rollback relaxes security restrictions</string>
+    <string name="rollback_relax_body_fmt">Confirmed revision r%1$d weakens %2$d current security/privacy setting(s). Continue rollback?</string>
+    <string name="rollback_relax_confirm">Roll back anyway</string>
 </resources>

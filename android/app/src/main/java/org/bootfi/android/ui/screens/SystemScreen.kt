@@ -78,9 +78,12 @@ import org.bootfi.android.data.AppLanguage
 import org.bootfi.android.data.BootfiDefaultPresets
 import org.bootfi.android.data.BootfiErrorTranslator
 import org.bootfi.android.data.BootfiJson
+import org.bootfi.android.data.ImportApplyMode
 import org.bootfi.android.data.formatBytesHuman
 import org.bootfi.android.model.AvailabilityDiagMode
 import org.bootfi.android.model.AvailabilityDiagReportDto
+import org.bootfi.android.model.DiagnosticExportState
+import org.bootfi.android.model.DiagnosticReportLevel
 import org.bootfi.android.model.EngineEventDto
 import org.bootfi.android.model.LocalCompatFormatters
 import org.bootfi.android.model.NodeKind
@@ -90,6 +93,7 @@ import org.bootfi.android.model.StrategyControlMode
 import org.bootfi.android.model.TcpDesyncMode
 import org.bootfi.android.ui.DevUiSettings
 import org.bootfi.android.ui.MainUiState
+import org.bootfi.android.ui.RollbackAttemptResult
 import org.bootfi.android.ui.components.BootfiLogo
 import org.bootfi.android.ui.components.DiagnosticsSkeleton
 import org.bootfi.android.ui.components.InlineStatusTag
@@ -134,7 +138,10 @@ fun SystemScreen(
     onValidateProfile: () -> Unit,
     onClearProbes: () -> Unit,
     onPushToast: (title: String, detail: String?, tone: ToastTone, actionLabel: String?, onAction: (() -> Unit)?) -> Unit,
-    onRefreshDiagnostics: () -> Unit,
+    onSelectDiagnosticLevel: (DiagnosticReportLevel) -> Unit,
+    onRefreshDiagnostics: (DiagnosticReportLevel) -> Unit,
+    onCancelDiagnosticReport: () -> Unit,
+    onSaveDiagnosticArtifact: (Uri, String) -> Unit,
     onRunAvailabilityDiagnostics: (AvailabilityDiagMode) -> Unit,
     onApplyRecommendedDesync: (TcpDesyncMode, Map<String, TcpDesyncMode>) -> Unit,
     onProbeAllNodes: () -> Unit,
@@ -144,15 +151,24 @@ fun SystemScreen(
     onUpdateTelegramWsRelayUrl: (String) -> Unit,
     onUpdateTelegramCfProxy: (Boolean, Boolean, String) -> Unit,
     onRefreshTelegramCfProxyDomains: () -> Unit,
+    onApplyCfProxyDraft: (Boolean) -> Unit,
+    onDismissCfProxyDraft: () -> Unit,
     onClearSniStrategyMap: () -> Unit,
     onSetStrategyControlMode: (StrategyControlMode) -> Unit,
     onRetuneStrategiesNow: () -> Unit,
     onClearLearnedNetworks: () -> Unit,
     onExportProfile: () -> String,
+    onExportProfileToUri: (Uri) -> Unit,
     onPreviewImport: (String) -> Unit,
-    onApplyImport: () -> Unit,
+    onPreviewImportFromUri: (Uri, (String) -> Unit) -> Unit,
+    onCancelImport: () -> Unit,
+    onApplyImport: (ImportApplyMode) -> Unit,
     onDismissImport: () -> Unit,
-    onRollback: () -> Boolean,
+    onAcceptPresetUpgrade: () -> Unit,
+    onKeepMinePreset: () -> Unit,
+    onRollback: () -> RollbackAttemptResult,
+    onConfirmRollback: () -> Boolean,
+    onDismissRollback: () -> Unit,
     onSaveNamedProfile: (String) -> Unit,
     onSwitchNamedProfile: (String) -> Unit,
     onDeleteNamedProfile: (String) -> Unit,
@@ -197,7 +213,10 @@ fun SystemScreen(
             SystemDestination.HUB -> {}
             SystemDestination.DIAGNOSTICS -> LogSubSection(
                 state = state,
+                onSelectDiagnosticLevel = onSelectDiagnosticLevel,
                 onRefreshDiagnostics = onRefreshDiagnostics,
+                onCancelDiagnosticReport = onCancelDiagnosticReport,
+                onSaveDiagnosticArtifact = onSaveDiagnosticArtifact,
                 onRunAvailabilityDiagnostics = onRunAvailabilityDiagnostics,
                 onApplyRecommendedDesync = onApplyRecommendedDesync,
                 onProbeAllNodes = onProbeAllNodes,
@@ -211,6 +230,8 @@ fun SystemScreen(
                 onUpdateTelegramWsRelayUrl = onUpdateTelegramWsRelayUrl,
                 onUpdateTelegramCfProxy = onUpdateTelegramCfProxy,
                 onRefreshTelegramCfProxyDomains = onRefreshTelegramCfProxyDomains,
+                onApplyCfProxyDraft = onApplyCfProxyDraft,
+                onDismissCfProxyDraft = onDismissCfProxyDraft,
                 onClearSniStrategyMap = onClearSniStrategyMap,
                 onSetStrategyControlMode = onSetStrategyControlMode,
                 onRetuneStrategiesNow = onRetuneStrategiesNow,
@@ -219,10 +240,17 @@ fun SystemScreen(
             SystemDestination.PROFILES -> ProfilesSubSection(
                 state = state,
                 onExportProfile = onExportProfile,
+                onExportProfileToUri = onExportProfileToUri,
                 onPreviewImport = onPreviewImport,
+                onPreviewImportFromUri = onPreviewImportFromUri,
+                onCancelImport = onCancelImport,
                 onApplyImport = onApplyImport,
                 onDismissImport = onDismissImport,
+                onAcceptPresetUpgrade = onAcceptPresetUpgrade,
+                onKeepMinePreset = onKeepMinePreset,
                 onRollback = onRollback,
+                onConfirmRollback = onConfirmRollback,
+                onDismissRollback = onDismissRollback,
                 onSaveNamedProfile = onSaveNamedProfile,
                 onSwitchNamedProfile = onSwitchNamedProfile,
                 onDeleteNamedProfile = onDeleteNamedProfile,
@@ -256,10 +284,7 @@ fun SystemScreen(
                 onValidateProfile = onValidateProfile,
                 onClearProbes = onClearProbes,
                 onPushToast = onPushToast,
-                onExportDiagnostics = {
-                    onRefreshDiagnostics()
-                    state.diagnosticsPreview.ifBlank { onExportProfile() }
-                },
+                onBuildDiagnosticsReport = onRefreshDiagnostics,
             )
         }
     }
@@ -610,10 +635,14 @@ private fun LanguagePickerDialog(
     )
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun LogSubSection(
     state: MainUiState,
-    onRefreshDiagnostics: () -> Unit,
+    onSelectDiagnosticLevel: (DiagnosticReportLevel) -> Unit,
+    onRefreshDiagnostics: (DiagnosticReportLevel) -> Unit,
+    onCancelDiagnosticReport: () -> Unit,
+    onSaveDiagnosticArtifact: (Uri, String) -> Unit,
     onRunAvailabilityDiagnostics: (AvailabilityDiagMode) -> Unit,
     onApplyRecommendedDesync: (TcpDesyncMode, Map<String, TcpDesyncMode>) -> Unit,
     onProbeAllNodes: () -> Unit,
@@ -623,23 +652,48 @@ private fun LogSubSection(
     val context = LocalContext.current
     val copiedMsg = stringResource(R.string.feedback_copied)
     var eventFilter by remember { mutableStateOf(EventFilter.ALL) }
+    var pendingSaveArtifactId by remember { mutableStateOf<String?>(null) }
+    var showExtendedConfirm by remember { mutableStateOf(false) }
 
     val createReportLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.CreateDocument("application/json"),
     ) { uri ->
-        if (uri != null && state.diagnosticsPreview.isNotBlank()) {
-            val ok = runCatching {
-                context.contentResolver.openOutputStream(uri)?.bufferedWriter()?.use {
-                    it.write(state.diagnosticsPreview)
-                }
-                true
-            }.getOrDefault(false)
-            if (ok) onPushToast(context.getString(R.string.feedback_saved), null, ToastTone.OK, null, null)
+        val expectedId = pendingSaveArtifactId
+        pendingSaveArtifactId = null
+        if (uri != null && expectedId != null) {
+            onSaveDiagnosticArtifact(uri, expectedId)
         }
     }
 
-    LaunchedEffect(Unit, state.service.runState, state.service.diagnostics.activeFlows) {
-        onRefreshDiagnostics()
+    if (showExtendedConfirm) {
+        AlertDialog(
+            onDismissRequest = { showExtendedConfirm = false },
+            containerColor = colors.surfaceElev,
+            title = { Text(stringResource(R.string.diag_report_extended_confirm_title), color = colors.fg) },
+            text = { Text(stringResource(R.string.diag_report_extended_confirm_body), color = colors.fgMuted) },
+            dismissButton = {
+                TextButton(
+                    onClick = { showExtendedConfirm = false },
+                    modifier = Modifier.heightIn(min = 44.dp),
+                ) {
+                    Text(stringResource(R.string.action_cancel), color = colors.fgMuted)
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showExtendedConfirm = false
+                        onSelectDiagnosticLevel(DiagnosticReportLevel.EXTENDED)
+                        onRefreshDiagnostics(DiagnosticReportLevel.EXTENDED)
+                    },
+                    shape = RoundedCornerShape(999.dp),
+                    colors = ButtonDefaults.buttonColors(containerColor = colors.accent, contentColor = colors.onAccent),
+                    modifier = Modifier.heightIn(min = 44.dp),
+                ) {
+                    Text(stringResource(R.string.action_apply))
+                }
+            },
+        )
     }
 
     if (state.isSkeletonForced) {
@@ -686,96 +740,204 @@ private fun LogSubSection(
         )
     }
 
+    QuietSectionHeader(title = stringResource(R.string.diag_report_title), showTopDivider = true)
+    FlowRow(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        QuietChip(
+            label = stringResource(R.string.diag_level_minimal),
+            selected = state.selectedDiagLevel == DiagnosticReportLevel.MINIMAL,
+        ) {
+            onSelectDiagnosticLevel(DiagnosticReportLevel.MINIMAL)
+        }
+        QuietChip(
+            label = stringResource(R.string.diag_level_standard),
+            selected = state.selectedDiagLevel == DiagnosticReportLevel.STANDARD,
+        ) {
+            onSelectDiagnosticLevel(DiagnosticReportLevel.STANDARD)
+        }
+        QuietChip(
+            label = stringResource(R.string.diag_level_extended),
+            selected = state.selectedDiagLevel == DiagnosticReportLevel.EXTENDED,
+        ) {
+            showExtendedConfirm = true
+        }
+    }
+
+    val exportState = state.diagnosticExport
+    val isBuilding = exportState is DiagnosticExportState.Building
     Row(
         modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         Button(
-            onClick = onRefreshDiagnostics,
-            enabled = !state.diagnosticsLoading,
+            onClick = {
+                if (state.selectedDiagLevel == DiagnosticReportLevel.EXTENDED &&
+                    exportState !is DiagnosticExportState.Ready
+                ) {
+                    showExtendedConfirm = true
+                } else {
+                    onRefreshDiagnostics(state.selectedDiagLevel)
+                }
+            },
+            enabled = !isBuilding,
             shape = RoundedCornerShape(999.dp),
             colors = ButtonDefaults.buttonColors(containerColor = colors.accent, contentColor = colors.onAccent),
             modifier = Modifier.weight(1f).heightIn(min = 48.dp),
         ) {
-            if (state.diagnosticsLoading) {
+            if (isBuilding) {
                 QuietSpinner(color = colors.onAccent, reducedMotion = state.dev.reducedMotion)
                 Spacer(Modifier.width(6.dp))
             }
             Text(stringResource(R.string.diag_generate_preview))
         }
-        OutlinedButton(
-            onClick = onProbeAllNodes,
-            enabled = state.probeAllProgress == null,
-            shape = RoundedCornerShape(999.dp),
-            border = BorderStroke(colors.borderWidth, colors.borderStrong),
-            modifier = Modifier.weight(1f).heightIn(min = 48.dp),
-        ) {
-            if (state.probeAllProgress != null) {
-                QuietSpinner(color = colors.fg, reducedMotion = state.dev.reducedMotion)
-                Spacer(Modifier.width(6.dp))
+        if (isBuilding) {
+            OutlinedButton(
+                onClick = onCancelDiagnosticReport,
+                shape = RoundedCornerShape(999.dp),
+                border = BorderStroke(colors.borderWidth, colors.borderStrong),
+                modifier = Modifier.weight(1f).heightIn(min = 48.dp),
+            ) {
+                Text(stringResource(R.string.action_cancel), color = colors.errFg)
             }
-            Text(stringResource(R.string.action_probe_all), color = colors.fg)
+        } else {
+            OutlinedButton(
+                onClick = onProbeAllNodes,
+                enabled = state.probeAllProgress == null,
+                shape = RoundedCornerShape(999.dp),
+                border = BorderStroke(colors.borderWidth, colors.borderStrong),
+                modifier = Modifier.weight(1f).heightIn(min = 48.dp),
+            ) {
+                if (state.probeAllProgress != null) {
+                    QuietSpinner(color = colors.fg, reducedMotion = state.dev.reducedMotion)
+                    Spacer(Modifier.width(6.dp))
+                }
+                Text(stringResource(R.string.action_probe_all), color = colors.fg)
+            }
         }
     }
 
-    if (state.diagnosticsLoading) {
-        SkeletonBlock(modifier = Modifier.fillMaxWidth().heightIn(min = 96.dp))
-    } else if (state.diagnosticsPreview.isNotBlank()) {
-        Text(
-            text = state.diagnosticsPreview,
-            style = BootfiMonoStyle,
-            color = colors.fg,
-            modifier = Modifier
-                .fillMaxWidth()
-                .clip(RoundedCornerShape(8.dp))
-                .background(colors.surface)
-                .border(colors.borderWidth, colors.border, RoundedCornerShape(8.dp))
-                .padding(12.dp),
-        )
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            OutlinedButton(
-                onClick = {
-                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                    cm.setPrimaryClip(ClipData.newPlainText("BootFI Diagnostics", state.diagnosticsPreview))
-                    onPushToast(copiedMsg, null, ToastTone.OK, null, null)
-                },
-                shape = RoundedCornerShape(999.dp),
-                border = BorderStroke(colors.borderWidth, colors.borderStrong),
-                modifier = Modifier.weight(1f).heightIn(min = 48.dp),
-            ) {
-                Icon(Icons.Outlined.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
-                Spacer(Modifier.width(4.dp))
-                Text(stringResource(R.string.action_copy), color = colors.fg)
+    when (exportState) {
+        DiagnosticExportState.Idle -> {
+            Text(
+                text = stringResource(R.string.diag_report_excludes_note),
+                style = MaterialTheme.typography.bodySmall,
+                color = colors.fgMuted,
+            )
+        }
+        is DiagnosticExportState.Building -> {
+            Text(
+                text = stringResource(R.string.diag_report_building),
+                style = MaterialTheme.typography.bodySmall,
+                color = colors.fgMuted,
+            )
+            SkeletonBlock(modifier = Modifier.fillMaxWidth().heightIn(min = 96.dp))
+        }
+        DiagnosticExportState.Cancelled -> {
+            QuietAlertStrip(
+                title = stringResource(R.string.diag_report_cancelled),
+                body = stringResource(R.string.diag_report_excludes_note),
+                tone = SemanticTone.NEUTRAL,
+            )
+        }
+        is DiagnosticExportState.Failed -> {
+            QuietAlertStrip(
+                title = stringResource(R.string.diag_report_failed),
+                body = exportState.reasonCode,
+                tone = SemanticTone.BLOCKED,
+                actionLabel = stringResource(R.string.action_retry),
+                onAction = { onRefreshDiagnostics(state.selectedDiagLevel) },
+            )
+        }
+        is DiagnosticExportState.Ready -> {
+            val art = exportState.artifact
+            val levelLabel = when (art.level) {
+                DiagnosticReportLevel.MINIMAL -> stringResource(R.string.diag_level_minimal)
+                DiagnosticReportLevel.STANDARD -> stringResource(R.string.diag_level_standard)
+                DiagnosticReportLevel.EXTENDED -> stringResource(R.string.diag_level_extended)
             }
-            OutlinedButton(
-                onClick = {
-                    val send = Intent(Intent.ACTION_SEND).apply {
-                        type = "text/plain"
-                        putExtra(Intent.EXTRA_SUBJECT, "BootFI Diagnostics")
-                        putExtra(Intent.EXTRA_TEXT, state.diagnosticsPreview)
-                    }
-                    context.startActivity(Intent.createChooser(send, context.getString(R.string.action_share)))
-                },
-                shape = RoundedCornerShape(999.dp),
-                border = BorderStroke(colors.borderWidth, colors.borderStrong),
-                modifier = Modifier.weight(1f).heightIn(min = 48.dp),
-            ) {
-                Icon(Icons.Outlined.Share, contentDescription = null, modifier = Modifier.size(16.dp))
-                Spacer(Modifier.width(4.dp))
-                Text(stringResource(R.string.action_share), color = colors.fg)
+            val sessionLabel = stringResource(
+                if (art.sessionActive) R.string.diag_report_active_session else R.string.diag_report_no_session,
+            )
+            QuietRow(
+                title = stringResource(R.string.diag_report_meta_fmt, levelLabel, art.byteSize),
+                subtitle = "$sessionLabel · ${stringResource(R.string.diag_report_excludes_note)}",
+                showDivider = false,
+            )
+            if (art.truncatedEventsCount > 0) {
+                Text(
+                    text = stringResource(R.string.diag_report_truncated_fmt, art.truncatedEventsCount),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = colors.warnFg,
+                )
             }
-            OutlinedButton(
-                onClick = { createReportLauncher.launch("bootfi-diagnostics.json") },
-                shape = RoundedCornerShape(999.dp),
-                border = BorderStroke(colors.borderWidth, colors.borderStrong),
-                modifier = Modifier.weight(1f).heightIn(min = 48.dp),
+            Text(
+                text = art.contentJson,
+                style = BootfiMonoStyle,
+                color = colors.fg,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(colors.surface)
+                    .border(colors.borderWidth, colors.border, RoundedCornerShape(8.dp))
+                    .padding(12.dp),
+            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                Icon(Icons.Outlined.Download, contentDescription = null, modifier = Modifier.size(16.dp))
-                Spacer(Modifier.width(4.dp))
-                Text(stringResource(R.string.action_export_file), color = colors.fg)
+                OutlinedButton(
+                    onClick = {
+                        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                        cm.setPrimaryClip(ClipData.newPlainText("BootFI Diagnostics", art.contentJson))
+                        onPushToast(
+                            copiedMsg,
+                            context.getString(R.string.diag_report_clipboard_note),
+                            ToastTone.OK,
+                            null,
+                            null,
+                        )
+                    },
+                    shape = RoundedCornerShape(999.dp),
+                    border = BorderStroke(colors.borderWidth, colors.borderStrong),
+                    modifier = Modifier.weight(1f).heightIn(min = 48.dp),
+                ) {
+                    Icon(Icons.Outlined.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text(stringResource(R.string.action_copy), color = colors.fg)
+                }
+                OutlinedButton(
+                    onClick = {
+                        val send = Intent(Intent.ACTION_SEND).apply {
+                            type = "text/plain"
+                            putExtra(Intent.EXTRA_SUBJECT, "BootFI Diagnostics")
+                            putExtra(Intent.EXTRA_TEXT, art.contentJson)
+                        }
+                        context.startActivity(Intent.createChooser(send, context.getString(R.string.action_share)))
+                    },
+                    shape = RoundedCornerShape(999.dp),
+                    border = BorderStroke(colors.borderWidth, colors.borderStrong),
+                    modifier = Modifier.weight(1f).heightIn(min = 48.dp),
+                ) {
+                    Icon(Icons.Outlined.Share, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text(stringResource(R.string.action_share), color = colors.fg)
+                }
+                OutlinedButton(
+                    onClick = {
+                        pendingSaveArtifactId = art.artifactId
+                        createReportLauncher.launch("bootfi-diagnostics.json")
+                    },
+                    shape = RoundedCornerShape(999.dp),
+                    border = BorderStroke(colors.borderWidth, colors.borderStrong),
+                    modifier = Modifier.weight(1f).heightIn(min = 48.dp),
+                ) {
+                    Icon(Icons.Outlined.Download, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text(stringResource(R.string.action_export_file), color = colors.fg)
+                }
             }
         }
     }
@@ -834,6 +996,8 @@ private fun NetworkSubSection(
     onUpdateTelegramWsRelayUrl: (String) -> Unit,
     onUpdateTelegramCfProxy: (Boolean, Boolean, String) -> Unit,
     onRefreshTelegramCfProxyDomains: () -> Unit,
+    onApplyCfProxyDraft: (Boolean) -> Unit,
+    onDismissCfProxyDraft: () -> Unit,
     onClearSniStrategyMap: () -> Unit,
     onSetStrategyControlMode: (StrategyControlMode) -> Unit,
     onRetuneStrategiesNow: () -> Unit,
@@ -985,8 +1149,44 @@ private fun NetworkSubSection(
             cfProxyEnabled = checked
             onUpdateTelegramCfProxy(checked, cfProxyWs80, cfProxyDomainsText)
         },
-        showDivider = cfProxyEnabled,
+        showDivider = true,
     )
+    OutlinedButton(
+        onClick = onRefreshTelegramCfProxyDomains,
+        enabled = !state.cfProxyDomainsRefreshing,
+        shape = RoundedCornerShape(999.dp),
+        border = BorderStroke(colors.borderWidth, colors.borderStrong),
+        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+    ) {
+        Text(
+            text = if (state.cfProxyDomainsRefreshing) {
+                stringResource(R.string.net_tg_cf_proxy_refreshing)
+            } else {
+                stringResource(R.string.net_tg_cf_proxy_refresh)
+            },
+            color = colors.fg,
+        )
+    }
+    state.cfProxyDraft?.let { draft ->
+        QuietAlertStrip(
+            title = stringResource(R.string.cf_draft_title),
+            body = stringResource(
+                R.string.cf_draft_body_fmt,
+                draft.fetchedDomains.size,
+                draft.addedDomains.size,
+                draft.removedDomains.size,
+            ),
+            tone = SemanticTone.DIRECT,
+            actionLabel = stringResource(R.string.cf_draft_apply),
+            onAction = { onApplyCfProxyDraft(true) },
+        )
+        TextButton(
+            onClick = onDismissCfProxyDraft,
+            modifier = Modifier.heightIn(min = 44.dp),
+        ) {
+            Text(stringResource(R.string.action_cancel), color = colors.fgMuted)
+        }
+    }
     if (cfProxyEnabled) {
         QuietSwitchRow(
             title = stringResource(R.string.net_tg_cf_proxy_ws80),
@@ -1007,31 +1207,13 @@ private fun NetworkSubSection(
             modifier = Modifier.fillMaxWidth(),
             maxLines = 3,
         )
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            OutlinedButton(
-                onClick = { onUpdateTelegramCfProxy(cfProxyEnabled, cfProxyWs80, cfProxyDomainsText) },
-                shape = RoundedCornerShape(999.dp),
-                border = BorderStroke(colors.borderWidth, colors.borderStrong),
-                modifier = Modifier.weight(1f).heightIn(min = 48.dp),
-            ) {
-                Text(stringResource(R.string.action_save), color = colors.fg)
-            }
-            OutlinedButton(
-                onClick = onRefreshTelegramCfProxyDomains,
-                enabled = !state.cfProxyDomainsRefreshing,
-                shape = RoundedCornerShape(999.dp),
-                border = BorderStroke(colors.borderWidth, colors.borderStrong),
-                modifier = Modifier.weight(1f).heightIn(min = 48.dp),
-            ) {
-                Text(
-                    text = if (state.cfProxyDomainsRefreshing) {
-                        stringResource(R.string.net_tg_cf_proxy_refreshing)
-                    } else {
-                        stringResource(R.string.net_tg_cf_proxy_refresh)
-                    },
-                    color = colors.fg,
-                )
-            }
+        OutlinedButton(
+            onClick = { onUpdateTelegramCfProxy(cfProxyEnabled, cfProxyWs80, cfProxyDomainsText) },
+            shape = RoundedCornerShape(999.dp),
+            border = BorderStroke(colors.borderWidth, colors.borderStrong),
+            modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+        ) {
+            Text(stringResource(R.string.action_save), color = colors.fg)
         }
     }
 
@@ -1357,10 +1539,17 @@ private fun NetworkSubSection(
 private fun ProfilesSubSection(
     state: MainUiState,
     onExportProfile: () -> String,
+    onExportProfileToUri: (Uri) -> Unit,
     onPreviewImport: (String) -> Unit,
-    onApplyImport: () -> Unit,
+    onPreviewImportFromUri: (Uri, (String) -> Unit) -> Unit,
+    onCancelImport: () -> Unit,
+    onApplyImport: (ImportApplyMode) -> Unit,
     onDismissImport: () -> Unit,
-    onRollback: () -> Boolean,
+    onAcceptPresetUpgrade: () -> Unit,
+    onKeepMinePreset: () -> Unit,
+    onRollback: () -> RollbackAttemptResult,
+    onConfirmRollback: () -> Boolean,
+    onDismissRollback: () -> Unit,
     onSaveNamedProfile: (String) -> Unit,
     onSwitchNamedProfile: (String) -> Unit,
     onDeleteNamedProfile: (String) -> Unit,
@@ -1370,7 +1559,6 @@ private fun ProfilesSubSection(
     val colors = LocalBootfiColors.current
     val context = LocalContext.current
     val copiedMsg = stringResource(R.string.feedback_copied)
-    val savedMsg = stringResource(R.string.feedback_saved)
     val rollbackOkMsg = stringResource(R.string.feedback_rollback_ok)
     val rollbackNoneMsg = stringResource(R.string.feedback_rollback_none)
 
@@ -1381,13 +1569,7 @@ private fun ProfilesSubSection(
         contract = ActivityResultContracts.CreateDocument("application/json"),
     ) { uri ->
         if (uri != null) {
-            val ok = runCatching {
-                context.contentResolver.openOutputStream(uri)?.bufferedWriter()?.use {
-                    it.write(onExportProfile())
-                }
-                true
-            }.getOrDefault(false)
-            if (ok) onPushToast(savedMsg, null, ToastTone.OK, null, null)
+            onExportProfileToUri(uri)
         }
     }
 
@@ -1395,13 +1577,26 @@ private fun ProfilesSubSection(
         contract = ActivityResultContracts.OpenDocument(),
     ) { uri ->
         if (uri != null) {
-            val raw = runCatching {
-                context.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }
-            }.getOrNull()
-            if (!raw.isNullOrBlank()) {
-                importJsonText = raw
-                onPreviewImport(raw)
+            onPreviewImportFromUri(uri) { loadedText ->
+                importJsonText = loadedText
             }
+        }
+    }
+
+    state.presetUpgradeProposal?.let { proposal ->
+        val privacyDiffs = proposal.differences.count { it.affectsPrivacy }
+        QuietAlertStrip(
+            title = stringResource(R.string.preset_diff_title),
+            body = "${proposal.differences.size} changes ($privacyDiffs privacy)",
+            tone = SemanticTone.WARNING,
+            actionLabel = stringResource(R.string.preset_diff_accept),
+            onAction = onAcceptPresetUpgrade,
+        )
+        TextButton(
+            onClick = onKeepMinePreset,
+            modifier = Modifier.heightIn(min = 44.dp),
+        ) {
+            Text(stringResource(R.string.preset_diff_keep_mine), color = colors.fgMuted)
         }
     }
 
@@ -1439,15 +1634,26 @@ private fun ProfilesSubSection(
     QuietSectionHeader(title = stringResource(R.string.adv_named_profiles), showTopDivider = true)
     Column {
         state.savedProfiles.forEachIndexed { idx, prof ->
-            val isCurrent = prof.profileId == state.profile.profileId
+            val isSelected = prof.profileId == state.profile.profileId
+            val isApplied = state.service.applyStatus.appliedProfileId == prof.profileId &&
+                state.service.applyStatus.appliedRevision == prof.revision
+            val badgeText = when {
+                isApplied -> stringResource(R.string.profile_badge_applied)
+                isSelected && state.service.sessionId != null -> stringResource(R.string.profile_badge_pending)
+                isSelected -> stringResource(R.string.profile_badge_selected)
+                else -> null
+            }
             QuietRow(
                 title = prof.name,
                 subtitle = "r${prof.revision} · ${prof.killSwitch.name} · ${prof.dns::class.simpleName ?: "DNS"}",
                 monoSubtitle = true,
                 showDivider = idx < state.savedProfiles.lastIndex,
                 trailing = {
-                    if (isCurrent) {
-                        InlineStatusTag(text = stringResource(R.string.enabled), tone = SemanticTone.PROTECTED)
+                    if (isSelected) {
+                        InlineStatusTag(
+                            text = badgeText ?: stringResource(R.string.profile_badge_selected),
+                            tone = if (isApplied) SemanticTone.PROTECTED else SemanticTone.DIRECT,
+                        )
                     } else {
                         Row {
                             TextButton(onClick = { onSwitchNamedProfile(prof.profileId) }, modifier = Modifier.heightIn(min = 44.dp)) {
@@ -1517,10 +1723,66 @@ private fun ProfilesSubSection(
         }
     }
 
+    state.pendingRollback?.let { pending ->
+        AlertDialog(
+            onDismissRequest = onDismissRollback,
+            containerColor = colors.surfaceElev,
+            title = {
+                Text(stringResource(R.string.rollback_relax_title), color = colors.fg)
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = stringResource(
+                            R.string.rollback_relax_body_fmt,
+                            pending.confirmedRevision,
+                            pending.relaxations.size,
+                        ),
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = colors.fgMuted,
+                    )
+                    pending.relaxations.forEach { diff ->
+                        Text(
+                            text = "${diff.fieldKey}: ${diff.currentValue} -> ${diff.candidateValue}",
+                            style = BootfiMonoStyle,
+                            color = colors.warnFg,
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        val applied = onConfirmRollback()
+                        onPushToast(
+                            if (applied) rollbackOkMsg else rollbackNoneMsg,
+                            null,
+                            if (applied) ToastTone.OK else ToastTone.WARN,
+                            null,
+                            null,
+                        )
+                    },
+                ) {
+                    Text(stringResource(R.string.rollback_relax_confirm), color = colors.errFg)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = onDismissRollback) {
+                    Text(stringResource(R.string.action_cancel), color = colors.fg)
+                }
+            },
+        )
+    }
+
     OutlinedButton(
         onClick = {
-            val ok = onRollback()
-            onPushToast(if (ok) rollbackOkMsg else rollbackNoneMsg, null, if (ok) ToastTone.OK else ToastTone.WARN, null, null)
+            when (onRollback()) {
+                RollbackAttemptResult.APPLIED ->
+                    onPushToast(rollbackOkMsg, null, ToastTone.OK, null, null)
+                RollbackAttemptResult.UNAVAILABLE ->
+                    onPushToast(rollbackNoneMsg, null, ToastTone.WARN, null, null)
+                RollbackAttemptResult.NEEDS_CONFIRMATION -> Unit
+            }
         },
         shape = RoundedCornerShape(999.dp),
         border = BorderStroke(colors.borderWidth, colors.borderStrong),
@@ -1563,6 +1825,17 @@ private fun ProfilesSubSection(
         }
     }
 
+    if (state.importBusy) {
+        OutlinedButton(
+            onClick = onCancelImport,
+            shape = RoundedCornerShape(999.dp),
+            border = BorderStroke(colors.borderWidth, colors.borderStrong),
+            modifier = Modifier.fillMaxWidth().heightIn(min = 44.dp),
+        ) {
+            Text(stringResource(R.string.action_cancel), color = colors.errFg)
+        }
+    }
+
     state.importPreview?.let { preview ->
         val valid = state.importPreviewValidation?.valid == true
         val firstErr = state.importPreviewValidation?.errors?.firstOrNull()
@@ -1582,9 +1855,32 @@ private fun ProfilesSubSection(
                 preview.appRules.size,
             ),
             tone = if (valid) SemanticTone.PROTECTED else SemanticTone.BLOCKED,
-            actionLabel = if (valid) stringResource(R.string.action_apply) else stringResource(R.string.action_cancel),
-            onAction = if (valid) onApplyImport else onDismissImport,
+            actionLabel = stringResource(R.string.action_cancel),
+            onAction = onDismissImport,
         )
+        if (valid) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Button(
+                    onClick = { onApplyImport(ImportApplyMode.CREATE_NEW) },
+                    shape = RoundedCornerShape(999.dp),
+                    colors = ButtonDefaults.buttonColors(containerColor = colors.accent, contentColor = colors.onAccent),
+                    modifier = Modifier.weight(1f).heightIn(min = 48.dp),
+                ) {
+                    Text(stringResource(R.string.import_conflict_new))
+                }
+                OutlinedButton(
+                    onClick = { onApplyImport(ImportApplyMode.REPLACE_SELECTED) },
+                    shape = RoundedCornerShape(999.dp),
+                    border = BorderStroke(colors.borderWidth, colors.borderStrong),
+                    modifier = Modifier.weight(1f).heightIn(min = 48.dp),
+                ) {
+                    Text(stringResource(R.string.import_conflict_replace), color = colors.fg)
+                }
+            }
+        }
     }
 }
 

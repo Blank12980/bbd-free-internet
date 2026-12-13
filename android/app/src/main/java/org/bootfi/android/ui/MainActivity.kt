@@ -87,6 +87,7 @@ import org.bootfi.android.ui.screens.ConnectionsScreen
 import org.bootfi.android.ui.screens.HomeScreen
 import org.bootfi.android.ui.screens.OnboardingScreen
 import org.bootfi.android.ui.screens.ProtectionScreen
+import org.bootfi.android.ui.screens.RecoveryScreen
 import org.bootfi.android.ui.screens.SystemDestination
 import org.bootfi.android.ui.screens.SystemScreen
 import org.bootfi.android.ui.theme.BootfiMonoStyle
@@ -189,7 +190,8 @@ fun BootfiAppRoot(
 
     val startOrToggleVpn: () -> Unit = {
         val starting = state.service.runState == VpnRunState.STOPPED ||
-            state.service.runState == VpnRunState.ERROR
+            state.service.runState == VpnRunState.ERROR ||
+            state.service.runState == VpnRunState.AWAITING_PERMISSION
         if (
             starting &&
             Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
@@ -233,6 +235,18 @@ fun BootfiAppRoot(
         state.dev.debugTouchTargets ||
         state.dev.pinAndroidShade ||
         state.dev.simulateOffline
+
+    if (state.needsRecoveryBlocking) {
+        RecoveryScreen(
+            loadResult = state.profileLoadResult,
+            isLockdownEnabled = state.service.isLockdownEnabled,
+            onRetryLoad = vm::retryProfileLoad,
+            onRestoreCandidate = vm::restoreRecoveryCandidate,
+            onCreateFresh = vm::createFreshProfileAfterRecovery,
+            onLeaveVpnOff = vm::leaveVpnOffFromRecovery,
+        )
+        return
+    }
 
     if (!state.onboardingDone) {
         Box(modifier = Modifier.fillMaxSize()) {
@@ -531,7 +545,9 @@ fun BootfiAppRoot(
                             when (currentTab) {
                                 BootfiTab.HOME -> HomeScreen(
                                     state = state,
+                                    hasVpnConsent = vm.hasVpnConsent(),
                                     onToggleVpn = startOrToggleVpn,
+                                    onOpenRecovery = vm::retryProfileLoad,
                                     onProbeAllNodes = vm::probeAllNodes,
                                     onRetryNetworkCheck = vm::refreshNetworkCheck,
                                     onRetuneStrategiesNow = vm::triggerAutoTuneNow,
@@ -568,7 +584,10 @@ fun BootfiAppRoot(
                                     onProbeAllNodes = vm::probeAllNodes,
                                     onSaveNode = vm::addOrUpdateNode,
                                     onGetSecret = vm::getSecretValue,
+                                    onGetSecretStatus = vm::getSecretReadResult,
                                     onImportNodeText = vm::importNodeFromText,
+                                    onImportNodeUri = vm::importNodeFromUri,
+                                    onCancelImport = vm::cancelActiveImport,
                                 )
                                 BootfiTab.PROTECTION -> ProtectionScreen(
                                     state = state,
@@ -606,7 +625,10 @@ fun BootfiAppRoot(
                                     onPushToast = { t, d, tone, actLabel, actFn ->
                                         vm.pushToast(t, d, tone, actLabel, actFn)
                                     },
+                                    onSelectDiagnosticLevel = vm::selectDiagnosticLevel,
                                     onRefreshDiagnostics = vm::refreshDiagnosticsPreview,
+                                    onCancelDiagnosticReport = vm::cancelDiagnosticReport,
+                                    onSaveDiagnosticArtifact = vm::saveDiagnosticArtifactToUri,
                                     onRunAvailabilityDiagnostics = vm::runAvailabilityDiagnostics,
                                     onApplyRecommendedDesync = vm::applyRecommendedDesync,
                                     onProbeAllNodes = vm::probeAllNodes,
@@ -616,15 +638,24 @@ fun BootfiAppRoot(
                                     onUpdateTelegramWsRelayUrl = vm::updateTelegramWsRelayUrl,
                                     onUpdateTelegramCfProxy = vm::updateTelegramCfProxyConfig,
                                     onRefreshTelegramCfProxyDomains = vm::refreshTelegramCfProxyDomains,
+                                    onApplyCfProxyDraft = vm::applyCfProxyDraft,
+                                    onDismissCfProxyDraft = vm::dismissCfProxyDraft,
                                     onClearSniStrategyMap = vm::clearSniStrategyMap,
                                     onSetStrategyControlMode = vm::setStrategyControlMode,
                                     onRetuneStrategiesNow = vm::triggerAutoTuneNow,
                                     onClearLearnedNetworks = vm::clearLearnedNetworkStrategies,
                                     onExportProfile = vm::exportProfileJson,
+                                    onExportProfileToUri = vm::exportProfileToUri,
                                     onPreviewImport = vm::previewImportJson,
+                                    onPreviewImportFromUri = vm::previewImportFromUri,
+                                    onCancelImport = vm::cancelActiveImport,
                                     onApplyImport = vm::applyImportedPreview,
                                     onDismissImport = vm::dismissImportPreview,
-                                    onRollback = vm::rollbackLastKnownGood,
+                                    onAcceptPresetUpgrade = vm::acceptPresetUpgradeProposal,
+                                    onKeepMinePreset = vm::keepMinePresetProposal,
+                                    onRollback = { vm.rollbackLastKnownGood(confirmRelaxation = false) },
+                                    onConfirmRollback = vm::confirmPendingRollback,
+                                    onDismissRollback = vm::dismissPendingRollback,
                                     onSaveNamedProfile = vm::saveCurrentAsNamedProfile,
                                     onSwitchNamedProfile = vm::switchNamedProfile,
                                     onDeleteNamedProfile = vm::deleteNamedProfile,

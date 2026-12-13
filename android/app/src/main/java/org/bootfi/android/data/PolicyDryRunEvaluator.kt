@@ -9,19 +9,73 @@ import org.bootfi.android.model.NodeStatusSnapshotDto
 import org.bootfi.android.model.ProfileConfig
 import org.bootfi.android.model.ScopeConfig
 
+enum class TunReconfigAction {
+    NO_OP,
+    ENGINE_POLICY_ONLY,
+    REBUILD_TUN,
+}
+
+data class CanonicalTunSignature(
+    val scopeMode: String,
+    val scopePackages: List<String>,
+    val effectiveTunMtu: Int,
+    val effectiveIpv6: Boolean,
+    val lanPolicy: LanPolicy,
+    val strictKillSwitch: Boolean,
+    val excludedLanCidrs: List<String>,
+)
+
 object TunSignatureHash {
-    fun compute(profile: ProfileConfig): String {
-        val scopeKey = when (val s = profile.scope) {
-            ScopeConfig.AllApps -> "AllApps"
-            is ScopeConfig.DenyList -> "DenyList(${s.packages.size})"
-            is ScopeConfig.AllowList -> "AllowList(${s.packages.size})"
+    fun buildCanonicalSignature(
+        profile: ProfileConfig,
+        effectiveTunMtu: Int = profile.mtu.tunMtu,
+        effectiveIpv6: Boolean = profile.allowIpv6,
+        apiLevel: Int = 35,
+    ): CanonicalTunSignature {
+        val (scopeMode, pkgs) = when (val s = profile.scope) {
+            ScopeConfig.AllApps -> "AllApps" to emptyList()
+            is ScopeConfig.DenyList -> "DenyList" to s.packages.sorted()
+            is ScopeConfig.AllowList -> "AllowList" to s.packages.sorted()
         }
+        val lanCidrs = if (profile.lanPolicy == LanPolicy.ALLOW_PRIVATE_SUBNETS &&
+            profile.killSwitch != KillSwitchMode.STRICT &&
+            apiLevel >= 33
+        ) {
+            buildList {
+                addAll(listOf("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "100.64.0.0/10"))
+                if (effectiveIpv6) {
+                    addAll(listOf("fc00::/7", "fe80::/10"))
+                }
+            }
+        } else {
+            emptyList()
+        }
+        return CanonicalTunSignature(
+            scopeMode = scopeMode,
+            scopePackages = pkgs,
+            effectiveTunMtu = effectiveTunMtu,
+            effectiveIpv6 = effectiveIpv6,
+            lanPolicy = profile.lanPolicy,
+            strictKillSwitch = profile.killSwitch == KillSwitchMode.STRICT,
+            excludedLanCidrs = lanCidrs,
+        )
+    }
+
+    fun compute(
+        profile: ProfileConfig,
+        effectiveTunMtu: Int = profile.mtu.tunMtu,
+        effectiveIpv6: Boolean = profile.allowIpv6,
+        apiLevel: Int = 35,
+    ): String {
+        val sig = buildCanonicalSignature(profile, effectiveTunMtu, effectiveIpv6, apiLevel)
         val seed = listOf(
-            scopeKey,
-            profile.mtu.tunMtu.toString(),
-            if (profile.allowIpv6) "v6" else "v4",
-            if (profile.lanPolicy == LanPolicy.ALLOW_PRIVATE_SUBNETS) "lan1" else "lan0",
-            profile.killSwitch.name,
+            sig.scopeMode,
+            sig.scopePackages.joinToString(","),
+            sig.effectiveTunMtu.toString(),
+            if (sig.effectiveIpv6) "v6" else "v4",
+            if (sig.lanPolicy == LanPolicy.ALLOW_PRIVATE_SUBNETS) "lan1" else "lan0",
+            if (sig.strictKillSwitch) "strict1" else "strict0",
+            sig.excludedLanCidrs.joinToString(","),
         ).joinToString("|")
         var h = 0x811c9dc5u
         for (ch in seed) {
@@ -29,6 +83,32 @@ object TunSignatureHash {
             h *= 0x01000193u
         }
         return "sig-%08x".format(h.toLong())
+    }
+}
+
+object TunRebuildClassifier {
+    fun classify(
+        activeTunSignature: CanonicalTunSignature?,
+        activeProfile: ProfileConfig?,
+        candidateProfile: ProfileConfig,
+        candidateEffectiveMtu: Int,
+        candidateEffectiveIpv6: Boolean,
+        apiLevel: Int = 35,
+    ): TunReconfigAction {
+        if (activeTunSignature == null) return TunReconfigAction.REBUILD_TUN
+        val candidateSig = TunSignatureHash.buildCanonicalSignature(
+            profile = candidateProfile,
+            effectiveTunMtu = candidateEffectiveMtu,
+            effectiveIpv6 = candidateEffectiveIpv6,
+            apiLevel = apiLevel,
+        )
+        if (candidateSig != activeTunSignature) {
+            return TunReconfigAction.REBUILD_TUN
+        }
+        if (activeProfile != null && activeProfile == candidateProfile) {
+            return TunReconfigAction.NO_OP
+        }
+        return TunReconfigAction.ENGINE_POLICY_ONLY
     }
 }
 

@@ -53,7 +53,10 @@ import org.bootfi.android.data.DryRunResult
 import org.bootfi.android.data.DryRunVerdictTone
 import org.bootfi.android.data.PolicyDryRunEvaluator
 import org.bootfi.android.data.TunSignatureHash
+import org.bootfi.android.model.DiagnosticExportState
+import org.bootfi.android.model.DiagnosticReportLevel
 import org.bootfi.android.model.NodeHealthBadge
+import org.bootfi.android.service.BootfiSurfaceProjection
 import org.bootfi.android.service.QuickTilePolicy
 import org.bootfi.android.service.VpnRunState
 import org.bootfi.android.ui.DevUiSettings
@@ -87,7 +90,7 @@ fun DeveloperSection(
     onValidateProfile: () -> Unit,
     onClearProbes: () -> Unit,
     onPushToast: (title: String, detail: String?, tone: ToastTone, actionLabel: String?, onAction: (() -> Unit)?) -> Unit,
-    onExportDiagnostics: () -> String,
+    onBuildDiagnosticsReport: (DiagnosticReportLevel) -> Unit,
 ) {
     val colors = LocalBootfiColors.current
     val context = LocalContext.current
@@ -107,13 +110,17 @@ fun DeveloperSection(
         h == NodeHealthBadge.COOLDOWN || h == NodeHealthBadge.NEEDS_FIX
     }
 
-    val isRun = state.service.runState == VpnRunState.RUNNING ||
-        state.service.runState == VpnRunState.DEGRADED_BLOCKING ||
-        state.service.runState == VpnRunState.STARTING
+    val projection = BootfiSurfaceProjection.project(
+        service = state.service,
+        profileLoadResult = state.profileLoadResult,
+        hasVpnConsent = hasVpnConsent,
+    )
+    val isRun = projection.isActiveOrTransitioning
     val tileDecision = QuickTilePolicy.decide(
-        isRunning = isRun,
+        isRunning = projection.tileActive,
         hasVpnConsent = hasVpnConsent,
         isLockdownEnabled = state.service.isLockdownEnabled,
+        runState = state.service.runState,
     )
 
     Column(verticalArrangement = Arrangement.spacedBy(20.dp)) {
@@ -386,20 +393,50 @@ fun DeveloperSection(
             )
         }
 
-        OutlinedButton(
-            onClick = {
-                val raw = onExportDiagnostics()
-                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                cm.setPrimaryClip(ClipData.newPlainText("BootFI Debug", raw))
-                onPushToast(context.getString(R.string.feedback_copied), "secrets redacted", ToastTone.OK, null, null)
-            },
-            shape = RoundedCornerShape(999.dp),
-            border = BorderStroke(colors.borderWidth, colors.borderStrong),
-            modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+        val readyArtifact = (state.diagnosticExport as? DiagnosticExportState.Ready)?.artifact
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            Icon(Icons.Outlined.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
-            Spacer(Modifier.width(8.dp))
-            Text(stringResource(R.string.dev_export_snapshot), color = colors.fg)
+            OutlinedButton(
+                onClick = { onBuildDiagnosticsReport(state.selectedDiagLevel) },
+                enabled = state.diagnosticExport !is DiagnosticExportState.Building,
+                shape = RoundedCornerShape(999.dp),
+                border = BorderStroke(colors.borderWidth, colors.borderStrong),
+                modifier = Modifier.weight(1f).heightIn(min = 48.dp),
+            ) {
+                Text(stringResource(R.string.diag_generate_preview), color = colors.fg)
+            }
+            OutlinedButton(
+                onClick = {
+                    val artifact = readyArtifact ?: return@OutlinedButton
+                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                    cm.setPrimaryClip(ClipData.newPlainText("BootFI Diagnostics", artifact.contentJson))
+                    onPushToast(
+                        context.getString(R.string.feedback_copied),
+                        context.getString(R.string.diag_report_clipboard_note),
+                        ToastTone.OK,
+                        null,
+                        null,
+                    )
+                },
+                enabled = readyArtifact != null,
+                shape = RoundedCornerShape(999.dp),
+                border = BorderStroke(colors.borderWidth, colors.borderStrong),
+                modifier = Modifier.weight(1f).heightIn(min = 48.dp),
+            ) {
+                Icon(Icons.Outlined.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
+                Spacer(Modifier.width(8.dp))
+                Text(stringResource(R.string.action_copy), color = colors.fg)
+            }
+        }
+        val diagExport = state.diagnosticExport
+        if (diagExport is DiagnosticExportState.Failed) {
+            QuietAlertStrip(
+                title = stringResource(R.string.diag_report_failed),
+                body = diagExport.reasonCode,
+                tone = SemanticTone.BLOCKED,
+            )
         }
     }
 }
@@ -418,6 +455,9 @@ private fun AndroidShadePreviewCard(
 
     val notifLine = when (state.service.runState) {
         VpnRunState.STARTING -> stringResource(R.string.notif_starting)
+        VpnRunState.RECONFIGURING -> stringResource(R.string.notif_reconfiguring)
+        VpnRunState.STOPPING -> stringResource(R.string.notif_stopping)
+        VpnRunState.AWAITING_PERMISSION -> stringResource(R.string.status_awaiting_permission)
         VpnRunState.RUNNING -> stringResource(R.string.notif_running_flows_fmt, state.service.diagnostics.activeFlows)
         VpnRunState.DEGRADED_BLOCKING -> stringResource(R.string.notif_degraded_fmt, state.service.diagnostics.blockedFlows)
         else -> stringResource(R.string.status_stopped)
@@ -427,6 +467,9 @@ private fun AndroidShadePreviewCard(
         VpnRunState.RUNNING -> stringResource(R.string.status_running)
         VpnRunState.DEGRADED_BLOCKING -> stringResource(R.string.status_degraded)
         VpnRunState.STARTING -> stringResource(R.string.status_starting)
+        VpnRunState.RECONFIGURING -> stringResource(R.string.status_reconfiguring)
+        VpnRunState.STOPPING -> stringResource(R.string.status_stopping)
+        VpnRunState.AWAITING_PERMISSION -> stringResource(R.string.status_awaiting_permission)
         VpnRunState.ERROR -> stringResource(R.string.status_error)
         VpnRunState.STOPPED -> stringResource(R.string.status_stopped)
     }

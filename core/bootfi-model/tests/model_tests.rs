@@ -333,3 +333,22 @@ fn validate_local_compat_mss_sni_map_and_telegram_dc_ips() -> Result<(), serde_j
     assert!(!validate_profile(&relay_prof, "org.bootfi.android").valid);
     Ok(())
 }
+
+#[test]
+fn validate_rejects_unsupported_schema_version() {
+    let v1 = ProfileConfig::default();
+    assert!(validate_profile(&v1, "org.bootfi.android").valid);
+
+    for bad_ver in [0u32, 99u32] {
+        let prof = ProfileConfig {
+            schema_version: bad_ver,
+            ..Default::default()
+        };
+        let rep = validate_profile(&prof, "org.bootfi.android");
+        assert!(!rep.valid, "schema_version={bad_ver} must fail");
+        assert!(rep
+            .errors
+            .iter()
+            .any(|e| e.code == ValidationCode::UnsupportedSchemaVersion));
+    }
+}

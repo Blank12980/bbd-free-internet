@@ -6,6 +6,7 @@ import android.content.Intent
 import android.net.VpnService
 import android.os.SystemClock
 import org.bootfi.android.data.ProfileRepository
+import org.bootfi.android.model.ProfileLoadResult
 
 /**
  * Pure boot autostart policy guard testable on JVM.
@@ -18,8 +19,10 @@ object BootAutostartPolicy {
         optInEnabled: Boolean,
         hasVpnConsent: Boolean,
         elapsedRealtimeMs: Long,
+        profileReady: Boolean = true,
+        alreadyActive: Boolean = false,
     ): Boolean {
-        if (!optInEnabled || !hasVpnConsent) return false
+        if (!optInEnabled || !hasVpnConsent || !profileReady || alreadyActive) return false
         return when (action) {
             Intent.ACTION_BOOT_COMPLETED -> elapsedRealtimeMs <= MAX_BOOT_DELAY_MS
             Intent.ACTION_MY_PACKAGE_REPLACED -> true
@@ -31,11 +34,17 @@ object BootAutostartPolicy {
 class BootfiBootReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent?) {
         val repo = ProfileRepository(context)
+        val profileReady = repo.loadState() is ProfileLoadResult.Ready
+        val alreadyActive = VpnLifecycleStateMachine.isRunningOrTransitioning(
+            BootfiVpnService.globalState.value.runState,
+        )
         val ok = BootAutostartPolicy.shouldAutoStart(
             action = intent?.action,
             optInEnabled = repo.isStartOnBootEnabled(),
             hasVpnConsent = VpnService.prepare(context) == null,
             elapsedRealtimeMs = SystemClock.elapsedRealtime(),
+            profileReady = profileReady,
+            alreadyActive = alreadyActive,
         )
         if (ok) {
             runCatching {

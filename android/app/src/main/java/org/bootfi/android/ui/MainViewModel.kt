@@ -5,6 +5,8 @@ import android.content.Context
 import android.content.Intent
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
+import android.net.Uri
+import android.os.CancellationSignal
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.Dispatchers
@@ -29,16 +31,28 @@ import org.bootfi.android.data.BootfiDefaultPresets
 import org.bootfi.android.data.BootfiErrorTranslator
 import org.bootfi.android.data.BootfiJson
 import org.bootfi.android.data.BootfiLocaleHelper
+import org.bootfi.android.data.BoundedDocumentIo
 import org.bootfi.android.data.CfProxyDomainUpdater
+import org.bootfi.android.data.CfProxyRefreshDraft
 import org.bootfi.android.data.ConfigParsers
+import org.bootfi.android.data.DiagnosticExportCoordinator
+import org.bootfi.android.data.DiagnosticReportBuilder
+import org.bootfi.android.data.DocumentReadResult
 import org.bootfi.android.data.EncryptedSecretBackend
 import org.bootfi.android.data.GitHubUpdater
+import org.bootfi.android.data.ImportApplyMode
 import org.bootfi.android.data.InstalledAppEntry
 import org.bootfi.android.data.InstalledAppsRepository
 import org.bootfi.android.data.LearnedNetworkStrategy
 import org.bootfi.android.data.NetworkStrategyKey
+import org.bootfi.android.data.PolicyStrictnessGuard
+import org.bootfi.android.data.PresetMigrationEngine
+import org.bootfi.android.data.ProfileCommandExecutor
+import org.bootfi.android.data.ProfileCommandResult
 import org.bootfi.android.data.ProfileRepository
 import org.bootfi.android.data.ProfileSanitizer
+import org.bootfi.android.data.SecretReadResult
+import org.bootfi.android.data.SecretSlot
 import org.bootfi.android.data.SecretStore
 import org.bootfi.android.data.UpdateCheckResult
 import org.bootfi.android.data.UpdateDownloadResult
@@ -51,6 +65,8 @@ import org.bootfi.android.model.AvailabilityDiagReportDto
 import org.bootfi.android.model.AvailabilityDiagRequestDto
 import org.bootfi.android.model.CaptivePortalPolicy
 import org.bootfi.android.model.DiagProgressEventDto
+import org.bootfi.android.model.DiagnosticExportState
+import org.bootfi.android.model.DiagnosticReportLevel
 import org.bootfi.android.model.DnsConfig
 import org.bootfi.android.model.KillSwitchMode
 import org.bootfi.android.model.LanPolicy
@@ -58,8 +74,11 @@ import org.bootfi.android.model.LocalCompatFormatters
 import org.bootfi.android.model.MtuConfig
 import org.bootfi.android.model.NodeConfig
 import org.bootfi.android.model.NodeKind
+import org.bootfi.android.model.PresetUpgradeProposal
 import org.bootfi.android.model.ProbeNodeResponseDto
 import org.bootfi.android.model.ProfileConfig
+import org.bootfi.android.model.ProfileDifferenceItem
+import org.bootfi.android.model.ProfileLoadResult
 import org.bootfi.android.model.ScopeConfig
 import org.bootfi.android.model.StrategyControlMode
 import org.bootfi.android.model.TcpDesyncMode
@@ -98,6 +117,18 @@ data class ProbeAllProgress(
     val currentNodeName: String,
 )
 
+enum class RollbackAttemptResult {
+    APPLIED,
+    NEEDS_CONFIRMATION,
+    UNAVAILABLE,
+}
+
+data class PendingRollbackConfirmation(
+    val profileId: String,
+    val confirmedRevision: Long,
+    val relaxations: List<ProfileDifferenceItem>,
+)
+
 data class UpdateDownloadProgress(
     val stage: String,
     val fraction: Float,
@@ -107,8 +138,12 @@ data class UpdateDownloadProgress(
 
 data class MainUiState(
     val onboardingDone: Boolean = false,
+    val profileLoadResult: ProfileLoadResult = ProfileLoadResult.FirstRun,
+    val recoveryDismissedToSafeMode: Boolean = false,
+    val presetUpgradeProposal: PresetUpgradeProposal? = null,
     val profile: ProfileConfig = ProfileConfig(),
     val savedProfiles: List<ProfileConfig> = emptyList(),
+    val missingSecretRefs: Set<String> = emptySet(),
     val service: ServiceSnapshot = ServiceSnapshot(),
     val installedApps: List<InstalledAppEntry> = emptyList(),
     val appsLoading: Boolean = true,
@@ -119,17 +154,20 @@ data class MainUiState(
     val startOnBoot: Boolean = false,
     val autoCheckUpdates: Boolean = true,
     val showLockdownStopDialog: Boolean = false,
+    val pendingRollback: PendingRollbackConfirmation? = null,
     val validationBanner: String? = null,
     val infoBanner: String? = null,
     val importPreview: ProfileConfig? = null,
     val importPreviewValidation: ValidationReportDto? = null,
-    val diagnosticsPreview: String = "",
-    val diagnosticsLoading: Boolean = false,
+    val importBusy: Boolean = false,
+    val selectedDiagLevel: DiagnosticReportLevel = DiagnosticReportLevel.MINIMAL,
+    val diagnosticExport: DiagnosticExportState = DiagnosticExportState.Idle,
     val availabilityDiagRunning: AvailabilityDiagMode? = null,
     val availabilityDiagReport: AvailabilityDiagReportDto? = null,
     val strategyControlMode: StrategyControlMode = StrategyControlMode.AUTONOMOUS,
     val learnedNetworksCount: Int = 0,
     val cfProxyDomainsRefreshing: Boolean = false,
+    val cfProxyDraft: CfProxyRefreshDraft? = null,
     val updateChecking: Boolean = false,
     val updateDownloading: Boolean = false,
     val updateProgress: UpdateDownloadProgress? = null,
@@ -141,14 +179,31 @@ data class MainUiState(
     val toasts: List<BootfiToast> = emptyList(),
     val dev: DevUiSettings = DevUiSettings(),
 ) {
+    val diagnosticsLoading: Boolean
+        get() = diagnosticExport is DiagnosticExportState.Building
+
+    val diagnosticsPreview: String
+        get() = (diagnosticExport as? DiagnosticExportState.Ready)?.artifact?.contentJson.orEmpty()
+
+    val needsRecoveryBlocking: Boolean
+        get() = !recoveryDismissedToSafeMode && (
+            profileLoadResult is ProfileLoadResult.NeedsRecovery ||
+                profileLoadResult is ProfileLoadResult.UnsupportedVersion ||
+                profileLoadResult is ProfileLoadResult.StorageUnavailable
+            )
+
     val isTopProgressActive: Boolean
         get() = dev.forceTopLoader ||
             dev.timedSkeleton ||
             service.runState == VpnRunState.STARTING ||
+            service.runState == VpnRunState.RECONFIGURING ||
+            service.runState == VpnRunState.STOPPING ||
             service.autoTune.phase == AutoTunePhase.PROBING ||
             probingNodes.isNotEmpty() ||
             probeAllProgress != null ||
             diagnosticsLoading ||
+            importBusy ||
+            cfProxyDomainsRefreshing ||
             availabilityDiagRunning != null ||
             updateChecking ||
             updateDownloading
@@ -165,8 +220,33 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val ownPackage = application.packageName
     private val toastSeq = AtomicLong(1L)
 
-    private val _profile = MutableStateFlow(profileRepo.loadActive())
-    private val _savedProfiles = MutableStateFlow(profileRepo.listSavedProfiles())
+    private val commandExecutor = ProfileCommandExecutor(
+        profileRepo = profileRepo,
+        secretStore = secretStore,
+        ownPackageName = ownPackage,
+        validator = ::validateProfileWithCore,
+    ).apply {
+        attachLiveAppliedProfileProvider { BootfiVpnService.currentAppliedProfile() }
+    }
+
+    private val diagCoordinator = DiagnosticExportCoordinator(viewModelScope, Dispatchers.IO)
+
+    private val initialLoad = profileRepo.loadState(secretStore)
+    private val initialReady = initialLoad as? ProfileLoadResult.Ready
+
+    private val _profileLoadResult = MutableStateFlow(initialLoad)
+    private val _recoveryDismissed = MutableStateFlow(false)
+    private val _presetUpgradeProposal = MutableStateFlow(initialReady?.upgradeProposal)
+    private val _profile = MutableStateFlow(
+        initialReady?.activeProfile ?: ProfileSanitizer.stripOwnPackage(
+            BootfiDefaultPresets.defaultServicesProfile(),
+            ownPackage,
+        ),
+    )
+    private val _savedProfiles = MutableStateFlow(
+        initialReady?.allProfiles?.map { it.profile }.orEmpty(),
+    )
+    private val _missingSecretRefs = MutableStateFlow(initialReady?.missingSecretRefs.orEmpty())
     private val _onboardingDone = MutableStateFlow(profileRepo.isOnboardingDone())
     private val _startOnBoot = MutableStateFlow(profileRepo.isStartOnBootEnabled())
     private val _autoCheckUpdates = MutableStateFlow(profileRepo.isAutoCheckUpdatesEnabled())
@@ -177,12 +257,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _probingNodes = MutableStateFlow<Set<String>>(emptySet())
     private val _probeAllProgress = MutableStateFlow<ProbeAllProgress?>(null)
     private val _showLockdownDialog = MutableStateFlow(false)
+    private val _pendingRollback = MutableStateFlow<PendingRollbackConfirmation?>(null)
     private val _validationBanner = MutableStateFlow<String?>(null)
     private val _infoBanner = MutableStateFlow<String?>(null)
     private val _importPreview = MutableStateFlow<ProfileConfig?>(null)
     private val _importValidation = MutableStateFlow<ValidationReportDto?>(null)
-    private val _diagPreview = MutableStateFlow("")
-    private val _diagLoading = MutableStateFlow(false)
+    private val _importBusy = MutableStateFlow(false)
+    private val _selectedDiagLevel = MutableStateFlow(DiagnosticReportLevel.MINIMAL)
     private val _availabilityDiagRunning = MutableStateFlow<AvailabilityDiagMode?>(null)
     private val _availabilityDiagReport = MutableStateFlow<AvailabilityDiagReportDto?>(null)
     private val _updateChecking = MutableStateFlow(false)
@@ -196,6 +277,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _strategyControlMode = MutableStateFlow(profileRepo.getStrategyControlMode())
     private val _learnedNetworksCount = MutableStateFlow(profileRepo.listLearnedNetworkStrategies().size)
     private val _cfProxyRefreshing = MutableStateFlow(false)
+    private val _cfProxyDraft = MutableStateFlow<CfProxyRefreshDraft?>(null)
     private val _localAutoTuneOverride = MutableStateFlow<AutoTuneSnapshot?>(null)
     private val _toasts = MutableStateFlow<List<BootfiToast>>(emptyList())
     private val _dev = MutableStateFlow(
@@ -203,10 +285,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     )
 
     private var timedSkelJob: Job? = null
+    private var importJob: Job? = null
+    private var importCancelSignal: CancellationSignal? = null
     private var versionTapCount = 0
 
-    private data class AppsExtra(
+    private data class ProfileStateGroup(
+        val loadResult: ProfileLoadResult,
+        val recoveryDismissed: Boolean,
+        val upgradeProposal: PresetUpgradeProposal?,
+        val missingSecretRefs: Set<String>,
         val savedProfiles: List<ProfileConfig>,
+    )
+
+    private data class AppsExtra(
         val apps: List<InstalledAppEntry>,
         val appsLoading: Boolean,
         val includeSystem: Boolean,
@@ -219,15 +310,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val startOnBoot: Boolean,
         val autoUpdates: Boolean,
         val showLockdown: Boolean,
+        val pendingRollback: PendingRollbackConfirmation?,
         val banner: String?,
         val infoBanner: String?,
         val importPreview: ProfileConfig?,
         val importVal: ValidationReportDto?,
+        val importBusy: Boolean,
     )
 
     private data class DiagUpdateExtra(
-        val diagPreview: String,
-        val diagLoading: Boolean,
+        val selectedDiagLevel: DiagnosticReportLevel,
+        val diagExport: DiagnosticExportState,
         val availabilityDiagRunning: AvailabilityDiagMode?,
         val availabilityDiagReport: AvailabilityDiagReportDto?,
         val updateChecking: Boolean,
@@ -244,52 +337,63 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val strategyControlMode: StrategyControlMode,
         val learnedNetworksCount: Int,
         val cfProxyRefreshing: Boolean,
+        val cfProxyDraft: CfProxyRefreshDraft?,
         val localAutoTune: AutoTuneSnapshot?,
         val toasts: List<BootfiToast>,
         val dev: DevUiSettings,
     )
 
+    private val profileGroupFlow = combine(
+        _profileLoadResult,
+        _recoveryDismissed,
+        _presetUpgradeProposal,
+        _missingSecretRefs,
+        _savedProfiles,
+    ) { loadRes, dismissed, proposal, missingRefs, saved ->
+        ProfileStateGroup(loadRes, dismissed, proposal, missingRefs, saved)
+    }
+
     private val appsExtraFlow = combine(
-        combine(_savedProfiles, _apps, _appsLoading) { sp, a, al -> Triple(sp, a, al) },
-        combine(_includeSystemApps, _probeResults, _probingNodes) { sys, p, pr -> Triple(sys, p, pr) },
-        _probeAllProgress,
-    ) { g1, g2, pa ->
+        combine(_apps, _appsLoading, _includeSystemApps) { a, al, sys -> Triple(a, al, sys) },
+        combine(_probeResults, _probingNodes, _probeAllProgress) { p, pr, pa -> Triple(p, pr, pa) },
+    ) { g1, g2 ->
         AppsExtra(
-            savedProfiles = g1.first,
-            apps = g1.second,
-            appsLoading = g1.third,
-            includeSystem = g2.first,
-            probes = g2.second,
-            probing = g2.third,
-            probeAll = pa,
+            apps = g1.first,
+            appsLoading = g1.second,
+            includeSystem = g1.third,
+            probes = g2.first,
+            probing = g2.second,
+            probeAll = g2.third,
         )
     }
 
     private val settingsExtraFlow = combine(
         combine(_startOnBoot, _autoCheckUpdates, _showLockdownDialog) { b, au, l -> Triple(b, au, l) },
-        combine(_validationBanner, _infoBanner) { vb, ib -> vb to ib },
-        combine(_importPreview, _importValidation) { ip, iv -> ip to iv },
+        combine(_validationBanner, _infoBanner, _pendingRollback) { vb, ib, pr -> Triple(vb, ib, pr) },
+        combine(_importPreview, _importValidation, _importBusy) { ip, iv, busy -> Triple(ip, iv, busy) },
     ) { g1, g2, g3 ->
         SettingsExtra(
             startOnBoot = g1.first,
             autoUpdates = g1.second,
             showLockdown = g1.third,
+            pendingRollback = g2.third,
             banner = g2.first,
             infoBanner = g2.second,
             importPreview = g3.first,
             importVal = g3.second,
+            importBusy = g3.third,
         )
     }
 
     private val diagUpdateExtraFlow = combine(
-        combine(_diagPreview, _diagLoading, _updateChecking) { dp, dl, uc -> Triple(dp, dl, uc) },
+        combine(_selectedDiagLevel, diagCoordinator.state, _updateChecking) { lvl, exp, uc -> Triple(lvl, exp, uc) },
         combine(_updateDownloading, _updateProgress) { ud, up -> ud to up },
         combine(_updateInfo, _updateStatusMsg) { ui, um -> ui to um },
         combine(_availabilityDiagRunning, _availabilityDiagReport) { ar, rep -> ar to rep },
     ) { g1, g2, g3, avail ->
         DiagUpdateExtra(
-            diagPreview = g1.first,
-            diagLoading = g1.second,
+            selectedDiagLevel = g1.first,
+            diagExport = g1.second,
             availabilityDiagRunning = avail.first,
             availabilityDiagReport = avail.second,
             updateChecking = g1.third,
@@ -305,40 +409,58 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         combine(_strategyControlMode, _learnedNetworksCount, _localAutoTuneOverride) { cm, lc, loc ->
             Triple(cm, lc, loc)
         },
-        _cfProxyRefreshing,
+        combine(_cfProxyRefreshing, _cfProxyDraft) { ref, draft -> ref to draft },
         _toasts,
         _dev,
-    ) { themeTriple, autoTriple, cfRefreshing, toasts, dev ->
+    ) { themeTriple, autoTriple, cfPair, toasts, dev ->
         VisualExtra(
             themeMode = themeTriple.first,
             accentHex = themeTriple.second,
             appLanguage = themeTriple.third,
             strategyControlMode = autoTriple.first,
             learnedNetworksCount = autoTriple.second,
-            cfProxyRefreshing = cfRefreshing,
+            cfProxyRefreshing = cfPair.first,
+            cfProxyDraft = cfPair.second,
             localAutoTune = autoTriple.third,
             toasts = toasts,
             dev = dev,
         )
     }
 
+    private val coreTopFlow = combine(
+        _onboardingDone,
+        _profile,
+        BootfiVpnService.globalState,
+        profileGroupFlow,
+    ) { onb, prof, svc, pGroup ->
+        listOf(onb, prof, svc, pGroup)
+    }
+
     val uiState: StateFlow<MainUiState> = combine(
-        combine(_onboardingDone, _profile, BootfiVpnService.globalState) { o, p, s -> Triple(o, p, s) },
+        coreTopFlow,
         appsExtraFlow,
         settingsExtraFlow,
         diagUpdateExtraFlow,
         visualExtraFlow,
-    ) { base, apps, settings, diagUpd, visual ->
-        val rawSvc = base.third
+    ) { top, apps, settings, diagUpd, visual ->
+        val onboardingDone = top[0] as Boolean
+        val profile = top[1] as ProfileConfig
+        val rawSvc = top[2] as ServiceSnapshot
+        val pGroup = top[3] as ProfileStateGroup
+
         val mergedSvc = if (rawSvc.sessionId == null && visual.localAutoTune != null) {
             rawSvc.copy(autoTune = visual.localAutoTune)
         } else {
             rawSvc
         }
         MainUiState(
-            onboardingDone = base.first,
-            profile = base.second,
-            savedProfiles = apps.savedProfiles,
+            onboardingDone = onboardingDone,
+            profileLoadResult = pGroup.loadResult,
+            recoveryDismissedToSafeMode = pGroup.recoveryDismissed,
+            presetUpgradeProposal = pGroup.upgradeProposal,
+            profile = profile,
+            savedProfiles = pGroup.savedProfiles,
+            missingSecretRefs = pGroup.missingSecretRefs,
             service = mergedSvc,
             installedApps = apps.apps,
             appsLoading = apps.appsLoading,
@@ -349,17 +471,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             startOnBoot = settings.startOnBoot,
             autoCheckUpdates = settings.autoUpdates,
             showLockdownStopDialog = settings.showLockdown,
+            pendingRollback = settings.pendingRollback,
             validationBanner = settings.banner,
             infoBanner = settings.infoBanner,
             importPreview = settings.importPreview,
             importPreviewValidation = settings.importVal,
-            diagnosticsPreview = diagUpd.diagPreview,
-            diagnosticsLoading = diagUpd.diagLoading,
+            importBusy = settings.importBusy,
+            selectedDiagLevel = diagUpd.selectedDiagLevel,
+            diagnosticExport = diagUpd.diagExport,
             availabilityDiagRunning = diagUpd.availabilityDiagRunning,
             availabilityDiagReport = diagUpd.availabilityDiagReport,
             strategyControlMode = visual.strategyControlMode,
             learnedNetworksCount = visual.learnedNetworksCount,
             cfProxyDomainsRefreshing = visual.cfProxyRefreshing,
+            cfProxyDraft = visual.cfProxyDraft,
             updateChecking = diagUpd.updateChecking,
             updateDownloading = diagUpd.updateDownloading,
             updateProgress = diagUpd.updateProgress,
@@ -376,8 +501,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         started = SharingStarted.WhileSubscribed(5_000),
         initialValue = MainUiState(
             onboardingDone = _onboardingDone.value,
+            profileLoadResult = _profileLoadResult.value,
+            presetUpgradeProposal = _presetUpgradeProposal.value,
             profile = _profile.value,
             savedProfiles = _savedProfiles.value,
+            missingSecretRefs = _missingSecretRefs.value,
             startOnBoot = _startOnBoot.value,
             autoCheckUpdates = _autoCheckUpdates.value,
             strategyControlMode = _strategyControlMode.value,
@@ -390,6 +518,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     )
 
     init {
+        viewModelScope.launch(Dispatchers.IO) {
+            commandExecutor.recoverPendingJournal()
+            if (_profileLoadResult.value is ProfileLoadResult.FirstRun ||
+                (_profileLoadResult.value is ProfileLoadResult.Ready && profileRepo.loadContainerOrNull() == null)
+            ) {
+                val initialized = profileRepo.initialize(secretStore)
+                applyLoadedState(initialized)
+            }
+        }
         reloadApps()
         if (_autoCheckUpdates.value) {
             checkForUpdates(quiet = true)
@@ -400,9 +537,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 .distinctUntilChanged()
                 .drop(1)
                 .collect {
-                    _profile.value = profileRepo.loadActive()
-                    _savedProfiles.value = profileRepo.listSavedProfiles()
+                    val refreshed = withContext(Dispatchers.IO) { profileRepo.loadState(secretStore) }
+                    applyLoadedState(refreshed)
                     _learnedNetworksCount.value = profileRepo.listLearnedNetworkStrategies().size
+                }
+        }
+        viewModelScope.launch {
+            BootfiVpnService.globalState
+                .map { Triple(it.sessionId, it.runState, it.diagnostics.policyVersion) }
+                .distinctUntilChanged()
+                .collect {
+                    diagCoordinator.invalidateForContext(currentDiagContextFingerprint())
                 }
         }
         viewModelScope.launch {
@@ -415,6 +560,28 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     }
                 }
         }
+    }
+
+    private fun applyLoadedState(res: ProfileLoadResult) {
+        _profileLoadResult.value = res
+        when (res) {
+            is ProfileLoadResult.Ready -> {
+                _profile.value = res.activeProfile
+                _savedProfiles.value = res.allProfiles.map { it.profile }
+                _missingSecretRefs.value = res.missingSecretRefs
+                _presetUpgradeProposal.value = res.upgradeProposal
+            }
+            is ProfileLoadResult.NeedsRecovery -> {
+                _savedProfiles.value = res.availableSavedProfiles
+            }
+            else -> Unit
+        }
+    }
+
+    private fun currentDiagContextFingerprint(): String {
+        val svc = BootfiVpnService.globalState.value
+        val prof = _profile.value
+        return "${prof.profileId}:${prof.revision}:${svc.sessionId}:${svc.runState.name}:${_selectedDiagLevel.value.name}"
     }
 
     private fun localizedContext(): Context =
@@ -549,7 +716,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val snap = BootfiVpnService.globalState.value
         val active = snap.runState == VpnRunState.RUNNING ||
             snap.runState == VpnRunState.DEGRADED_BLOCKING ||
-            snap.runState == VpnRunState.STARTING
+            snap.runState == VpnRunState.STARTING ||
+            snap.runState == VpnRunState.RECONFIGURING
 
         if (active) {
             if (snap.isLockdownEnabled) {
@@ -561,11 +729,24 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     tone = ToastTone.NEUTRAL,
                     actionLabel = appStr(R.string.action_start),
                     onAction = {
-                        val prep = controller.prepareVpnIntent()
-                        if (prep != null) onRequestPermission(prep) else controller.startVpn()
+                        if (_profileLoadResult.value is ProfileLoadResult.Ready) {
+                            val validation = validateProfileWithCore(_profile.value)
+                            if (validation.valid) {
+                                val prep = controller.prepareVpnIntent()
+                                if (prep != null) onRequestPermission(prep) else controller.startVpn()
+                            } else {
+                                pushToast(appStr(R.string.banner_validation_title), tone = ToastTone.ERR)
+                            }
+                        }
                     },
                 )
             }
+            return
+        }
+
+        if (_profileLoadResult.value !is ProfileLoadResult.Ready) {
+            _recoveryDismissed.value = false
+            pushToast(appStr(R.string.error_recovery_required), tone = ToastTone.ERR)
             return
         }
 
@@ -592,6 +773,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun onVpnConsentGranted() {
+        if (_profileLoadResult.value !is ProfileLoadResult.Ready) {
+            _recoveryDismissed.value = false
+            return
+        }
         controller.startVpn()
         pushToast(appStr(R.string.toast_vpn_started), tone = ToastTone.OK)
     }
@@ -630,6 +815,61 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             controller.reloadPolicy()
             pushToast(appStr(R.string.toast_network_checked), tone = ToastTone.OK)
         }
+    }
+
+    fun retryProfileLoad() {
+        viewModelScope.launch(Dispatchers.IO) {
+            commandExecutor.recoverPendingJournal()
+            val res = profileRepo.loadState(secretStore)
+            applyLoadedState(res)
+            if (res is ProfileLoadResult.Ready) {
+                _recoveryDismissed.value = false
+            }
+        }
+    }
+
+    fun restoreRecoveryCandidate(candidate: ProfileConfig) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val res = profileRepo.restoreCandidateAfterCorruption(candidate)
+            res.fold(
+                onSuccess = {
+                    val refreshed = profileRepo.loadState(secretStore)
+                    applyLoadedState(refreshed)
+                    _recoveryDismissed.value = false
+                    pushToast(appStr(R.string.toast_profile_restored), candidate.name, ToastTone.OK)
+                },
+                onFailure = {
+                    pushToast(appStr(R.string.banner_validation_title), it.message, ToastTone.ERR)
+                },
+            )
+        }
+    }
+
+    fun createFreshProfileAfterRecovery() {
+        val fresh = ProfileSanitizer.stripOwnPackage(
+            BootfiDefaultPresets.defaultServicesProfile().copy(
+                profileId = "prof_" + UUID.randomUUID().toString().take(8),
+                revision = 1L,
+            ),
+            ownPackage,
+        )
+        restoreRecoveryCandidate(fresh)
+    }
+
+    fun leaveVpnOffFromRecovery() {
+        _recoveryDismissed.value = true
+    }
+
+    fun acceptPresetUpgradeProposal() {
+        val proposal = _presetUpgradeProposal.value ?: return
+        applyProfileUpdate(proposal.proposedProfile)
+        profileRepo.dismissUpgradeProposal()
+        _presetUpgradeProposal.value = null
+    }
+
+    fun keepMinePresetProposal() {
+        profileRepo.dismissUpgradeProposal()
+        _presetUpgradeProposal.value = null
     }
 
     fun setScope(scope: ScopeConfig) {
@@ -724,25 +964,41 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun addOrUpdateNode(node: NodeConfig, secretsMap: Map<String, String> = emptyMap()) {
-        for ((k, v) in secretsMap) {
-            if (v.isNotEmpty()) {
-                secretStore.saveSecret(k, v)
+        val slots = linkedMapOf<SecretSlot, String>()
+        when (val k = node.kind) {
+            is NodeKind.WireGuard -> {
+                secretsMap[k.privateKeyRef]?.takeIf { it.isNotBlank() }?.let {
+                    slots[SecretSlot.WG_PRIVATE_KEY] = it
+                }
+                k.presharedKeyRef?.let { ref ->
+                    secretsMap[ref]?.takeIf { it.isNotBlank() }?.let {
+                        slots[SecretSlot.WG_PRESHARED_KEY] = it
+                    }
+                }
             }
+            is NodeKind.Socks5 -> k.passwordRef?.let { ref ->
+                secretsMap[ref]?.takeIf { it.isNotEmpty() }?.let { slots[SecretSlot.PROXY_PASSWORD] = it }
+            }
+            is NodeKind.HttpProxy -> k.passwordRef?.let { ref ->
+                secretsMap[ref]?.takeIf { it.isNotEmpty() }?.let { slots[SecretSlot.PROXY_PASSWORD] = it }
+            }
+            is NodeKind.HttpsProxy -> k.passwordRef?.let { ref ->
+                secretsMap[ref]?.takeIf { it.isNotEmpty() }?.let { slots[SecretSlot.PROXY_PASSWORD] = it }
+            }
+            NodeKind.Direct, is NodeKind.LocalCompat -> {}
         }
-        val list = _profile.value.nodes.toMutableList()
-        val idx = list.indexOfFirst { it.id == node.id }
-        if (idx >= 0) {
-            list[idx] = node
-        } else {
-            list.add(node)
-        }
-        if (applyProfileUpdate(_profile.value.copy(nodes = list))) {
+        val expectedRev = _profile.value.revision
+        val res = commandExecutor.upsertNode(node, newSecrets = slots, expectedRevision = expectedRev)
+        if (handleCommandResult(res)) {
             pushToast(appStr(R.string.toast_node_saved), detail = node.name, tone = ToastTone.OK)
         }
     }
 
     fun getSecretValue(ref: String?): String =
         if (ref.isNullOrBlank()) "" else secretStore.getSecret(ref).orEmpty()
+
+    fun getSecretReadResult(ref: String?): SecretReadResult =
+        if (ref.isNullOrBlank()) SecretReadResult.Missing else secretStore.readSecret(ref)
 
     fun moveNodePriority(nodeId: String, delta: Int) {
         val list = _profile.value.nodes.sortedBy { it.priority }.toMutableList()
@@ -767,23 +1023,26 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun deleteNode(nodeId: String) {
         if (nodeId == "direct") return
         val snapshot = _profile.value.nodes.firstOrNull { it.id == nodeId } ?: return
-        val nodeSecretRefs = ProfileSanitizer.collectSecretRefs(ProfileConfig(nodes = listOf(snapshot)))
-        val capturedSecrets = nodeSecretRefs.associateWith { secretStore.getSecret(it).orEmpty() }
-            .filterValues { it.isNotEmpty() }
-
-        val nextNodes = _profile.value.nodes.filterNot { it.id == nodeId }
-        val updated = _profile.value.copy(nodes = nextNodes)
-        if (applyProfileUpdate(updated)) {
-            secretStore.pruneUnreferenced(ProfileSanitizer.collectSecretRefs(updated))
+        val res = commandExecutor.deleteNode(nodeId, expectedRevision = _profile.value.revision)
+        if (res is ProfileCommandResult.Success) {
+            handleCommandResult(res)
+            val undoOpId = res.undoOpId
             pushToast(
                 title = appStr(R.string.toast_node_deleted),
                 detail = snapshot.name,
                 tone = ToastTone.WARN,
-                actionLabel = appStr(R.string.action_undo),
-                onAction = {
-                    addOrUpdateNode(snapshot, capturedSecrets)
+                actionLabel = if (undoOpId != null) appStr(R.string.action_undo) else null,
+                onAction = undoOpId?.let { id ->
+                    {
+                        val undoRes = commandExecutor.undo(id)
+                        if (!handleCommandResult(undoRes)) {
+                            pushToast(appStr(R.string.banner_validation_title), tone = ToastTone.WARN)
+                        }
+                    }
                 },
             )
+        } else {
+            handleCommandResult(res)
         }
     }
 
@@ -791,8 +1050,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val parsed = ConfigParsers.parseImportText(rawText)
         return parsed.fold(
             onSuccess = { res ->
-                addOrUpdateNode(res.node, res.secrets)
-                true
+                val cmdRes = commandExecutor.importNode(res, expectedRevision = _profile.value.revision)
+                if (handleCommandResult(cmdRes)) {
+                    pushToast(appStr(R.string.toast_node_saved), detail = res.node.name, tone = ToastTone.OK)
+                    true
+                } else {
+                    false
+                }
             },
             onFailure = { err ->
                 val msg = BootfiErrorTranslator.translateError(err.message ?: "Import failed", isRussianUi())
@@ -801,6 +1065,53 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 false
             },
         )
+    }
+
+    fun importNodeFromUri(uri: Uri, onComplete: (Boolean, String?) -> Unit) {
+        importJob?.cancel()
+        importCancelSignal?.cancel()
+        val sig = CancellationSignal()
+        importCancelSignal = sig
+        _importBusy.value = true
+        importJob = viewModelScope.launch {
+            val readRes = withContext(Dispatchers.IO) {
+                BoundedDocumentIo.readFromUri(
+                    getApplication<Application>().contentResolver,
+                    uri,
+                    BoundedDocumentIo.MAX_IMPORT_TEXT_BYTES,
+                    sig,
+                )
+            }
+            _importBusy.value = false
+            when (readRes) {
+                is DocumentReadResult.Success -> {
+                    val ok = importNodeFromText(readRes.text)
+                    onComplete(ok, if (ok) null else readRes.text)
+                }
+                is DocumentReadResult.TooLarge -> {
+                    val msg = appStr(R.string.io_too_large)
+                    _validationBanner.value = msg
+                    pushToast(appStr(R.string.banner_validation_title), msg, ToastTone.ERR)
+                    onComplete(false, null)
+                }
+                DocumentReadResult.InvalidUtf8 -> {
+                    val msg = appStr(R.string.io_invalid_utf8)
+                    _validationBanner.value = msg
+                    pushToast(appStr(R.string.banner_validation_title), msg, ToastTone.ERR)
+                    onComplete(false, null)
+                }
+                DocumentReadResult.Cancelled -> {
+                    pushToast(appStr(R.string.io_read_cancelled), tone = ToastTone.NEUTRAL)
+                    onComplete(false, null)
+                }
+                is DocumentReadResult.IoError -> {
+                    val msg = BootfiErrorTranslator.translateError(readRes.code, isRussianUi())
+                    _validationBanner.value = msg
+                    pushToast(appStr(R.string.banner_validation_title), msg, ToastTone.ERR)
+                    onComplete(false, null)
+                }
+            }
+        }
     }
 
     private fun runProbeBlocking(node: NodeConfig): ProbeNodeResponseDto {
@@ -963,59 +1274,36 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun updateTelegramWsRelayUrl(rawUrl: String) {
         val cleanUrl = rawUrl.trim().ifEmpty { null }
         val hasAnyCompat = _profile.value.nodes.any { it.kind is NodeKind.LocalCompat }
-        val nextNodes = if (hasAnyCompat) {
-            _profile.value.nodes.map { node ->
-                val compat = node.kind as? NodeKind.LocalCompat ?: return@map node
-                node.copy(
-                    kind = compat.copy(
-                        telegramWsBridge = if (cleanUrl != null) true else compat.telegramWsBridge,
-                        telegramWsRelayUrl = cleanUrl,
-                    ),
-                )
-            }
-        } else {
-            _profile.value.nodes + NodeConfig(
-                id = "local_compat",
-                name = "Local Compatibility",
-                enabled = true,
-                priority = 90,
-                kind = NodeKind.LocalCompat(
-                    telegramWsBridge = cleanUrl != null,
+        if (!hasAnyCompat) {
+            pushToast(appStr(R.string.nodes_empty_title), tone = ToastTone.WARN)
+            return
+        }
+        val nextNodes = _profile.value.nodes.map { node ->
+            val compat = node.kind as? NodeKind.LocalCompat ?: return@map node
+            node.copy(
+                kind = compat.copy(
+                    telegramWsBridge = if (cleanUrl != null) true else compat.telegramWsBridge,
                     telegramWsRelayUrl = cleanUrl,
                 ),
             )
         }
         if (applyProfileUpdate(_profile.value.copy(nodes = nextNodes))) {
             pushToast(appStr(R.string.net_tg_relay_saved), detail = cleanUrl, tone = ToastTone.OK)
-            if (BootfiVpnService.globalState.value.sessionId != null) {
-                controller.triggerAutoTuneNow()
-            }
         }
     }
 
     fun updateTelegramCfProxyConfig(enabled: Boolean, ws80: Boolean, rawDomains: String) {
         val parsedDomains = LocalCompatFormatters.parseCfProxyDomains(rawDomains)
         val hasAnyCompat = _profile.value.nodes.any { it.kind is NodeKind.LocalCompat }
-        val nextNodes = if (hasAnyCompat) {
-            _profile.value.nodes.map { node ->
-                val compat = node.kind as? NodeKind.LocalCompat ?: return@map node
-                node.copy(
-                    kind = compat.copy(
-                        telegramWsBridge = if (enabled) true else compat.telegramWsBridge,
-                        telegramCfProxyEnabled = enabled,
-                        telegramCfProxyWs80 = ws80,
-                        telegramCfProxyDomains = parsedDomains,
-                    ),
-                )
-            }
-        } else {
-            _profile.value.nodes + NodeConfig(
-                id = "local_compat",
-                name = "Local Compatibility",
-                enabled = true,
-                priority = 90,
-                kind = NodeKind.LocalCompat(
-                    telegramWsBridge = enabled,
+        if (!hasAnyCompat) {
+            pushToast(appStr(R.string.nodes_empty_title), tone = ToastTone.WARN)
+            return
+        }
+        val nextNodes = _profile.value.nodes.map { node ->
+            val compat = node.kind as? NodeKind.LocalCompat ?: return@map node
+            node.copy(
+                kind = compat.copy(
+                    telegramWsBridge = if (enabled) true else compat.telegramWsBridge,
                     telegramCfProxyEnabled = enabled,
                     telegramCfProxyWs80 = ws80,
                     telegramCfProxyDomains = parsedDomains,
@@ -1024,54 +1312,33 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
         if (applyProfileUpdate(_profile.value.copy(nodes = nextNodes))) {
             pushToast(appStr(R.string.net_tg_cf_proxy_saved), tone = ToastTone.OK)
-            if (BootfiVpnService.globalState.value.sessionId != null) {
-                controller.triggerAutoTuneNow()
-            }
         }
     }
 
+    /**
+     * Fetches the CF proxy domain directory into a read-only `CfProxyRefreshDraft` without mutating
+     * active nodes, enabling CF Proxy, creating `LocalCompat`, or triggering `AutoTune` (`B07`).
+     */
     fun refreshTelegramCfProxyDomains() {
         if (_cfProxyRefreshing.value) return
+        val baseProfile = _profile.value
+        val existingDomains = baseProfile.nodes
+            .firstNotNullOfOrNull { it.kind as? NodeKind.LocalCompat }
+            ?.telegramCfProxyDomains
+            .orEmpty()
+
         _cfProxyRefreshing.value = true
         viewModelScope.launch {
             val result = withContext(Dispatchers.IO) { CfProxyDomainUpdater.fetchUpstreamDomains() }
             _cfProxyRefreshing.value = false
             result.fold(
                 onSuccess = { fetched ->
-                    val hasAnyCompat = _profile.value.nodes.any { it.kind is NodeKind.LocalCompat }
-                    val nextNodes = if (hasAnyCompat) {
-                        _profile.value.nodes.map { node ->
-                            val compat = node.kind as? NodeKind.LocalCompat ?: return@map node
-                            node.copy(
-                                kind = compat.copy(
-                                    telegramWsBridge = true,
-                                    telegramCfProxyEnabled = true,
-                                    telegramCfProxyDomains = fetched,
-                                ),
-                            )
-                        }
-                    } else {
-                        _profile.value.nodes + NodeConfig(
-                            id = "local_compat",
-                            name = "Local Compatibility",
-                            enabled = true,
-                            priority = 90,
-                            kind = NodeKind.LocalCompat(
-                                telegramWsBridge = true,
-                                telegramCfProxyEnabled = true,
-                                telegramCfProxyDomains = fetched,
-                            ),
-                        )
-                    }
-                    if (applyProfileUpdate(_profile.value.copy(nodes = nextNodes))) {
-                        pushToast(
-                            appStr(R.string.net_tg_cf_proxy_refreshed_fmt, fetched.size),
-                            tone = ToastTone.OK,
-                        )
-                        if (BootfiVpnService.globalState.value.sessionId != null) {
-                            controller.triggerAutoTuneNow()
-                        }
-                    }
+                    _cfProxyDraft.value = CfProxyDomainUpdater.buildDraft(
+                        previousDomains = existingDomains,
+                        fetchedDomains = fetched,
+                        baseProfileId = baseProfile.profileId,
+                        baseProfileRevision = baseProfile.revision,
+                    )
                 },
                 onFailure = { err ->
                     val ru = isRussianUi()
@@ -1085,66 +1352,105 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun applyBuiltinPreset(presetId: String) {
-        val spec = BootfiDefaultPresets.findById(presetId) ?: return
-        val previous = _profile.value
-        val target = spec.profile
-        if (applyProfileUpdate(target)) {
-            profileRepo.saveNamedProfile(target)
-            _savedProfiles.value = profileRepo.listSavedProfiles()
+    fun applyCfProxyDraft(preserveCustomDomains: Boolean = true) {
+        val draft = _cfProxyDraft.value ?: return
+        val current = _profile.value
+        if (draft.baseProfileId != current.profileId || draft.baseProfileRevision != current.revision) {
+            pushToast(appStr(R.string.cf_draft_stale), tone = ToastTone.WARN)
+            return
+        }
+        val hasCompat = current.nodes.any { it.kind is NodeKind.LocalCompat }
+        if (!hasCompat) {
+            pushToast(appStr(R.string.nodes_empty_title), tone = ToastTone.WARN)
+            return
+        }
+        val nextNodes = current.nodes.map { node ->
+            val compat = node.kind as? NodeKind.LocalCompat ?: return@map node
+            val merged = CfProxyDomainUpdater.mergeDomainsForApply(
+                existingDomains = compat.telegramCfProxyDomains,
+                draft = draft,
+                preserveCustomDomains = preserveCustomDomains,
+            )
+            // Update ONLY the domain list; never flip telegramCfProxyEnabled or telegramWsBridge.
+            node.copy(kind = compat.copy(telegramCfProxyDomains = merged))
+        }
+        if (applyProfileUpdate(current.copy(nodes = nextNodes))) {
+            _cfProxyDraft.value = null
             pushToast(
-                title = appStr(R.string.toast_profile_applied),
-                detail = target.name,
+                appStr(R.string.net_tg_cf_proxy_refreshed_fmt, draft.fetchedDomains.size),
                 tone = ToastTone.OK,
-                actionLabel = appStr(R.string.action_undo),
-                onAction = {
-                    if (applyProfileUpdate(previous)) {
-                        pushToast(appStr(R.string.toast_profile_restored), detail = previous.name, tone = ToastTone.OK)
-                    }
-                },
             )
         }
     }
 
+    fun dismissCfProxyDraft() {
+        _cfProxyDraft.value = null
+    }
+
+    fun applyBuiltinPreset(presetId: String) {
+        val res = commandExecutor.applyBuiltinPreset(presetId, expectedRevision = _profile.value.revision)
+        if (res is ProfileCommandResult.Success) {
+            handleCommandResult(res)
+            val undoOpId = res.undoOpId
+            pushToast(
+                title = appStr(R.string.toast_profile_applied),
+                detail = res.activeProfile.name,
+                tone = ToastTone.OK,
+                actionLabel = if (undoOpId != null) appStr(R.string.action_undo) else null,
+                onAction = undoOpId?.let { id ->
+                    {
+                        handleCommandResult(commandExecutor.undo(id))
+                    }
+                },
+            )
+        } else {
+            handleCommandResult(res)
+        }
+    }
+
     fun saveCurrentAsNamedProfile(name: String) {
-        val trimmed = name.trim()
-        if (trimmed.isEmpty()) return
-        val newProf = _profile.value.copy(
-            profileId = "prof_" + UUID.randomUUID().toString().take(8),
-            name = trimmed,
-            revision = 1L,
-        )
-        profileRepo.saveNamedProfile(newProf)
-        val switched = profileRepo.switchToProfile(newProf.profileId) ?: newProf
-        _profile.value = switched
-        _savedProfiles.value = profileRepo.listSavedProfiles()
-        controller.reloadPolicy()
-        pushToast(appStr(R.string.feedback_saved), detail = trimmed, tone = ToastTone.OK)
+        val res = commandExecutor.createNamedProfile(name)
+        if (res is ProfileCommandResult.Success) {
+            handleCommandResult(res)
+            pushToast(appStr(R.string.feedback_saved), detail = res.activeProfile.name, tone = ToastTone.OK)
+        } else {
+            handleCommandResult(res)
+        }
     }
 
     fun switchNamedProfile(profileId: String) {
-        val switched = profileRepo.switchToProfile(profileId) ?: return
-        _profile.value = switched
-        _savedProfiles.value = profileRepo.listSavedProfiles()
-        controller.reloadPolicy()
-        pushToast(appStr(R.string.toast_profile_applied), detail = switched.name, tone = ToastTone.OK)
+        val res = commandExecutor.switchProfile(profileId)
+        if (res is ProfileCommandResult.Success) {
+            handleCommandResult(res)
+            pushToast(appStr(R.string.toast_profile_applied), detail = res.activeProfile.name, tone = ToastTone.OK)
+        } else {
+            handleCommandResult(res)
+        }
     }
 
     fun deleteNamedProfile(profileId: String) {
         val snapshot = _savedProfiles.value.firstOrNull { it.profileId == profileId } ?: return
-        profileRepo.deleteSavedProfile(profileId)
-        _savedProfiles.value = profileRepo.listSavedProfiles()
-        pushToast(
-            title = appStr(R.string.toast_profile_deleted),
-            detail = snapshot.name,
-            tone = ToastTone.WARN,
-            actionLabel = appStr(R.string.action_undo),
-            onAction = {
-                profileRepo.saveNamedProfile(snapshot)
-                _savedProfiles.value = profileRepo.listSavedProfiles()
-                pushToast(appStr(R.string.toast_profile_restored), detail = snapshot.name, tone = ToastTone.OK)
-            },
-        )
+        val res = commandExecutor.deleteNamedProfile(profileId)
+        if (res is ProfileCommandResult.Success) {
+            handleCommandResult(res)
+            val undoOpId = res.undoOpId
+            pushToast(
+                title = appStr(R.string.toast_profile_deleted),
+                detail = snapshot.name,
+                tone = ToastTone.WARN,
+                actionLabel = if (undoOpId != null) appStr(R.string.action_undo) else null,
+                onAction = undoOpId?.let { id ->
+                    {
+                        val undoRes = commandExecutor.undo(id)
+                        if (handleCommandResult(undoRes)) {
+                            pushToast(appStr(R.string.toast_profile_restored), detail = snapshot.name, tone = ToastTone.OK)
+                        }
+                    }
+                },
+            )
+        } else {
+            handleCommandResult(res)
+        }
     }
 
     fun previewImportJson(rawJson: String) {
@@ -1154,19 +1460,79 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _importValidation.value = validateProfileWithCore(prof)
         }.onFailure { err ->
             _importPreview.value = null
+            _importValidation.value = null
             val msg = BootfiErrorTranslator.translateError("Import parse failed: ${err.message}", isRussianUi())
             _validationBanner.value = msg
             pushToast(appStr(R.string.banner_validation_title), msg, ToastTone.ERR)
         }
     }
 
-    fun applyImportedPreview() {
+    fun previewImportFromUri(uri: Uri, onTextLoaded: (String) -> Unit) {
+        importJob?.cancel()
+        importCancelSignal?.cancel()
+        val sig = CancellationSignal()
+        importCancelSignal = sig
+        _importBusy.value = true
+        importJob = viewModelScope.launch {
+            val readRes = withContext(Dispatchers.IO) {
+                BoundedDocumentIo.readFromUri(
+                    getApplication<Application>().contentResolver,
+                    uri,
+                    BoundedDocumentIo.MAX_PROFILE_JSON_BYTES,
+                    sig,
+                )
+            }
+            _importBusy.value = false
+            when (readRes) {
+                is DocumentReadResult.Success -> {
+                    onTextLoaded(readRes.text)
+                    previewImportJson(readRes.text)
+                }
+                is DocumentReadResult.TooLarge -> {
+                    val msg = appStr(R.string.io_too_large)
+                    _validationBanner.value = msg
+                    pushToast(appStr(R.string.banner_validation_title), msg, ToastTone.ERR)
+                }
+                DocumentReadResult.InvalidUtf8 -> {
+                    val msg = appStr(R.string.io_invalid_utf8)
+                    _validationBanner.value = msg
+                    pushToast(appStr(R.string.banner_validation_title), msg, ToastTone.ERR)
+                }
+                DocumentReadResult.Cancelled -> {
+                    pushToast(appStr(R.string.io_read_cancelled), tone = ToastTone.NEUTRAL)
+                }
+                is DocumentReadResult.IoError -> {
+                    val msg = BootfiErrorTranslator.translateError(readRes.code, isRussianUi())
+                    _validationBanner.value = msg
+                    pushToast(appStr(R.string.banner_validation_title), msg, ToastTone.ERR)
+                }
+            }
+        }
+    }
+
+    fun cancelActiveImport() {
+        importCancelSignal?.cancel()
+        importJob?.cancel()
+        _importBusy.value = false
+    }
+
+    fun applyImportedPreview(mode: ImportApplyMode = ImportApplyMode.CREATE_NEW) {
         val prof = _importPreview.value ?: return
         if (_importValidation.value?.valid != true) return
-        _importPreview.value = null
-        _importValidation.value = null
-        if (applyProfileUpdate(prof)) {
-            pushToast(appStr(R.string.toast_profile_applied), detail = prof.name, tone = ToastTone.OK)
+        val res = commandExecutor.importProfile(prof, mode = mode, expectedRevision = _profile.value.revision)
+        if (res is ProfileCommandResult.Success) {
+            _importPreview.value = null
+            _importValidation.value = null
+            handleCommandResult(res)
+            pushToast(appStr(R.string.toast_profile_applied), detail = res.activeProfile.name, tone = ToastTone.OK)
+            if (res.nodesRequiringKeys.isNotEmpty()) {
+                pushToast(
+                    title = appStr(R.string.import_needs_keys_fmt, res.nodesRequiringKeys.size),
+                    tone = ToastTone.WARN,
+                )
+            }
+        } else {
+            handleCommandResult(res)
         }
     }
 
@@ -1175,28 +1541,118 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _importValidation.value = null
     }
 
-    fun rollbackLastKnownGood(): Boolean {
-        val good = profileRepo.rollbackToLastKnownGood() ?: return false
-        _profile.value = good
-        _savedProfiles.value = profileRepo.listSavedProfiles()
+    fun exportProfileToUri(uri: Uri) {
+        val snapshotJson = exportProfileJson()
+        viewModelScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                BoundedDocumentIo.writeUtf8ToUri(
+                    getApplication<Application>().contentResolver,
+                    uri,
+                    snapshotJson,
+                )
+            }
+            res.fold(
+                onSuccess = { pushToast(appStr(R.string.feedback_saved), tone = ToastTone.OK) },
+                onFailure = { pushToast(appStr(R.string.io_write_failed), tone = ToastTone.ERR) },
+            )
+        }
+    }
+
+    fun rollbackLastKnownGood(confirmRelaxation: Boolean = false): RollbackAttemptResult {
+        val confirmed = profileRepo.loadLastKnownGood(_profile.value.profileId)
+            ?: return RollbackAttemptResult.UNAVAILABLE
+        val relaxations = PolicyStrictnessGuard.findRelaxations(confirmed, _profile.value)
+        if (relaxations.isNotEmpty() && !confirmRelaxation) {
+            _pendingRollback.value = PendingRollbackConfirmation(
+                profileId = confirmed.profileId,
+                confirmedRevision = confirmed.revision,
+                relaxations = relaxations,
+            )
+            return RollbackAttemptResult.NEEDS_CONFIRMATION
+        }
+        _pendingRollback.value = null
+        profileRepo.rollbackToLastKnownGood(_profile.value.profileId)
+            ?: return RollbackAttemptResult.UNAVAILABLE
+        val refreshed = profileRepo.loadState(secretStore)
+        applyLoadedState(refreshed)
         _validationBanner.value = null
         controller.reloadPolicy()
-        return true
+        return RollbackAttemptResult.APPLIED
+    }
+
+    fun confirmPendingRollback(): Boolean =
+        rollbackLastKnownGood(confirmRelaxation = true) == RollbackAttemptResult.APPLIED
+
+    fun dismissPendingRollback() {
+        _pendingRollback.value = null
     }
 
     fun exportProfileJson(): String = profileRepo.exportProfileJson(_profile.value)
 
-    fun refreshDiagnosticsPreview() {
-        _diagLoading.value = true
-        viewModelScope.launch(Dispatchers.IO) {
+    fun selectDiagnosticLevel(level: DiagnosticReportLevel) {
+        if (_selectedDiagLevel.value != level) {
+            _selectedDiagLevel.value = level
+            diagCoordinator.invalidateForContext(currentDiagContextFingerprint())
+        }
+    }
+
+    fun refreshDiagnosticsPreview(level: DiagnosticReportLevel = _selectedDiagLevel.value) {
+        _selectedDiagLevel.value = level
+        val fingerprint = currentDiagContextFingerprint()
+        val capturedService = BootfiVpnService.globalState.value
+        val capturedProfile = _profile.value
+        val capturedStrategyMode = _strategyControlMode.value
+
+        diagCoordinator.requestBuild(level, fingerprint) { reqId, nowMs ->
             val delayMs = _dev.value.artificialDelayMs
             if (delayMs > 0L) delay(delayMs)
-            _diagPreview.value = runCatching {
-                BootfiVpnService.exportDiagnosticsReport()
-            }.getOrElse {
-                BootfiJson.encodeToString(BootfiVpnService.globalState.value.diagnostics)
+            val rawNative = if (capturedService.sessionId != null) {
+                BootfiVpnService.exportDiagnosticsReportRaw()
+            } else {
+                null
             }
-            _diagLoading.value = false
+            val applySnap = capturedService.applyStatus
+            DiagnosticReportBuilder.build(
+                requestId = reqId,
+                level = level,
+                appVersion = BuildConfig.VERSION_NAME,
+                serviceSnapshot = capturedService,
+                rawNativeJson = rawNative,
+                profile = capturedProfile,
+                strategyControlMode = capturedStrategyMode,
+                applyPhase = applySnap.phase.name,
+                desiredRevision = capturedProfile.revision,
+                appliedRevision = applySnap.appliedRevision,
+                confirmedRevision = applySnap.confirmedRevision,
+                contextFingerprint = fingerprint,
+                generatedAtMs = nowMs,
+            )
+        }
+    }
+
+    fun cancelDiagnosticReport() {
+        diagCoordinator.cancel()
+    }
+
+    fun saveDiagnosticArtifactToUri(uri: Uri, expectedArtifactId: String) {
+        val currentState = uiState.value.diagnosticExport
+        val artifact = (currentState as? DiagnosticExportState.Ready)?.artifact
+        if (artifact == null || artifact.artifactId != expectedArtifactId) {
+            pushToast(appStr(R.string.diag_report_failed), tone = ToastTone.WARN)
+            return
+        }
+        viewModelScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                BoundedDocumentIo.writeUtf8ToUri(
+                    getApplication<Application>().contentResolver,
+                    uri,
+                    artifact.contentJson,
+                )
+            }
+            res.fold(
+                onSuccess = { pushToast(appStr(R.string.feedback_saved), tone = ToastTone.OK) },
+                onFailure = { pushToast(appStr(R.string.io_write_failed), tone = ToastTone.ERR) },
+            )
         }
     }
 
@@ -1618,10 +2074,27 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun applyProfileUpdate(candidate: ProfileConfig): Boolean {
-        val clean = ProfileSanitizer.stripOwnPackage(candidate, ownPackage)
-        val report = validateProfileWithCore(clean)
-        if (!report.valid) {
-            val firstErr = report.errors.firstOrNull()
+        val expectedRev = _profile.value.revision
+        val res = commandExecutor.editActiveProfile(expectedRevision = expectedRev) { candidate }
+        return handleCommandResult(res)
+    }
+
+    private fun handleCommandResult(res: ProfileCommandResult): Boolean = when (res) {
+        is ProfileCommandResult.Success -> {
+            _validationBanner.value = null
+            _profile.value = res.activeProfile
+            _savedProfiles.value = res.savedProfiles
+            val refreshed = profileRepo.loadState(secretStore)
+            _profileLoadResult.value = refreshed
+            if (refreshed is ProfileLoadResult.Ready) {
+                _missingSecretRefs.value = refreshed.missingSecretRefs
+            }
+            diagCoordinator.invalidateForContext(currentDiagContextFingerprint())
+            controller.reloadPolicy()
+            true
+        }
+        is ProfileCommandResult.ValidationFailed -> {
+            val firstErr = res.errors.firstOrNull()
             val msg = if (firstErr != null) {
                 BootfiErrorTranslator.translateValidation(firstErr.code, firstErr.message, isRussianUi())
             } else {
@@ -1629,15 +2102,26 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
             _validationBanner.value = msg
             pushToast(appStr(R.string.banner_validation_title), msg, ToastTone.ERR)
-            return false
+            false
         }
-        _validationBanner.value = null
-        val saved = profileRepo.saveActive(clean)
-        profileRepo.saveNamedProfile(saved)
-        _profile.value = saved
-        _savedProfiles.value = profileRepo.listSavedProfiles()
-        controller.reloadPolicy()
-        return true
+        is ProfileCommandResult.RevisionConflict -> {
+            val refreshed = profileRepo.loadState(secretStore)
+            applyLoadedState(refreshed)
+            pushToast(appStr(R.string.cf_draft_stale), tone = ToastTone.WARN)
+            false
+        }
+        ProfileCommandResult.UndoExpired,
+        is ProfileCommandResult.UndoConflict,
+        -> {
+            pushToast(appStr(R.string.banner_validation_title), tone = ToastTone.WARN)
+            false
+        }
+        is ProfileCommandResult.StorageOrSecretError -> {
+            val msg = BootfiErrorTranslator.translateError(res.message, isRussianUi())
+            _validationBanner.value = msg
+            pushToast(appStr(R.string.banner_validation_title), msg, ToastTone.ERR)
+            false
+        }
     }
 
     private fun validateProfileWithCore(profile: ProfileConfig): ValidationReportDto {

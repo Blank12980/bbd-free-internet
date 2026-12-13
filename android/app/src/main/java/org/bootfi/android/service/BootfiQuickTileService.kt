@@ -7,6 +7,8 @@ import android.os.Build
 import android.service.quicksettings.Tile
 import android.service.quicksettings.TileService
 import org.bootfi.android.R
+import org.bootfi.android.data.ProfileRepository
+import org.bootfi.android.model.ProfileLoadResult
 import org.bootfi.android.ui.MainActivity
 
 /**
@@ -18,15 +20,23 @@ object QuickTilePolicy {
         STOP_VPN,
         OPEN_APP_FOR_CONSENT,
         OPEN_APP_LOCKDOWN_WARNING,
+        OPEN_APP_FOR_RECOVERY,
+        BUSY_IGNORE,
     }
 
     fun decide(
         isRunning: Boolean,
         hasVpnConsent: Boolean,
         isLockdownEnabled: Boolean,
+        runState: VpnRunState = if (isRunning) VpnRunState.RUNNING else VpnRunState.STOPPED,
+        needsRecovery: Boolean = false,
     ): TileDecision = when {
+        runState == VpnRunState.STARTING ||
+            runState == VpnRunState.RECONFIGURING ||
+            runState == VpnRunState.STOPPING -> TileDecision.BUSY_IGNORE
         isRunning && isLockdownEnabled -> TileDecision.OPEN_APP_LOCKDOWN_WARNING
         isRunning -> TileDecision.STOP_VPN
+        needsRecovery -> TileDecision.OPEN_APP_FOR_RECOVERY
         !hasVpnConsent -> TileDecision.OPEN_APP_FOR_CONSENT
         else -> TileDecision.START_VPN
     }
@@ -52,11 +62,25 @@ class BootfiQuickTileService : TileService() {
 
     private fun handleTileClick() {
         val snap = BootfiVpnService.globalState.value
-        val active = snap.runState == VpnRunState.RUNNING ||
-            snap.runState == VpnRunState.DEGRADED_BLOCKING
+        val repo = ProfileRepository(applicationContext)
+        val loadRes = repo.loadState()
         val consentOk = VpnService.prepare(applicationContext) == null
+        val projection = BootfiSurfaceProjection.project(snap, loadRes, consentOk)
 
-        when (QuickTilePolicy.decide(active, consentOk, snap.isLockdownEnabled)) {
+        val needsRecovery = loadRes is ProfileLoadResult.NeedsRecovery ||
+            loadRes is ProfileLoadResult.UnsupportedVersion ||
+            loadRes is ProfileLoadResult.StorageUnavailable
+
+        when (
+            QuickTilePolicy.decide(
+                isRunning = projection.tileActive,
+                hasVpnConsent = consentOk,
+                isLockdownEnabled = snap.isLockdownEnabled,
+                runState = snap.runState,
+                needsRecovery = needsRecovery,
+            )
+        ) {
+            QuickTilePolicy.TileDecision.BUSY_IGNORE -> Unit
             QuickTilePolicy.TileDecision.START_VPN -> {
                 runCatching {
                     startForegroundService(
@@ -71,7 +95,9 @@ class BootfiQuickTileService : TileService() {
                         .setAction(BootfiVpnService.ACTION_STOP),
                 )
             }
-            QuickTilePolicy.TileDecision.OPEN_APP_FOR_CONSENT -> {
+            QuickTilePolicy.TileDecision.OPEN_APP_FOR_CONSENT,
+            QuickTilePolicy.TileDecision.OPEN_APP_FOR_RECOVERY,
+            -> {
                 openApp(Intent(applicationContext, MainActivity::class.java))
             }
             QuickTilePolicy.TileDecision.OPEN_APP_LOCKDOWN_WARNING -> {
@@ -105,12 +131,22 @@ class BootfiQuickTileService : TileService() {
         val snap = BootfiVpnService.globalState.value
         val active = snap.runState == VpnRunState.RUNNING ||
             snap.runState == VpnRunState.DEGRADED_BLOCKING
-        tile.state = if (active) Tile.STATE_ACTIVE else Tile.STATE_INACTIVE
+        val busy = snap.runState == VpnRunState.STARTING ||
+            snap.runState == VpnRunState.RECONFIGURING ||
+            snap.runState == VpnRunState.STOPPING
+        tile.state = when {
+            busy -> Tile.STATE_UNAVAILABLE
+            active -> Tile.STATE_ACTIVE
+            else -> Tile.STATE_INACTIVE
+        }
         tile.label = getString(R.string.tile_label)
         tile.subtitle = when (snap.runState) {
             VpnRunState.RUNNING -> getString(R.string.status_running)
             VpnRunState.DEGRADED_BLOCKING -> getString(R.string.status_degraded)
             VpnRunState.STARTING -> getString(R.string.status_starting)
+            VpnRunState.RECONFIGURING -> getString(R.string.status_reconfiguring)
+            VpnRunState.STOPPING -> getString(R.string.status_stopping)
+            VpnRunState.AWAITING_PERMISSION -> getString(R.string.status_awaiting_permission)
             VpnRunState.ERROR -> getString(R.string.status_error)
             VpnRunState.STOPPED -> getString(R.string.status_stopped)
         }

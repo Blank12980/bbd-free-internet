@@ -8,6 +8,7 @@ object BootfiErrorTranslator {
     fun translateValidation(code: String, rawMessage: String, isRussian: Boolean): String {
         if (!isRussian) return rawMessage.ifBlank { code }
         return when (code.lowercase()) {
+            "unsupported_schema_version" -> "Неподдерживаемая версия схемы профиля (требуется обновление BootFI)"
             "empty_identifier" -> "Идентификатор профиля или узла не может быть пустым"
             "duplicate_node_id" -> "Обнаружен дублирующийся идентификатор узла"
             "missing_node_reference" -> "Указанный в правиле узел не существует в профиле"

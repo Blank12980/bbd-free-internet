@@ -1,7 +1,14 @@
 package org.bootfi.android.ui.screens
 
+import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.runtime.DisposableEffect
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import org.bootfi.android.data.SecretReadResult
+import org.bootfi.android.data.ProfileSchemaCodec
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -97,7 +104,10 @@ fun ConnectionsScreen(
     onProbeAllNodes: () -> Unit,
     onSaveNode: (NodeConfig, Map<String, String>) -> Unit,
     onGetSecret: (String?) -> String,
+    onGetSecretStatus: (String?) -> SecretReadResult = { SecretReadResult.Missing },
     onImportNodeText: (String) -> Boolean,
+    onImportNodeUri: (Uri, (Boolean, String?) -> Unit) -> Unit = { _, _ -> },
+    onCancelImport: () -> Unit = {},
 ) {
     val colors = LocalBootfiColors.current
     val context = LocalContext.current
@@ -114,15 +124,12 @@ fun ConnectionsScreen(
         contract = ActivityResultContracts.OpenDocument(),
     ) { uri ->
         if (uri != null) {
-            val content = runCatching {
-                context.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }
-            }.getOrNull()
-            if (!content.isNullOrBlank()) {
-                if (onImportNodeText(content)) {
+            onImportNodeUri(uri) { ok, failedText ->
+                if (ok) {
                     showImportSheet = false
                     importText = ""
-                } else {
-                    importText = content
+                } else if (!failedText.isNullOrBlank()) {
+                    importText = failedText
                     showImportSheet = true
                 }
             }
@@ -239,6 +246,20 @@ fun ConnectionsScreen(
                                 color = colors.fgMuted,
                                 style = BootfiMonoStyle,
                             )
+                            val nodeMissingKey = when (val k = node.kind) {
+                                is NodeKind.WireGuard -> k.privateKeyRef in state.missingSecretRefs ||
+                                    ProfileSchemaCodec.isUnboundImportRef(k.privateKeyRef)
+                                is NodeKind.Socks5 -> k.passwordRef != null && k.passwordRef in state.missingSecretRefs
+                                is NodeKind.HttpProxy -> k.passwordRef != null && k.passwordRef in state.missingSecretRefs
+                                is NodeKind.HttpsProxy -> k.passwordRef != null && k.passwordRef in state.missingSecretRefs
+                                else -> false
+                            }
+                            if (nodeMissingKey) {
+                                InlineStatusTag(
+                                    text = stringResource(R.string.secret_missing_badge),
+                                    tone = SemanticTone.WARNING,
+                                )
+                            }
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -444,6 +465,16 @@ fun ConnectionsScreen(
                     }
                 }
 
+                if (state.importBusy) {
+                    OutlinedButton(
+                        onClick = onCancelImport,
+                        shape = RoundedCornerShape(999.dp),
+                        border = BorderStroke(colors.borderWidth, colors.borderStrong),
+                        modifier = Modifier.fillMaxWidth().heightIn(min = 44.dp),
+                    ) {
+                        Text(stringResource(R.string.action_cancel), color = colors.errFg)
+                    }
+                }
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -475,6 +506,16 @@ fun ConnectionsScreen(
                     }
                 }
 
+                if (state.importBusy) {
+                    OutlinedButton(
+                        onClick = onCancelImport,
+                        shape = RoundedCornerShape(999.dp),
+                        border = BorderStroke(colors.borderWidth, colors.borderStrong),
+                        modifier = Modifier.fillMaxWidth().heightIn(min = 44.dp),
+                    ) {
+                        Text(stringResource(R.string.action_cancel), color = colors.errFg)
+                    }
+                }
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -566,6 +607,7 @@ fun ConnectionsScreen(
             NodeEditorSheetContent(
                 initial = editingNode,
                 onGetSecret = onGetSecret,
+                onGetSecretStatus = onGetSecretStatus,
                 onSave = { node, secretsMap ->
                     onSaveNode(node, secretsMap)
                     showEditorSheet = false
@@ -597,6 +639,16 @@ fun ConnectionsScreen(
                     minLines = 4,
                     maxLines = 8,
                 )
+                if (state.importBusy) {
+                    OutlinedButton(
+                        onClick = onCancelImport,
+                        shape = RoundedCornerShape(999.dp),
+                        border = BorderStroke(colors.borderWidth, colors.borderStrong),
+                        modifier = Modifier.fillMaxWidth().heightIn(min = 44.dp),
+                    ) {
+                        Text(stringResource(R.string.action_cancel), color = colors.errFg)
+                    }
+                }
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -643,6 +695,7 @@ private fun buildCapSummary(tcp: Boolean, udp: Boolean, ipv6: Boolean, enc: Bool
 private fun NodeEditorSheetContent(
     initial: NodeConfig?,
     onGetSecret: (String?) -> String,
+    onGetSecretStatus: (String?) -> SecretReadResult,
     onSave: (NodeConfig, Map<String, String>) -> Unit,
 ) {
     val colors = LocalBootfiColors.current
@@ -677,9 +730,11 @@ private fun NodeEditorSheetContent(
     var port by remember { mutableStateOf(initPort) }
 
     val initWg = initial?.kind as? NodeKind.WireGuard
+    val wgPrivStatus = remember(initWg?.privateKeyRef) { onGetSecretStatus(initWg?.privateKeyRef) }
+    val wgPskStatus = remember(initWg?.presharedKeyRef) { onGetSecretStatus(initWg?.presharedKeyRef) }
     var wgPeerPub by remember { mutableStateOf(initWg?.peerPublicKeyB64.orEmpty()) }
-    var wgPriv by remember { mutableStateOf(onGetSecret(initWg?.privateKeyRef)) }
-    var wgPsk by remember { mutableStateOf(onGetSecret(initWg?.presharedKeyRef)) }
+    var wgPriv by remember { mutableStateOf("") }
+    var wgPsk by remember { mutableStateOf("") }
     var wgLocalV4 by remember { mutableStateOf(initWg?.localIpv4 ?: "10.0.0.2/32") }
     var wgLocalV6 by remember { mutableStateOf(initWg?.localIpv6.orEmpty()) }
     var wgAllowedIps by remember {
@@ -713,9 +768,21 @@ private fun NodeEditorSheetContent(
         is NodeKind.HttpsProxy -> k.passwordRef
         else -> null
     }
+    val pwStatus = remember(initPwRef) { onGetSecretStatus(initPwRef) }
     var username by remember { mutableStateOf(initUser) }
-    var password by remember { mutableStateOf(onGetSecret(initPwRef)) }
+    var password by remember { mutableStateOf("") }
     var showSecret by remember { mutableStateOf(false) }
+
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_STOP) {
+                showSecret = false
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
 
     var sniOverride by remember {
         mutableStateOf((initial?.kind as? NodeKind.HttpsProxy)?.sniOverride.orEmpty())
@@ -829,14 +896,27 @@ private fun NodeEditorSheetContent(
                 modifier = Modifier.fillMaxWidth(),
                 singleLine = true,
             )
+            val wgPrivStatusText = when {
+                wgPriv.isNotBlank() -> stringResource(R.string.secret_status_replace)
+                wgPrivStatus is SecretReadResult.Present -> stringResource(R.string.secret_status_saved)
+                wgPrivStatus is SecretReadResult.TemporarilyUnavailable || wgPrivStatus is SecretReadResult.Corrupted ->
+                    stringResource(R.string.secret_status_unavailable)
+                else -> stringResource(R.string.secret_status_unset)
+            }
             OutlinedTextField(
                 value = wgPriv,
                 onValueChange = { wgPriv = it },
                 label = { Text(stringResource(R.string.field_wg_priv)) },
+                supportingText = { Text(wgPrivStatusText, style = BootfiMonoStyle, color = colors.fgMuted) },
                 textStyle = BootfiMonoStyle,
                 visualTransformation = if (showSecret) VisualTransformation.None else PasswordVisualTransformation(),
                 trailingIcon = {
-                    IconButton(onClick = { showSecret = !showSecret }) {
+                    IconButton(onClick = {
+                        if (!showSecret && wgPriv.isEmpty() && wgPrivStatus is SecretReadResult.Present) {
+                            wgPriv = onGetSecret(initWg?.privateKeyRef)
+                        }
+                        showSecret = !showSecret
+                    }) {
                         Icon(
                             imageVector = if (showSecret) Icons.Outlined.VisibilityOff else Icons.Outlined.Visibility,
                             contentDescription = null,
@@ -1044,14 +1124,27 @@ private fun NodeEditorSheetContent(
                     modifier = Modifier.weight(1f),
                     singleLine = true,
                 )
+                val pwStatusText = when {
+                    password.isNotBlank() -> stringResource(R.string.secret_status_replace)
+                    pwStatus is SecretReadResult.Present -> stringResource(R.string.secret_status_saved)
+                    pwStatus is SecretReadResult.TemporarilyUnavailable || pwStatus is SecretReadResult.Corrupted ->
+                        stringResource(R.string.secret_status_unavailable)
+                    else -> stringResource(R.string.secret_status_unset)
+                }
                 OutlinedTextField(
                     value = password,
                     onValueChange = { password = it },
                     label = { Text(stringResource(R.string.field_password_opt)) },
+                    supportingText = { Text(pwStatusText, style = BootfiMonoStyle, color = colors.fgMuted) },
                     textStyle = BootfiMonoStyle,
                     visualTransformation = if (showSecret) VisualTransformation.None else PasswordVisualTransformation(),
                     trailingIcon = {
-                        IconButton(onClick = { showSecret = !showSecret }) {
+                        IconButton(onClick = {
+                            if (!showSecret && password.isEmpty() && pwStatus is SecretReadResult.Present) {
+                                password = onGetSecret(initPwRef)
+                            }
+                            showSecret = !showSecret
+                        }) {
                             Icon(
                                 imageVector = if (showSecret) Icons.Outlined.VisibilityOff else Icons.Outlined.Visibility,
                                 contentDescription = null,
@@ -1163,10 +1256,11 @@ private fun NodeEditorSheetContent(
                     NewNodeType.WIREGUARD -> {
                         val privRef = initWg?.privateKeyRef ?: "${id}_priv"
                         if (wgPriv.isNotBlank()) secrets[privRef] = wgPriv.trim()
-                        val pskRef = if (wgPsk.isNotBlank()) {
-                            (initWg?.presharedKeyRef ?: "${id}_psk").also { secrets[it] = wgPsk.trim() }
-                        } else {
-                            null
+                        val pskRef = when {
+                            wgPsk.isNotBlank() ->
+                                (initWg?.presharedKeyRef ?: "${id}_psk").also { secrets[it] = wgPsk.trim() }
+                            initWg?.presharedKeyRef != null -> initWg.presharedKeyRef
+                            else -> null
                         }
                         val allowed = wgAllowedIps.split(',').map { it.trim() }.filter { it.isNotEmpty() }
                             .ifEmpty { listOf("0.0.0.0/0") }
@@ -1185,10 +1279,11 @@ private fun NodeEditorSheetContent(
                         )
                     }
                     NewNodeType.SOCKS5 -> {
-                        val pwRef = if (password.isNotBlank()) {
-                            (initPwRef ?: "${id}_pw").also { secrets[it] = password }
-                        } else {
-                            null
+                        val pwRef = when {
+                            password.isNotBlank() ->
+                                (initPwRef ?: "${id}_pw").also { secrets[it] = password }
+                            initPwRef != null -> initPwRef
+                            else -> null
                         }
                         NodeKind.Socks5(
                             host = trimmedHost,
@@ -1202,10 +1297,11 @@ private fun NodeEditorSheetContent(
                         )
                     }
                     NewNodeType.HTTPS -> {
-                        val pwRef = if (password.isNotBlank()) {
-                            (initPwRef ?: "${id}_pw").also { secrets[it] = password }
-                        } else {
-                            null
+                        val pwRef = when {
+                            password.isNotBlank() ->
+                                (initPwRef ?: "${id}_pw").also { secrets[it] = password }
+                            initPwRef != null -> initPwRef
+                            else -> null
                         }
                         NodeKind.HttpsProxy(
                             host = trimmedHost,
@@ -1218,10 +1314,11 @@ private fun NodeEditorSheetContent(
                         )
                     }
                     NewNodeType.HTTP -> {
-                        val pwRef = if (password.isNotBlank()) {
-                            (initPwRef ?: "${id}_pw").also { secrets[it] = password }
-                        } else {
-                            null
+                        val pwRef = when {
+                            password.isNotBlank() ->
+                                (initPwRef ?: "${id}_pw").also { secrets[it] = password }
+                            initPwRef != null -> initPwRef
+                            else -> null
                         }
                         NodeKind.HttpProxy(
                             host = trimmedHost,

@@ -3,6 +3,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
+/// Current portable profile schema version supported by this build.
+pub const SUPPORTED_SCHEMA_VERSION: u32 = 1;
+
 /// Unique identifier for a configured outbound node/path.
 pub type NodeId = String;
 

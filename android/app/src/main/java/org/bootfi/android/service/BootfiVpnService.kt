@@ -22,6 +22,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -35,11 +36,16 @@ import org.bootfi.android.R
 import org.bootfi.android.data.BootfiErrorTranslator
 import org.bootfi.android.data.BootfiJson
 import org.bootfi.android.data.BootfiLocaleHelper
+import org.bootfi.android.data.CanonicalTunSignature
 import org.bootfi.android.data.EncryptedSecretBackend
 import org.bootfi.android.data.NetworkStrategyKey
 import org.bootfi.android.data.ProfileRepository
 import org.bootfi.android.data.ProfileSanitizer
+import org.bootfi.android.data.SecretExportResult
 import org.bootfi.android.data.SecretStore
+import org.bootfi.android.data.TunReconfigAction
+import org.bootfi.android.data.TunRebuildClassifier
+import org.bootfi.android.data.TunSignatureHash
 import org.bootfi.android.model.AutoTunePhase
 import org.bootfi.android.model.AutoTuneSnapshot
 import org.bootfi.android.model.AvailabilityDiagMode
@@ -54,6 +60,7 @@ import org.bootfi.android.model.NetworkStateDto
 import org.bootfi.android.model.NodeHealthBadge
 import org.bootfi.android.model.NodeKind
 import org.bootfi.android.model.ProfileConfig
+import org.bootfi.android.model.ProfileLoadResult
 import org.bootfi.android.model.ScopeConfig
 import org.bootfi.android.model.StartSessionResponseDto
 import org.bootfi.android.model.StrategyControlMode
@@ -65,18 +72,12 @@ import org.bootfi.android.ui.MainActivity
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
-
-enum class VpnRunState {
-    STOPPED,
-    STARTING,
-    RUNNING,
-    DEGRADED_BLOCKING,
-    ERROR,
-}
 
 data class ServiceSnapshot(
     val runState: VpnRunState = VpnRunState.STOPPED,
+    val stopReason: VpnStopReason = VpnStopReason.NONE,
     val sessionId: Long? = null,
     val isAlwaysOn: Boolean = false,
     val isLockdownEnabled: Boolean = false,
@@ -88,51 +89,74 @@ data class ServiceSnapshot(
     val lastError: String? = null,
     val profileSyncSeq: Long = 0L,
     val autoTune: AutoTuneSnapshot = AutoTuneSnapshot(),
+    val applyStatus: ApplyStatusSnapshot = ApplyStatusSnapshot(),
 )
 
-private data class TunSignature(
-    val scope: ScopeConfig,
-    val tunMtu: Int,
-    val effectiveIpv6: Boolean,
-    val lanPolicy: LanPolicy,
-    val strictKillSwitch: Boolean,
-)
+private sealed class VpnCommand(val commandId: Long) {
+    class Start(commandId: Long) : VpnCommand(commandId)
+    class Stop(commandId: Long, val revokedBySystem: Boolean) : VpnCommand(commandId)
+    class ReloadPolicy(commandId: Long) : VpnCommand(commandId)
+    class NetworkTunReconcile(commandId: Long) : VpnCommand(commandId)
+}
 
 /**
- * Sole owner of the Android `VpnService` lifecycle, duplicated TUN descriptor, and Rust session bridge.
+ * Sole owner of the Android `VpnService` lifecycle, single-owner TUN descriptor, serialized command
+ * actor, revisioned apply/confirm tracker, and Rust session bridge.
  */
 class BootfiVpnService : VpnService() {
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val lifecycleMutex = Mutex()
+    private val commandChannel = Channel<VpnCommand>(Channel.UNLIMITED)
+    private val commandSeq = AtomicLong(1L)
+    private val cancelPendingStart = AtomicBoolean(false)
+
     private lateinit var profileRepo: ProfileRepository
     private lateinit var secretStore: SecretStore
     private var networkMonitor: NetworkMonitor? = null
-    private var tunInterface: ParcelFileDescriptor? = null
+    private var ownedTun: OwnedTunFd<ParcelFileDescriptor>? = null
     private var activeSessionId: Long? = null
-    private var activeTunSignature: TunSignature? = null
+    private var activeSessionProfile: ProfileConfig? = null
+    private var activeTunSignature: CanonicalTunSignature? = null
+    private var lifecycleState = VpnLifecycleState()
+    private val applyTracker = ProfileApplyTracker()
+
     private var diagPollJob: Job? = null
     private var autoTuneJob: Job? = null
     private var retryTuneJob: Job? = null
     private val autoTuneMutex = Mutex()
     private val autoTuneSeq = AtomicLong(0L)
     private val lastAutoProbeMsByKey = ConcurrentHashMap<String, Long>()
+
     @Volatile
     private var consecutiveDegradedRetries = 0
+
     @Volatile
     private var prevCompatFailCount = 0L
+
     @Volatile
     private var prevCompatSuccessCount = 0L
+
     @Volatile
     private var lastMonitoredNetKey: String? = null
+
     @Volatile
     private var inFlightProbeNetKey: String? = null
+
     @Volatile
     private var lastPartialAtByNetKey: Pair<String, Long>? = null
     private val uidPackageCache = ConcurrentHashMap<Int, String>()
+
     @Volatile
     private var activeRulePackages: Set<String> = emptySet()
+
     @Volatile
     private var lastNotifiedRunState: VpnRunState? = null
+
+    @Volatile
+    private var lastNotifContentText: String? = null
+
+    @Volatile
+    private var lastNotifLockdown: Boolean? = null
+
     @Volatile
     private var lastNotifUpdateMs: Long = 0L
 
@@ -174,6 +198,35 @@ class BootfiVpnService : VpnService() {
         secretStore = SecretStore(EncryptedSecretBackend(applicationContext))
         createNotificationChannel()
 
+        when (val loadRes = profileRepo.loadState(secretStore)) {
+            is ProfileLoadResult.Ready -> {
+                applyTracker.onDesiredProfileChanged(loadRes.activeProfile, serviceRunning = false)
+                applyTracker.onLoadedConfirmed(
+                    loadRes.lastKnownGood?.profileId,
+                    loadRes.lastKnownGood?.userRevision,
+                )
+            }
+            ProfileLoadResult.FirstRun -> {
+                val initRes = profileRepo.initialize(secretStore)
+                if (initRes is ProfileLoadResult.Ready) {
+                    applyTracker.onDesiredProfileChanged(initRes.activeProfile, serviceRunning = false)
+                }
+            }
+            else -> applyTracker.onRecoveryRequired()
+        }
+        updateGlobalState { it.copy(applyStatus = applyTracker.snapshot()) }
+
+        serviceScope.launch {
+            for (cmd in commandChannel) {
+                when (cmd) {
+                    is VpnCommand.Start -> handleStartCommand(cmd)
+                    is VpnCommand.Stop -> handleStopCommand(cmd)
+                    is VpnCommand.ReloadPolicy -> handleReloadCommand()
+                    is VpnCommand.NetworkTunReconcile -> handleNetworkTunReconcile()
+                }
+            }
+        }
+
         networkMonitor = NetworkMonitor(applicationContext, serviceScope) { dto, underlying ->
             handleNetworkUpdate(dto, underlying)
         }.also { monitor ->
@@ -190,19 +243,20 @@ class BootfiVpnService : VpnService() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_STOP -> {
-                serviceScope.launch {
-                    lifecycleMutex.withLock {
-                        stopVpnSessionLocked()
-                    }
-                    stopSelf()
+                cancelPendingStart.set(true)
+                val cmdId = commandSeq.incrementAndGet()
+                lifecycleState = VpnLifecycleStateMachine.onStopRequested(lifecycleState, cmdId, revokedBySystem = false)
+                updateGlobalState {
+                    it.copy(
+                        runState = lifecycleState.runState,
+                        stopReason = lifecycleState.stopReason,
+                    )
                 }
+                requestTileRefresh()
+                commandChannel.trySend(VpnCommand.Stop(cmdId, revokedBySystem = false))
             }
             ACTION_RELOAD_POLICY -> {
-                serviceScope.launch {
-                    lifecycleMutex.withLock {
-                        reloadPolicyLocked()
-                    }
-                }
+                commandChannel.trySend(VpnCommand.ReloadPolicy(commandSeq.incrementAndGet()))
             }
             ACTION_AUTOTUNE_NOW -> {
                 scheduleAutonomousTune(forceProbe = true)
@@ -218,47 +272,57 @@ class BootfiVpnService : VpnService() {
                 }
             }
             ACTION_START, null -> {
-                promoteToForeground(getString(R.string.notif_starting), isLockdownEnabled)
-                serviceScope.launch {
-                    lifecycleMutex.withLock {
-                        startVpnSessionLocked()
-                    }
-                }
+                cancelPendingStart.set(false)
+                promoteToForeground(
+                    contentText = getString(R.string.notif_starting),
+                    publicSummaryText = getString(R.string.notif_public_transition),
+                    lockdown = isLockdownEnabled,
+                )
+                commandChannel.trySend(VpnCommand.Start(commandSeq.incrementAndGet()))
             }
         }
         return START_STICKY
     }
 
     override fun onRevoke() {
-        // OS already deactivated TUN before invoking onRevoke(); clean up without delay.
-        serviceScope.launch {
-            lifecycleMutex.withLock {
-                stopVpnSessionLocked()
-            }
-            stopSelf()
+        cancelPendingStart.set(true)
+        val cmdId = commandSeq.incrementAndGet()
+        lifecycleState = VpnLifecycleStateMachine.onStopRequested(lifecycleState, cmdId, revokedBySystem = true)
+        updateGlobalState {
+            it.copy(
+                runState = lifecycleState.runState,
+                stopReason = lifecycleState.stopReason,
+            )
         }
+        commandChannel.trySend(VpnCommand.Stop(cmdId, revokedBySystem = true))
         super.onRevoke()
     }
 
     override fun onDestroy() {
+        cancelPendingStart.set(true)
         activeInstance = null
+        commandChannel.close()
         diagPollJob?.cancel()
         autoTuneJob?.cancel()
         retryTuneJob?.cancel()
         networkMonitor?.stop()
         val sid = activeSessionId
         activeSessionId = null
+        activeSessionProfile = null
         activeTunSignature = null
         if (sid != null) {
             runCatching { NativeEngine.nativeStopSession(sid) }
         }
-        runCatching { tunInterface?.close() }
-        tunInterface = null
+        ownedTun?.closeAllOwned()
+        ownedTun = null
+        applyTracker.onSessionStopped()
+        lifecycleState = VpnLifecycleStateMachine.onStopCompleted(lifecycleState, revokedBySystem = false)
         updateGlobalState {
             it.copy(
                 runState = VpnRunState.STOPPED,
                 sessionId = null,
                 diagnostics = DiagnosticSnapshotDto(active = false),
+                applyStatus = applyTracker.snapshot(),
             )
         }
         requestTileRefresh()
@@ -266,8 +330,10 @@ class BootfiVpnService : VpnService() {
         super.onDestroy()
     }
 
-    private fun promoteToForeground(text: String, lockdown: Boolean) {
-        val notif = buildNotification(text, lockdown)
+    private fun promoteToForeground(contentText: String, publicSummaryText: String, lockdown: Boolean) {
+        val notif = buildNotification(contentText, publicSummaryText, lockdown)
+        lastNotifContentText = contentText
+        lastNotifLockdown = lockdown
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             startForeground(
                 NOTIFICATION_ID,
@@ -279,70 +345,216 @@ class BootfiVpnService : VpnService() {
         }
     }
 
-    private fun updateForegroundNotification(text: String) {
+    private fun updateForegroundNotificationIfChanged(
+        contentText: String,
+        publicSummaryText: String,
+        lockdown: Boolean,
+    ) {
+        if (lastNotifContentText == contentText && lastNotifLockdown == lockdown) return
+        lastNotifContentText = contentText
+        lastNotifLockdown = lockdown
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        nm.notify(NOTIFICATION_ID, buildNotification(text, isLockdownEnabled))
+        nm.notify(NOTIFICATION_ID, buildNotification(contentText, publicSummaryText, lockdown))
     }
 
-    private fun startVpnSessionLocked() {
+    private fun loadReadyProfileForVpn(): Result<ProfileConfig> {
+        val state = when (val s = profileRepo.loadState(secretStore)) {
+            ProfileLoadResult.FirstRun -> profileRepo.initialize(secretStore)
+            else -> s
+        }
+        return when (state) {
+            is ProfileLoadResult.Ready -> Result.success(state.activeProfile)
+            is ProfileLoadResult.NeedsRecovery,
+            is ProfileLoadResult.UnsupportedVersion,
+            is ProfileLoadResult.StorageUnavailable,
+            -> Result.failure(VpnPreflightException(VpnStopReason.RECOVERY_REQUIRED, getString(R.string.error_recovery_required)))
+            ProfileLoadResult.FirstRun ->
+                Result.failure(VpnPreflightException(VpnStopReason.RECOVERY_REQUIRED, getString(R.string.error_recovery_required)))
+        }
+    }
+
+    private class VpnPreflightException(val stopReason: VpnStopReason, message: String) : Exception(message)
+
+    private fun exportSecretsForProfileChecked(profile: ProfileConfig): Result<String> {
+        val refs = ProfileSanitizer.collectSecretRefs(profile)
+        return when (val res = secretStore.exportForNativeChecked(refs)) {
+            is SecretExportResult.Ok -> Result.success(BootfiJson.encodeToString(res.bundle))
+            is SecretExportResult.Incomplete -> {
+                if (res.temporarilyUnavailableRefs.isNotEmpty()) {
+                    Result.failure(VpnPreflightException(VpnStopReason.KEYSTORE_LOCKED, getString(R.string.error_keystore_locked)))
+                } else {
+                    Result.failure(VpnPreflightException(VpnStopReason.ERROR, getString(R.string.secret_missing_badge)))
+                }
+            }
+        }
+    }
+
+    private fun handleStartCommand(cmd: VpnCommand.Start) {
         if (activeSessionId != null) {
             refreshDiagnostics()
             return
         }
+        val hasConsent = prepare(this) == null
+        lifecycleState = VpnLifecycleStateMachine.onStartRequested(lifecycleState, cmd.commandId, hasConsent)
+        if (!hasConsent) {
+            updateGlobalState {
+                it.copy(
+                    runState = VpnRunState.AWAITING_PERMISSION,
+                    stopReason = VpnStopReason.REVOKED_BY_SYSTEM,
+                    lastError = getString(R.string.error_vpn_revoked),
+                    isAlwaysOn = isAlwaysOn,
+                    isLockdownEnabled = isLockdownEnabled,
+                )
+            }
+            requestTileRefresh()
+            stopSelf()
+            return
+        }
+
+        val profile = loadReadyProfileForVpn().getOrElse { err ->
+            val reason = (err as? VpnPreflightException)?.stopReason ?: VpnStopReason.RECOVERY_REQUIRED
+            applyTracker.onRecoveryRequired()
+            lifecycleState = VpnLifecycleStateMachine.onStartOrReconfigureError(lifecycleState, reason)
+            updateGlobalState {
+                it.copy(
+                    runState = lifecycleState.runState,
+                    stopReason = reason,
+                    lastError = err.message,
+                    applyStatus = applyTracker.snapshot(),
+                )
+            }
+            requestTileRefresh()
+            stopSelf()
+            return
+        }
+
+        val secJson = exportSecretsForProfileChecked(profile).getOrElse { err ->
+            val reason = (err as? VpnPreflightException)?.stopReason ?: VpnStopReason.ERROR
+            lifecycleState = VpnLifecycleStateMachine.onStartOrReconfigureError(lifecycleState, reason)
+            updateGlobalState {
+                it.copy(
+                    runState = lifecycleState.runState,
+                    stopReason = reason,
+                    lastError = err.message,
+                    applyStatus = applyTracker.snapshot(),
+                )
+            }
+            requestTileRefresh()
+            stopSelf()
+            return
+        }
+
+        startSessionInternal(cmd.commandId, profile, secJson, isReconfigure = false)
+    }
+
+    private fun startSessionInternal(
+        commandId: Long,
+        profile: ProfileConfig,
+        secJson: String,
+        isReconfigure: Boolean,
+    ): Boolean {
+        val netGen = networkMonitor?.state?.value?.generation ?: 1L
+        val attempt = applyTracker.beginApply(sessionId = 0L, profile = profile, networkGeneration = netGen)
+
         updateGlobalState {
             it.copy(
-                runState = VpnRunState.STARTING,
+                runState = if (isReconfigure) VpnRunState.RECONFIGURING else VpnRunState.STARTING,
+                stopReason = VpnStopReason.NONE,
                 isAlwaysOn = isAlwaysOn,
                 isLockdownEnabled = isLockdownEnabled,
                 lastError = null,
+                applyStatus = applyTracker.snapshot(),
             )
         }
         requestTileRefresh()
 
-        val profile = profileRepo.loadActive()
+        if (cancelPendingStart.get()) {
+            applyTracker.onSessionStopped()
+            lifecycleState = VpnLifecycleStateMachine.onStopCompleted(lifecycleState, revokedBySystem = false)
+            updateGlobalState {
+                it.copy(
+                    runState = lifecycleState.runState,
+                    stopReason = lifecycleState.stopReason,
+                    applyStatus = applyTracker.snapshot(),
+                )
+            }
+            requestTileRefresh()
+            stopSelf()
+            return false
+        }
+
         updateRulePackageCache(profile)
         val pfd = establishTun(profile)
         if (pfd == null) {
+            applyTracker.onApplyFailed(attempt, "tun_establish_failed", previousInterfaceStillAlive = false)
+            lifecycleState = VpnLifecycleStateMachine.onStartOrReconfigureError(lifecycleState, VpnStopReason.ERROR)
             updateGlobalState {
                 it.copy(
                     runState = VpnRunState.ERROR,
+                    stopReason = VpnStopReason.ERROR,
                     lastError = getString(R.string.error_tun_establish),
+                    applyStatus = applyTracker.snapshot(),
                 )
             }
             requestTileRefresh()
             stopSelf()
-            return
+            return false
         }
-        tunInterface = pfd
-        activeTunSignature = TunSignature(
-            scope = profile.scope,
-            tunMtu = computeEffectiveTunMtu(profile),
-            effectiveIpv6 = computeEffectiveIpv6(profile),
-            lanPolicy = profile.lanPolicy,
-            strictKillSwitch = profile.killSwitch == KillSwitchMode.STRICT,
+
+        val tunTracker = OwnedTunFd(
+            originalPfd = pfd,
+            closeOriginal = { handle -> handle.close() },
+            closeRawFd = { fd -> runCatching { ParcelFileDescriptor.adoptFd(fd).close() } },
+        )
+        ownedTun = tunTracker
+
+        val effMtu = computeEffectiveTunMtu(profile)
+        val effV6 = computeEffectiveIpv6(profile)
+        val tunSig = TunSignatureHash.buildCanonicalSignature(
+            profile = profile,
+            effectiveTunMtu = effMtu,
+            effectiveIpv6 = effV6,
+            apiLevel = Build.VERSION.SDK_INT,
         )
 
-        // Pass a dedicated duplicated FD to Rust; Kotlin retains and closes `tunInterface`.
         val dupFd = runCatching { pfd.dup().detachFd() }.getOrElse { -1 }
         if (dupFd < 0) {
-            runCatching { pfd.close() }
-            tunInterface = null
-            activeTunSignature = null
+            tunTracker.closeAllOwned()
+            ownedTun = null
+            applyTracker.onApplyFailed(attempt, "tun_dup_failed", previousInterfaceStillAlive = false)
+            lifecycleState = VpnLifecycleStateMachine.onStartOrReconfigureError(lifecycleState, VpnStopReason.ERROR)
             updateGlobalState {
                 it.copy(
                     runState = VpnRunState.ERROR,
+                    stopReason = VpnStopReason.ERROR,
                     lastError = getString(R.string.error_tun_dup),
+                    applyStatus = applyTracker.snapshot(),
                 )
             }
             requestTileRefresh()
             stopSelf()
-            return
+            return false
+        }
+        tunTracker.attachDupBeforeNative(dupFd)
+
+        if (cancelPendingStart.get()) {
+            tunTracker.closeAllOwned()
+            ownedTun = null
+            applyTracker.onSessionStopped()
+            lifecycleState = VpnLifecycleStateMachine.onStopCompleted(lifecycleState, revokedBySystem = false)
+            updateGlobalState {
+                it.copy(
+                    runState = lifecycleState.runState,
+                    stopReason = lifecycleState.stopReason,
+                    applyStatus = applyTracker.snapshot(),
+                )
+            }
+            requestTileRefresh()
+            stopSelf()
+            return false
         }
 
         val cfgJson = BootfiJson.encodeToString(profile)
-        val secretsDto = secretStore.exportForNative(ProfileSanitizer.collectSecretRefs(profile))
-        val secJson = BootfiJson.encodeToString(secretsDto)
-
         val callbacks = object : NativeCallbacks {
             override fun protectSocket(fd: Int): Boolean = protect(fd)
 
@@ -361,6 +573,8 @@ class BootfiVpnService : VpnService() {
             }
         }
 
+        // Rust takes ownership of dupFd and closes it on both success and failure inside nativeStartSession.
+        tunTracker.markDupTransferredToRust()
         val respRaw = NativeEngine.nativeStartSession(
             dupFd,
             cfgJson,
@@ -372,44 +586,94 @@ class BootfiVpnService : VpnService() {
             .getOrNull()
 
         if (resp?.ok == true && resp.sessionId != null) {
+            if (cancelPendingStart.get() || (!isReconfigure && lifecycleState.stopRequestedDuringStart)) {
+                runCatching { NativeEngine.nativeStopSession(resp.sessionId) }
+                tunTracker.closeOriginalOnce()
+                ownedTun = null
+                activeSessionId = null
+                activeSessionProfile = null
+                activeTunSignature = null
+                applyTracker.onSessionStopped()
+                lifecycleState = VpnLifecycleStateMachine.onStopCompleted(lifecycleState, revokedBySystem = false)
+                updateGlobalState {
+                    it.copy(
+                        runState = lifecycleState.runState,
+                        stopReason = lifecycleState.stopReason,
+                        sessionId = null,
+                        applyStatus = applyTracker.snapshot(),
+                    )
+                }
+                requestTileRefresh()
+                stopSelf()
+                return false
+            }
+
             activeSessionId = resp.sessionId
-            profileRepo.markCurrentAsLastKnownGood()
+            activeSessionProfile = profile
+            activeTunSignature = tunSig
+            applyTracker.onApplySucceeded(attempt, policyVersion = 1L)
+            lifecycleState = if (isReconfigure) {
+                lifecycleState.copy(runState = VpnRunState.RUNNING, sessionId = resp.sessionId, stopReason = VpnStopReason.NONE)
+            } else {
+                VpnLifecycleStateMachine.onStartSucceeded(lifecycleState, commandId, resp.sessionId)
+            }
+
             networkMonitor?.state?.value?.let { net ->
                 NativeEngine.nativeNotifyNetworkChange(resp.sessionId, BootfiJson.encodeToString(net))
             }
-            promoteToForeground(getString(R.string.notif_running), isLockdownEnabled)
+            promoteToForeground(
+                contentText = getString(R.string.notif_running),
+                publicSummaryText = getString(R.string.notif_public_active),
+                lockdown = isLockdownEnabled,
+            )
             updateGlobalState {
                 it.copy(
                     runState = VpnRunState.RUNNING,
+                    stopReason = VpnStopReason.NONE,
                     sessionId = resp.sessionId,
                     isAlwaysOn = isAlwaysOn,
                     isLockdownEnabled = isLockdownEnabled,
                     lastError = null,
+                    applyStatus = applyTracker.snapshot(),
                 )
             }
             requestTileRefresh()
             refreshDiagnostics()
             startDiagnosticsPolling()
             scheduleAutonomousTune(forceProbe = false)
+            return true
         } else {
-            runCatching { pfd.close() }
-            tunInterface = null
+            tunTracker.closeOriginalOnce()
+            ownedTun = null
+            activeSessionId = null
+            activeSessionProfile = null
             activeTunSignature = null
+            val errMsg = BootfiErrorTranslator.translateError(
+                resp?.error ?: "Native startup failed",
+                isRussianUi(),
+            )
+            applyTracker.onApplyFailed(attempt, resp?.error ?: "native_startup_failed", previousInterfaceStillAlive = false)
+            lifecycleState = VpnLifecycleStateMachine.onStartOrReconfigureError(lifecycleState, VpnStopReason.ERROR)
             updateGlobalState {
                 it.copy(
                     runState = VpnRunState.ERROR,
-                    lastError = BootfiErrorTranslator.translateError(
-                        resp?.error ?: "Native startup failed",
-                        isRussianUi(),
-                    ),
+                    stopReason = VpnStopReason.ERROR,
+                    sessionId = null,
+                    lastError = errMsg,
+                    applyStatus = applyTracker.snapshot(),
                 )
             }
             requestTileRefresh()
             stopSelf()
+            return false
         }
     }
 
-    private fun stopVpnSessionLocked() {
+    private fun handleStopCommand(cmd: VpnCommand.Stop) {
+        stopSessionInternal(revokedBySystem = cmd.revokedBySystem, stopServiceAfter = true)
+    }
+
+    private fun stopSessionInternal(revokedBySystem: Boolean, stopServiceAfter: Boolean) {
         diagPollJob?.cancel()
         diagPollJob = null
         autoTuneJob?.cancel()
@@ -417,60 +681,165 @@ class BootfiVpnService : VpnService() {
         retryTuneJob?.cancel()
         retryTuneJob = null
         lastNotifiedRunState = null
+        lastNotifContentText = null
+        lastNotifLockdown = null
         lastNotifUpdateMs = 0L
+
         val sid = activeSessionId
         activeSessionId = null
+        activeSessionProfile = null
         activeTunSignature = null
         if (sid != null) {
             runCatching { NativeEngine.nativeStopSession(sid) }
         }
-        runCatching { tunInterface?.close() }
-        tunInterface = null
+        ownedTun?.closeAllOwned()
+        ownedTun = null
+        applyTracker.onSessionStopped()
+        lifecycleState = VpnLifecycleStateMachine.onStopCompleted(lifecycleState, revokedBySystem = revokedBySystem)
+
         updateGlobalState {
             it.copy(
-                runState = VpnRunState.STOPPED,
+                runState = lifecycleState.runState,
+                stopReason = lifecycleState.stopReason,
                 sessionId = null,
                 isAlwaysOn = isAlwaysOn,
                 isLockdownEnabled = isLockdownEnabled,
+                lastError = if (revokedBySystem) getString(R.string.error_vpn_revoked) else null,
                 diagnostics = DiagnosticSnapshotDto(active = false),
+                applyStatus = applyTracker.snapshot(),
             )
         }
         syncAutoTuneSnapshotIdle()
         requestTileRefresh()
+        if (stopServiceAfter) {
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelf()
+        }
     }
 
-    private fun reloadPolicyLocked() {
-        val sid = activeSessionId ?: return
-        val profile = profileRepo.loadActive()
-        updateRulePackageCache(profile)
-        val newSig = TunSignature(
-            scope = profile.scope,
-            tunMtu = computeEffectiveTunMtu(profile),
-            effectiveIpv6 = computeEffectiveIpv6(profile),
-            lanPolicy = profile.lanPolicy,
-            strictKillSwitch = profile.killSwitch == KillSwitchMode.STRICT,
-        )
-        // TUN parameters (scope, MTU, IPv6, LAN excludeRoutes) require re-establishing the interface.
-        if (activeTunSignature != null && newSig != activeTunSignature) {
-            stopVpnSessionLocked()
-            startVpnSessionLocked()
+    private fun handleReloadCommand() {
+        val sid = activeSessionId
+        val readyProfile = loadReadyProfileForVpn().getOrElse { err ->
+            val reason = (err as? VpnPreflightException)?.stopReason ?: VpnStopReason.RECOVERY_REQUIRED
+            applyTracker.onRecoveryRequired()
+            updateGlobalState {
+                it.copy(
+                    lastError = err.message,
+                    stopReason = reason,
+                    applyStatus = applyTracker.snapshot(),
+                )
+            }
             return
         }
 
-        val cfgJson = BootfiJson.encodeToString(profile)
-        val secJson = BootfiJson.encodeToString(
-            secretStore.exportForNative(ProfileSanitizer.collectSecretRefs(profile)),
-        )
-        val raw = NativeEngine.nativeUpdatePolicy(sid, cfgJson, secJson, packageName)
-        val parsed = runCatching { BootfiJson.decodeFromString<UpdatePolicyResponseDto>(raw) }
-            .getOrNull()
-        if (parsed?.ok == true) {
-            profileRepo.markCurrentAsLastKnownGood()
-            refreshDiagnostics()
-        } else if (parsed?.error != null) {
+        if (sid == null) {
+            applyTracker.onDesiredProfileChanged(readyProfile, serviceRunning = false)
+            updateGlobalState { it.copy(applyStatus = applyTracker.snapshot()) }
+            return
+        }
+
+        applyTracker.onDesiredProfileChanged(readyProfile, serviceRunning = true)
+        val secJson = exportSecretsForProfileChecked(readyProfile).getOrElse { err ->
+            val reason = (err as? VpnPreflightException)?.stopReason ?: VpnStopReason.ERROR
+            applyTracker.onApplyFailed(null, err.message ?: "secret_unavailable", previousInterfaceStillAlive = true)
             updateGlobalState {
-                it.copy(lastError = BootfiErrorTranslator.translateError(parsed.error, isRussianUi()))
+                it.copy(
+                    lastError = err.message,
+                    stopReason = reason,
+                    applyStatus = applyTracker.snapshot(),
+                )
             }
+            return
+        }
+
+        val action = TunRebuildClassifier.classify(
+            activeTunSignature = activeTunSignature,
+            activeProfile = activeSessionProfile,
+            candidateProfile = readyProfile,
+            candidateEffectiveMtu = computeEffectiveTunMtu(readyProfile),
+            candidateEffectiveIpv6 = computeEffectiveIpv6(readyProfile),
+            apiLevel = Build.VERSION.SDK_INT,
+        )
+
+        when (action) {
+            TunReconfigAction.NO_OP -> {
+                updateGlobalState { it.copy(applyStatus = applyTracker.snapshot()) }
+                refreshDiagnostics()
+            }
+            TunReconfigAction.ENGINE_POLICY_ONLY -> {
+                updateRulePackageCache(readyProfile)
+                val netGen = networkMonitor?.state?.value?.generation ?: 1L
+                val attempt = applyTracker.beginApply(sid, readyProfile, netGen)
+                updateGlobalState { it.copy(applyStatus = applyTracker.snapshot()) }
+
+                val cfgJson = BootfiJson.encodeToString(readyProfile)
+                val raw = NativeEngine.nativeUpdatePolicy(sid, cfgJson, secJson, packageName)
+                val parsed = runCatching { BootfiJson.decodeFromString<UpdatePolicyResponseDto>(raw) }
+                    .getOrNull()
+                if (parsed?.ok == true) {
+                    activeSessionProfile = readyProfile
+                    val diagSnap = globalState.value.diagnostics
+                    applyTracker.onApplySucceeded(
+                        attempt = attempt,
+                        policyVersion = parsed.policyVersion ?: (diagSnap.policyVersion + 1L),
+                        initialUsefulBytes = diagSnap.totalUpBytes + diagSnap.totalDownBytes,
+                    )
+                    updateGlobalState {
+                        it.copy(
+                            lastError = null,
+                            applyStatus = applyTracker.snapshot(),
+                        )
+                    }
+                    refreshDiagnostics()
+                } else {
+                    val errMsg = parsed?.error?.let { BootfiErrorTranslator.translateError(it, isRussianUi()) }
+                        ?: getString(R.string.apply_phase_failed)
+                    applyTracker.onApplyFailed(
+                        attempt = attempt,
+                        errorCode = parsed?.error ?: "policy_update_failed",
+                        previousInterfaceStillAlive = true,
+                    )
+                    updateGlobalState {
+                        it.copy(
+                            lastError = errMsg,
+                            applyStatus = applyTracker.snapshot(),
+                        )
+                    }
+                }
+            }
+            TunReconfigAction.REBUILD_TUN -> {
+                if (prepare(this) != null) {
+                    stopSessionInternal(revokedBySystem = true, stopServiceAfter = true)
+                    return
+                }
+                lifecycleState = lifecycleState.copy(runState = VpnRunState.RECONFIGURING)
+                updateForegroundNotificationIfChanged(
+                    contentText = getString(R.string.notif_reconfiguring),
+                    publicSummaryText = getString(R.string.notif_public_transition),
+                    lockdown = isLockdownEnabled,
+                )
+                stopSessionInternal(revokedBySystem = false, stopServiceAfter = false)
+                startSessionInternal(commandSeq.incrementAndGet(), readyProfile, secJson, isReconfigure = true)
+            }
+        }
+    }
+
+    private fun handleNetworkTunReconcile() {
+        val sid = activeSessionId ?: return
+        val prof = (profileRepo.loadState(secretStore) as? ProfileLoadResult.Ready)?.activeProfile ?: return
+        val prevSig = activeTunSignature ?: return
+        val newSig = TunSignatureHash.buildCanonicalSignature(
+            profile = prof,
+            effectiveTunMtu = computeEffectiveTunMtu(prof),
+            effectiveIpv6 = computeEffectiveIpv6(prof),
+            apiLevel = Build.VERSION.SDK_INT,
+        )
+        if (newSig != prevSig) {
+            handleReloadCommand()
+        } else {
+            val net = networkMonitor?.state?.value ?: return
+            NativeEngine.nativeNotifyNetworkChange(sid, BootfiJson.encodeToString(net))
+            refreshDiagnostics()
         }
     }
 
@@ -540,8 +909,17 @@ class BootfiVpnService : VpnService() {
                 }
             }
             is ScopeConfig.AllowList -> {
-                scope.packages.filter { it != packageName }.forEach { pkg ->
-                    runCatching { builder.addAllowedApplication(pkg) }
+                val allowedTargets = scope.packages.filter { it != packageName }
+                if (allowedTargets.isEmpty()) return null
+                var appliedCount = 0
+                allowedTargets.forEach { pkg ->
+                    if (runCatching { builder.addAllowedApplication(pkg) }.isSuccess) {
+                        appliedCount += 1
+                    }
+                }
+                if (appliedCount == 0) {
+                    // Fail closed: never let an empty AllowList quietly fall back to AllApps!
+                    return null
                 }
             }
         }
@@ -557,29 +935,25 @@ class BootfiVpnService : VpnService() {
                 isLockdownEnabled = isLockdownEnabled,
             )
         }
-        if (underlying != null && tunInterface != null) {
+        if (underlying != null && ownedTun?.hasOpenOriginal() == true) {
             runCatching { setUnderlyingNetworks(underlying) }
         }
         val sid = activeSessionId ?: return
         NativeEngine.nativeNotifyNetworkChange(sid, BootfiJson.encodeToString(dto))
         refreshDiagnostics()
-        val prof = profileRepo.loadActive()
-        val prevSig = activeTunSignature
-        val tunChanged = prevSig != null &&
-            (computeEffectiveIpv6(prof) != prevSig.effectiveIpv6 || computeEffectiveTunMtu(prof) != prevSig.tunMtu)
-        if (tunChanged) {
-            serviceScope.launch {
-                lifecycleMutex.withLock {
-                    reloadPolicyLocked()
-                }
-            }
-        }
+        commandChannel.trySend(VpnCommand.NetworkTunReconcile(commandSeq.incrementAndGet()))
         scheduleAutonomousTune(forceProbe = false)
     }
 
     private fun syncAutoTuneSnapshotIdle() {
         val controlMode = profileRepo.getStrategyControlMode()
-        val profile = profileRepo.loadActive()
+        val profile = (profileRepo.loadState(secretStore) as? ProfileLoadResult.Ready)?.activeProfile
+            ?: BootfiJson.let {
+                updateGlobalState { cur ->
+                    cur.copy(autoTune = cur.autoTune.copy(controlMode = controlMode, phase = AutoTunePhase.IDLE))
+                }
+                return
+            }
         val net = networkMonitor?.state?.value ?: globalState.value.networkState
         val netKey = NetworkStrategyKey.fromNetworkState(net.transport, net.dnsServers)
         val learned = netKey?.let { profileRepo.loadLearnedNetworkStrategy(it) }
@@ -657,7 +1031,8 @@ class BootfiVpnService : VpnService() {
         autoTuneJob?.cancel()
         autoTuneJob = serviceScope.launch {
             val controlMode = profileRepo.getStrategyControlMode()
-            val profile = profileRepo.loadActive()
+            val profile = (profileRepo.loadState(secretStore) as? ProfileLoadResult.Ready)?.activeProfile
+                ?: return@launch
             val net = networkMonitor?.state?.value ?: globalState.value.networkState
             val netKey = NetworkStrategyKey.fromNetworkState(net.transport, net.dnsServers)
             val learnedCount = profileRepo.listLearnedNetworkStrategies().size
@@ -738,11 +1113,10 @@ class BootfiVpnService : VpnService() {
                 val restoredNodes = AutonomousStrategyPlanner.applyLearnedStrategy(workingProfile, learned)
                 if (restoredNodes != workingProfile.nodes) {
                     val saved = profileRepo.saveActive(workingProfile.copy(nodes = restoredNodes))
-                    profileRepo.saveNamedProfile(saved)
                     updateRulePackageCache(saved)
                     workingProfile = saved
                     updateGlobalState { it.copy(profileSyncSeq = it.profileSyncSeq + 1L) }
-                    lifecycleMutex.withLock { reloadPolicyLocked() }
+                    commandChannel.trySend(VpnCommand.ReloadPolicy(commandSeq.incrementAndGet()))
                 }
                 val compatNow = workingProfile.nodes.sortedBy { it.priority }.firstNotNullOfOrNull {
                     it.kind as? NodeKind.LocalCompat
@@ -773,11 +1147,10 @@ class BootfiVpnService : VpnService() {
             ) {
                 val resetNodes = AutonomousStrategyPlanner.resetLocalCompatToAuto(workingProfile)
                 val saved = profileRepo.saveActive(workingProfile.copy(nodes = resetNodes))
-                profileRepo.saveNamedProfile(saved)
                 updateRulePackageCache(saved)
                 workingProfile = saved
                 updateGlobalState { it.copy(profileSyncSeq = it.profileSyncSeq + 1L) }
-                lifecycleMutex.withLock { reloadPolicyLocked() }
+                commandChannel.trySend(VpnCommand.ReloadPolicy(commandSeq.incrementAndGet()))
             }
 
             if (!forceProbe && netKey != null) {
@@ -906,7 +1279,8 @@ class BootfiVpnService : VpnService() {
                 return@launch
             }
 
-            val latestProfile = profileRepo.loadActive()
+            val latestProfile = (profileRepo.loadState(secretStore) as? ProfileLoadResult.Ready)?.activeProfile
+                ?: return@launch
             val (nextNodes, newLearned) = AutonomousStrategyPlanner.buildLearnedAndNodesFromReport(
                 profile = latestProfile,
                 report = parsed,
@@ -918,11 +1292,10 @@ class BootfiVpnService : VpnService() {
             var finalProfile = latestProfile
             if (nextNodes != latestProfile.nodes) {
                 val saved = profileRepo.saveActive(latestProfile.copy(nodes = nextNodes))
-                profileRepo.saveNamedProfile(saved)
                 updateRulePackageCache(saved)
                 finalProfile = saved
                 updateGlobalState { it.copy(profileSyncSeq = it.profileSyncSeq + 1L) }
-                lifecycleMutex.withLock { reloadPolicyLocked() }
+                commandChannel.trySend(VpnCommand.ReloadPolicy(commandSeq.incrementAndGet()))
             }
 
             val updatedCount = profileRepo.listLearnedNetworkStrategies().size
@@ -1052,10 +1425,18 @@ class BootfiVpnService : VpnService() {
         val notifMsg = when (stateNow.runState) {
             VpnRunState.DEGRADED_BLOCKING -> getString(R.string.notif_degraded_fmt, stateNow.diagnostics.blockedFlows)
             VpnRunState.RUNNING -> getString(R.string.notif_running_flows_fmt, stateNow.diagnostics.activeFlows)
+            VpnRunState.RECONFIGURING -> getString(R.string.notif_reconfiguring)
+            VpnRunState.STOPPING -> getString(R.string.notif_stopping)
             else -> null
         }
+        val publicText = when (stateNow.runState) {
+            VpnRunState.RUNNING, VpnRunState.DEGRADED_BLOCKING -> getString(R.string.notif_public_active)
+            VpnRunState.STARTING, VpnRunState.RECONFIGURING, VpnRunState.STOPPING -> getString(R.string.notif_public_transition)
+            VpnRunState.ERROR, VpnRunState.AWAITING_PERMISSION -> getString(R.string.notif_public_attention)
+            VpnRunState.STOPPED -> getString(R.string.notif_public_stopped)
+        }
         if (notifMsg != null && activeSessionId != null && (stateChanged || nowMs - lastNotifUpdateMs >= 2_000L)) {
-            updateForegroundNotification(notifMsg)
+            updateForegroundNotificationIfChanged(notifMsg, publicText, isLockdownEnabled)
             lastNotifUpdateMs = nowMs
         }
         if (stateChanged) {
@@ -1069,13 +1450,34 @@ class BootfiVpnService : VpnService() {
         val raw = NativeEngine.nativeGetStatus(sid)
         val snap = runCatching { BootfiJson.decodeFromString<DiagnosticSnapshotDto>(raw) }.getOrNull()
         if (snap != null) {
+            val netNow = networkMonitor?.state?.value ?: globalState.value.networkState
+            val unhealthyNodes = snap.nodes.values.count {
+                val h = it.parsedHealth().first
+                h == NodeHealthBadge.COOLDOWN || h == NodeHealthBadge.NEEDS_FIX
+            }
+            val healthyNodes = snap.nodes.values.count {
+                it.parsedHealth().first == NodeHealthBadge.HEALTHY
+            }
+            val obsDecision = applyTracker.onObservationTick(
+                ObservationInput(
+                    networkGeneration = netNow.generation,
+                    baseNetworkAvailable = netNow.transport != "none" && !netNow.captivePortal,
+                    activeOrCompletedUsefulBytes = snap.totalUpBytes + snap.totalDownBytes,
+                    healthyOrWorkingNodes = healthyNodes,
+                    criticalFailureCount = unhealthyNodes,
+                    policyBlockCount = snap.blockedFlows,
+                ),
+            )
+            if (obsDecision is ObservationDecision.PromoteToConfirmed) {
+                profileRepo.markProfileAsLastKnownGood(
+                    confirmedProfile = obsDecision.snapshot,
+                    policyVersion = obsDecision.policyVersion,
+                )
+            }
+
             updateGlobalState { current ->
                 val portalActive = current.networkState.captivePortal
-                val hasUnhealthy = snap.nodes.values.any {
-                    val h = it.parsedHealth().first
-                    h == org.bootfi.android.model.NodeHealthBadge.COOLDOWN ||
-                        h == org.bootfi.android.model.NodeHealthBadge.NEEDS_FIX
-                }
+                val hasUnhealthy = unhealthyNodes > 0
                 val reconciledState = when {
                     current.runState == VpnRunState.RUNNING && (portalActive || hasUnhealthy) ->
                         VpnRunState.DEGRADED_BLOCKING
@@ -1089,6 +1491,7 @@ class BootfiVpnService : VpnService() {
                     runState = reconciledState,
                     isAlwaysOn = isAlwaysOn,
                     isLockdownEnabled = isLockdownEnabled,
+                    applyStatus = applyTracker.snapshot(),
                 )
             }
             checkRuntimeDegradationForAutoTune(snap)
@@ -1108,7 +1511,7 @@ class BootfiVpnService : VpnService() {
             }
         }
 
-        val profile = profileRepo.loadActive()
+        val profile = (profileRepo.loadState(secretStore) as? ProfileLoadResult.Ready)?.activeProfile ?: return
         if (!AutonomousStrategyPlanner.hasManagedLocalCompat(profile)) return
         val compatIds = profile.nodes.filter { it.enabled && it.kind is NodeKind.LocalCompat }.map { it.id }.toSet()
         if (compatIds.isEmpty()) return
@@ -1150,11 +1553,17 @@ class BootfiVpnService : VpnService() {
             CHANNEL_ID,
             getString(R.string.notif_channel_name),
             NotificationManager.IMPORTANCE_LOW,
-        )
+        ).apply {
+            lockscreenVisibility = Notification.VISIBILITY_PRIVATE
+        }
         nm.createNotificationChannel(channel)
     }
 
-    private fun buildNotification(contentText: String, lockdown: Boolean): Notification {
+    private fun buildNotification(
+        contentText: String,
+        publicSummaryText: String,
+        lockdown: Boolean,
+    ): Notification {
         val openIntent = PendingIntent.getActivity(
             this,
             0,
@@ -1178,12 +1587,21 @@ class BootfiVpnService : VpnService() {
                 PendingIntent.FLAG_IMMUTABLE,
             )
         }
+        val publicNotification = NotificationCompat.Builder(this, CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_bootfi_tile)
+            .setContentTitle(getString(R.string.app_name))
+            .setContentText(publicSummaryText)
+            .setOngoing(true)
+            .build()
+
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_bootfi_tile)
             .setContentTitle(getString(R.string.app_name))
             .setContentText(contentText)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
+            .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+            .setPublicVersion(publicNotification)
             .setContentIntent(openIntent)
             .addAction(0, getString(R.string.action_stop), stopPendingIntent)
             .build()
@@ -1209,18 +1627,22 @@ class BootfiVpnService : VpnService() {
             _globalState.value = transform(_globalState.value)
         }
 
+        fun currentAppliedProfile(): ProfileConfig? = activeInstance?.activeSessionProfile
+
         fun protectSocketIfRunning(fd: Int): Boolean {
             val svc = activeInstance ?: return true
             return runCatching { svc.protect(fd) }.getOrDefault(false)
         }
 
-        fun exportDiagnosticsReport(): String {
-            val sid = _globalState.value.sessionId
-            return if (sid != null) {
-                NativeEngine.nativeExportDiagnostics(sid)
-            } else {
-                BootfiJson.encodeToString(_globalState.value.diagnostics)
-            }
+        /**
+         * Returns raw JNI diagnostic JSON ONLY when a native session is live; returns `null` when
+         * stopped or when JNI fails/is unavailable (never substitutes profile data).
+         */
+        fun exportDiagnosticsReportRaw(): String? {
+            val sid = _globalState.value.sessionId ?: return null
+            return runCatching { NativeEngine.nativeExportDiagnostics(sid) }
+                .getOrNull()
+                ?.takeIf { it.isNotBlank() }
         }
     }
 }

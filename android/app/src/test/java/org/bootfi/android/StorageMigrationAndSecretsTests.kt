@@ -1,0 +1,363 @@
+package org.bootfi.android
+
+import kotlinx.serialization.encodeToString
+import org.bootfi.android.data.BootfiDefaultPresets
+import org.bootfi.android.data.BootfiJson
+import org.bootfi.android.data.BootfiStrictJson
+import org.bootfi.android.data.BoundedDocumentIo
+import org.bootfi.android.data.DocumentReadResult
+import org.bootfi.android.data.ImportApplyMode
+import org.bootfi.android.data.InMemoryProfileStorage
+import org.bootfi.android.data.InMemorySecretBackend
+import org.bootfi.android.data.ProfileCommandExecutor
+import org.bootfi.android.data.ProfileCommandResult
+import org.bootfi.android.data.ProfileDecodeResult
+import org.bootfi.android.data.ProfileRepository
+import org.bootfi.android.data.ProfileSchemaCodec
+import org.bootfi.android.data.SecretExportResult
+import org.bootfi.android.data.SecretReadResult
+import org.bootfi.android.data.SecretSlot
+import org.bootfi.android.data.SecretStore
+import org.bootfi.android.model.DnsConfig
+import org.bootfi.android.model.KillSwitchMode
+import org.bootfi.android.model.LanPolicy
+import org.bootfi.android.model.NodeConfig
+import org.bootfi.android.model.NodeKind
+import org.bootfi.android.model.OperationJournalEntry
+import org.bootfi.android.model.OperationPhase
+import org.bootfi.android.model.ProfileConfig
+import org.bootfi.android.model.ProfileLoadResult
+import org.bootfi.android.model.RecoveryReason
+import org.bootfi.android.model.ScopeConfig
+import org.bootfi.android.model.TcpDesyncMode
+import org.bootfi.android.model.ValidationErrorDto
+import org.bootfi.android.model.ValidationReportDto
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.io.ByteArrayInputStream
+
+class StorageMigrationAndSecretsTests {
+    private val alwaysValidValidator: (ProfileConfig) -> ValidationReportDto = {
+        ValidationReportDto(valid = true)
+    }
+
+    @Test
+    fun t02_cleanInstallCreatesOnceAndLegacySelectiveBlockLanPreserved() {
+        // 1. Clean install creates once; repeated initialize() keeps revision and canonical export identical.
+        val cleanStorage = InMemoryProfileStorage()
+        val repo1 = ProfileRepository(cleanStorage, "org.bootfi.android")
+        assertEquals(ProfileLoadResult.FirstRun, repo1.loadState())
+        val firstInit = repo1.initialize() as ProfileLoadResult.Ready
+        val export1 = repo1.exportProfileJson(firstInit.activeProfile)
+        val secondInit = repo1.initialize() as ProfileLoadResult.Ready
+        val export2 = repo1.exportProfileJson(secondInit.activeProfile)
+        assertEquals(firstInit.activeProfile.revision, secondInit.activeProfile.revision)
+        assertEquals(export1, export2)
+
+        // 2. Legacy preset with Selective + Block LAN must NOT be overwritten on migration.
+        val legacyStorage = InMemoryProfileStorage()
+        val customPreset = BootfiDefaultPresets.defaultServicesProfile().copy(
+            revision = 7L,
+            killSwitch = KillSwitchMode.SELECTIVE,
+            lanPolicy = LanPolicy.BLOCK,
+            dns = DnsConfig.DoT(host = "dns.quad9.net", port = 853, bootstrapIps = listOf("9.9.9.9")),
+        )
+        legacyStorage.putString("active_profile_v1", BootfiJson.encodeToString(customPreset))
+        legacyStorage.putString("preset_migration_ver", "2")
+
+        val migratedRepo = ProfileRepository(legacyStorage, "org.bootfi.android")
+        val migrated = migratedRepo.initialize() as ProfileLoadResult.Ready
+        assertEquals(KillSwitchMode.SELECTIVE, migrated.activeProfile.killSwitch)
+        assertEquals(LanPolicy.BLOCK, migrated.activeProfile.lanPolicy)
+        assertTrue(migrated.activeProfile.dns is DnsConfig.DoT)
+    }
+
+    @Test
+    fun t02_threeWayPresetMigrationPreservesUserCustomizedLocalCompatNode() {
+        val storage = InMemoryProfileStorage()
+        val customizedLegacy = ProfileConfig(
+            profileId = BootfiDefaultPresets.PRESET_SERVICES_ID,
+            name = "YouTube · Telegram · Discord · WhatsApp",
+            revision = 5L,
+            nodes = listOf(
+                NodeConfig(
+                    id = "compat_video",
+                    name = "YouTube & Видео",
+                    enabled = false,
+                    priority = 5,
+                    kind = NodeKind.LocalCompat(
+                        desyncMode = TcpDesyncMode.OOB,
+                        blockQuic443 = false,
+                    ),
+                ),
+                NodeConfig.directDefault(),
+            ),
+        )
+        storage.putString("active_profile_v1", BootfiJson.encodeToString(customizedLegacy))
+        val repo = ProfileRepository(storage, "org.bootfi.android")
+        val ready = repo.initialize() as ProfileLoadResult.Ready
+        val compat = ready.activeProfile.nodes.first { it.id == "compat_video" }
+        assertFalse(compat.enabled)
+        assertEquals(5, compat.priority)
+        val kind = compat.kind as NodeKind.LocalCompat
+        assertEquals(TcpDesyncMode.OOB, kind.desyncMode)
+        assertFalse(kind.blockQuic443)
+    }
+
+    @Test
+    fun t02_corruptActiveJsonWithReadableCopyRequiresRecoveryAndNeverFallsBackToFactory() {
+        val storage = InMemoryProfileStorage()
+        val goodStrict = ProfileConfig(
+            profileId = "strict_work",
+            name = "Strict Work",
+            revision = 4L,
+            killSwitch = KillSwitchMode.STRICT,
+            lanPolicy = LanPolicy.BLOCK,
+        )
+        storage.putString("active_profile_v1", "{corrupt_json_truncated")
+        storage.putString("last_good_profile_v1", BootfiJson.encodeToString(goodStrict))
+
+        val repo = ProfileRepository(storage, "org.bootfi.android")
+        val state = repo.initialize()
+        assertTrue("Corrupt active profile must yield NeedsRecovery, got $state", state is ProfileLoadResult.NeedsRecovery)
+        val rec = state as ProfileLoadResult.NeedsRecovery
+        assertEquals(RecoveryReason.CORRUPT_ACTIVE_PROFILE, rec.reason)
+        assertFalse(rec.originalRestrictionKnown)
+        assertEquals("strict_work", rec.candidateCopy?.profileId)
+        // Corrupt raw data must remain preserved untouched!
+        assertEquals("{corrupt_json_truncated", storage.getString("active_profile_v1"))
+    }
+
+    @Test
+    fun t02_unsupportedFutureSchemaAndUnknownFieldsAreRejected() {
+        val futureJson = """{"schema_version": 99, "profile_id": "future", "name": "Future"}"""
+        val decoded = ProfileSchemaCodec.decodePortableProfile(futureJson, "org.bootfi.android")
+        assertTrue(decoded is ProfileDecodeResult.UnsupportedVersion)
+
+        val unknownFieldJson = """{"schema_version": 1, "profile_id": "x", "unknown_restriction": true}"""
+        val strictRes = ProfileSchemaCodec.decodePortableProfile(unknownFieldJson, "org.bootfi.android")
+        assertTrue(strictRes is ProfileDecodeResult.Invalid)
+
+        val storage = InMemoryProfileStorage()
+        storage.putString("active_profile_v1", futureJson)
+        val repo = ProfileRepository(storage, "org.bootfi.android")
+        assertTrue(repo.initialize() is ProfileLoadResult.UnsupportedVersion)
+    }
+
+    @Test
+    fun t02_checksumMismatchDetectedAndAtomicWriteFailurePreservesPreviousGeneration() {
+        val storage = InMemoryProfileStorage()
+        val repo = ProfileRepository(storage, "org.bootfi.android")
+        val initial = (repo.initialize() as ProfileLoadResult.Ready).activeProfile
+
+        // Fail commit on final container write -> previous container stays valid.
+        storage.failOnWriteKeys += ProfileRepository.KEY_CONTAINER_V2
+        repo.saveActive(initial.copy(name = "BrokenWrite"))
+        storage.failOnWriteKeys.clear()
+        val afterFailedWrite = repo.loadState() as ProfileLoadResult.Ready
+        assertEquals(initial.name, afterFailedWrite.activeProfile.name)
+
+        // Tamper stored container checksum -> NeedsRecovery(CHECKSUM_MISMATCH).
+        val container = repo.loadContainerOrNull()!!
+        storage.putString(
+            ProfileRepository.KEY_CONTAINER_V2,
+            BootfiStrictJson.encodeToString(container.copy(checksumSha256 = "0000deadbeef")),
+        )
+        val tampered = repo.loadState()
+        assertTrue(tampered is ProfileLoadResult.NeedsRecovery)
+        assertEquals(RecoveryReason.CHECKSUM_MISMATCH, (tampered as ProfileLoadResult.NeedsRecovery).reason)
+    }
+
+    @Test
+    fun t03_nodeDeletionAndUndoNeverEraseOtherProfileOrSharedSecrets() {
+        val storage = InMemoryProfileStorage()
+        val secretBackend = InMemorySecretBackend()
+        val secretStore = SecretStore(secretBackend)
+        val repo = ProfileRepository(storage, "org.bootfi.android")
+        var now = 1_000L
+        val exec = ProfileCommandExecutor(repo, secretStore, "org.bootfi.android", alwaysValidValidator, { now })
+
+        secretStore.saveSecretChecked("ref_A", "SECRET_CANARY_A")
+        secretStore.saveSecretChecked("ref_B", "SECRET_CANARY_B")
+        secretStore.saveSecretChecked("ref_C_shared", "SECRET_CANARY_C")
+
+        val nodeA = NodeConfig(
+            id = "shared_node_id",
+            name = "Node A",
+            kind = NodeKind.Socks5("a.example", 1080, "u", passwordRef = "ref_A", allowInsecurePlaintextAuth = true),
+        )
+        val nodeB = NodeConfig(
+            id = "shared_node_id",
+            name = "Node B",
+            kind = NodeKind.Socks5("b.example", 1080, "u", passwordRef = "ref_B", allowInsecurePlaintextAuth = true),
+        )
+        val nodeC = NodeConfig(
+            id = "node_c",
+            name = "Node C",
+            kind = NodeKind.Socks5("c.example", 1080, "u", passwordRef = "ref_C_shared", allowInsecurePlaintextAuth = true),
+        )
+        val nodeAAlsoShared = NodeConfig(
+            id = "node_a_shared",
+            name = "Node A Shared",
+            kind = NodeKind.Socks5("c2.example", 1080, "u", passwordRef = "ref_C_shared", allowInsecurePlaintextAuth = true),
+        )
+
+        repo.saveNamedProfile(ProfileConfig(profileId = "prof_B", name = "B", nodes = listOf(nodeB, NodeConfig.directDefault())))
+        repo.saveNamedProfile(ProfileConfig(profileId = "prof_C", name = "C", nodes = listOf(nodeC, NodeConfig.directDefault())))
+        repo.saveActive(ProfileConfig(profileId = "prof_A", name = "A", nodes = listOf(nodeA, nodeAAlsoShared, NodeConfig.directDefault())))
+
+        // Delete nodeA -> Undo keeps ref_A alive, then Undo restores it.
+        val del1 = exec.deleteNode("shared_node_id") as ProfileCommandResult.Success
+        assertEquals("SECRET_CANARY_A", secretStore.getSecret("ref_A"))
+        val undoRes = exec.undo(del1.undoOpId!!)
+        assertTrue(undoRes is ProfileCommandResult.Success)
+        assertEquals("SECRET_CANARY_A", secretStore.getSecret("ref_A"))
+
+        // Delete nodeA and nodeAAlsoShared permanently after Undo expires:
+        exec.deleteNode("shared_node_id")
+        exec.deleteNode("node_a_shared")
+        now += 20_000L
+        exec.pruneExpiredUndoAndOrphans()
+
+        // ref_A was exclusively in A -> deleted; ref_B (in prof_B) and ref_C_shared (in prof_C) MUST survive!
+        assertEquals(SecretReadResult.Missing, secretStore.readSecret("ref_A"))
+        assertEquals("SECRET_CANARY_B", secretStore.getSecret("ref_B"))
+        assertEquals("SECRET_CANARY_C", secretStore.getSecret("ref_C_shared"))
+    }
+
+    @Test
+    fun t03_invalidEditAndSecretRotationAndImportIsolationAndKeystoreLockStates() {
+        val storage = InMemoryProfileStorage()
+        val secretBackend = InMemorySecretBackend()
+        val secretStore = SecretStore(secretBackend)
+        val repo = ProfileRepository(storage, "org.bootfi.android")
+
+        var rejectNext = false
+        val validator: (ProfileConfig) -> ValidationReportDto = {
+            if (rejectNext) {
+                ValidationReportDto(
+                    valid = false,
+                    errors = listOf(ValidationErrorDto("nodes[0]", "invalid_address", "Bad host")),
+                )
+            } else {
+                ValidationReportDto(valid = true)
+            }
+        }
+        val exec = ProfileCommandExecutor(repo, secretStore, "org.bootfi.android", validator)
+
+        secretStore.saveSecretChecked("orig_pw_ref", "SECRET_ORIG_PW")
+        val initialNode = NodeConfig(
+            id = "s5_1",
+            name = "Socks",
+            kind = NodeKind.Socks5("1.2.3.4", 1080, "user", passwordRef = "orig_pw_ref", allowInsecurePlaintextAuth = true),
+        )
+        repo.saveActive(ProfileConfig(profileId = "p1", nodes = listOf(initialNode, NodeConfig.directDefault())))
+
+        // 1. Invalid form with new password must leave old secret and revision untouched!
+        rejectNext = true
+        val failRes = exec.upsertNode(
+            initialNode.copy(name = "Broken"),
+            newSecrets = mapOf(SecretSlot.PROXY_PASSWORD to "SECRET_NEW_BAD"),
+        )
+        assertTrue(failRes is ProfileCommandResult.ValidationFailed)
+        assertEquals("SECRET_ORIG_PW", secretStore.getSecret("orig_pw_ref"))
+        assertFalse(secretBackend.listRefs().any { secretStore.getSecret(it) == "SECRET_NEW_BAD" })
+
+        // 2. Valid password change rotates to a NEW opaque ref.
+        rejectNext = false
+        val okRes = exec.upsertNode(
+            initialNode,
+            newSecrets = mapOf(SecretSlot.PROXY_PASSWORD to "SECRET_ROTATED_PW"),
+        ) as ProfileCommandResult.Success
+        val newRef = (okRes.activeProfile.nodes.first { it.id == "s5_1" }.kind as NodeKind.Socks5).passwordRef!!
+        assertNotEquals("orig_pw_ref", newRef)
+        assertEquals("SECRET_ROTATED_PW", secretStore.getSecret(newRef))
+
+        // 3. Importing a profile with matching local ref name NEVER binds to local secret!
+        val foreignProfile = ProfileConfig(
+            profileId = "foreign",
+            name = "Foreign",
+            nodes = listOf(
+                NodeConfig(
+                    id = "s5_foreign",
+                    name = "ForeignS5",
+                    kind = NodeKind.Socks5("9.9.9.9", 1080, "u", passwordRef = newRef, allowInsecurePlaintextAuth = true),
+                ),
+                NodeConfig.directDefault(),
+            ),
+        )
+        val impRes = exec.importProfile(foreignProfile, ImportApplyMode.CREATE_NEW) as ProfileCommandResult.Success
+        val importedRef = (impRes.activeProfile.nodes.first { it.id == "s5_foreign" }.kind as NodeKind.Socks5).passwordRef!!
+        assertNotEquals(newRef, importedRef)
+        assertEquals(SecretReadResult.Missing, secretStore.readSecret(importedRef))
+        assertTrue("s5_foreign" in impRes.nodesRequiringKeys)
+
+        // 4. Keystore lock & corrupted ref do not auto-delete and report distinct states; partial list blocks GC.
+        secretBackend.temporarilyUnavailableRefs += newRef
+        val lockedExport = secretStore.exportForNativeChecked(setOf(newRef)) as SecretExportResult.Incomplete
+        assertTrue(newRef in lockedExport.temporarilyUnavailableRefs)
+
+        secretBackend.failListRefs = true
+        secretStore.pruneUnreferenced(emptySet(), storageComplete = true)
+        secretBackend.failListRefs = false
+        secretBackend.temporarilyUnavailableRefs.clear()
+        assertEquals("SECRET_ROTATED_PW", secretStore.getSecret(newRef))
+    }
+
+    @Test
+    fun t03_crashJournalRecoveryIsIdempotentAcrossPhases() {
+        val storage = InMemoryProfileStorage()
+        val secretBackend = InMemorySecretBackend()
+        val secretStore = SecretStore(secretBackend)
+        val repo = ProfileRepository(storage, "org.bootfi.android")
+        val exec = ProfileCommandExecutor(repo, secretStore, "org.bootfi.android", alwaysValidValidator)
+
+        repo.initialize(secretStore)
+        secretStore.saveSecretChecked("staged_orphan", "ORPHAN_SECRET")
+        repo.writeOperationJournal(
+            OperationJournalEntry(
+                opId = "op_crash",
+                opType = "upsert_node",
+                phase = OperationPhase.SECRETS_WRITTEN,
+                prevGeneration = 1L,
+                nextGeneration = 2L,
+                stagedSecretRefs = setOf("staged_orphan"),
+            ),
+        )
+        assertTrue(exec.recoverPendingJournal())
+        assertTrue(exec.recoverPendingJournal()) // idempotent
+        assertEquals(SecretReadResult.Missing, secretStore.readSecret("staged_orphan"))
+        assertEquals(null, repo.readOperationJournal())
+    }
+
+    @Test
+    fun t15_boundedDocumentIoEnforcesSizeUtf8DepthAndCancellation() {
+        val limit = 16
+        val exact = ByteArray(limit) { 'a'.code.toByte() }
+        val over = ByteArray(limit + 1) { 'a'.code.toByte() }
+
+        assertTrue(BoundedDocumentIo.readBoundedUtf8(ByteArrayInputStream(exact), limit) is DocumentReadResult.Success)
+        assertTrue(BoundedDocumentIo.readBoundedUtf8(ByteArrayInputStream(over), limit) is DocumentReadResult.TooLarge)
+
+        val badUtf8 = byteArrayOf(0xFF.toByte(), 0xFE.toByte(), 0xFD.toByte())
+        assertEquals(DocumentReadResult.InvalidUtf8, BoundedDocumentIo.readBoundedUtf8(ByteArrayInputStream(badUtf8), 64))
+
+        assertEquals(
+            DocumentReadResult.Cancelled,
+            BoundedDocumentIo.readBoundedUtf8(ByteArrayInputStream(exact), 64, isCancelled = { true }),
+        )
+
+        val deepJson = buildString {
+            repeat(20) { append("{\"a\":") }
+            append("1")
+            repeat(20) { append("}") }
+        }
+        val depthCheck = BoundedDocumentIo.validateJsonObjectBounded(deepJson, 4096, maxDepth = 16)
+        assertTrue(depthCheck.isFailure)
+        assertEquals("json_too_deep", depthCheck.exceptionOrNull()?.message)
+    }
+}

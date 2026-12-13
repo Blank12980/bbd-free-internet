@@ -16,6 +16,7 @@ pub struct ValidationError {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ValidationCode {
+    UnsupportedSchemaVersion,
     EmptyIdentifier,
     DuplicateNodeId,
     MissingNodeReference,
@@ -51,6 +52,20 @@ pub fn strip_own_package_from_allow_list(
 /// Validates a complete `ProfileConfig` fail-closed before activation or persistence.
 pub fn validate_profile(profile: &ProfileConfig, own_package_name: &str) -> ValidationReport {
     let mut errors = Vec::new();
+
+    if profile.schema_version == 0
+        || profile.schema_version > crate::config::SUPPORTED_SCHEMA_VERSION
+    {
+        errors.push(ValidationError {
+            path: "schema_version".to_string(),
+            code: ValidationCode::UnsupportedSchemaVersion,
+            message: format!(
+                "Unsupported profile schema_version {} (supported: 1..={})",
+                profile.schema_version,
+                crate::config::SUPPORTED_SCHEMA_VERSION
+            ),
+        });
+    }
 
     if profile.profile_id.trim().is_empty() {
         errors.push(ValidationError {

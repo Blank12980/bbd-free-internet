@@ -64,7 +64,10 @@ import org.bootfi.android.model.NodeKind
 import org.bootfi.android.model.ScopeConfig
 import org.bootfi.android.model.StrategyControlMode
 import org.bootfi.android.model.TcpDesyncMode
+import org.bootfi.android.service.ApplyPhase
 import org.bootfi.android.service.AutonomousStrategyPlanner
+import org.bootfi.android.service.BootfiSurfaceProjection
+import org.bootfi.android.service.SurfacePrimaryAction
 import org.bootfi.android.service.VpnRunState
 import org.bootfi.android.ui.MainUiState
 import org.bootfi.android.ui.components.BootfiLogo
@@ -84,7 +87,9 @@ import org.bootfi.android.ui.theme.LocalBootfiColors
 @Composable
 fun HomeScreen(
     state: MainUiState,
+    hasVpnConsent: Boolean = true,
     onToggleVpn: () -> Unit,
+    onOpenRecovery: () -> Unit = {},
     onProbeAllNodes: () -> Unit,
     onRetryNetworkCheck: () -> Unit,
     onRetuneStrategiesNow: () -> Unit,
@@ -120,16 +125,29 @@ fun HomeScreen(
         return
     }
 
+    val projection = BootfiSurfaceProjection.project(
+        service = state.service,
+        profileLoadResult = state.profileLoadResult,
+        hasVpnConsent = hasVpnConsent,
+    )
     val isStarting = state.service.runState == VpnRunState.STARTING
+    val isBusyTransition = state.service.runState == VpnRunState.STARTING ||
+        state.service.runState == VpnRunState.RECONFIGURING ||
+        state.service.runState == VpnRunState.STOPPING
     val isActive = state.service.runState == VpnRunState.RUNNING ||
         state.service.runState == VpnRunState.DEGRADED_BLOCKING ||
-        isStarting
+        isBusyTransition
     val isOffline = state.dev.simulateOffline || state.service.networkState.transport == "none"
 
     val (statusLabel, tone) = when {
+        projection.primaryAction == SurfacePrimaryAction.OPEN_RECOVERY ->
+            stringResource(R.string.recovery_title) to SemanticTone.BLOCKED
         isOffline -> stringResource(R.string.offline_title) to SemanticTone.BLOCKED
         state.service.runState == VpnRunState.RUNNING -> stringResource(R.string.status_running) to SemanticTone.PROTECTED
         state.service.runState == VpnRunState.DEGRADED_BLOCKING -> stringResource(R.string.status_degraded) to SemanticTone.WARNING
+        state.service.runState == VpnRunState.RECONFIGURING -> stringResource(R.string.status_reconfiguring) to SemanticTone.DIRECT
+        state.service.runState == VpnRunState.STOPPING -> stringResource(R.string.status_stopping) to SemanticTone.NEUTRAL
+        state.service.runState == VpnRunState.AWAITING_PERMISSION -> stringResource(R.string.status_awaiting_permission) to SemanticTone.WARNING
         isStarting -> stringResource(R.string.status_starting) to SemanticTone.DIRECT
         state.service.runState == VpnRunState.ERROR -> stringResource(R.string.status_error) to SemanticTone.BLOCKED
         else -> stringResource(R.string.status_stopped) to SemanticTone.NEUTRAL
@@ -144,7 +162,12 @@ fun HomeScreen(
         ?.reason
 
     val heroSubtitle = when {
+        projection.primaryAction == SurfacePrimaryAction.OPEN_RECOVERY ->
+            stringResource(R.string.error_recovery_required)
         isOffline -> stringResource(R.string.offline_body)
+        state.service.runState == VpnRunState.RECONFIGURING -> stringResource(R.string.notif_reconfiguring)
+        state.service.runState == VpnRunState.STOPPING -> stringResource(R.string.notif_stopping)
+        state.service.runState == VpnRunState.AWAITING_PERMISSION -> stringResource(R.string.error_vpn_revoked)
         isStarting -> stringResource(R.string.notif_starting)
         state.service.runState == VpnRunState.DEGRADED_BLOCKING && !degradedReason.isNullOrBlank() -> degradedReason
         state.service.runState == VpnRunState.ERROR && !state.service.lastError.isNullOrBlank() -> state.service.lastError.orEmpty()
@@ -172,6 +195,20 @@ fun HomeScreen(
                 .padding(horizontal = 18.dp, vertical = 18.dp),
             verticalArrangement = Arrangement.spacedBy(20.dp),
         ) {
+            if (projection.hasPendingUnappliedRevision) {
+                QuietAlertStrip(
+                    title = stringResource(R.string.apply_pending_title),
+                    body = stringResource(
+                        R.string.apply_pending_body_fmt,
+                        projection.appliedRevision ?: 0L,
+                        projection.desiredRevision,
+                    ),
+                    tone = SemanticTone.WARNING,
+                    actionLabel = stringResource(R.string.action_compare),
+                    onAction = onNavigateProfiles,
+                )
+            }
+
             if (isOffline) {
                 QuietAlertStrip(
                     title = stringResource(R.string.offline_title),
@@ -251,10 +288,23 @@ fun HomeScreen(
                             )
                         }
 
-                        if (isActive) {
+                        if (projection.primaryAction == SurfacePrimaryAction.OPEN_RECOVERY) {
+                            Button(
+                                onClick = onOpenRecovery,
+                                shape = RoundedCornerShape(999.dp),
+                                colors = ButtonDefaults.buttonColors(containerColor = colors.errFg, contentColor = colors.bg),
+                                modifier = Modifier
+                                    .widthIn(max = 300.dp)
+                                    .fillMaxWidth()
+                                    .heightIn(min = 48.dp)
+                                    .devTouchTargetBorder(state.dev.debugTouchTargets),
+                            ) {
+                                Text(stringResource(R.string.action_open_recovery))
+                            }
+                        } else if (isActive) {
                             OutlinedButton(
                                 onClick = onToggleVpn,
-                                enabled = !isStarting,
+                                enabled = !isBusyTransition,
                                 shape = RoundedCornerShape(999.dp),
                                 border = BorderStroke(colors.borderWidth, colors.errFg),
                                 modifier = Modifier
@@ -263,14 +313,19 @@ fun HomeScreen(
                                     .heightIn(min = 48.dp)
                                     .devTouchTargetBorder(state.dev.debugTouchTargets),
                             ) {
-                                if (isStarting) {
+                                if (isBusyTransition) {
                                     QuietSpinner(color = colors.errFg, reducedMotion = state.dev.reducedMotion)
                                 } else {
                                     Icon(Icons.Outlined.PowerSettingsNew, contentDescription = null, tint = colors.errFg, modifier = Modifier.size(18.dp))
                                 }
                                 Spacer(Modifier.width(8.dp))
                                 Text(
-                                    text = if (isStarting) stringResource(R.string.status_starting) else stringResource(R.string.action_stop),
+                                    text = when (state.service.runState) {
+                                        VpnRunState.STARTING -> stringResource(R.string.status_starting)
+                                        VpnRunState.RECONFIGURING -> stringResource(R.string.status_reconfiguring)
+                                        VpnRunState.STOPPING -> stringResource(R.string.status_stopping)
+                                        else -> stringResource(R.string.action_stop)
+                                    },
                                     color = colors.errFg,
                                 )
                             }
@@ -287,7 +342,13 @@ fun HomeScreen(
                             ) {
                                 Icon(Icons.Outlined.PowerSettingsNew, contentDescription = null, modifier = Modifier.size(18.dp))
                                 Spacer(Modifier.width(8.dp))
-                                Text(stringResource(R.string.action_start))
+                                Text(
+                                    text = if (projection.primaryAction == SurfacePrimaryAction.REQUEST_VPN_CONSENT) {
+                                        stringResource(R.string.action_allow_vpn)
+                                    } else {
+                                        stringResource(R.string.action_start)
+                                    },
+                                )
                             }
                         }
 
@@ -352,8 +413,18 @@ fun HomeScreen(
                                 }
                             },
                         )
+                        val applyLabel = when (state.service.applyStatus.phase) {
+                            ApplyPhase.SAVED_STOPPED -> stringResource(R.string.apply_phase_saved_stopped)
+                            ApplyPhase.APPLYING -> stringResource(R.string.apply_phase_applying)
+                            ApplyPhase.APPLIED_UNVERIFIED -> stringResource(R.string.apply_phase_unverified)
+                            ApplyPhase.OBSERVING -> stringResource(R.string.apply_phase_observing)
+                            ApplyPhase.CONFIRMED -> stringResource(R.string.apply_phase_confirmed)
+                            ApplyPhase.APPLY_FAILED -> stringResource(R.string.apply_phase_failed)
+                            ApplyPhase.RECOVERY_REQUIRED -> stringResource(R.string.error_recovery_required)
+                        }
                         QuietRow(
                             title = stringResource(R.string.home_profile_row),
+                            subtitle = applyLabel,
                             showDivider = false,
                             onClick = onNavigateProfiles,
                             trailing = {

@@ -577,7 +577,8 @@ class BootfiUnitTests {
 
     @Test
     fun profileRepository_migratesLegacyV1PresetToV2OnceAndPreservesCustomWireGuard() {
-        // 1. Legacy v1 built-in preset (AUTO rules with allowDirect = true, no external nodes) -> auto-upgraded to v2.
+        // 1. Legacy v1 built-in preset with user-customized rules & DNS -> D1 3-way migration preserves
+        //    user rules, Kill Switch, LAN, and DNS without silent override, while updating untouched factory nodes.
         val legacyStorage = InMemoryProfileStorage()
         val legacyV1 = ProfileConfig(
             profileId = BootfiDefaultPresets.PRESET_SERVICES_ID,
@@ -595,6 +596,7 @@ class BootfiUnitTests {
                 NodeConfig(
                     id = "compat_video",
                     name = "YouTube & Видео",
+                    priority = 10,
                     kind = NodeKind.LocalCompat(),
                 ),
                 NodeConfig.directDefault(),
@@ -603,19 +605,24 @@ class BootfiUnitTests {
         )
         legacyStorage.putString("active_profile_v1", BootfiJson.encodeToString(ProfileConfig.serializer(), legacyV1))
         val repo = ProfileRepository(legacyStorage, "org.bootfi.android")
-        val migrated = repo.loadActive()
+        val initRes = repo.initialize() as org.bootfi.android.model.ProfileLoadResult.Ready
+        val migrated = initRes.activeProfile
         assertEquals(BootfiDefaultPresets.PRESET_SERVICES_ID, migrated.profileId)
         assertEquals(4L, migrated.revision)
-        assertEquals(
-            AppRuleKind.MANDATORY_NODE,
-            migrated.appRules["com.google.android.youtube"]?.kind,
-        )
-        assertFalse(migrated.appRules["com.google.android.youtube"]?.allowDirect ?: true)
-        assertEquals(
-            "https://dns.quad9.net/dns-query",
-            (migrated.dns as DnsConfig.DoH).url,
-        )
-        assertEquals("3", legacyStorage.getString("preset_migration_ver"))
+        // User's AUTO rule and custom DNS must be preserved (never silently overwritten by preset upgrade).
+        assertEquals(AppRuleKind.AUTO, migrated.appRules["com.google.android.youtube"]?.kind)
+        assertTrue(migrated.appRules["com.google.android.youtube"]?.allowDirect ?: false)
+        assertEquals("https://dns.google/dns-query", (migrated.dns as DnsConfig.DoH).url)
+        // Untouched factory compat_video node updated to latest LocalCompat defaults.
+        val updatedVideo = migrated.nodes.first { it.id == "compat_video" }.kind as NodeKind.LocalCompat
+        assertTrue(updatedVideo.blockQuic443)
+        assertTrue(updatedVideo.httpHostMix)
+        assertNotNull(initRes.upgradeProposal)
+        assertEquals("4", legacyStorage.getString("preset_migration_ver"))
+
+        // Re-running initialize() is strictly idempotent (revision must not bump again).
+        val secondRes = repo.initialize() as org.bootfi.android.model.ProfileLoadResult.Ready
+        assertEquals(4L, secondRes.activeProfile.revision)
 
         // 2. Profile containing external WireGuard node MUST NEVER be overwritten even if sharing profileId.
         val customStorage = InMemoryProfileStorage()

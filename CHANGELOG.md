@@ -4,6 +4,20 @@
 
 ## [Unreleased]
 
+### Добавлено и улучшено
+
+- **Надёжность хранения, миграции и управления секретами (`ProfileContainerV2`, `ProfileSchemaCodec`, `PresetMigrationEngine`, `ProfileCommandExecutor`, `SecretStore`, `RecoveryScreen`):**
+  - Внедрены версионированный внутренний контейнер `ProfileContainerV2` с проверкой SHA-256 и атомарным staging-сохранением с read-back верификацией, строгий парсер `ProfileSchemaCodec` (`ignoreUnknownKeys = false` и отказ при неподдерживаемой `schema_version` в Android и Rust `bootfi-model`), а также bounded SAF I/O (`BoundedDocumentIo`: ограничение размера, глубины JSON `<= 16`, строгий UTF-8 и кооперативная отмена).
+  - Добавлены 3-стороннее обновление встроенных пресетов без перезаписи пользовательских правил/DNS/узлов (`PresetUpgradeProposal`) и сериализованный `ProfileCommandExecutor` с проверкой ревизии, журналом операций, ротацией неизменяемых `secretRef`, изоляцией импортированных секретных ссылок и TTL-ограниченным `Undo` без хранения сырых ключей.
+  - Повреждённые контейнеры, неподдерживаемая версия схемы или заблокированный `AndroidKeyStore` переводят интерфейс на `RecoveryScreen` без автоудаления данных и без запуска VPN на заводской конфигурации по умолчанию; `SecretStore` проверяет запись повторной расшифровкой и не удаляет ключи при сбое чтения или неполном листинге.
+- **Детерминированное применение политики, жизненный цикл TUN и единая проекция статусов (`ProfileApplyTracker`, `BootfiVpnService`, `OwnedTunFd`, `PolicyStrictnessGuard`, `BootfiSurfaceProjection`):**
+  - Внедрён `ProfileApplyTracker` с раздельными ревизиями (`desired` / `applied` / `confirmed`) и 60-секундным окном подтверждения по монотонным часам и признакам живого трафика/узлов перед записью `LastKnownGood`; `PolicyStrictnessGuard` запрашивает явное подтверждение при откате, ослабляющем ограничения безопасности.
+  - Команды `BootfiVpnService` сериализованы через `Channel<VpnCommand>` с конечным автоматом `VpnLifecycleStateMachine` (включая `AWAITING_PERMISSION`, `RECONFIGURING`, `STOPPING` и различие `USER_STOP` / `REVOKED_BY_SYSTEM`), однократным владельцем дескрипторов `OwnedTunFd` и каноническим `TunSignatureHash` по отсортированным пакетам.
+  - Единая проекция `BootfiSurfaceProjection` синхронизирует статус между главным экраном, приватным/обезличенным публичным уведомлением Android и Quick Settings Tile.
+- **Безопасный экспорт диагностики и обновление списков CF Proxy без побочных эффектов (`DiagnosticReportBuilder`, `CfProxyDomainUpdater`):**
+  - Удалена подмена диагностического отчёта экспортом полного профиля; добавлен pipeline сборки обезличенных диагностических отчётов по белому списку (`MINIMAL` / `STANDARD` / `EXTENDED`, `<= 64 KiB`) с защитой от гонок (`DiagnosticExportCoordinator`) и разделением UI-действий.
+  - Обновление списка доменов CF Proxy теперь загружает черновик `CfProxyRefreshDraft` с diff-предпросмотром (`+N / -M`) без автоматического включения моста, создания узлов или запуска `AutoTune`.
+
 ## [0.3.0] - 2026-12-13
 
 ### Добавлено и исправлено

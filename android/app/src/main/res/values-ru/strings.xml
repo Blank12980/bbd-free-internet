@@ -492,4 +492,91 @@
     <string name="net_tg_cf_proxy_saved">Настройки Cloudflare Proxy сохранены</string>
     <string name="net_tg_cf_proxy_refreshed_fmt">Список CF-доменов обновлён: %d</string>
     <string name="net_tg_cf_proxy_refresh_failed">Не удалось обновить список CF-доменов</string>
+
+    <string name="status_reconfiguring">Меняем настройки…</string>
+    <string name="status_stopping">Останавливаем…</string>
+    <string name="status_awaiting_permission">Нужно разрешение VPN</string>
+    <string name="notif_reconfiguring">Обновление настроек VPN…</string>
+    <string name="notif_stopping">Остановка BootFI…</string>
+    <string name="notif_public_active">BootFI VPN работает</string>
+    <string name="notif_public_transition">BootFI VPN обновляется</string>
+    <string name="notif_public_attention">BootFI требует внимания</string>
+    <string name="notif_public_stopped">BootFI VPN выключен</string>
+
+    <string name="error_vpn_revoked">Разрешение VPN было отозвано системой Android</string>
+    <string name="error_keystore_locked">Разблокируйте устройство для доступа к ключам узлов</string>
+    <string name="error_recovery_required">Перед запуском VPN требуется восстановление профиля</string>
+    <string name="action_allow_vpn">Разрешить VPN</string>
+    <string name="action_open_recovery">Открыть восстановление</string>
+    <string name="action_retry">Повторить</string>
+    <string name="action_compare">Сравнить</string>
+
+    <string name="apply_pending_title">Действуют прежние настройки</string>
+    <string name="apply_pending_body_fmt">В работе ревизия r%1$d, сохранена r%2$d.</string>
+    <string name="apply_phase_saved_stopped">Сохранено · применится при запуске</string>
+    <string name="apply_phase_applying">Применяется…</string>
+    <string name="apply_phase_unverified">Применено · ещё не проверено</string>
+    <string name="apply_phase_observing">Проверяем стабильность…</string>
+    <string name="apply_phase_confirmed">Подтверждено в работе</string>
+    <string name="apply_phase_failed">Не удалось применить</string>
+
+    <string name="diag_report_title">Диагностический отчёт</string>
+    <string name="diag_level_minimal">Минимальный</string>
+    <string name="diag_level_standard">Стандартный</string>
+    <string name="diag_level_extended">Расширенный</string>
+    <string name="diag_report_no_session">Активной сессии VPN нет</string>
+    <string name="diag_report_active_session">Активная сессия VPN</string>
+    <string name="diag_report_excludes_note">Ключи, пароли и полные настройки профиля не включаются.</string>
+    <string name="diag_report_meta_fmt">%1$s · %2$d Б</string>
+    <string name="diag_report_truncated_fmt">Сокращено %1$d старых событий для соблюдения лимита размера</string>
+    <string name="diag_report_building">Подготовка обезличенного отчёта…</string>
+    <string name="diag_report_failed">Не удалось подготовить отчёт</string>
+    <string name="diag_report_cancelled">Подготовка отчёта отменена</string>
+    <string name="diag_report_clipboard_note">Скопированный текст доступен другим приложениям через буфер обмена</string>
+    <string name="diag_report_extended_confirm_title">Включить расширенный состав?</string>
+    <string name="diag_report_extended_confirm_body">Расширенный уровень добавляет число правил, режим Kill Switch, тип DNS и MTU без ключей, пакетов приложений, IP и доменов.</string>
+
+    <string name="cf_draft_title">Обновление списка готово</string>
+    <string name="cf_draft_body_fmt">Источник: GitHub · получено %1$d доменов (+%2$d / -%3$d)</string>
+    <string name="cf_draft_apply">Применить список</string>
+    <string name="cf_draft_stale">Профиль изменился после загрузки; обновите список заново</string>
+
+    <string name="recovery_title">Не удалось открыть профиль</string>
+    <string name="recovery_title_locked">Хранилище временно закрыто</string>
+    <string name="recovery_title_unsupported">Неподдерживаемая версия профиля</string>
+    <string name="recovery_vpn_stopped">VPN не запущен. Исходные сохранённые данные оставлены без изменений.</string>
+    <string name="recovery_lockdown_note">Включён системный Lockdown: трафик без активного VPN может блокироваться Android.</string>
+    <string name="recovery_corrupt_body">Не удалось проверить сохранённый профиль. Выберите действие без потери исходной записи.</string>
+    <string name="recovery_unsupported_body_fmt">Обнаружена версия %1$d (поддерживается до %2$d). Обновите BootFI или создайте отдельный профиль.</string>
+    <string name="recovery_locked_body">Разблокируйте устройство, чтобы открыть настройки и повторить чтение.</string>
+    <string name="recovery_col_yours">Ваш выбор</string>
+    <string name="recovery_col_copy">Доступная копия</string>
+    <string name="recovery_unknown">Неизвестно</string>
+    <string name="recovery_restore_copy">Восстановить копию</string>
+    <string name="recovery_create_fresh">Создать новый отдельно</string>
+    <string name="recovery_choose_other">Выбрать другой профиль</string>
+    <string name="recovery_leave_off">Оставить VPN выключенным</string>
+
+    <string name="secret_status_unset">Не задан</string>
+    <string name="secret_status_saved">Сохранён в Keystore</string>
+    <string name="secret_status_replace">Будет заменён при сохранении</string>
+    <string name="secret_status_unavailable">Недоступен / закрыт</string>
+    <string name="secret_missing_badge">Требуется ключ</string>
+
+    <string name="profile_badge_selected">Выбран</string>
+    <string name="profile_badge_applied">Применён</string>
+    <string name="profile_badge_pending">Есть изменения</string>
+    <string name="import_conflict_new">Создать отдельный профиль</string>
+    <string name="import_conflict_replace">Заменить выбранный</string>
+    <string name="import_needs_keys_fmt">Импорт выполнен без локальных ключей. Задайте ключи для узлов: %1$d.</string>
+    <string name="preset_diff_title">Доступно обновление заводского пресета</string>
+    <string name="preset_diff_keep_mine">Оставить моё</string>
+    <string name="preset_diff_accept">Принять предложенное</string>
+    <string name="io_too_large">Файл превышает допустимый размер</string>
+    <string name="io_invalid_utf8">Файл не является корректным текстом UTF-8</string>
+    <string name="io_read_cancelled">Чтение файла отменено</string>
+    <string name="io_write_failed">Не удалось сохранить файл</string>
+    <string name="rollback_relax_title">Откат ослабляет ограничения безопасности</string>
+    <string name="rollback_relax_body_fmt">Подтверждённая ревизия r%1$d ослабляет текущие ограничения приватности или безопасности (%2$d). Продолжить откат?</string>
+    <string name="rollback_relax_confirm">Откатить всё равно</string>
 </resources>

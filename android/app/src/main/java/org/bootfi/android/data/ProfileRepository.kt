@@ -6,9 +6,20 @@ import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import org.bootfi.android.model.CURRENT_CONTAINER_VERSION
+import org.bootfi.android.model.CURRENT_PRESET_BASE_VERSION
+import org.bootfi.android.model.ConfirmedProfileSnapshot
 import org.bootfi.android.model.NodeKind
+import org.bootfi.android.model.OperationJournalEntry
+import org.bootfi.android.model.PresetUpgradeProposal
 import org.bootfi.android.model.ProfileConfig
+import org.bootfi.android.model.ProfileContainerV2
+import org.bootfi.android.model.ProfileLoadResult
+import org.bootfi.android.model.ProfilePresetOrigin
+import org.bootfi.android.model.RecoveryReason
+import org.bootfi.android.model.SUPPORTED_PROFILE_SCHEMA_VERSION
 import org.bootfi.android.model.ScopeConfig
+import org.bootfi.android.model.StoredProfileRecord
 import org.bootfi.android.model.StrategyControlMode
 import org.bootfi.android.model.TcpDesyncMode
 import java.security.MessageDigest
@@ -92,41 +103,112 @@ interface ProfileStorage {
     fun putString(key: String, value: String)
     fun getBoolean(key: String, default: Boolean): Boolean
     fun putBoolean(key: String, value: Boolean)
+    fun remove(key: String) {}
+    fun contains(key: String): Boolean = getString(key) != null
+    fun allKeys(): Set<String> = emptySet()
+    fun commitAll(writes: Map<String, String?>): Boolean {
+        for ((k, v) in writes) {
+            if (v == null) remove(k) else putString(k, v)
+        }
+        return true
+    }
 }
 
 class SharedPrefsProfileStorage(private val prefs: SharedPreferences) : ProfileStorage {
     override fun getString(key: String): String? = prefs.getString(key, null)
+
     override fun putString(key: String, value: String) {
         prefs.edit().putString(key, value).apply()
     }
 
     override fun getBoolean(key: String, default: Boolean): Boolean = prefs.getBoolean(key, default)
+
     override fun putBoolean(key: String, value: Boolean) {
         prefs.edit().putBoolean(key, value).apply()
+    }
+
+    override fun remove(key: String) {
+        prefs.edit().remove(key).apply()
+    }
+
+    override fun contains(key: String): Boolean = prefs.contains(key)
+
+    override fun allKeys(): Set<String> = prefs.all.keys.toSet()
+
+    override fun commitAll(writes: Map<String, String?>): Boolean {
+        val editor = prefs.edit()
+        for ((k, v) in writes) {
+            if (v == null) editor.remove(k) else editor.putString(k, v)
+        }
+        return editor.commit()
     }
 }
 
 class InMemoryProfileStorage : ProfileStorage {
     private val strings = linkedMapOf<String, String>()
     private val bools = linkedMapOf<String, Boolean>()
+    var failCommit: Boolean = false
+    val failOnWriteKeys = mutableSetOf<String>()
+    var throwOnRead: Boolean = false
 
-    override fun getString(key: String): String? = strings[key]
+    override fun getString(key: String): String? {
+        if (throwOnRead) throw IllegalStateException("storage_read_unavailable")
+        return strings[key]
+    }
+
     override fun putString(key: String, value: String) {
+        if (failCommit || key in failOnWriteKeys) return
         strings[key] = value
     }
 
-    override fun getBoolean(key: String, default: Boolean): Boolean = bools[key] ?: default
+    override fun getBoolean(key: String, default: Boolean): Boolean {
+        if (throwOnRead) throw IllegalStateException("storage_read_unavailable")
+        return bools[key] ?: default
+    }
+
     override fun putBoolean(key: String, value: Boolean) {
+        if (failCommit) return
         bools[key] = value
+    }
+
+    override fun remove(key: String) {
+        if (failCommit) return
+        strings.remove(key)
+        bools.remove(key)
+    }
+
+    override fun contains(key: String): Boolean {
+        if (throwOnRead) throw IllegalStateException("storage_read_unavailable")
+        return key in strings || key in bools
+    }
+
+    override fun allKeys(): Set<String> {
+        if (throwOnRead) throw IllegalStateException("storage_read_unavailable")
+        return (strings.keys + bools.keys).toSet()
+    }
+
+    override fun commitAll(writes: Map<String, String?>): Boolean {
+        if (failCommit) return false
+        for ((k, v) in writes) {
+            if (k in failOnWriteKeys) return false
+            if (v == null) {
+                strings.remove(k)
+            } else {
+                strings[k] = v
+            }
+        }
+        return true
     }
 }
 
 /**
- * Manages active and last-known-good `ProfileConfig` snapshots independently of `SecretStore`.
+ * Manages versioned `ProfileContainerV2` storage, safe 3-way preset migrations, per-profile
+ * confirmed snapshots, and corruption recovery independently of `SecretStore`.
  */
 class ProfileRepository(
     private val storage: ProfileStorage,
     private val ownPackageName: String,
+    private val clockMs: () -> Long = System::currentTimeMillis,
 ) {
     constructor(context: Context) : this(
         SharedPrefsProfileStorage(
@@ -135,103 +217,659 @@ class ProfileRepository(
         context.packageName,
     )
 
-    private fun isExternalNodeKind(kind: NodeKind): Boolean =
-        kind !is NodeKind.Direct && kind !is NodeKind.LocalCompat
+    private var cachedUpgradeProposal: PresetUpgradeProposal? = null
 
-    private fun ensureBuiltInPresetsMigrated() {
-        if (storage.getString(KEY_PRESET_MIGRATION_VER) == TARGET_PRESET_MIGRATION_VER) {
-            return
-        }
-        val activeRaw = storage.getString(KEY_ACTIVE_PROFILE)
-        if (activeRaw != null) {
-            runCatching { BootfiJson.decodeFromString<ProfileConfig>(activeRaw) }.getOrNull()?.let { prof ->
-                val spec = BootfiDefaultPresets.findById(prof.profileId)
-                if (spec != null && prof.nodes.none { isExternalNodeKind(it.kind) }) {
-                    val upgraded = ProfileSanitizer.stripOwnPackage(
-                        spec.profile.copy(revision = prof.revision + 1),
-                        ownPackageName,
+    /**
+     * Pure read of current storage state with zero writes or silent defaults on corruption.
+     */
+    fun loadState(secretStore: SecretStore? = null): ProfileLoadResult {
+        return try {
+            val containerRaw = storage.getString(KEY_CONTAINER_V2)
+            if (containerRaw != null) {
+                return evaluateExistingContainer(containerRaw, secretStore)
+            }
+
+            val keys = storage.allKeys()
+            val hasAnyLegacyMarker = listOf(
+                KEY_ACTIVE_PROFILE,
+                KEY_SAVED_PROFILES_LIST,
+                KEY_LAST_GOOD_PROFILE,
+                KEY_PRESET_MIGRATION_VER,
+                KEY_ONBOARDING_DONE,
+                KEY_CONTAINER_V2_PREV,
+            ).any { it in keys || storage.contains(it) }
+
+            if (!hasAnyLegacyMarker) {
+                return ProfileLoadResult.FirstRun
+            }
+
+            val legacyActiveRaw = storage.getString(KEY_ACTIVE_PROFILE)
+            if (legacyActiveRaw.isNullOrBlank()) {
+                return buildLegacyNeedsRecovery(
+                    reason = RecoveryReason.MISSING_ACTIVE_PROFILE,
+                    detailCode = "active_profile_missing",
+                )
+            }
+
+            when (val decoded = ProfileSchemaCodec.decodePortableProfile(legacyActiveRaw, ownPackageName)) {
+                is ProfileDecodeResult.UnsupportedVersion ->
+                    ProfileLoadResult.UnsupportedVersion(
+                        foundVersion = decoded.foundVersion,
+                        supportedVersion = decoded.maxSupported,
+                        preservedRawBackup = true,
                     )
-                    storage.putString(KEY_ACTIVE_PROFILE, BootfiJson.encodeToString(upgraded))
+                is ProfileDecodeResult.TooLarge,
+                is ProfileDecodeResult.Invalid,
+                -> buildLegacyNeedsRecovery(
+                    reason = RecoveryReason.CORRUPT_ACTIVE_PROFILE,
+                    detailCode = when (decoded) {
+                        is ProfileDecodeResult.Invalid -> decoded.code
+                        is ProfileDecodeResult.TooLarge -> "document_too_large"
+                        else -> "corrupt_active_profile"
+                    },
+                )
+                is ProfileDecodeResult.Ok -> {
+                    val savedRaw = storage.getString(KEY_SAVED_PROFILES_LIST)
+                    if (savedRaw != null) {
+                        val listDecoded = runCatching {
+                            BootfiStrictJson.decodeFromString<List<ProfileConfig>>(savedRaw)
+                        }.getOrNull()
+                        if (listDecoded == null) {
+                            return buildLegacyNeedsRecovery(
+                                reason = RecoveryReason.CORRUPT_CONTAINER,
+                                detailCode = "corrupt_saved_profiles_list",
+                                candidateFallback = decoded.profile,
+                                originalKnown = true,
+                            )
+                        }
+                    }
+                    val migrated = computeLegacyMigrationContainer(decoded.profile)
+                    buildReadyFromContainer(migrated.container, migrated.proposal, secretStore, autoRecovered = false)
                 }
             }
+        } catch (_: Throwable) {
+            ProfileLoadResult.StorageUnavailable("storage_read_error")
         }
-        val listRaw = storage.getString(KEY_SAVED_PROFILES_LIST)
-        if (listRaw != null) {
-            runCatching { BootfiJson.decodeFromString<List<ProfileConfig>>(listRaw) }.getOrNull()?.let { list ->
-                val updatedList = list.map { prof ->
-                    val spec = BootfiDefaultPresets.findById(prof.profileId)
-                    if (spec != null && prof.nodes.none { isExternalNodeKind(it.kind) }) {
-                        ProfileSanitizer.stripOwnPackage(
-                            spec.profile.copy(revision = prof.revision + 1),
-                            ownPackageName,
-                        )
-                    } else {
-                        prof
+    }
+
+    /**
+     * Explicit idempotent initialization step that creates initial container on true first run
+     * or persists migrated v2 container using atomic write + read-back verification.
+     */
+    fun initialize(secretStore: SecretStore? = null): ProfileLoadResult {
+        val current = loadState(secretStore)
+        return when (current) {
+            ProfileLoadResult.FirstRun -> {
+                val initialProfile = ProfileSanitizer.stripOwnPackage(
+                    BootfiDefaultPresets.defaultServicesProfile(),
+                    ownPackageName,
+                )
+                val initialRecord = StoredProfileRecord(
+                    profile = initialProfile,
+                    userRevision = initialProfile.revision,
+                    presetOrigin = ProfilePresetOrigin(
+                        presetId = BootfiDefaultPresets.PRESET_SERVICES_ID,
+                        basePresetVersion = CURRENT_PRESET_BASE_VERSION,
+                    ),
+                    updatedAtMs = clockMs(),
+                )
+                val container = ProfileContainerV2(
+                    containerVersion = CURRENT_CONTAINER_VERSION,
+                    generation = 1L,
+                    activeProfileId = initialProfile.profileId,
+                    profiles = listOf(initialRecord),
+                )
+                val ok = commitContainerAtomically(container, prevContainerRaw = null)
+                if (!ok) {
+                    ProfileLoadResult.StorageUnavailable("initial_container_commit_failed")
+                } else {
+                    loadState(secretStore)
+                }
+            }
+            is ProfileLoadResult.Ready -> {
+                if (storage.getString(KEY_CONTAINER_V2) == null) {
+                    val legacyActiveRaw = storage.getString(KEY_ACTIVE_PROFILE)
+                    if (legacyActiveRaw != null) {
+                        val decoded = ProfileSchemaCodec.decodePortableProfile(legacyActiveRaw, ownPackageName)
+                        if (decoded is ProfileDecodeResult.Ok) {
+                            val migrated = computeLegacyMigrationContainer(decoded.profile)
+                            cachedUpgradeProposal = migrated.proposal
+                            val committed = commitContainerAtomically(
+                                migrated.container,
+                                prevContainerRaw = null,
+                                extraWrites = mapOf(
+                                    KEY_PRESET_MIGRATION_VER to CURRENT_PRESET_BASE_VERSION.toString(),
+                                ),
+                            )
+                            if (!committed) {
+                                return ProfileLoadResult.StorageUnavailable("migration_commit_failed")
+                            }
+                        }
                     }
                 }
-                storage.putString(KEY_SAVED_PROFILES_LIST, BootfiJson.encodeToString(updatedList))
+                loadState(secretStore)
+            }
+            else -> current
+        }
+    }
+
+    private fun evaluateExistingContainer(
+        raw: String,
+        secretStore: SecretStore?,
+    ): ProfileLoadResult {
+        val parsed = runCatching { BootfiStrictJson.decodeFromString<ProfileContainerV2>(raw) }.getOrNull()
+            ?: return recoverOrRequestUserForCorruptContainer("corrupt_container_json", raw)
+
+        if (parsed.containerVersion > CURRENT_CONTAINER_VERSION || parsed.containerVersion < 1) {
+            return ProfileLoadResult.UnsupportedVersion(
+                foundVersion = parsed.containerVersion,
+                supportedVersion = CURRENT_CONTAINER_VERSION,
+                preservedRawBackup = true,
+            )
+        }
+        if (!ProfileSchemaCodec.verifyContainerChecksum(parsed)) {
+            return recoverOrRequestUserForCorruptContainer("checksum_mismatch", raw)
+        }
+
+        val activeRec = parsed.profiles.firstOrNull { it.profile.profileId == parsed.activeProfileId }
+            ?: return recoverOrRequestUserForCorruptContainer("missing_active_profile", raw)
+
+        if (activeRec.profile.schemaVersion > SUPPORTED_PROFILE_SCHEMA_VERSION || activeRec.profile.schemaVersion < 1) {
+            return ProfileLoadResult.UnsupportedVersion(
+                foundVersion = activeRec.profile.schemaVersion,
+                supportedVersion = SUPPORTED_PROFILE_SCHEMA_VERSION,
+                preservedRawBackup = true,
+            )
+        }
+
+        return buildReadyFromContainer(parsed, cachedUpgradeProposal, secretStore, autoRecovered = false)
+    }
+
+    private fun recoverOrRequestUserForCorruptContainer(
+        detailCode: String,
+        rawCorrupt: String,
+    ): ProfileLoadResult {
+        val prevRaw = storage.getString(KEY_CONTAINER_V2_PREV)
+        val prevContainer = prevRaw?.let {
+            runCatching { BootfiStrictJson.decodeFromString<ProfileContainerV2>(it) }.getOrNull()
+        }?.takeIf { ProfileSchemaCodec.verifyContainerChecksum(it) }
+
+        val tmpRaw = storage.getString(KEY_CONTAINER_V2_TMP)
+        val tmpContainer = tmpRaw?.let {
+            runCatching { BootfiStrictJson.decodeFromString<ProfileContainerV2>(it) }.getOrNull()
+        }?.takeIf { ProfileSchemaCodec.verifyContainerChecksum(it) }
+
+        // If an atomic commit crashed while writing KEY_CONTAINER_V2 after validating tmpContainer,
+        // only auto-restore if tmpContainer was a verified equivalent/valid pending commit;
+        // otherwise require explicit user decision via RecoveryScreen (D3).
+        val prevActive = prevContainer?.profiles?.firstOrNull {
+            it.profile.profileId == prevContainer.activeProfileId
+        }?.profile
+        val legacyGood = readReadableLegacyLastGood()
+        val candidate = prevActive ?: tmpContainer?.profiles?.firstOrNull {
+            it.profile.profileId == tmpContainer.activeProfileId
+        }?.profile ?: legacyGood
+
+        val available = prevContainer?.profiles?.map { it.profile }.orEmpty()
+            .ifEmpty { readReadableLegacyList() }
+
+        val reason = if (detailCode == "checksum_mismatch") {
+            RecoveryReason.CHECKSUM_MISMATCH
+        } else if (detailCode == "missing_active_profile") {
+            RecoveryReason.MISSING_ACTIVE_PROFILE
+        } else {
+            RecoveryReason.CORRUPT_CONTAINER
+        }
+        return ProfileLoadResult.NeedsRecovery(
+            reason = reason,
+            detailCode = detailCode,
+            candidateCopy = candidate,
+            candidateSource = when {
+                prevActive != null -> "previous_container_generation"
+                legacyGood != null -> "last_known_good"
+                else -> null
+            },
+            differences = emptyList(),
+            originalRestrictionKnown = false,
+            availableSavedProfiles = available,
+            preservedRawBackup = rawCorrupt.isNotEmpty(),
+        )
+    }
+
+    private fun buildLegacyNeedsRecovery(
+        reason: RecoveryReason,
+        detailCode: String,
+        candidateFallback: ProfileConfig? = null,
+        originalKnown: Boolean = false,
+    ): ProfileLoadResult.NeedsRecovery {
+        val lastGood = readReadableLegacyLastGood()
+        val savedList = readReadableLegacyList()
+        val candidate = candidateFallback ?: lastGood ?: savedList.firstOrNull()
+        val candidateSource = when {
+            candidateFallback != null -> "active_profile"
+            lastGood != null -> "last_known_good"
+            savedList.isNotEmpty() -> "saved_profiles"
+            else -> null
+        }
+        return ProfileLoadResult.NeedsRecovery(
+            reason = reason,
+            detailCode = detailCode,
+            candidateCopy = candidate,
+            candidateSource = candidateSource,
+            differences = emptyList(),
+            originalRestrictionKnown = originalKnown,
+            availableSavedProfiles = savedList,
+            preservedRawBackup = true,
+        )
+    }
+
+    private fun readReadableLegacyLastGood(): ProfileConfig? {
+        val raw = storage.getString(KEY_LAST_GOOD_PROFILE) ?: return null
+        return (ProfileSchemaCodec.decodePortableProfile(raw, ownPackageName) as? ProfileDecodeResult.Ok)?.profile
+    }
+
+    private fun readReadableLegacyList(): List<ProfileConfig> {
+        val raw = storage.getString(KEY_SAVED_PROFILES_LIST) ?: return emptyList()
+        val list = runCatching { BootfiJson.decodeFromString<List<ProfileConfig>>(raw) }.getOrNull()
+            ?: return emptyList()
+        return list.map { ProfileSanitizer.stripOwnPackage(it, ownPackageName) }
+    }
+
+    private data class LegacyMigrationBundle(
+        val container: ProfileContainerV2,
+        val proposal: PresetUpgradeProposal?,
+    )
+
+    private fun computeLegacyMigrationContainer(activeRawProfile: ProfileConfig): LegacyMigrationBundle {
+        val prevVer = storage.getString(KEY_PRESET_MIGRATION_VER)?.toIntOrNull()
+        val savedListRaw = readReadableLegacyList()
+        val legacyLastGood = readReadableLegacyLastGood()
+
+        val allRawProfiles = buildList {
+            add(ProfileSanitizer.stripOwnPackage(activeRawProfile, ownPackageName))
+            for (p in savedListRaw) {
+                if (none { it.profileId == p.profileId }) {
+                    add(p)
+                }
             }
         }
-        storage.putString(KEY_PRESET_MIGRATION_VER, TARGET_PRESET_MIGRATION_VER)
+
+        var activeProposal: PresetUpgradeProposal? = null
+        val records = allRawProfiles.map { prof ->
+            val presetSpec = BootfiDefaultPresets.findById(prof.profileId)
+            if (presetSpec != null) {
+                val baseVer = prevVer ?: 1
+                val oldBase = PresetMigrationEngine.knownOldBaseFor(prof.profileId, baseVer)
+                val outcome = PresetMigrationEngine.threeWayMigrateBuiltinPreset(
+                    current = prof,
+                    oldBase = oldBase,
+                    newBase = presetSpec.profile,
+                    existingOrigin = null,
+                )
+                if (prof.profileId == activeRawProfile.profileId) {
+                    activeProposal = outcome.proposal
+                }
+                StoredProfileRecord(
+                    profile = ProfileSanitizer.stripOwnPackage(outcome.profile, ownPackageName),
+                    userRevision = outcome.profile.revision,
+                    presetOrigin = outcome.origin,
+                    updatedAtMs = clockMs(),
+                )
+            } else {
+                StoredProfileRecord(
+                    profile = prof,
+                    userRevision = prof.revision,
+                    presetOrigin = null,
+                    updatedAtMs = clockMs(),
+                )
+            }
+        }
+
+        val lastGoodMap = linkedMapOf<String, ConfirmedProfileSnapshot>()
+        if (legacyLastGood != null) {
+            val matching = records.firstOrNull { it.profile.profileId == legacyLastGood.profileId }
+            if (matching != null) {
+                lastGoodMap[legacyLastGood.profileId] = ConfirmedProfileSnapshot(
+                    profileId = legacyLastGood.profileId,
+                    userRevision = legacyLastGood.revision,
+                    policyVersion = 0L,
+                    confirmedAtMs = 0L,
+                    profile = legacyLastGood,
+                    secretRefs = ProfileSanitizer.collectSecretRefs(legacyLastGood),
+                )
+            }
+        }
+
+        val container = ProfileContainerV2(
+            containerVersion = CURRENT_CONTAINER_VERSION,
+            generation = 1L,
+            activeProfileId = activeRawProfile.profileId,
+            profiles = records,
+            lastKnownGoodByProfileId = lastGoodMap,
+            legacyBackupPreserved = true,
+        )
+        return LegacyMigrationBundle(container, activeProposal)
+    }
+
+    private fun buildReadyFromContainer(
+        container: ProfileContainerV2,
+        proposal: PresetUpgradeProposal?,
+        secretStore: SecretStore?,
+        autoRecovered: Boolean,
+    ): ProfileLoadResult.Ready {
+        val activeRec = container.profiles.first { it.profile.profileId == container.activeProfileId }
+        val sanitizedActive = ProfileSanitizer.stripOwnPackage(activeRec.profile, ownPackageName)
+        val missingRefs = if (secretStore != null) {
+            val refs = ProfileSanitizer.collectSecretRefs(sanitizedActive)
+            when (val res = secretStore.exportForNativeChecked(refs)) {
+                is SecretExportResult.Ok -> emptySet()
+                is SecretExportResult.Incomplete ->
+                    res.missingRefs + res.temporarilyUnavailableRefs + res.corruptedRefs
+            }
+        } else {
+            emptySet()
+        }
+        return ProfileLoadResult.Ready(
+            activeProfile = sanitizedActive,
+            activeRecord = activeRec.copy(profile = sanitizedActive),
+            allProfiles = container.profiles.map {
+                it.copy(profile = ProfileSanitizer.stripOwnPackage(it.profile, ownPackageName))
+            },
+            lastKnownGood = container.lastKnownGoodByProfileId[sanitizedActive.profileId],
+            upgradeProposal = proposal,
+            autoRecoveredFromBackup = autoRecovered,
+            missingSecretRefs = missingRefs,
+        )
+    }
+
+    fun loadContainerOrNull(): ProfileContainerV2? {
+        val raw = storage.getString(KEY_CONTAINER_V2) ?: return null
+        val parsed = runCatching { BootfiStrictJson.decodeFromString<ProfileContainerV2>(raw) }.getOrNull()
+            ?: return null
+        return parsed.takeIf {
+            it.containerVersion in 1..CURRENT_CONTAINER_VERSION &&
+                ProfileSchemaCodec.verifyContainerChecksum(it)
+        }
+    }
+
+    fun commitContainerAtomically(
+        nextContainer: ProfileContainerV2,
+        prevContainerRaw: String? = storage.getString(KEY_CONTAINER_V2),
+        extraWrites: Map<String, String?> = emptyMap(),
+    ): Boolean {
+        val signed = nextContainer.copy(
+            checksumSha256 = ProfileSchemaCodec.computeContainerChecksum(nextContainer),
+        )
+        val encoded = BootfiStrictJson.encodeToString(signed)
+        val stageWrites = linkedMapOf<String, String?>(
+            KEY_CONTAINER_V2_TMP to encoded,
+        )
+        if (!storage.commitAll(stageWrites)) {
+            return false
+        }
+        val stageCheck = storage.getString(KEY_CONTAINER_V2_TMP)
+        if (stageCheck != encoded) {
+            return false
+        }
+
+        val publishWrites = linkedMapOf<String, String?>(
+            KEY_CONTAINER_V2 to encoded,
+            KEY_CONTAINER_V2_TMP to null,
+        )
+        if (prevContainerRaw != null) {
+            publishWrites[KEY_CONTAINER_V2_PREV] = prevContainerRaw
+        }
+        publishWrites.putAll(extraWrites)
+        if (!storage.commitAll(publishWrites)) {
+            return false
+        }
+        val readBack = storage.getString(KEY_CONTAINER_V2) ?: return false
+        val verified = runCatching { BootfiStrictJson.decodeFromString<ProfileContainerV2>(readBack) }.getOrNull()
+            ?: return false
+        return ProfileSchemaCodec.verifyContainerChecksum(verified) &&
+            verified.generation == signed.generation
+    }
+
+    fun readOperationJournal(): OperationJournalEntry? {
+        val raw = storage.getString(KEY_OP_JOURNAL) ?: return null
+        return runCatching { BootfiStrictJson.decodeFromString<OperationJournalEntry>(raw) }.getOrNull()
+    }
+
+    fun writeOperationJournal(entry: OperationJournalEntry?): Boolean =
+        storage.commitAll(
+            mapOf(
+                KEY_OP_JOURNAL to entry?.let { BootfiStrictJson.encodeToString(it) },
+            ),
+        )
+
+    fun collectAllLiveSecretRefs(extraProfiles: List<ProfileConfig> = emptyList()): Pair<Set<String>, Boolean> {
+        val container = loadContainerOrNull()
+            ?: return emptySet<String>() to false
+        val refs = linkedSetOf<String>()
+        container.profiles.forEach { refs += ProfileSanitizer.collectSecretRefs(it.profile) }
+        container.lastKnownGoodByProfileId.values.forEach { refs += it.secretRefs }
+        storage.getString(KEY_CONTAINER_V2_PREV)?.let { prevRaw ->
+            val prev = runCatching { BootfiStrictJson.decodeFromString<ProfileContainerV2>(prevRaw) }.getOrNull()
+            prev?.profiles?.forEach { refs += ProfileSanitizer.collectSecretRefs(it.profile) }
+            prev?.lastKnownGoodByProfileId?.values?.forEach { refs += it.secretRefs }
+        }
+        extraProfiles.forEach { refs += ProfileSanitizer.collectSecretRefs(it) }
+        return refs to true
+    }
+
+    fun dismissUpgradeProposal() {
+        cachedUpgradeProposal = null
     }
 
     fun loadActive(): ProfileConfig {
-        ensureBuiltInPresetsMigrated()
-        val raw = storage.getString(KEY_ACTIVE_PROFILE)
-            ?: return BootfiDefaultPresets.defaultServicesProfile()
-        return runCatching {
-            ProfileSanitizer.stripOwnPackage(
-                BootfiJson.decodeFromString<ProfileConfig>(raw),
-                ownPackageName,
-            )
-        }.getOrElse { BootfiDefaultPresets.defaultServicesProfile() }
+        val res = initialize()
+        return when (res) {
+            is ProfileLoadResult.Ready -> res.activeProfile
+            else -> ProfileSanitizer.stripOwnPackage(BootfiDefaultPresets.defaultServicesProfile(), ownPackageName)
+        }
     }
 
-    fun loadLastKnownGood(): ProfileConfig? {
+    fun loadLastKnownGood(profileId: String? = null): ProfileConfig? {
+        val container = loadContainerOrNull()
+        if (container != null) {
+            val targetId = profileId ?: container.activeProfileId
+            return container.lastKnownGoodByProfileId[targetId]?.profile
+        }
         val raw = storage.getString(KEY_LAST_GOOD_PROFILE) ?: return null
-        return runCatching {
-            ProfileSanitizer.stripOwnPackage(
-                BootfiJson.decodeFromString<ProfileConfig>(raw),
-                ownPackageName,
-            )
-        }.getOrNull()
+        val parsed = (ProfileSchemaCodec.decodePortableProfile(raw, ownPackageName) as? ProfileDecodeResult.Ok)?.profile
+            ?: return null
+        return if (profileId == null || parsed.profileId == profileId) parsed else null
+    }
+
+    fun loadConfirmedSnapshot(profileId: String? = null): ConfirmedProfileSnapshot? {
+        val container = loadContainerOrNull() ?: return null
+        val targetId = profileId ?: container.activeProfileId
+        return container.lastKnownGoodByProfileId[targetId]
     }
 
     fun saveActive(profile: ProfileConfig, markLastKnownGood: Boolean = false): ProfileConfig {
+        val existing = loadContainerOrNull()
+        if (existing == null) {
+            initialize()
+        }
+        val base = loadContainerOrNull()
         val sanitized = ProfileSanitizer.stripOwnPackage(
             profile.copy(revision = profile.revision + 1),
             ownPackageName,
         )
-        val encoded = BootfiJson.encodeToString(sanitized)
-        storage.putString(KEY_ACTIVE_PROFILE, encoded)
-        if (markLastKnownGood) {
-            storage.putString(KEY_LAST_GOOD_PROFILE, encoded)
+        if (base != null) {
+            val idx = base.profiles.indexOfFirst { it.profile.profileId == sanitized.profileId }
+            val existingOrigin = if (idx >= 0) base.profiles[idx].presetOrigin else null
+            val record = StoredProfileRecord(
+                profile = sanitized,
+                userRevision = sanitized.revision,
+                presetOrigin = existingOrigin,
+                updatedAtMs = clockMs(),
+            )
+            val updatedProfiles = if (idx >= 0) {
+                base.profiles.toMutableList().apply { this[idx] = record }
+            } else {
+                base.profiles + record
+            }
+            val updatedGood = if (markLastKnownGood) {
+                base.lastKnownGoodByProfileId + (
+                    sanitized.profileId to ConfirmedProfileSnapshot(
+                        profileId = sanitized.profileId,
+                        userRevision = sanitized.revision,
+                        policyVersion = 0L,
+                        confirmedAtMs = clockMs(),
+                        profile = sanitized,
+                        secretRefs = ProfileSanitizer.collectSecretRefs(sanitized),
+                    )
+                )
+            } else {
+                base.lastKnownGoodByProfileId
+            }
+            val next = base.copy(
+                generation = base.generation + 1,
+                activeProfileId = sanitized.profileId,
+                profiles = updatedProfiles,
+                lastKnownGoodByProfileId = updatedGood,
+            )
+            commitContainerAtomically(next)
+        } else {
+            val encoded = BootfiJson.encodeToString(sanitized)
+            storage.putString(KEY_ACTIVE_PROFILE, encoded)
+            if (markLastKnownGood) {
+                storage.putString(KEY_LAST_GOOD_PROFILE, encoded)
+            }
         }
         return sanitized
     }
 
-    fun markCurrentAsLastKnownGood() {
-        storage.getString(KEY_ACTIVE_PROFILE)?.let { encoded ->
-            storage.putString(KEY_LAST_GOOD_PROFILE, encoded)
-        }
+    fun markProfileAsLastKnownGood(
+        confirmedProfile: ProfileConfig,
+        policyVersion: Long,
+        confirmedAtMs: Long = clockMs(),
+    ): Boolean {
+        val container = loadContainerOrNull() ?: return false
+        val clean = ProfileSanitizer.stripOwnPackage(confirmedProfile, ownPackageName)
+        val snap = ConfirmedProfileSnapshot(
+            profileId = clean.profileId,
+            userRevision = clean.revision,
+            policyVersion = policyVersion,
+            confirmedAtMs = confirmedAtMs,
+            profile = clean,
+            secretRefs = ProfileSanitizer.collectSecretRefs(clean),
+        )
+        val next = container.copy(
+            generation = container.generation + 1,
+            lastKnownGoodByProfileId = container.lastKnownGoodByProfileId + (clean.profileId to snap),
+        )
+        return commitContainerAtomically(next)
     }
 
-    fun rollbackToLastKnownGood(): ProfileConfig? {
-        val good = loadLastKnownGood() ?: return null
+    fun markCurrentAsLastKnownGood() {
+        val container = loadContainerOrNull() ?: return
+        val active = container.profiles.firstOrNull { it.profile.profileId == container.activeProfileId }?.profile ?: return
+        markProfileAsLastKnownGood(active, policyVersion = 0L)
+    }
+
+    fun rollbackToLastKnownGood(profileId: String? = null): ProfileConfig? {
+        val container = loadContainerOrNull()
+        if (container != null) {
+            val targetId = profileId ?: container.activeProfileId
+            val snap = container.lastKnownGoodByProfileId[targetId] ?: return null
+            val restored = ProfileSanitizer.stripOwnPackage(
+                snap.profile.copy(revision = maxOf(snap.profile.revision, snap.userRevision) + 1),
+                ownPackageName,
+            )
+            val idx = container.profiles.indexOfFirst { it.profile.profileId == targetId }
+            val nextRecord = StoredProfileRecord(
+                profile = restored,
+                userRevision = restored.revision,
+                presetOrigin = if (idx >= 0) container.profiles[idx].presetOrigin else null,
+                updatedAtMs = clockMs(),
+            )
+            val nextProfiles = if (idx >= 0) {
+                container.profiles.toMutableList().apply { this[idx] = nextRecord }
+            } else {
+                container.profiles + nextRecord
+            }
+            val ok = commitContainerAtomically(
+                container.copy(
+                    generation = container.generation + 1,
+                    activeProfileId = restored.profileId,
+                    profiles = nextProfiles,
+                ),
+            )
+            return if (ok) restored else null
+        }
+        val good = loadLastKnownGood(profileId) ?: return null
         val encoded = BootfiJson.encodeToString(good)
         storage.putString(KEY_ACTIVE_PROFILE, encoded)
         return good
     }
 
+    fun restoreCandidateAfterCorruption(
+        candidate: ProfileConfig,
+        clearQuarantine: Boolean = true,
+    ): Result<ProfileConfig> {
+        val clean = ProfileSanitizer.stripOwnPackage(candidate, ownPackageName)
+        val existing = loadContainerOrNull()
+        val prevRaw = storage.getString(KEY_CONTAINER_V2)
+        val quarantineWrites = if (clearQuarantine) {
+            mapOf(KEY_QUARANTINE_CORRUPT_RAW to null)
+        } else {
+            emptyMap()
+        }
+        val nextRecord = StoredProfileRecord(
+            profile = clean,
+            userRevision = clean.revision,
+            presetOrigin = null,
+            updatedAtMs = clockMs(),
+        )
+        val nextContainer = if (existing != null) {
+            val others = existing.profiles.filterNot { it.profile.profileId == clean.profileId }
+            existing.copy(
+                generation = existing.generation + 1,
+                activeProfileId = clean.profileId,
+                profiles = others + nextRecord,
+            )
+        } else {
+            ProfileContainerV2(
+                containerVersion = CURRENT_CONTAINER_VERSION,
+                generation = 1L,
+                activeProfileId = clean.profileId,
+                profiles = listOf(nextRecord),
+                legacyBackupPreserved = true,
+            )
+        }
+        val committed = commitContainerAtomically(
+            nextContainer = nextContainer,
+            prevContainerRaw = if (existing != null) prevRaw else null,
+            extraWrites = quarantineWrites + mapOf(
+                KEY_PRESET_MIGRATION_VER to CURRENT_PRESET_BASE_VERSION.toString(),
+            ),
+        )
+        return if (committed) {
+            Result.success(clean)
+        } else {
+            Result.failure(IllegalStateException("recovery_commit_failed"))
+        }
+    }
+
     fun exportProfileJson(profile: ProfileConfig): String =
         BootfiPrettyJson.encodeToString(ProfileSanitizer.stripOwnPackage(profile, ownPackageName))
 
-    fun parseImportedProfile(json: String): Result<ProfileConfig> = runCatching {
-        ProfileSanitizer.stripOwnPackage(
-            BootfiJson.decodeFromString<ProfileConfig>(json),
-            ownPackageName,
-        )
-    }
+    fun parseImportedProfile(json: String): Result<ProfileConfig> =
+        when (val decoded = ProfileSchemaCodec.decodePortableProfile(json, ownPackageName)) {
+            is ProfileDecodeResult.Ok -> Result.success(decoded.profile)
+            is ProfileDecodeResult.UnsupportedVersion -> Result.failure(
+                IllegalArgumentException("Unsupported profile schema_version ${decoded.foundVersion}"),
+            )
+            is ProfileDecodeResult.TooLarge -> Result.failure(
+                IllegalArgumentException("Profile exceeds max size (${decoded.maxBytes} bytes)"),
+            )
+            is ProfileDecodeResult.Invalid -> Result.failure(
+                IllegalArgumentException(decoded.message),
+            )
+        }
 
     fun isOnboardingDone(): Boolean = storage.getBoolean(KEY_ONBOARDING_DONE, false)
 
@@ -289,35 +927,59 @@ class ProfileRepository(
     }
 
     fun listSavedProfiles(): List<ProfileConfig> {
-        ensureBuiltInPresetsMigrated()
-        val raw = storage.getString(KEY_SAVED_PROFILES_LIST)
-        val parsed = raw?.let {
-            runCatching { BootfiJson.decodeFromString<List<ProfileConfig>>(it) }.getOrNull()
-        }.orEmpty()
-        val active = loadActive()
-        return if (parsed.any { it.profileId == active.profileId }) {
-            parsed.map { if (it.profileId == active.profileId) active else it }
-        } else {
-            listOf(active) + parsed
+        val state = initialize()
+        return when (state) {
+            is ProfileLoadResult.Ready -> state.allProfiles.map { it.profile }
+            is ProfileLoadResult.NeedsRecovery -> state.availableSavedProfiles
+            else -> emptyList()
         }
     }
 
     fun saveNamedProfile(profile: ProfileConfig) {
         val clean = ProfileSanitizer.stripOwnPackage(profile, ownPackageName)
-        val current = listSavedProfiles().filterNot { it.profileId == clean.profileId } + clean
-        storage.putString(KEY_SAVED_PROFILES_LIST, BootfiJson.encodeToString(current))
+        val base = loadContainerOrNull() ?: run {
+            initialize()
+            loadContainerOrNull()
+        } ?: return
+        val idx = base.profiles.indexOfFirst { it.profile.profileId == clean.profileId }
+        val existingOrigin = if (idx >= 0) base.profiles[idx].presetOrigin else null
+        val rec = StoredProfileRecord(
+            profile = clean,
+            userRevision = clean.revision,
+            presetOrigin = existingOrigin,
+            updatedAtMs = clockMs(),
+        )
+        val nextProfiles = if (idx >= 0) {
+            base.profiles.toMutableList().apply { this[idx] = rec }
+        } else {
+            base.profiles + rec
+        }
+        commitContainerAtomically(
+            base.copy(
+                generation = base.generation + 1,
+                profiles = nextProfiles,
+            ),
+        )
     }
 
     fun switchToProfile(profileId: String): ProfileConfig? {
-        val found = listSavedProfiles().firstOrNull { it.profileId == profileId } ?: return null
-        return saveActive(found, markLastKnownGood = false)
+        val base = loadContainerOrNull() ?: return null
+        val target = base.profiles.firstOrNull { it.profile.profileId == profileId }?.profile ?: return null
+        return saveActive(target, markLastKnownGood = false)
     }
 
     fun deleteSavedProfile(profileId: String) {
-        val active = loadActive()
-        if (profileId == active.profileId) return
-        val remaining = listSavedProfiles().filterNot { it.profileId == profileId }
-        storage.putString(KEY_SAVED_PROFILES_LIST, BootfiJson.encodeToString(remaining))
+        val base = loadContainerOrNull() ?: return
+        if (profileId == base.activeProfileId) return
+        val nextProfiles = base.profiles.filterNot { it.profile.profileId == profileId }
+        val nextLkg = base.lastKnownGoodByProfileId - profileId
+        commitContainerAtomically(
+            base.copy(
+                generation = base.generation + 1,
+                profiles = nextProfiles,
+                lastKnownGoodByProfileId = nextLkg,
+            ),
+        )
     }
 
     fun saveLearnedNetworkStrategy(networkKey: String, strategy: LearnedNetworkStrategy) {
@@ -349,7 +1011,12 @@ class ProfileRepository(
         storage.putString(KEY_LEARNED_NET_STRATEGIES, "{}")
     }
 
-    private companion object {
+    companion object {
+        const val KEY_CONTAINER_V2 = "profile_container_v2"
+        const val KEY_CONTAINER_V2_PREV = "profile_container_v2_prev"
+        const val KEY_CONTAINER_V2_TMP = "profile_container_v2_tmp"
+        const val KEY_QUARANTINE_CORRUPT_RAW = "corrupt_profile_quarantine_v1"
+        const val KEY_OP_JOURNAL = "profile_op_journal_v1"
         const val KEY_ACTIVE_PROFILE = "active_profile_v1"
         const val KEY_LAST_GOOD_PROFILE = "last_good_profile_v1"
         const val KEY_ONBOARDING_DONE = "onboarding_done_v1"
@@ -362,7 +1029,7 @@ class ProfileRepository(
         const val KEY_DEV_MODE_ENABLED = "dev_mode_enabled_v1"
         const val KEY_STRATEGY_CONTROL_MODE = "strategy_control_mode_v1"
         const val KEY_PRESET_MIGRATION_VER = "preset_migration_ver"
-        const val TARGET_PRESET_MIGRATION_VER = "3"
+        const val TARGET_PRESET_MIGRATION_VER = "4"
         const val KEY_LEARNED_NET_STRATEGIES = "learned_net_strategies_v1"
         const val MAX_LEARNED_NET_STRATEGIES = 16
     }
