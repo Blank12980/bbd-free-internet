@@ -46,7 +46,7 @@ webpki-roots = "0.26"
 zeroize = { version = "1.8", features = ["derive"] }
 
 [profile.release]
-opt-level = "s"
-lto = "thin"
+opt-level = "z"
+lto = true
 codegen-units = 1
 strip = "symbols"
