@@ -693,8 +693,8 @@ private fun HomeAutoTuneSection(
         }
 
         Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
+            modifier = Modifier.fillMaxWidth().padding(end = 2.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Row(
@@ -713,9 +713,9 @@ private fun HomeAutoTuneSection(
                     color = colors.fg,
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false),
                 )
             }
-            Spacer(Modifier.width(8.dp))
             InlineStatusTag(text = badgeLabel, tone = badgeTone)
         }
 
@@ -723,10 +723,11 @@ private fun HomeAutoTuneSection(
             val stageLabel = when (auto.currentStage) {
                 "doh" -> stringResource(R.string.autotune_stage_doh)
                 "direct" -> stringResource(R.string.autotune_stage_direct)
-                "wave1" -> stringResource(R.string.autotune_stage_wave1)
+                "wave0", "wave1" -> stringResource(R.string.autotune_stage_wave1)
                 "wave2" -> stringResource(R.string.autotune_stage_wave2)
-                "smart_dns" -> stringResource(R.string.autotune_stage_smart_dns)
-                "proxy_relay" -> stringResource(R.string.autotune_stage_proxy_relay)
+                "verify_only" -> stringResource(R.string.autotune_stage_verify)
+                "external_nodes", "proxy_relay" -> stringResource(R.string.autotune_stage_external_nodes)
+                "cf_proxy" -> stringResource(R.string.autotune_stage_cf_proxy)
                 else -> stringResource(R.string.autotune_stage_direct)
             }
             val pct = auto.progressPct.coerceIn(4, 100)
@@ -769,22 +770,25 @@ private fun HomeAutoTuneSection(
             verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
             services.forEach { svc ->
-                val svcBlocked = svc.status.contains("block") ||
-                    svc.status.startsWith("dpi_") ||
-                    svc.status == "dns_poison" ||
-                    svc.status == "mitm" ||
-                    svc.status == "offline"
-                val svcPassing = !svc.isProbing && (
+                val svcOutage = svc.status == "outage" || svc.rootCause == BlockRootCause.SERVICE_OUTAGE
+                val svcBlocked = !svcOutage && (
+                    svc.status.contains("block") ||
+                        svc.status.startsWith("dpi_") ||
+                        svc.status == "dns_poison" ||
+                        svc.status == "mitm" ||
+                        svc.status == "offline"
+                    )
+                val svcPassing = !svc.isProbing && !svcOutage && !svcBlocked && (
                     svc.status == "ok" ||
                         svc.status == "ws" ||
-                        svc.status == "smart_dns" ||
                         svc.status == "proxy" ||
                         svc.status == "wss_relay" ||
                         svc.strategy != null ||
-                        (!svcBlocked && svc.status != "probing" && svc.status != "cancelled")
+                        (svc.status != "probing" && svc.status != "cancelled")
                     )
                 val svcTone = when {
                     svc.isProbing -> SemanticTone.DIRECT
+                    svcOutage -> SemanticTone.WARNING
                     svcBlocked -> SemanticTone.BLOCKED
                     svcPassing -> SemanticTone.PROTECTED
                     else -> SemanticTone.NEUTRAL
@@ -803,15 +807,16 @@ private fun HomeAutoTuneSection(
                             BlockRootCause.SERVICE_GEO_BLOCKED -> " · geo"
                             BlockRootCause.SERVICE_WAF_CHALLENGE -> " · waf"
                             BlockRootCause.BOTH_PATH_AND_SERVICE -> " · dpi+geo"
+                            BlockRootCause.SERVICE_OUTAGE -> " · 5xx"
                             BlockRootCause.NETWORK_OFFLINE -> " · offline"
                         }
                     }
                     .orEmpty()
-                val dnsSuffix = svc.smartDnsHost?.let { " · $it" }.orEmpty()
                 val chipText = when {
                     svc.isProbing -> "${svc.label}: ${stringResource(R.string.autotune_svc_probing)}"
-                    svc.rttMs != null && svcPassing -> "${svc.label} ✓ ${svc.status}$dnsSuffix · ${svc.rttMs}ms"
-                    svcPassing && svc.status != "auto" && svc.status != "ws+auto" -> "${svc.label} ✓ ${svc.status}$dnsSuffix"
+                    svcOutage -> "${svc.label} ! ${stringResource(R.string.avail_status_outage)}"
+                    svc.rttMs != null && svcPassing -> "${svc.label} ✓ ${svc.status} · ${svc.rttMs}ms"
+                    svcPassing && svc.status != "auto" && svc.status != "ws+auto" -> "${svc.label} ✓ ${svc.status}"
                     svcBlocked -> "${svc.label} ✗ ${svc.status}$causeSuffix"
                     else -> "${svc.label}: ${svc.status}"
                 }

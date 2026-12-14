@@ -2,9 +2,12 @@ package org.bootfi.android.ui.screens
 
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -20,7 +23,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CheckboxDefaults
-import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
@@ -38,10 +41,12 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import org.bootfi.android.R
 import org.bootfi.android.data.DomainProfileDefaults
 import org.bootfi.android.model.AvailabilityDiagMode
+import org.bootfi.android.model.BlockRootCause
 import org.bootfi.android.model.PrivacyConsentState
 import org.bootfi.android.model.ProfileConfig
 import org.bootfi.android.ui.MainUiState
@@ -49,56 +54,56 @@ import org.bootfi.android.ui.PhysicalNetworkKind
 import org.bootfi.android.ui.components.BootfiLogo
 import org.bootfi.android.ui.components.InlineStatusTag
 import org.bootfi.android.ui.components.QuietAlertStrip
-import org.bootfi.android.ui.components.QuietProgressBar
 import org.bootfi.android.ui.components.QuietRow
 import org.bootfi.android.ui.components.QuietSectionHeader
+import org.bootfi.android.ui.components.QuietSpinner
 import org.bootfi.android.ui.components.QuietSwitchRow
 import org.bootfi.android.ui.components.SemanticTone
+import org.bootfi.android.ui.components.StatusDot
 import org.bootfi.android.ui.theme.BootfiMonoStyle
 import org.bootfi.android.ui.theme.LocalBootfiColors
 
-private enum class CalibrationStage { WIFI_WAIT_OR_RUN, CELLULAR_WAIT_OR_RUN, FINISHED }
-
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun OnboardingScreen(
     state: MainUiState,
     onOpenConnectionsAfterSkip: () -> Unit,
     onSkip: () -> Unit,
     onRunCalibration: (AvailabilityDiagMode, ProfileConfig, PrivacyConsentState, (Boolean) -> Unit) -> Unit,
+    onCancelAutoTune: () -> Unit = {},
     onCompleteDraft: (draftProfile: ProfileConfig, draftConsents: PrivacyConsentState, startVpn: Boolean) -> Unit,
 ) {
     val colors = LocalBootfiColors.current
     var step by remember { mutableIntStateOf(0) }
 
-    // Default all 3 built-in domain packs ON out of the box.
-    val initialProfiles = remember(state.profile.domainProfiles) {
-        state.profile.domainProfiles.ifEmpty { DomainProfileDefaults.defaultDomainProfiles() }
+    val basePackProfile = remember(state.profile.domainProfiles) {
+        val list = state.profile.domainProfiles.ifEmpty { DomainProfileDefaults.defaultDomainProfiles() }
+        list.firstOrNull { it.id == DomainProfileDefaults.PACK_BASE_ID } ?: DomainProfileDefaults.basePackProfile()
     }
-    var enabledProfileIds by remember(initialProfiles) {
-        mutableStateOf(initialProfiles.filter { it.enabled }.map { it.id }.ifEmpty { initialProfiles.map { it.id } }.toSet())
-    }
-    var allowSmartDns by remember { mutableStateOf(state.privacyConsents.allowSmartDnsRelay) }
+    var basePackEnabled by remember(basePackProfile.id) { mutableStateOf(true) }
     var rememberNetworks by remember { mutableStateOf(true) }
+    var backgroundAutoTune by remember { mutableStateOf(true) }
     var autoUpdates by remember { mutableStateOf(state.privacyConsents.autoCheckUpdates) }
-    var calStage by remember { mutableStateOf(CalibrationStage.WIFI_WAIT_OR_RUN) }
 
     val buildDraftProfile: () -> ProfileConfig = {
-        val base = if (state.profile.domainProfiles.isEmpty()) {
-            DomainProfileDefaults.seedDefaultsIfEmpty(state.profile)
-        } else {
-            state.profile
-        }
-        base.copy(
-            domainProfiles = base.domainProfiles.map { dp ->
-                dp.copy(enabled = dp.id in enabledProfileIds)
+        val seeded = DomainProfileDefaults.seedDefaultsIfEmpty(state.profile)
+        val updated = seeded.copy(
+            domainProfiles = seeded.domainProfiles.map { dp ->
+                if (dp.id == DomainProfileDefaults.PACK_BASE_ID) {
+                    dp.copy(enabled = basePackEnabled)
+                } else {
+                    dp
+                }
             },
         )
+        DomainProfileDefaults.enforceExternalNodeGate(updated)
     }
 
     val buildDraftConsents: () -> PrivacyConsentState = {
         state.privacyConsents.copy(
             autoCheckUpdates = autoUpdates,
-            allowSmartDnsRelay = allowSmartDns,
+            backgroundAutoTuneProbes = backgroundAutoTune,
+            allowSmartDnsRelay = false,
             rememberNetworkStrategies = rememberNetworks,
         )
     }
@@ -122,6 +127,7 @@ fun OnboardingScreen(
             )
             TextButton(
                 onClick = {
+                    if (state.calibration.inProgress) onCancelAutoTune()
                     if (step == 2) {
                         onCompleteDraft(buildDraftProfile(), buildDraftConsents(), true)
                     } else {
@@ -153,7 +159,7 @@ fun OnboardingScreen(
         }
 
         when (step) {
-            // Step 1: Out-of-the-box 3 domain profiles ALL checked ON by default + Smart DNS consent
+            // Step 1: Out-of-the-box Base Pack only + explanation for Social & AI packs
             0 -> {
                 Column(
                     modifier = Modifier.fillMaxWidth().padding(top = 6.dp),
@@ -177,52 +183,55 @@ fun OnboardingScreen(
 
                 QuietSectionHeader(title = stringResource(R.string.onb_select_profiles_title))
 
-                initialProfiles.forEach { dp ->
-                    val checked = dp.id in enabledProfileIds
-                    Surface(
-                        shape = RoundedCornerShape(10.dp),
-                        color = colors.surface,
-                        border = BorderStroke(1.dp, if (checked) colors.accentBorder else colors.border),
-                        onClick = {
-                            enabledProfileIds = if (checked) enabledProfileIds - dp.id else enabledProfileIds + dp.id
-                        },
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = colors.surface,
+                    border = BorderStroke(1.dp, if (basePackEnabled) colors.accentBorder else colors.border),
+                    onClick = { basePackEnabled = !basePackEnabled },
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 12.dp, vertical = 10.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Checkbox(
-                                checked = checked,
-                                onCheckedChange = { next ->
-                                    enabledProfileIds = if (next) enabledProfileIds + dp.id else enabledProfileIds - dp.id
-                                },
-                                colors = CheckboxDefaults.colors(checkedColor = colors.accentFg),
+                        Checkbox(
+                            checked = basePackEnabled,
+                            onCheckedChange = { basePackEnabled = it },
+                            colors = CheckboxDefaults.colors(checkedColor = colors.accentFg),
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text(
+                                text = basePackProfile.name,
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                color = colors.fg,
                             )
-                            Spacer(Modifier.width(8.dp))
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(dp.name, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold, color = colors.fg)
-                                Text(dp.description, style = MaterialTheme.typography.bodySmall, color = colors.fgMuted)
-                            }
-                            InlineStatusTag(
-                                text = "${dp.rules.size}",
-                                tone = if (checked) SemanticTone.PROTECTED else SemanticTone.NEUTRAL,
-                                showDot = false,
+                            Text(
+                                text = basePackProfile.description,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = colors.fgMuted,
                             )
                         }
+                        InlineStatusTag(
+                            text = "${basePackProfile.rules.size}",
+                            tone = if (basePackEnabled) SemanticTone.PROTECTED else SemanticTone.NEUTRAL,
+                            showDot = false,
+                        )
                     }
                 }
 
-                QuietSwitchRow(
-                    title = stringResource(R.string.onb_smart_dns_title),
-                    subtitle = stringResource(R.string.onb_smart_dns_sub),
-                    checked = allowSmartDns,
-                    onCheckedChange = { allowSmartDns = it },
+                QuietAlertStrip(
+                    title = stringResource(R.string.onb_step1_extra_packs_title),
+                    body = stringResource(R.string.onb_step1_extra_packs_body),
+                    tone = SemanticTone.NEUTRAL,
+                    actionLabel = stringResource(R.string.profiles_open_nodes_action),
+                    onAction = onOpenConnectionsAfterSkip,
                 )
             }
 
-            // Step 2: Out-of-the-box architecture & manual rules overview
+            // Step 2: Out-of-the-box architecture & autonomy controls (no Smart DNS bypass)
             1 -> {
                 QuietSectionHeader(title = stringResource(R.string.onb_defaults_title))
                 Column {
@@ -234,7 +243,7 @@ fun OnboardingScreen(
                     QuietRow(
                         title = stringResource(R.string.onb_pillar1_title),
                         subtitle = stringResource(R.string.onb_pillar1_sub),
-                        trailing = { Text("DPI + DNS", style = BootfiMonoStyle, color = colors.fgMuted) },
+                        trailing = { Text("6h check", style = BootfiMonoStyle, color = colors.fgMuted) },
                     )
                     QuietRow(
                         title = stringResource(R.string.onb_pillar2_title),
@@ -242,6 +251,11 @@ fun OnboardingScreen(
                         trailing = { Text("0 logs", style = BootfiMonoStyle, color = colors.fgMuted) },
                     )
                 }
+                QuietSwitchRow(
+                    title = stringResource(R.string.privacy_toggle_bg_probes),
+                    checked = backgroundAutoTune,
+                    onCheckedChange = { backgroundAutoTune = it },
+                )
                 QuietSwitchRow(
                     title = stringResource(R.string.onb_consent_remember),
                     checked = rememberNetworks,
@@ -255,7 +269,7 @@ fun OnboardingScreen(
                 )
             }
 
-            // Step 3 (final): Optional live calibration in real time (Home Wi-Fi -> Mobile Cellular)
+            // Step 3 (final): Interactive live Strategy Auto-Tune for Wi-Fi / Mobile
             2 -> {
                 val phys = state.livePhysicalNetwork
                 val cal = state.calibration
@@ -280,11 +294,16 @@ fun OnboardingScreen(
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(12.dp),
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Text(stringResource(R.string.onb_cal_current_net), style = MaterialTheme.typography.bodyMedium, color = colors.fg)
+                        Text(
+                            text = stringResource(R.string.onb_cal_current_net),
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = colors.fg,
+                            modifier = Modifier.weight(1f),
+                        )
                         InlineStatusTag(
                             text = when (phys.kind) {
                                 PhysicalNetworkKind.WIFI -> stringResource(R.string.calibration_net_wifi)
@@ -301,84 +320,215 @@ fun OnboardingScreen(
                     }
                 }
 
-                when (calStage) {
-                    CalibrationStage.WIFI_WAIT_OR_RUN -> {
-                        QuietAlertStrip(
-                            title = stringResource(R.string.onb_cal_wifi_title),
-                            body = stringResource(R.string.onb_cal_wifi_body),
-                            tone = if (phys.kind == PhysicalNetworkKind.WIFI) SemanticTone.PROTECTED else SemanticTone.WARNING,
+                // Stacked Wi-Fi & Cellular status cards (never cramped side-by-side)
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = colors.surface,
+                    border = BorderStroke(
+                        1.dp,
+                        if (phys.kind == PhysicalNetworkKind.WIFI) colors.accentBorder else colors.border,
+                    ),
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        StatusDot(
+                            tone = when {
+                                cal.wifiSummary != null -> SemanticTone.PROTECTED
+                                phys.kind == PhysicalNetworkKind.WIFI -> SemanticTone.DIRECT
+                                else -> SemanticTone.NEUTRAL
+                            },
                         )
-                        if (cal.inProgress) {
-                            QuietProgressBar(progress = cal.progressPct / 100f, tone = SemanticTone.DIRECT)
-                            Text("${cal.progressPct}% · ${cal.stage}", style = BootfiMonoStyle, color = colors.accentFg)
-                        }
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(10.dp),
-                        ) {
-                            OutlinedButton(
-                                onClick = { calStage = CalibrationStage.CELLULAR_WAIT_OR_RUN },
-                                enabled = !cal.inProgress,
-                                modifier = Modifier.weight(1f).heightIn(min = 46.dp),
-                            ) {
-                                Text(stringResource(R.string.onb_cal_skip_wifi))
-                            }
-                            Button(
-                                onClick = {
-                                    // Apply current checked profile selection before running calibration
-                                    onRunCalibration(AvailabilityDiagMode.QUICK, buildDraftProfile(), buildDraftConsents()) {
-                                        calStage = CalibrationStage.CELLULAR_WAIT_OR_RUN
-                                    }
-                                },
-                                enabled = !cal.inProgress && phys.kind != PhysicalNetworkKind.NONE,
-                                colors = ButtonDefaults.buttonColors(containerColor = colors.accentFg, contentColor = colors.onAccent),
-                                modifier = Modifier.weight(1f).heightIn(min = 46.dp),
-                            ) {
-                                Text(stringResource(R.string.onb_cal_run_wifi))
-                            }
+                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text(
+                                text = stringResource(R.string.onb_autotune_wifi_card),
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.Medium,
+                                color = colors.fg,
+                            )
+                            Text(
+                                text = cal.wifiSummary ?: stringResource(R.string.onb_autotune_not_done),
+                                style = BootfiMonoStyle,
+                                color = if (cal.wifiSummary != null) colors.okFg else colors.fgMuted,
+                            )
                         }
                     }
-                    CalibrationStage.CELLULAR_WAIT_OR_RUN -> {
-                        QuietAlertStrip(
-                            title = stringResource(R.string.onb_cal_cell_title),
-                            body = stringResource(R.string.onb_cal_cell_body),
-                            tone = if (phys.kind == PhysicalNetworkKind.CELLULAR) SemanticTone.PROTECTED else SemanticTone.WARNING,
+                }
+
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = colors.surface,
+                    border = BorderStroke(
+                        1.dp,
+                        if (phys.kind == PhysicalNetworkKind.CELLULAR) colors.accentBorder else colors.border,
+                    ),
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        StatusDot(
+                            tone = when {
+                                cal.cellularSummary != null -> SemanticTone.PROTECTED
+                                phys.kind == PhysicalNetworkKind.CELLULAR -> SemanticTone.DIRECT
+                                else -> SemanticTone.NEUTRAL
+                            },
                         )
-                        if (cal.inProgress) {
-                            QuietProgressBar(progress = cal.progressPct / 100f, tone = SemanticTone.DIRECT)
-                            Text("${cal.progressPct}% · ${cal.stage}", style = BootfiMonoStyle, color = colors.accentFg)
-                        }
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(10.dp),
-                        ) {
-                            OutlinedButton(
-                                onClick = { calStage = CalibrationStage.FINISHED },
-                                enabled = !cal.inProgress,
-                                modifier = Modifier.weight(1f).heightIn(min = 46.dp),
-                            ) {
-                                Text(stringResource(R.string.onb_cal_skip_cell))
-                            }
-                            Button(
-                                onClick = {
-                                    onRunCalibration(AvailabilityDiagMode.QUICK, buildDraftProfile(), buildDraftConsents()) {
-                                        calStage = CalibrationStage.FINISHED
-                                    }
-                                },
-                                enabled = !cal.inProgress && phys.kind != PhysicalNetworkKind.NONE,
-                                colors = ButtonDefaults.buttonColors(containerColor = colors.accentFg, contentColor = colors.onAccent),
-                                modifier = Modifier.weight(1f).heightIn(min = 46.dp),
-                            ) {
-                                Text(stringResource(R.string.onb_cal_run_cell))
-                            }
+                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text(
+                                text = stringResource(R.string.onb_autotune_cell_card),
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.Medium,
+                                color = colors.fg,
+                            )
+                            Text(
+                                text = cal.cellularSummary ?: stringResource(R.string.onb_autotune_not_done),
+                                style = BootfiMonoStyle,
+                                color = if (cal.cellularSummary != null) colors.okFg else colors.fgMuted,
+                            )
                         }
                     }
-                    CalibrationStage.FINISHED -> {
-                        QuietAlertStrip(
-                            title = stringResource(R.string.onb_cal_ready_title),
-                            body = stringResource(R.string.onb_cal_ready_body),
-                            tone = SemanticTone.PROTECTED,
+                }
+
+                // Single clear interactive Run / Stop CTA
+                if (cal.inProgress) {
+                    OutlinedButton(
+                        onClick = onCancelAutoTune,
+                        shape = RoundedCornerShape(999.dp),
+                        border = BorderStroke(colors.borderWidth, colors.errFg),
+                        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                    ) {
+                        QuietSpinner(color = colors.errFg, reducedMotion = state.dev.reducedMotion)
+                        Spacer(Modifier.width(8.dp))
+                        Text(stringResource(R.string.onb_autotune_stop), color = colors.errFg)
+                    }
+                } else {
+                    Button(
+                        onClick = {
+                            onRunCalibration(AvailabilityDiagMode.QUICK, buildDraftProfile(), buildDraftConsents()) {}
+                        },
+                        enabled = phys.kind != PhysicalNetworkKind.NONE,
+                        shape = RoundedCornerShape(999.dp),
+                        colors = ButtonDefaults.buttonColors(containerColor = colors.accent, contentColor = colors.onAccent),
+                        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                    ) {
+                        Text(stringResource(R.string.onb_autotune_run))
+                    }
+                }
+
+                if (cal.inProgress) {
+                    val stageLabel = when (cal.stage) {
+                        "doh" -> stringResource(R.string.autotune_stage_doh)
+                        "direct" -> stringResource(R.string.autotune_stage_direct)
+                        "wave0", "wave1" -> stringResource(R.string.autotune_stage_wave1)
+                        "wave2" -> stringResource(R.string.autotune_stage_wave2)
+                        "verify_only" -> stringResource(R.string.autotune_stage_verify)
+                        "external_nodes", "proxy_relay" -> stringResource(R.string.autotune_stage_external_nodes)
+                        "cf_proxy" -> stringResource(R.string.autotune_stage_cf_proxy)
+                        else -> stringResource(R.string.autotune_stage_direct)
+                    }
+                    val pct = cal.progressPct.coerceIn(4, 100)
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                text = stageLabel,
+                                style = MaterialTheme.typography.labelMedium,
+                                color = colors.fgMuted,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f),
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            Text("$pct%", style = BootfiMonoStyle, color = colors.accentFg)
+                        }
+                        LinearProgressIndicator(
+                            progress = { pct / 100f },
+                            color = colors.accent,
+                            trackColor = colors.border,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(4.dp)
+                                .clip(RoundedCornerShape(999.dp)),
                         )
+                    }
+                }
+
+                cal.errorMessage?.let { err ->
+                    QuietAlertStrip(
+                        title = stringResource(R.string.calibration_failed_title),
+                        body = err,
+                        tone = SemanticTone.BLOCKED,
+                    )
+                }
+
+                // Live interactive per-service status chips
+                if (cal.services.isNotEmpty()) {
+                    FlowRow(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        cal.services.forEach { svc ->
+                            val svcOutage = svc.status == "outage" || svc.rootCause == BlockRootCause.SERVICE_OUTAGE
+                            val svcBlocked = !svcOutage && (
+                                svc.status.contains("block") ||
+                                    svc.status.startsWith("dpi_") ||
+                                    svc.status == "dns_poison" ||
+                                    svc.status == "mitm" ||
+                                    svc.status == "offline"
+                                )
+                            val svcPassing = !svc.isProbing && !svcOutage && !svcBlocked && (
+                                svc.status == "ok" ||
+                                    svc.status == "ws" ||
+                                    svc.status == "proxy" ||
+                                    svc.status == "wss_relay" ||
+                                    svc.strategy != null ||
+                                    (svc.status != "probing" && svc.status != "cancelled")
+                                )
+                            val svcTone = when {
+                                svc.isProbing -> SemanticTone.DIRECT
+                                svcOutage -> SemanticTone.WARNING
+                                svcBlocked -> SemanticTone.BLOCKED
+                                svcPassing -> SemanticTone.PROTECTED
+                                else -> SemanticTone.NEUTRAL
+                            }
+                            val text = when {
+                                svc.isProbing -> "${svc.label}: ${stringResource(R.string.autotune_svc_probing)}"
+                                svcOutage -> "${svc.label} ! ${stringResource(R.string.avail_status_outage)}"
+                                svc.rttMs != null && svcPassing -> "${svc.label} ✓ ${svc.status} · ${svc.rttMs}ms"
+                                svcPassing && svc.status != "auto" && svc.status != "ws+auto" -> "${svc.label} ✓ ${svc.status}"
+                                svcBlocked -> "${svc.label} ✗ ${svc.status}"
+                                else -> "${svc.label}: ${svc.status}"
+                            }
+                            Row(
+                                modifier = Modifier
+                                    .heightIn(min = 36.dp)
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(colors.surface)
+                                    .border(colors.borderWidth, colors.border, RoundedCornerShape(8.dp))
+                                    .padding(horizontal = 9.dp, vertical = 6.dp),
+                                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                if (svc.isProbing) {
+                                    QuietSpinner(color = colors.accentFg, size = 11.dp, reducedMotion = state.dev.reducedMotion)
+                                } else {
+                                    StatusDot(tone = svcTone)
+                                }
+                                Text(text = text, style = BootfiMonoStyle, color = colors.fg)
+                            }
+                        }
                     }
                 }
             }

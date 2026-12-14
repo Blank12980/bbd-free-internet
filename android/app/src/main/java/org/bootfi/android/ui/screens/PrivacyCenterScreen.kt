@@ -52,7 +52,6 @@ fun PrivacyCenterScreen(
     onSetAutoCheckUpdates: (Boolean) -> Unit,
     onSetBackgroundAutoTuneProbes: (Boolean) -> Unit,
     onSetAllowExternalCfProxyRelay: (Boolean) -> Unit,
-    onSetAllowSmartDnsRelay: (Boolean) -> Unit = {},
     onSetRememberNetworkStrategies: (Boolean) -> Unit,
     onSetHistoryRetentionPolicy: (HistoryRetentionPolicy) -> Unit,
     onRevokeAllOptionalConsents: () -> Unit,
@@ -74,7 +73,6 @@ fun PrivacyCenterScreen(
         consents.autoCheckUpdates,
         consents.backgroundAutoTuneProbes,
         consents.allowExternalCfProxyRelay,
-        consents.allowSmartDnsRelay,
     ).count { it }
 
     val cfProxyNodeCount = state.profile.nodes.count {
@@ -215,7 +213,6 @@ fun PrivacyCenterScreen(
                 OutboundEndpointCategory.UPDATES_CHECK -> consents.lastAutoUpdateCheckMs
                 OutboundEndpointCategory.CF_DIRECTORY_REFRESH -> consents.lastCfDirectoryFetchMs
                 OutboundEndpointCategory.ACTIVE_DPI_PROBES -> consents.lastActiveProbeMs
-                OutboundEndpointCategory.SMART_DNS_RELAY -> consents.lastActiveProbeMs
                 OutboundEndpointCategory.NODE_PROBES,
                 OutboundEndpointCategory.DNS_RESOLVER,
                 OutboundEndpointCategory.CF_PROXY_RELAY,
@@ -295,20 +292,6 @@ fun PrivacyCenterScreen(
                             trailing = {
                                 Text(dnsLabel, style = BootfiMonoStyle, color = colors.fgMuted)
                             },
-                        )
-                    }
-                    OutboundEndpointCategory.SMART_DNS_RELAY -> {
-                        val enabledCatalogCount = state.profile.smartDnsCatalog.count { it.enabled }
-                        QuietSwitchRow(
-                            title = stringResource(R.string.privacy_toggle_smart_dns),
-                            subtitle = stringResource(
-                                R.string.privacy_smart_dns_active_fmt,
-                                enabledCatalogCount,
-                                state.profile.smartDnsCatalog.size,
-                            ),
-                            checked = consents.allowSmartDnsRelay,
-                            onCheckedChange = onSetAllowSmartDnsRelay,
-                            showDivider = false,
                         )
                     }
                 }

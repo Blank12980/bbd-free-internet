@@ -138,7 +138,20 @@ pub fn classify_l7_http_response(
         };
     }
 
-    // 2. Check explicit and built-in geo-block markers in body & redirect Location
+    // 2. Check remote server-side 5xx outage (distinguishable from DPI block and device offline)
+    if status.is_some_and(|s| (500..=599).contains(&s)) {
+        return L7ProbeOutcome {
+            ok: false,
+            http_status: status,
+            body_kb,
+            stalled_16k: false,
+            http_dpi_redirect: false,
+            root_cause: BlockRootCause::ServiceOutage,
+            detail: format!("Remote service error (HTTP {})", status.unwrap_or(503)),
+        };
+    }
+
+    // 3. Check explicit and built-in geo-block markers in body & redirect Location
     let matches_custom_geo = spec.geo_block_markers.iter().any(|m| {
         let ml = m.trim().to_ascii_lowercase();
         !ml.is_empty()
@@ -960,5 +973,26 @@ mod tests {
         assert!(!r2.ok);
         assert_eq!(r2.root_cause, BlockRootCause::PathDpi16kThrottle);
         assert!(r2.stalled_16k);
+    }
+
+    #[test]
+    fn l7_classifier_marks_5xx_as_service_outage_but_cf_challenge_503_as_waf() {
+        let spec = L7ProbeSpec {
+            http_path: "/".to_string(),
+            ok_http_statuses: vec![200],
+            geo_block_markers: Vec::new(),
+            check_geo_block: true,
+            check_body_20kb: false,
+        };
+        let outage = b"HTTP/1.1 502 Bad Gateway\r\nContent-Type: text/html\r\n\r\nBad Gateway";
+        let out_res = classify_l7_http_response(outage, "chatgpt.com", &spec, true);
+        assert!(!out_res.ok);
+        assert_eq!(out_res.root_cause, BlockRootCause::ServiceOutage);
+
+        let cf_waf_503 =
+            b"HTTP/1.1 503 Service Temporarily Unavailable\r\ncf-mitigated: challenge\r\n\r\nJust a moment...";
+        let waf_res = classify_l7_http_response(cf_waf_503, "chatgpt.com", &spec, true);
+        assert!(!waf_res.ok);
+        assert_eq!(waf_res.root_cause, BlockRootCause::ServiceWafChallenge);
     }
 }

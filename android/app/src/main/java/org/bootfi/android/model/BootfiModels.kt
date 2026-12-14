@@ -33,7 +33,10 @@ data class ProfileConfig(
     @SerialName("rule_precedence") val rulePrecedence: RulePrecedenceMode = RulePrecedenceMode.APP_RULES_FIRST,
     @SerialName("domain_profiles") val domainProfiles: List<DomainProfileConfig> = emptyList(),
     @SerialName("smart_dns_catalog") val smartDnsCatalog: List<SmartDnsProvider> = emptyList(),
-)
+) {
+    fun hasEnabledExternalNode(): Boolean =
+        nodes.any { it.enabled && it.kind !is NodeKind.Direct && it.kind !is NodeKind.LocalCompat }
+}
 
 @Serializable
 enum class RulePrecedenceMode {
@@ -96,6 +99,9 @@ enum class BlockRootCause {
 
     @SerialName("both_path_and_service")
     BOTH_PATH_AND_SERVICE,
+
+    @SerialName("service_outage")
+    SERVICE_OUTAGE,
 
     @SerialName("network_offline")
     NETWORK_OFFLINE,
@@ -890,6 +896,9 @@ enum class AvailabilityDiagMode {
 
     @SerialName("full")
     FULL,
+
+    @SerialName("verify_only")
+    VERIFY_ONLY,
 }
 
 @Serializable
@@ -943,6 +952,9 @@ enum class ServiceCheckStatus {
 
     @SerialName("both_path_and_geo_blocked")
     BOTH_PATH_AND_GEO_BLOCKED,
+
+    @SerialName("service_unavailable")
+    SERVICE_UNAVAILABLE,
 
     @SerialName("network_offline")
     NETWORK_OFFLINE,

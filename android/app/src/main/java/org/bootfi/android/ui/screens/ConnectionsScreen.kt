@@ -165,6 +165,25 @@ fun ConnectionsScreen(
             verticalArrangement = Arrangement.spacedBy(4.dp),
         ) {
             OutlinedButton(
+                onClick = onProbeAllNodes,
+                enabled = pp == null && sortedNodes.isNotEmpty(),
+                shape = RoundedCornerShape(999.dp),
+                border = BorderStroke(colors.borderWidth, colors.borderStrong),
+                modifier = Modifier.heightIn(min = 44.dp),
+            ) {
+                if (pp != null) {
+                    QuietSpinner(color = colors.fg, reducedMotion = state.dev.reducedMotion)
+                } else {
+                    Icon(Icons.Outlined.MonitorHeart, contentDescription = null, tint = colors.fg, modifier = Modifier.size(16.dp))
+                }
+                Spacer(Modifier.width(6.dp))
+                Text(
+                    text = if (pp != null) "${pp.done}/${pp.total}…" else stringResource(R.string.action_probe_all),
+                    color = colors.fg,
+                    maxLines = 1,
+                )
+            }
+            OutlinedButton(
                 onClick = { showImportSheet = true },
                 shape = RoundedCornerShape(999.dp),
                 border = BorderStroke(colors.borderWidth, colors.borderStrong),
@@ -182,6 +201,28 @@ fun ConnectionsScreen(
                 modifier = Modifier.heightIn(min = 44.dp),
             ) {
                 Text("+ ${stringResource(R.string.action_add_node)}", color = colors.accentFg, maxLines = 1)
+            }
+        }
+
+        if (pp != null) {
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Text(
+                        text = "${stringResource(R.string.probing)} ${pp.currentNodeName}",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = colors.fgMuted,
+                    )
+                    Text("${pp.done} / ${pp.total}", style = BootfiMonoStyle, color = colors.fgMuted)
+                }
+                QuietProgressBar(
+                    progress = if (pp.total > 0) pp.done.toFloat() / pp.total.toFloat() else 0f,
+                    tone = SemanticTone.DIRECT,
+                    reducedMotion = state.dev.reducedMotion,
+                    slowMotion = state.dev.slowMotion,
+                )
             }
         }
 
@@ -211,7 +252,6 @@ fun ConnectionsScreen(
 
                     val (subStatus, tone) = when {
                         probing -> stringResource(R.string.probing) to SemanticTone.DIRECT
-                        !node.enabled -> stringResource(R.string.disabled) to SemanticTone.NEUTRAL
                         probe != null && probe.serviceChecks.isNotEmpty() -> {
                             val okCount = probe.serviceChecks.count { it.ok }
                             val total = probe.serviceChecks.size
@@ -229,6 +269,7 @@ fun ConnectionsScreen(
                             probe.error ?: stringResource(R.string.probe_failed),
                             isRussian,
                         ) to SemanticTone.BLOCKED
+                        !node.enabled -> stringResource(R.string.disabled) to SemanticTone.NEUTRAL
                         healthBadge == NodeHealthBadge.HEALTHY -> (diag?.lastRttMs?.let { "$it ms" } ?: stringResource(R.string.health_healthy)) to SemanticTone.PROTECTED
                         healthBadge == NodeHealthBadge.COOLDOWN -> (cooldownUntil ?: stringResource(R.string.health_cooldown)) to SemanticTone.WARNING
                         healthBadge == NodeHealthBadge.NEEDS_FIX -> stringResource(R.string.health_needs_fix) to SemanticTone.BLOCKED
@@ -271,6 +312,12 @@ fun ConnectionsScreen(
                                 InlineStatusTag(
                                     text = stringResource(R.string.secret_missing_badge),
                                     tone = SemanticTone.WARNING,
+                                )
+                            }
+                            if (!node.enabled) {
+                                InlineStatusTag(
+                                    text = stringResource(R.string.disabled),
+                                    tone = SemanticTone.NEUTRAL,
                                 )
                             }
                             Row(
@@ -368,7 +415,7 @@ fun ConnectionsScreen(
 
         OutlinedButton(
             onClick = onProbeAllNodes,
-            enabled = pp == null && sortedNodes.any { it.enabled },
+            enabled = pp == null && sortedNodes.isNotEmpty(),
             shape = RoundedCornerShape(999.dp),
             border = BorderStroke(colors.borderWidth, colors.borderStrong),
             modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),

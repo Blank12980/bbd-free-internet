@@ -1,5 +1,6 @@
 package org.bootfi.android.service
 
+import org.bootfi.android.data.DomainProfileDefaults
 import org.bootfi.android.data.LearnedNetworkStrategy
 import org.bootfi.android.model.AutoTunePhase
 import org.bootfi.android.model.AutoTuneServiceBadge
@@ -78,25 +79,41 @@ object AutonomousStrategyPlanner {
     fun hasDomainProfilesToCalibrate(profile: ProfileConfig): Boolean =
         profile.domainProfiles.any { dp -> dp.enabled && dp.rules.any { it.enabled } }
 
+    enum class VerifyOutcome {
+        DEVICE_OFFLINE,
+        STILL_HEALTHY,
+        NEEDS_FULL_SEARCH,
+    }
+
+    fun evaluateVerifyReport(report: AvailabilityDiagReportDto?): VerifyOutcome {
+        if (report == null || !report.ok || !report.summary.baseInternetOk) {
+            return VerifyOutcome.DEVICE_OFFLINE
+        }
+        return if (effectiveBlockedCount(report) == 0) {
+            VerifyOutcome.STILL_HEALTHY
+        } else {
+            VerifyOutcome.NEEDS_FULL_SEARCH
+        }
+    }
+
     fun buildDiagnosticsRequest(
         profile: ProfileConfig,
-        consents: PrivacyConsentState,
+        @Suppress("UNUSED_PARAMETER") consents: PrivacyConsentState,
         compat: NodeKind.LocalCompat,
         mode: AvailabilityDiagMode,
         cachedHint: TcpDesyncMode? = null,
-    ): AvailabilityDiagRequestDto = AvailabilityDiagRequestDto(
-        mode = mode,
-        compatProfile = compat,
-        domainProfiles = profile.domainProfiles.filter { it.enabled },
-        smartDnsCatalog = if (consents.allowSmartDnsRelay) {
-            profile.smartDnsCatalog.filter { it.enabled }
-        } else {
-            emptyList()
-        },
-        externalNodes = profile.nodes.filter { it.enabled && it.kind.isExternalTunnel() },
-        allowSmartDns = consents.allowSmartDnsRelay,
-        cachedDesyncHint = cachedHint,
-    )
+    ): AvailabilityDiagRequestDto {
+        val gatedProfile = DomainProfileDefaults.enforceExternalNodeGate(profile)
+        return AvailabilityDiagRequestDto(
+            mode = mode,
+            compatProfile = compat,
+            domainProfiles = gatedProfile.domainProfiles.filter { it.enabled },
+            smartDnsCatalog = emptyList(),
+            externalNodes = gatedProfile.nodes.filter { it.enabled && it.kind.isExternalTunnel() },
+            allowSmartDns = false,
+            cachedDesyncHint = cachedHint,
+        )
+    }
 
     fun shouldRefreshCachedStrategy(learned: LearnedNetworkStrategy, nowMs: Long): Boolean {
         if (learned.updatedAtMs <= 0L) return true
@@ -166,13 +183,20 @@ object AutonomousStrategyPlanner {
         val targetCat = ev.category?.trim()?.lowercase()
         val updatedBadges = baseBadges.map { badge ->
             if (targetCat == null && ev.stage == "done") {
-                badge.copy(isProbing = false)
+                if (badge.isProbing || badge.status == "probing") {
+                    badge.copy(isProbing = false, status = "blocked")
+                } else {
+                    badge.copy(isProbing = false)
+                }
             } else if (targetCat == null && ev.stage == "cancelled") {
-                if (badge.isProbing) badge.copy(isProbing = false, status = "cancelled") else badge
+                if (badge.isProbing || badge.status == "probing") {
+                    badge.copy(isProbing = false, status = "cancelled")
+                } else {
+                    badge
+                }
             } else if (targetCat == badge.category) {
                 val alreadyPassing = badge.status == "ok" || badge.status == "ws" ||
-                    badge.status == "smart_dns" || badge.status == "proxy" ||
-                    badge.status == "wss_relay" ||
+                    badge.status == "proxy" || badge.status == "wss_relay" ||
                     (badge.strategy != null && badge.status == badge.strategy)
                 val parsedRootCause = parseRootCause(ev.rootCause)
                 when (ev.status) {
@@ -245,10 +269,31 @@ object AutonomousStrategyPlanner {
                             )
                         }
                     }
+                    "service_unavailable" -> {
+                        if (alreadyPassing) {
+                            badge.copy(isProbing = false)
+                        } else {
+                            badge.copy(
+                                status = "outage",
+                                isProbing = false,
+                                detail = ev.detail ?: badge.detail,
+                                profileId = ev.profileId ?: badge.profileId,
+                                rootCause = BlockRootCause.SERVICE_OUTAGE,
+                            )
+                        }
+                    }
                     "blocked" -> {
                         // Do not overwrite an already passing target (e.g., WS passed when raw DC IP blocked).
                         if (alreadyPassing) {
                             badge
+                        } else if (parsedRootCause == BlockRootCause.SERVICE_OUTAGE) {
+                            badge.copy(
+                                status = "outage",
+                                isProbing = false,
+                                detail = ev.detail ?: badge.detail,
+                                profileId = ev.profileId ?: badge.profileId,
+                                rootCause = BlockRootCause.SERVICE_OUTAGE,
+                            )
                         } else {
                             badge.copy(
                                 status = when (parsedRootCause) {
@@ -371,9 +416,8 @@ object AutonomousStrategyPlanner {
         val primaryCompat = profile.nodes
             .sortedBy { it.priority }
             .firstNotNullOfOrNull { it.kind as? NodeKind.LocalCompat }
-        val smartDnsById = profile.smartDnsCatalog.associateBy { it.id }
 
-        val activeDomainServices = profile.domainProfiles
+        val activeDomainServices = DomainProfileDefaults.enforceExternalNodeGate(profile).domainProfiles
             .filter { it.enabled }
             .flatMap { dp ->
                 dp.rules.filter { it.enabled }.map { rule -> dp to rule }
@@ -389,7 +433,6 @@ object AutonomousStrategyPlanner {
                 }.orEmpty()
                 val best = pickBestTargetForCategory(rule.id, matchingTargets)
                 if (best != null) {
-                    val sdnsHost = best.smartDnsId?.let { smartDnsById[it]?.host }
                     AutoTuneServiceBadge(
                         category = rule.id,
                         label = rule.label,
@@ -401,7 +444,6 @@ object AutonomousStrategyPlanner {
                         gatewayIp = best.resolvedIp,
                         profileId = dp.id,
                         rootCause = best.rootCause,
-                        smartDnsHost = sdnsHost,
                     )
                 } else if (isProbing) {
                     AutoTuneServiceBadge(
@@ -414,27 +456,26 @@ object AutonomousStrategyPlanner {
                 } else {
                     val learnedBinding = learned?.resolvedServiceStrategies?.get("${dp.id}:${rule.id}")
                         ?: rule.resolvedBinding
-                    val sdnsHost = learnedBinding?.smartDnsId?.let { smartDnsById[it]?.host }
                     val cachedStatus = learned?.serviceStatuses?.get(rule.id)
                     val statusToken = when {
-                        cachedStatus != null -> cachedStatus
+                        cachedStatus != null && cachedStatus != "smart_dns" -> cachedStatus
                         learnedBinding != null -> when (learnedBinding.method) {
                             DomainStrategyMethod.DIRECT -> "ok"
-                            DomainStrategyMethod.DPI_DESYNC ->
-                                learnedBinding.desyncMode?.name?.lowercase() ?: "bypass"
-                            DomainStrategyMethod.SMART_DNS,
-                            DomainStrategyMethod.SMART_DNS_WITH_DESYNC -> "smart_dns"
+                            DomainStrategyMethod.DPI_DESYNC,
+                            DomainStrategyMethod.SMART_DNS_WITH_DESYNC,
+                            -> learnedBinding.desyncMode?.name?.lowercase() ?: "bypass"
+                            DomainStrategyMethod.SMART_DNS -> "auto"
                             DomainStrategyMethod.USER_PROXY -> "proxy"
                             DomainStrategyMethod.WSS_RELAY -> "wss_relay"
                             DomainStrategyMethod.TELEGRAM_WS -> "ws"
                         }
                         rule.action is DomainRouteAction.Block -> "blocked"
                         rule.action is DomainRouteAction.Direct -> "ok"
-                        rule.action is DomainRouteAction.SmartDns -> "smart_dns"
+                        rule.action is DomainRouteAction.SmartDns ->
+                            rule.action.desyncMode?.name?.lowercase() ?: "auto"
                         rule.action is DomainRouteAction.Node -> "proxy"
                         rule.action is DomainRouteAction.DpiDesync ->
                             rule.action.mode.name.lowercase()
-                        rule.dnsPolicy is DomainDnsPolicy.SmartDns -> "smart_dns"
                         else -> {
                             val catMode = primaryCompat?.sniStrategyMap?.get(rule.id)
                                 ?: learned?.categoryModes?.get(rule.id)
@@ -459,7 +500,6 @@ object AutonomousStrategyPlanner {
                         gatewayIp = if (rule.id == "telegram") learned?.telegramDcIps?.get(2) else null,
                         profileId = dp.id,
                         rootCause = learnedBinding?.rootCause ?: BlockRootCause.NONE,
-                        smartDnsHost = sdnsHost,
                     )
                 }
             }
@@ -482,7 +522,6 @@ object AutonomousStrategyPlanner {
                     gatewayIp = fromReport.resolvedIp,
                     profileId = fromReport.profileId,
                     rootCause = fromReport.rootCause,
-                    smartDnsHost = fromReport.smartDnsId?.let { smartDnsById[it]?.host },
                 )
             } else if (isProbing) {
                 AutoTuneServiceBadge(
@@ -527,6 +566,7 @@ object AutonomousStrategyPlanner {
         ServiceCheckStatus.GEO_BLOCKED -> "geo_block"
         ServiceCheckStatus.WAF_BLOCKED -> "waf_block"
         ServiceCheckStatus.BOTH_PATH_AND_GEO_BLOCKED -> "both_block"
+        ServiceCheckStatus.SERVICE_UNAVAILABLE -> "outage"
         ServiceCheckStatus.NETWORK_OFFLINE -> "offline"
     }
 
@@ -541,6 +581,7 @@ object AutonomousStrategyPlanner {
             "service_geo_blocked" -> BlockRootCause.SERVICE_GEO_BLOCKED
             "service_waf_challenge" -> BlockRootCause.SERVICE_WAF_CHALLENGE
             "both_path_and_service" -> BlockRootCause.BOTH_PATH_AND_SERVICE
+            "service_outage" -> BlockRootCause.SERVICE_OUTAGE
             "network_offline" -> BlockRootCause.NETWORK_OFFLINE
             else -> BlockRootCause.NONE
         }
@@ -588,15 +629,16 @@ object AutonomousStrategyPlanner {
         ServiceCheckStatus.OK_VIA_SMART_DNS -> 2
         ServiceCheckStatus.OK_VIA_PROXY -> 3
         ServiceCheckStatus.OK_VIA_RELAY -> 4
-        ServiceCheckStatus.DPI_THROTTLE_16K -> 5
-        ServiceCheckStatus.DPI_TLS_BLOCK -> 6
-        ServiceCheckStatus.BOTH_PATH_AND_GEO_BLOCKED -> 7
-        ServiceCheckStatus.GEO_BLOCKED -> 8
-        ServiceCheckStatus.WAF_BLOCKED -> 9
-        ServiceCheckStatus.IP_TCP_BLOCKED -> 10
-        ServiceCheckStatus.DNS_BLOCKED -> 11
-        ServiceCheckStatus.CERT_MITM -> 12
-        ServiceCheckStatus.NETWORK_OFFLINE -> 13
+        ServiceCheckStatus.SERVICE_UNAVAILABLE -> 5
+        ServiceCheckStatus.DPI_THROTTLE_16K -> 6
+        ServiceCheckStatus.DPI_TLS_BLOCK -> 7
+        ServiceCheckStatus.BOTH_PATH_AND_GEO_BLOCKED -> 8
+        ServiceCheckStatus.GEO_BLOCKED -> 9
+        ServiceCheckStatus.WAF_BLOCKED -> 10
+        ServiceCheckStatus.IP_TCP_BLOCKED -> 11
+        ServiceCheckStatus.DNS_BLOCKED -> 12
+        ServiceCheckStatus.CERT_MITM -> 13
+        ServiceCheckStatus.NETWORK_OFFLINE -> 14
     }
 
     private fun isBlockedStatus(status: ServiceCheckStatus): Boolean = when (status) {
@@ -604,7 +646,9 @@ object AutonomousStrategyPlanner {
         ServiceCheckStatus.OK_WITH_DESYNC,
         ServiceCheckStatus.OK_VIA_SMART_DNS,
         ServiceCheckStatus.OK_VIA_PROXY,
-        ServiceCheckStatus.OK_VIA_RELAY -> false
+        ServiceCheckStatus.OK_VIA_RELAY,
+        ServiceCheckStatus.SERVICE_UNAVAILABLE,
+        -> false
         else -> true
     }
 }

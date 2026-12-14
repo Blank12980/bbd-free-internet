@@ -276,7 +276,7 @@ class RoutePreviewAndPolicyTests {
         val decoded = BootfiStrictJson.decodeFromString<ProfileConfig>(encoded)
         assertEquals(RulePrecedenceMode.DOMAIN_PROFILES_FIRST, decoded.rulePrecedence)
         assertEquals(3, decoded.domainProfiles.size)
-        assertEquals(18, decoded.smartDnsCatalog.size)
+        assertEquals(0, decoded.smartDnsCatalog.size)
         assertEquals(
             "https://dns.quad9.net/dns-query",
             (decoded.appRules["com.example.app"]?.dnsOverride as? DnsConfig.DoH)?.url,

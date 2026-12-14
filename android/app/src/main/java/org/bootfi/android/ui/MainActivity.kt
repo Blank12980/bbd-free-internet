@@ -15,6 +15,7 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import org.bootfi.android.data.BootfiLocaleHelper
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -29,7 +30,9 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.sizeIn
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Download
 import androidx.compose.material.icons.outlined.Home
 import androidx.compose.material.icons.outlined.Hub
 import androidx.compose.material.icons.outlined.Layers
@@ -67,6 +70,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
@@ -88,8 +92,10 @@ import org.bootfi.android.ui.components.BootfiLogo
 import org.bootfi.android.ui.components.BootfiToastHost
 import org.bootfi.android.ui.components.LockdownStopDialog
 import org.bootfi.android.ui.components.QuietAlertStrip
+import org.bootfi.android.ui.components.QuietSpinner
 import org.bootfi.android.ui.components.SemanticTone
 import org.bootfi.android.ui.components.TopProgressHairline
+import org.bootfi.android.ui.components.UpdateAvailableDialog
 import org.bootfi.android.ui.components.devTouchTargetBorder
 import org.bootfi.android.ui.screens.AppsScreen
 import org.bootfi.android.ui.screens.ConnectionsScreen
@@ -179,6 +185,10 @@ fun BootfiAppRoot(
     DisposableEffect(lifecycleOwner) {
         var registered = false
         val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                vm.refreshOtherActiveVpn()
+                vm.onAppResumedForPendingUpdate()
+            }
             if (event == Lifecycle.Event.ON_START && !registered) {
                 BootfiVpnService.registerUiSubscriber()
                 registered = true
@@ -302,6 +312,18 @@ fun BootfiAppRoot(
         )
     }
 
+    if (state.showUpdateModal) {
+        state.updateInfo?.takeIf { it.isUpdateAvailable }?.let { updInfo ->
+            UpdateAvailableDialog(
+                state = state,
+                info = updInfo,
+                onDownloadOrInstall = vm::downloadAndInstallUpdate,
+                onCancelUpdate = vm::cancelUpdateOperation,
+                onDismiss = vm::dismissUpdateModal,
+            )
+        }
+    }
+
     val hasDevOverride = state.dev.forceSkeleton ||
         state.dev.timedSkeleton ||
         state.dev.forceTopLoader ||
@@ -381,6 +403,7 @@ fun BootfiAppRoot(
                                 onFinished = onDone,
                             )
                         },
+                        onCancelAutoTune = vm::cancelNetworkCalibration,
                         onCompleteDraft = { draftProfile, draftConsents, startVpn ->
                             vm.completeOnboardingDraft(
                                 draftProfile = draftProfile,
@@ -480,7 +503,61 @@ fun BootfiAppRoot(
                                             text = "BootFI · ${stringResource(currentTab.labelRes)}",
                                             color = colors.fg,
                                             style = MaterialTheme.typography.titleMedium,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.weight(1f, fill = false),
                                         )
+                                        if (UpdateNotificationPolicy.shouldShowTopBarIndicator(
+                                                state.updateInfo,
+                                                state.onboardingDone,
+                                                state.needsRecoveryBlocking,
+                                            )
+                                        ) {
+                                            val tagLabel = state.updateInfo?.latestTag.orEmpty()
+                                            val dotColor = if (state.updateCachedApkReady) {
+                                                colors.okFg
+                                            } else {
+                                                colors.accent
+                                            }
+                                            Box(
+                                                modifier = Modifier
+                                                    .sizeIn(minWidth = 40.dp, minHeight = 40.dp)
+                                                    .clip(CircleShape)
+                                                    .clickable { vm.openUpdateModal() }
+                                                    .padding(6.dp),
+                                                contentAlignment = Alignment.Center,
+                                            ) {
+                                                if (state.updateDownloading) {
+                                                    QuietSpinner(
+                                                        color = colors.accentFg,
+                                                        size = 18.dp,
+                                                        reducedMotion = state.dev.reducedMotion,
+                                                    )
+                                                } else {
+                                                    Box(contentAlignment = Alignment.TopEnd) {
+                                                        Icon(
+                                                            imageVector = Icons.Outlined.Download,
+                                                            contentDescription = stringResource(
+                                                                R.string.upd_top_icon_desc_fmt,
+                                                                tagLabel,
+                                                            ),
+                                                            tint = if (state.updateCachedApkReady) {
+                                                                colors.okFg
+                                                            } else {
+                                                                colors.accentFg
+                                                            },
+                                                            modifier = Modifier.size(20.dp),
+                                                        )
+                                                        Box(
+                                                            modifier = Modifier
+                                                                .size(7.dp)
+                                                                .clip(CircleShape)
+                                                                .background(dotColor),
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                        }
                                     }
                                 },
                                 actions = {
@@ -697,11 +774,8 @@ fun BootfiAppRoot(
                                     onMoveRule = vm::moveDomainRule,
                                     onUpsertRule = vm::upsertDomainRule,
                                     onDeleteRule = vm::deleteDomainRule,
-                                    onToggleSmartDns = vm::toggleSmartDnsProvider,
-                                    onAddCustomSmartDns = vm::addCustomSmartDnsProvider,
-                                    onDeleteCustomSmartDns = vm::deleteCustomSmartDnsProvider,
-                                    onRunCalibration = { mode -> vm.runNetworkCalibration(mode = mode) },
                                     onPreviewDomainRoute = { domain -> vm.previewDomainRoute(domain) },
+                                    onNavigateConnections = { currentTab = BootfiTab.CONNECTIONS },
                                     onOpenManualApps = { showManualAppsScreen = true },
                                 )
                                 BootfiTab.CONNECTIONS -> ConnectionsScreen(
@@ -798,11 +872,11 @@ fun BootfiAppRoot(
                                     onApplyBuiltinPreset = vm::applyBuiltinPreset,
                                     onCheckUpdates = { vm.checkForUpdates(quiet = false) },
                                     onDownloadInstallUpdate = vm::downloadAndInstallUpdate,
+                                    onOpenUpdateModal = vm::openUpdateModal,
                                     onSetAutoCheckUpdates = vm::setAutoCheckUpdates,
                                     onCancelUpdate = vm::cancelUpdateOperation,
                                     onSetBackgroundAutoTuneProbes = vm::setBackgroundAutoTuneProbesConsent,
                                     onSetAllowExternalCfProxyRelay = vm::setAllowExternalCfProxyRelay,
-                                    onSetAllowSmartDnsRelay = vm::setAllowSmartDnsRelay,
                                     onSetRememberNetworkStrategies = vm::setRememberNetworkStrategies,
                                     onSetHistoryRetentionPolicy = vm::setHistoryRetentionPolicy,
                                     onRevokeAllOptionalConsents = vm::revokeAllOptionalBackgroundConsents,

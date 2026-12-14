@@ -89,7 +89,8 @@ object BootfiErrorTranslator {
             text == "Download failed" -> "Сбой загрузки файла обновления"
             text.startsWith("HTTP ") -> {
                 when {
-                    text.contains("403") -> "Ограничение запросов GitHub (HTTP 403), попробуйте позже"
+                    text.contains("403") || text.contains("429") ->
+                        "Ограничение запросов GitHub (лимит API), попробуйте позже"
                     text.contains("404") -> "Релиз или файл обновления не найден (HTTP 404)"
                     else -> "Ошибка сервера GitHub (${text.substringBefore("from").substringBefore("downloading").trim()})"
                 }
@@ -107,7 +108,7 @@ object BootfiErrorTranslator {
             }
             text.startsWith("Smart DNS") -> "Smart DNS: $text"
             text.startsWith("Geo-blocked") || text.contains("location is not supported", ignoreCase = true) ->
-                "Геоблокировка на стороне сервиса (нужен Smart DNS, прокси или WSS Relay)"
+                "Геоблокировка на стороне сервиса (нужен прокси или WSS Relay)"
             text.contains("WAF", ignoreCase = true) || text.contains("challenge", ignoreCase = true) ->
                 "Проверка WAF / антибот на стороне сервиса"
             text.startsWith("HTTP 200") || text == "Direct TLS OK" -> "Прямое TLS/HTTP-соединение работает"

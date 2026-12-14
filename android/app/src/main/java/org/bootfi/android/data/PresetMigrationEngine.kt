@@ -280,11 +280,7 @@ object PresetMigrationEngine {
         } else {
             current.domainProfiles
         }
-        val nextSmartDnsCatalog = if (current.smartDnsCatalog.isEmpty() && newBase.smartDnsCatalog.isNotEmpty()) {
-            newBase.smartDnsCatalog
-        } else {
-            current.smartDnsCatalog
-        }
+        val nextSmartDnsCatalog = emptyList<org.bootfi.android.model.SmartDnsProvider>()
         val nonSecurityChanged = nodesChanged ||
             nextMtu != current.mtu ||
             nextAutoRouting != current.autoRouting ||

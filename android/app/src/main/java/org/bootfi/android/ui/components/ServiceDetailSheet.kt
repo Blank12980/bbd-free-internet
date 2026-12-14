@@ -100,12 +100,11 @@ fun ServiceDetailSheet(
                     color = colors.fg,
                 )
                 targets.take(4).forEach { target ->
-                    val dnsHint = target.smartDnsId?.let { " · dns=$it" }.orEmpty()
                     val causeHint = target.rootCause.takeIf { it != BlockRootCause.NONE }
                         ?.let { " · cause=${it.name.lowercase()}" }.orEmpty()
                     val codeHint = target.httpStatus?.let { " · HTTP $it" }.orEmpty()
                     Text(
-                        text = "• ${target.label}: ${target.status.name.lowercase()}$dnsHint$causeHint$codeHint",
+                        text = "• ${target.label}: ${target.status.name.lowercase()}$causeHint$codeHint",
                         style = BootfiMonoStyle,
                         color = colors.fgMuted,
                     )
@@ -114,16 +113,13 @@ fun ServiceDetailSheet(
 
             if (badge.rootCause != BlockRootCause.NONE) {
                 Text(
-                    text = stringResource(R.string.svc_detail_root_cause_fmt, badge.rootCause.name.lowercase()),
+                    text = if (badge.rootCause == BlockRootCause.SERVICE_OUTAGE) {
+                        stringResource(R.string.service_root_cause_outage)
+                    } else {
+                        stringResource(R.string.svc_detail_root_cause_fmt, badge.rootCause.name.lowercase())
+                    },
                     style = BootfiMonoStyle,
                     color = colors.warnFg,
-                )
-            }
-            badge.smartDnsHost?.let { dnsHost ->
-                Text(
-                    text = stringResource(R.string.svc_detail_smart_dns_fmt, dnsHost),
-                    style = BootfiMonoStyle,
-                    color = colors.accentFg,
                 )
             }
 

@@ -22,11 +22,9 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.Apps
 import androidx.compose.material.icons.outlined.Delete
-import androidx.compose.material.icons.outlined.Dns
 import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.outlined.KeyboardArrowDown
 import androidx.compose.material.icons.outlined.KeyboardArrowUp
-import androidx.compose.material.icons.outlined.Speed
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -56,7 +54,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import org.bootfi.android.R
-import org.bootfi.android.model.AvailabilityDiagMode
+import org.bootfi.android.data.DomainProfileDefaults
 import org.bootfi.android.model.BlockRootCause
 import org.bootfi.android.model.DomainDnsPolicy
 import org.bootfi.android.model.DomainProfileConfig
@@ -66,13 +64,9 @@ import org.bootfi.android.model.DomainServiceRule
 import org.bootfi.android.model.DomainStrategyMethod
 import org.bootfi.android.model.RoutePreviewState
 import org.bootfi.android.model.RulePrecedenceMode
-import org.bootfi.android.model.SmartDnsProtocol
-import org.bootfi.android.model.SmartDnsProvider
 import org.bootfi.android.ui.MainUiState
-import org.bootfi.android.ui.PhysicalNetworkKind
 import org.bootfi.android.ui.components.InlineStatusTag
 import org.bootfi.android.ui.components.QuietAlertStrip
-import org.bootfi.android.ui.components.QuietProgressBar
 import org.bootfi.android.ui.components.QuietRow
 import org.bootfi.android.ui.components.QuietSectionHeader
 import org.bootfi.android.ui.components.QuietSegmentedRow
@@ -80,8 +74,6 @@ import org.bootfi.android.ui.components.QuietSwitchRow
 import org.bootfi.android.ui.components.SemanticTone
 import org.bootfi.android.ui.theme.BootfiMonoStyle
 import org.bootfi.android.ui.theme.LocalBootfiColors
-import java.text.DateFormat
-import java.util.Date
 import java.util.UUID
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
@@ -97,21 +89,17 @@ fun ProfilesScreen(
     onMoveRule: (String, String, Int) -> Unit,
     onUpsertRule: (String, DomainServiceRule) -> Unit,
     onDeleteRule: (String, String) -> Unit,
-    onToggleSmartDns: (String) -> Unit,
-    onAddCustomSmartDns: (SmartDnsProvider) -> Unit,
-    onDeleteCustomSmartDns: (String) -> Unit,
-    onRunCalibration: (AvailabilityDiagMode) -> Unit,
     onPreviewDomainRoute: (String) -> Unit,
+    onNavigateConnections: () -> Unit,
     onOpenManualApps: () -> Unit,
 ) {
     val colors = LocalBootfiColors.current
     val profiles = state.profile.domainProfiles
+    val hasExternalNode = state.profile.hasEnabledExternalNode()
     val scroll = rememberScrollState()
 
     var editingProfileId by remember { mutableStateOf<String?>(null) }
     var showCreateProfileDialog by remember { mutableStateOf(false) }
-    var showSmartDnsSheet by remember { mutableStateOf(false) }
-    var showCalibrationSheet by remember { mutableStateOf(false) }
     var previewDomainInput by remember { mutableStateOf("chatgpt.com") }
 
     val editingProfile = editingProfileId?.let { id -> profiles.firstOrNull { it.id == id } }
@@ -161,7 +149,6 @@ fun ProfilesScreen(
         DomainProfileEditorSheet(
             profile = editingProfile,
             externalNodes = state.profile.nodes.filter { it.kind.isExternalTunnel() },
-            smartDnsCatalog = state.profile.smartDnsCatalog,
             onDismiss = { editingProfileId = null },
             onSaveProfileMeta = { newName, newDesc ->
                 onUpsertProfile(editingProfile.copy(name = newName, description = newDesc))
@@ -170,25 +157,6 @@ fun ProfilesScreen(
             onMoveRule = { rid, delta -> onMoveRule(editingProfile.id, rid, delta) },
             onUpsertRule = { rule -> onUpsertRule(editingProfile.id, rule) },
             onDeleteRule = { rid -> onDeleteRule(editingProfile.id, rid) },
-        )
-    }
-
-    if (showSmartDnsSheet) {
-        SmartDnsCatalogSheet(
-            providers = state.profile.smartDnsCatalog,
-            workingHosts = state.service.autoTune.workingSmartDns,
-            onDismiss = { showSmartDnsSheet = false },
-            onToggle = onToggleSmartDns,
-            onAddCustom = onAddCustomSmartDns,
-            onDeleteCustom = onDeleteCustomSmartDns,
-        )
-    }
-
-    if (showCalibrationSheet) {
-        CalibrationSheet(
-            state = state,
-            onDismiss = { showCalibrationSheet = false },
-            onRunCalibration = onRunCalibration,
         )
     }
 
@@ -222,28 +190,12 @@ fun ProfilesScreen(
             onSelect = onSetRulePrecedence,
         )
 
-        // Action strip: Calibration + Smart DNS (18) + Create + Manual Apps
+        // Action strip: New profile (+ Nodes shortcut when external node is missing)
         FlowRow(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            OutlinedButton(onClick = { showCalibrationSheet = true }) {
-                Icon(Icons.Outlined.Speed, contentDescription = null, modifier = Modifier.size(16.dp))
-                Spacer(Modifier.width(6.dp))
-                Text(stringResource(R.string.profiles_calibrate_btn))
-            }
-            OutlinedButton(onClick = { showSmartDnsSheet = true }) {
-                Icon(Icons.Outlined.Dns, contentDescription = null, modifier = Modifier.size(16.dp))
-                Spacer(Modifier.width(6.dp))
-                Text(
-                    stringResource(
-                        R.string.profiles_smart_dns_btn_fmt,
-                        state.profile.smartDnsCatalog.count { it.enabled },
-                        state.profile.smartDnsCatalog.size,
-                    ),
-                )
-            }
             Button(
                 onClick = { showCreateProfileDialog = true },
                 colors = ButtonDefaults.buttonColors(containerColor = colors.accentFg, contentColor = colors.onAccent),
@@ -252,6 +204,21 @@ fun ProfilesScreen(
                 Spacer(Modifier.width(6.dp))
                 Text(stringResource(R.string.profiles_create_btn))
             }
+            if (!hasExternalNode) {
+                OutlinedButton(onClick = onNavigateConnections) {
+                    Text(stringResource(R.string.profiles_open_nodes_action))
+                }
+            }
+        }
+
+        if (!hasExternalNode) {
+            QuietAlertStrip(
+                title = stringResource(R.string.profiles_need_external_node_title),
+                body = stringResource(R.string.profiles_need_external_node_body),
+                tone = SemanticTone.WARNING,
+                actionLabel = stringResource(R.string.profiles_open_nodes_action),
+                onAction = onNavigateConnections,
+            )
         }
 
         // Stacked domain profile priority list (#1 highest)
@@ -264,15 +231,57 @@ fun ProfilesScreen(
                 tone = SemanticTone.WARNING,
             )
         } else {
+            val liveBadges = state.service.autoTune.services
             profiles.forEachIndexed { idx, dp ->
                 val enabledRules = dp.rules.count { it.enabled }
-                val calibratedOk = dp.rules.count { it.resolvedBinding != null }
+                val needsExternal = dp.id != DomainProfileDefaults.PACK_BASE_ID && !hasExternalNode
+                val effectiveEnabled = dp.enabled && !needsExternal
+                fun ruleTone(rule: DomainServiceRule): SemanticTone {
+                    if (!effectiveEnabled || !rule.enabled) return SemanticTone.NEUTRAL
+                    val badge = liveBadges.firstOrNull { b ->
+                        (b.profileId == null || b.profileId == dp.id) && b.category == rule.id
+                    }
+                    if (badge != null) {
+                        val isBlocked = badge.status.contains("block") ||
+                            badge.status.startsWith("dpi_") ||
+                            badge.status == "dns_poison" ||
+                            badge.status == "mitm" ||
+                            badge.status == "offline"
+                        val isPassing = !badge.isProbing && (
+                            badge.status == "ok" ||
+                                badge.status == "ws" ||
+                                badge.status == "proxy" ||
+                                badge.status == "wss_relay" ||
+                                (badge.strategy != null && !isBlocked)
+                            )
+                        return when {
+                            badge.isProbing -> SemanticTone.DIRECT
+                            badge.status == "outage" -> SemanticTone.WARNING
+                            isBlocked -> SemanticTone.BLOCKED
+                            isPassing -> SemanticTone.PROTECTED
+                            else -> SemanticTone.NEUTRAL
+                        }
+                    }
+                    val rb = rule.resolvedBinding ?: return SemanticTone.NEUTRAL
+                    return when {
+                        rb.rootCause == BlockRootCause.SERVICE_OUTAGE -> SemanticTone.WARNING
+                        rb.rootCause != BlockRootCause.NONE -> SemanticTone.BLOCKED
+                        rb.method == DomainStrategyMethod.USER_PROXY ||
+                            rb.method == DomainStrategyMethod.WSS_RELAY -> SemanticTone.DIRECT
+                        else -> SemanticTone.PROTECTED
+                    }
+                }
+                val ruleTones = dp.rules.map { it to ruleTone(it) }
+                val checkedOkCount = ruleTones.count { (r, t) ->
+                    r.enabled && (t == SemanticTone.PROTECTED || t == SemanticTone.DIRECT)
+                }
+                val anyChecked = effectiveEnabled && ruleTones.any { (r, t) -> r.enabled && t != SemanticTone.NEUTRAL }
                 Surface(
                     shape = RoundedCornerShape(10.dp),
                     color = colors.surface,
                     border = BorderStroke(
                         1.dp,
-                        if (dp.enabled) colors.accentBorder else colors.border,
+                        if (effectiveEnabled) colors.accentBorder else colors.border,
                     ),
                 ) {
                     Column(
@@ -286,25 +295,30 @@ fun ProfilesScreen(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.SpaceBetween,
                         ) {
-                            Row(
-                                modifier = Modifier.weight(1f),
-                                verticalAlignment = Alignment.CenterVertically,
+                            FlowRow(
+                                modifier = Modifier.weight(1f).padding(end = 8.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp),
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                             ) {
                                 Text(
                                     text = "#${idx + 1}",
                                     style = BootfiMonoStyle,
-                                    color = if (dp.enabled) colors.accentFg else colors.fgMuted,
+                                    color = if (effectiveEnabled) colors.accentFg else colors.fgMuted,
                                 )
                                 Text(
                                     text = dp.name,
                                     style = MaterialTheme.typography.titleMedium,
                                     fontWeight = FontWeight.SemiBold,
-                                    color = colors.fg,
+                                    color = if (needsExternal) colors.fgMuted else colors.fg,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
                                 )
-                                if (dp.builtin) {
+                                if (needsExternal) {
+                                    InlineStatusTag(
+                                        text = stringResource(R.string.profiles_locked_need_node),
+                                        tone = SemanticTone.WARNING,
+                                    )
+                                } else if (dp.builtin) {
                                     InlineStatusTag(
                                         text = stringResource(R.string.profiles_builtin_badge),
                                         tone = SemanticTone.NEUTRAL,
@@ -312,7 +326,7 @@ fun ProfilesScreen(
                                 }
                             }
                             Switch(
-                                checked = dp.enabled,
+                                checked = effectiveEnabled,
                                 onCheckedChange = { onToggleProfile(dp.id) },
                                 colors = SwitchDefaults.colors(checkedThumbColor = colors.onAccent, checkedTrackColor = colors.accentFg),
                             )
@@ -326,22 +340,12 @@ fun ProfilesScreen(
                             )
                         }
 
-                        // Compact rule chips showing winning methods
+                        // Compact rule chips reflecting real status
                         FlowRow(
                             horizontalArrangement = Arrangement.spacedBy(6.dp),
                             verticalArrangement = Arrangement.spacedBy(4.dp),
                         ) {
-                            dp.rules.take(6).forEach { rule ->
-                                val tone = when {
-                                    !rule.enabled -> SemanticTone.NEUTRAL
-                                    rule.resolvedBinding?.method == DomainStrategyMethod.SMART_DNS ||
-                                        rule.resolvedBinding?.method == DomainStrategyMethod.SMART_DNS_WITH_DESYNC -> SemanticTone.PROTECTED
-                                    rule.resolvedBinding?.method == DomainStrategyMethod.USER_PROXY ||
-                                        rule.resolvedBinding?.method == DomainStrategyMethod.WSS_RELAY -> SemanticTone.DIRECT
-                                    rule.resolvedBinding?.rootCause == BlockRootCause.SERVICE_GEO_BLOCKED ||
-                                        rule.resolvedBinding?.rootCause == BlockRootCause.BOTH_PATH_AND_SERVICE -> SemanticTone.WARNING
-                                    else -> SemanticTone.PROTECTED
-                                }
+                            ruleTones.take(6).forEach { (rule, tone) ->
                                 InlineStatusTag(text = rule.label, tone = tone)
                             }
                             if (dp.rules.size > 6) {
@@ -355,12 +359,16 @@ fun ProfilesScreen(
                             horizontalArrangement = Arrangement.SpaceBetween,
                         ) {
                             Text(
-                                text = stringResource(
-                                    R.string.profiles_rule_summary_fmt,
-                                    enabledRules,
-                                    dp.rules.size,
-                                    calibratedOk,
-                                ),
+                                text = if (anyChecked) {
+                                    stringResource(
+                                        R.string.profiles_rules_ok_fmt,
+                                        enabledRules,
+                                        dp.rules.size,
+                                        checkedOkCount,
+                                    )
+                                } else {
+                                    "$enabledRules/${dp.rules.size} · ${stringResource(R.string.profiles_not_checked)}"
+                                },
                                 style = MaterialTheme.typography.labelSmall,
                                 color = colors.fgMuted,
                             )
@@ -555,7 +563,6 @@ private fun CreateDomainProfileDialog(
 private fun DomainProfileEditorSheet(
     profile: DomainProfileConfig,
     externalNodes: List<org.bootfi.android.model.NodeConfig>,
-    smartDnsCatalog: List<SmartDnsProvider>,
     onDismiss: () -> Unit,
     onSaveProfileMeta: (name: String, description: String) -> Unit,
     onToggleRule: (String) -> Unit,
@@ -573,7 +580,6 @@ private fun DomainProfileEditorSheet(
         DomainRuleEditDialog(
             initial = editingRule!!,
             externalNodes = externalNodes,
-            smartDnsCatalog = smartDnsCatalog,
             onDismiss = { editingRule = null },
             onSave = { updated ->
                 onUpsertRule(updated)
@@ -600,6 +606,13 @@ private fun DomainProfileEditorSheet(
                 style = MaterialTheme.typography.titleLarge,
                 color = colors.fg,
             )
+            if (profile.description.isNotBlank()) {
+                Text(
+                    text = profile.description,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = colors.fgMuted,
+                )
+            }
             if (!profile.builtin) {
                 OutlinedTextField(
                     value = name,
@@ -622,10 +635,15 @@ private fun DomainProfileEditorSheet(
 
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                QuietSectionHeader(title = stringResource(R.string.profiles_rules_section))
+                Text(
+                    text = stringResource(R.string.profiles_rules_section),
+                    style = MaterialTheme.typography.labelMedium,
+                    color = colors.fgMuted,
+                    modifier = Modifier.weight(1f),
+                )
                 OutlinedButton(
                     onClick = {
                         editingRule = DomainServiceRule(
@@ -647,53 +665,68 @@ private fun DomainProfileEditorSheet(
                     color = colors.bg,
                     border = BorderStroke(1.dp, colors.border),
                 ) {
-                    Row(
+                    Column(
                         modifier = Modifier
                             .fillMaxWidth()
                             .padding(horizontal = 10.dp, vertical = 8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
                     ) {
-                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
                             Text(
                                 text = "#${idx + 1} · ${rule.label}",
                                 style = MaterialTheme.typography.bodyMedium,
                                 fontWeight = FontWeight.Medium,
-                                color = colors.fg,
-                            )
-                            Text(
-                                text = rule.domains.joinToString(", "),
-                                style = BootfiMonoStyle,
-                                color = colors.fgMuted,
+                                color = if (rule.enabled) colors.fg else colors.fgMuted,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f),
                             )
-                            rule.resolvedBinding?.let { rb ->
-                                val detail = listOfNotNull(
-                                    rb.method.name.lowercase(),
-                                    rb.desyncMode?.name?.lowercase(),
-                                    rb.smartDnsId,
-                                    rb.rttMs?.let { "${it}ms" },
-                                ).joinToString(" · ")
+                            Switch(checked = rule.enabled, onCheckedChange = { onToggleRule(rule.id) })
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                                 Text(
-                                    text = detail,
+                                    text = rule.domains.joinToString(", "),
                                     style = BootfiMonoStyle,
-                                    color = colors.okFg,
+                                    color = colors.fgMuted,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
                                 )
+                                rule.resolvedBinding?.let { rb ->
+                                    val detail = listOfNotNull(
+                                        rb.method.name.lowercase(),
+                                        rb.desyncMode?.name?.lowercase(),
+                                        rb.rttMs?.let { "${it}ms" },
+                                    ).joinToString(" · ")
+                                    Text(
+                                        text = detail,
+                                        style = BootfiMonoStyle,
+                                        color = colors.okFg,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                            }
+                            IconButton(onClick = { onMoveRule(rule.id, -1) }, enabled = idx > 0) {
+                                Icon(Icons.Outlined.KeyboardArrowUp, contentDescription = null, tint = if (idx > 0) colors.fg else colors.fgMuted.copy(alpha = 0.4f))
+                            }
+                            IconButton(onClick = { onMoveRule(rule.id, +1) }, enabled = idx < profile.rules.lastIndex) {
+                                Icon(Icons.Outlined.KeyboardArrowDown, contentDescription = null, tint = if (idx < profile.rules.lastIndex) colors.fg else colors.fgMuted.copy(alpha = 0.4f))
+                            }
+                            IconButton(onClick = { editingRule = rule }) {
+                                Icon(Icons.Outlined.Edit, contentDescription = null, tint = colors.accentFg)
+                            }
+                            IconButton(onClick = { onDeleteRule(rule.id) }) {
+                                Icon(Icons.Outlined.Delete, contentDescription = null, tint = colors.errFg)
                             }
                         }
-                        IconButton(onClick = { onMoveRule(rule.id, -1) }, enabled = idx > 0) {
-                            Icon(Icons.Outlined.KeyboardArrowUp, contentDescription = null, tint = if (idx > 0) colors.fg else colors.fgMuted.copy(alpha = 0.4f))
-                        }
-                        IconButton(onClick = { onMoveRule(rule.id, +1) }, enabled = idx < profile.rules.lastIndex) {
-                            Icon(Icons.Outlined.KeyboardArrowDown, contentDescription = null, tint = if (idx < profile.rules.lastIndex) colors.fg else colors.fgMuted.copy(alpha = 0.4f))
-                        }
-                        IconButton(onClick = { editingRule = rule }) {
-                            Icon(Icons.Outlined.Edit, contentDescription = null, tint = colors.accentFg)
-                        }
-                        IconButton(onClick = { onDeleteRule(rule.id) }) {
-                            Icon(Icons.Outlined.Delete, contentDescription = null, tint = colors.errFg)
-                        }
-                        Switch(checked = rule.enabled, onCheckedChange = { onToggleRule(rule.id) })
                     }
                 }
             }
@@ -702,14 +735,13 @@ private fun DomainProfileEditorSheet(
     }
 }
 
-private enum class RuleActionChoice { AUTO, DIRECT, DPI_DESYNC, SMART_DNS, NODE, BLOCK }
-private enum class RuleDnsChoice { AUTO, CLEAN_DOH, SMART_DNS }
+private enum class RuleActionChoice { AUTO, DIRECT, DPI_DESYNC, NODE, BLOCK }
+private enum class RuleDnsChoice { AUTO, CLEAN_DOH }
 
 @Composable
 private fun DomainRuleEditDialog(
     initial: DomainServiceRule,
     externalNodes: List<org.bootfi.android.model.NodeConfig>,
-    smartDnsCatalog: List<SmartDnsProvider>,
     onDismiss: () -> Unit,
     onSave: (DomainServiceRule) -> Unit,
 ) {
@@ -723,7 +755,7 @@ private fun DomainRuleEditDialog(
                 DomainRouteAction.Auto -> RuleActionChoice.AUTO
                 DomainRouteAction.Direct -> RuleActionChoice.DIRECT
                 is DomainRouteAction.DpiDesync -> RuleActionChoice.DPI_DESYNC
-                is DomainRouteAction.SmartDns -> RuleActionChoice.SMART_DNS
+                is DomainRouteAction.SmartDns -> RuleActionChoice.AUTO
                 is DomainRouteAction.Node -> RuleActionChoice.NODE
                 DomainRouteAction.Block -> RuleActionChoice.BLOCK
             },
@@ -736,7 +768,6 @@ private fun DomainRuleEditDialog(
         mutableStateOf(
             when (initial.dnsPolicy) {
                 DomainDnsPolicy.CleanDoh -> RuleDnsChoice.CLEAN_DOH
-                is DomainDnsPolicy.SmartDns -> RuleDnsChoice.SMART_DNS
                 else -> RuleDnsChoice.AUTO
             },
         )
@@ -784,7 +815,6 @@ private fun DomainRuleEditDialog(
                 QuietSegmentedRow(
                     items = listOf(
                         RuleActionChoice.AUTO to "Auto",
-                        RuleActionChoice.SMART_DNS to "Smart DNS",
                         RuleActionChoice.DPI_DESYNC to "Desync",
                         RuleActionChoice.NODE to stringResource(R.string.profiles_action_node),
                         RuleActionChoice.BLOCK to stringResource(R.string.profiles_action_block),
@@ -813,7 +843,6 @@ private fun DomainRuleEditDialog(
                     items = listOf(
                         RuleDnsChoice.AUTO to "Auto",
                         RuleDnsChoice.CLEAN_DOH to "Clean DoH",
-                        RuleDnsChoice.SMART_DNS to "Smart DNS",
                     ),
                     selected = dnsChoice,
                     onSelect = { dnsChoice = it },
@@ -845,9 +874,6 @@ private fun DomainRuleEditDialog(
                         RuleActionChoice.AUTO -> DomainRouteAction.Auto
                         RuleActionChoice.DIRECT -> DomainRouteAction.Direct
                         RuleActionChoice.DPI_DESYNC -> DomainRouteAction.DpiDesync()
-                        RuleActionChoice.SMART_DNS -> DomainRouteAction.SmartDns(
-                            providerId = smartDnsCatalog.firstOrNull { it.enabled }?.id,
-                        )
                         RuleActionChoice.NODE -> if (selectedNodeId.isNotBlank()) {
                             DomainRouteAction.Node(selectedNodeId)
                         } else {
@@ -858,7 +884,6 @@ private fun DomainRuleEditDialog(
                     val dnsPolicy = when (dnsChoice) {
                         RuleDnsChoice.AUTO -> DomainDnsPolicy.Auto
                         RuleDnsChoice.CLEAN_DOH -> DomainDnsPolicy.CleanDoh
-                        RuleDnsChoice.SMART_DNS -> DomainDnsPolicy.SmartDns()
                     }
                     val firstHost = domains.firstOrNull()?.removePrefix("*.")?.trim()
                     val nextProbes = if (initial.probes.isNotEmpty()) {
@@ -892,233 +917,4 @@ private fun DomainRuleEditDialog(
             }
         },
     )
-}
-
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-private fun SmartDnsCatalogSheet(
-    providers: List<SmartDnsProvider>,
-    workingHosts: List<String>,
-    onDismiss: () -> Unit,
-    onToggle: (String) -> Unit,
-    onAddCustom: (SmartDnsProvider) -> Unit,
-    onDeleteCustom: (String) -> Unit,
-) {
-    val colors = LocalBootfiColors.current
-    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-    var newHost by remember { mutableStateOf("") }
-    var newProtocol by remember { mutableStateOf(SmartDnsProtocol.DOH) }
-
-    ModalBottomSheet(
-        onDismissRequest = onDismiss,
-        sheetState = sheetState,
-        containerColor = colors.surface,
-    ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .heightIn(max = 580.dp)
-                .verticalScroll(rememberScrollState())
-                .padding(horizontal = 16.dp, vertical = 12.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            Text(
-                text = stringResource(R.string.profiles_smart_dns_sheet_title),
-                style = MaterialTheme.typography.titleLarge,
-                color = colors.fg,
-            )
-            Text(
-                text = stringResource(R.string.profiles_smart_dns_sheet_desc),
-                style = MaterialTheme.typography.bodySmall,
-                color = colors.fgMuted,
-            )
-
-            // Add custom Smart DNS form
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                OutlinedTextField(
-                    value = newHost,
-                    onValueChange = { newHost = it },
-                    label = { Text(stringResource(R.string.profiles_add_smart_dns_hint)) },
-                    singleLine = true,
-                    modifier = Modifier.weight(1f),
-                )
-                OutlinedButton(
-                    onClick = {
-                        newProtocol = if (newProtocol == SmartDnsProtocol.DOH) SmartDnsProtocol.DOT else SmartDnsProtocol.DOH
-                    },
-                ) {
-                    Text(if (newProtocol == SmartDnsProtocol.DOH) "DoH" else "DoT")
-                }
-                Button(
-                    onClick = {
-                        val h = newHost.trim()
-                            .removePrefix("https://")
-                            .removePrefix("http://")
-                            .substringBefore('/')
-                        if (h.contains('.')) {
-                            onAddCustom(
-                                SmartDnsProvider(
-                                    id = "custom_sdns_" + UUID.randomUUID().toString().take(6),
-                                    label = h,
-                                    host = h,
-                                    port = if (newProtocol == SmartDnsProtocol.DOT) 853 else 443,
-                                    path = if (newProtocol == SmartDnsProtocol.DOT) "" else "/dns-query",
-                                    protocol = newProtocol,
-                                    enabled = true,
-                                    isCustom = true,
-                                ),
-                            )
-                            newHost = ""
-                        }
-                    },
-                    enabled = newHost.contains('.'),
-                ) {
-                    Text("+")
-                }
-            }
-
-            HorizontalDivider(color = colors.border)
-
-            providers.forEach { p ->
-                val isWorking = workingHosts.any { it.contains(p.host, ignoreCase = true) || it == p.id }
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(vertical = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(text = p.label, style = BootfiMonoStyle, color = colors.fg)
-                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            InlineStatusTag(
-                                text = if (p.protocol == SmartDnsProtocol.DOT) "DoT:${p.port}" else "DoH",
-                                tone = SemanticTone.NEUTRAL,
-                            )
-                            if (isWorking) {
-                                InlineStatusTag(text = "OK", tone = SemanticTone.PROTECTED)
-                            }
-                        }
-                    }
-                    if (p.isCustom) {
-                        IconButton(onClick = { onDeleteCustom(p.id) }) {
-                            Icon(Icons.Outlined.Delete, contentDescription = null, tint = colors.errFg)
-                        }
-                    }
-                    Switch(checked = p.enabled, onCheckedChange = { onToggle(p.id) })
-                }
-            }
-            Spacer(Modifier.height(16.dp))
-        }
-    }
-}
-
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-private fun CalibrationSheet(
-    state: MainUiState,
-    onDismiss: () -> Unit,
-    onRunCalibration: (AvailabilityDiagMode) -> Unit,
-) {
-    val colors = LocalBootfiColors.current
-    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-    val cal = state.calibration
-    val phys = state.livePhysicalNetwork
-    val timeFmt = remember { DateFormat.getTimeInstance(DateFormat.SHORT) }
-
-    ModalBottomSheet(
-        onDismissRequest = onDismiss,
-        sheetState = sheetState,
-        containerColor = colors.surface,
-    ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .heightIn(max = 580.dp)
-                .verticalScroll(rememberScrollState())
-                .padding(horizontal = 16.dp, vertical = 12.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
-            Text(
-                text = stringResource(R.string.calibration_sheet_title),
-                style = MaterialTheme.typography.titleLarge,
-                color = colors.fg,
-            )
-            Text(
-                text = stringResource(R.string.calibration_sheet_desc),
-                style = MaterialTheme.typography.bodySmall,
-                color = colors.fgMuted,
-            )
-
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                val netTone = when (phys.kind) {
-                    PhysicalNetworkKind.WIFI, PhysicalNetworkKind.CELLULAR -> SemanticTone.PROTECTED
-                    PhysicalNetworkKind.OTHER -> SemanticTone.DIRECT
-                    PhysicalNetworkKind.NONE -> SemanticTone.BLOCKED
-                }
-                InlineStatusTag(
-                    text = when (phys.kind) {
-                        PhysicalNetworkKind.WIFI -> stringResource(R.string.calibration_net_wifi)
-                        PhysicalNetworkKind.CELLULAR -> stringResource(R.string.calibration_net_cellular)
-                        PhysicalNetworkKind.OTHER -> stringResource(R.string.calibration_net_other)
-                        PhysicalNetworkKind.NONE -> stringResource(R.string.calibration_net_none)
-                    },
-                    tone = netTone,
-                )
-                cal.calibratedWifiAtMs?.let { ts ->
-                    InlineStatusTag(text = "Wi-Fi: ${timeFmt.format(Date(ts))}", tone = SemanticTone.PROTECTED)
-                }
-                cal.calibratedCellularAtMs?.let { ts ->
-                    InlineStatusTag(text = "4G/5G: ${timeFmt.format(Date(ts))}", tone = SemanticTone.PROTECTED)
-                }
-            }
-
-            if (cal.inProgress) {
-                QuietProgressBar(progress = cal.progressPct / 100f, tone = SemanticTone.DIRECT)
-                Text(
-                    text = "${cal.progressPct}% · ${cal.stage}",
-                    style = BootfiMonoStyle,
-                    color = colors.accentFg,
-                )
-            }
-
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Button(
-                    onClick = { onRunCalibration(AvailabilityDiagMode.FULL) },
-                    enabled = !cal.inProgress && phys.kind != PhysicalNetworkKind.NONE,
-                    colors = ButtonDefaults.buttonColors(containerColor = colors.accentFg, contentColor = colors.onAccent),
-                ) {
-                    Text(stringResource(R.string.calibration_run_now))
-                }
-            }
-
-            cal.lastReport?.targets?.filter { it.category != "reference" }?.forEach { t ->
-                val isOk = t.status.name.startsWith("OK_")
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .background(colors.bg, RoundedCornerShape(8.dp))
-                        .padding(horizontal = 10.dp, vertical = 6.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(t.label, style = MaterialTheme.typography.bodyMedium, color = colors.fg)
-                        Text(
-                            text = "${t.rootCause.name.lowercase()} -> ${t.winningMethod?.name?.lowercase() ?: t.status.name.lowercase()}",
-                            style = BootfiMonoStyle,
-                            color = if (isOk) colors.okFg else colors.warnFg,
-                        )
-                    }
-                    t.tlsRttMs?.let { rtt ->
-                        Text("${rtt}ms", style = BootfiMonoStyle, color = colors.fgMuted)
-                    }
-                }
-            }
-            Spacer(Modifier.height(16.dp))
-        }
-    }
 }

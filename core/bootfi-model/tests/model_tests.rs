@@ -525,3 +525,31 @@ fn legacy_v1_profile_json_still_decodes_cleanly() -> Result<(), serde_json::Erro
     assert!(parsed.default_rule.dns_override.is_none());
     Ok(())
 }
+
+#[test]
+fn desync_mode_and_diag_enum_serde_parity() -> Result<(), serde_json::Error> {
+    let raw_multi_json = serde_json::to_string(&TcpDesyncMode::RawMultiSplit)?;
+    assert_eq!(raw_multi_json, "\"raw_multisplit\"");
+    assert_eq!(
+        serde_json::from_str::<TcpDesyncMode>("\"raw_multisplit\"")?,
+        TcpDesyncMode::RawMultiSplit
+    );
+    assert_eq!(
+        serde_json::from_str::<TcpDesyncMode>("\"raw_multi_split\"")?,
+        TcpDesyncMode::RawMultiSplit
+    );
+
+    assert_eq!(
+        serde_json::to_string(&AvailabilityDiagMode::VerifyOnly)?,
+        "\"verify_only\""
+    );
+    assert_eq!(
+        serde_json::to_string(&BlockRootCause::ServiceOutage)?,
+        "\"service_outage\""
+    );
+    assert_eq!(
+        serde_json::to_string(&ServiceCheckStatus::ServiceUnavailable)?,
+        "\"service_unavailable\""
+    );
+    Ok(())
+}

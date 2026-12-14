@@ -75,12 +75,8 @@ object ProfileSanitizer {
                 )
             }
         }
-        if (!consents.allowSmartDnsRelay && next.smartDnsCatalog.any { it.enabled }) {
-            next = next.copy(
-                smartDnsCatalog = next.smartDnsCatalog.map { provider ->
-                    if (provider.enabled) provider.copy(enabled = false) else provider
-                },
-            )
+        if (next.smartDnsCatalog.isNotEmpty()) {
+            next = next.copy(smartDnsCatalog = emptyList())
         }
         return next
     }
@@ -1086,6 +1082,26 @@ class ProfileRepository(
         storage.putString(KEY_LEARNED_NET_STRATEGIES, "{}")
     }
 
+    fun getLastPromptedUpdateTag(): String? =
+        storage.getString(KEY_LAST_PROMPTED_UPDATE_TAG)?.trim()?.takeIf { it.isNotEmpty() }
+
+    fun setLastPromptedUpdateTag(tag: String) {
+        storage.putString(KEY_LAST_PROMPTED_UPDATE_TAG, tag.trim())
+    }
+
+    fun getCachedUpdateInfo(): AppUpdateInfo? {
+        val raw = storage.getString(KEY_CACHED_UPDATE_INFO) ?: return null
+        return runCatching { BootfiJson.decodeFromString<AppUpdateInfo>(raw) }.getOrNull()
+    }
+
+    fun saveCachedUpdateInfo(info: AppUpdateInfo?) {
+        if (info == null) {
+            storage.remove(KEY_CACHED_UPDATE_INFO)
+        } else {
+            storage.putString(KEY_CACHED_UPDATE_INFO, BootfiJson.encodeToString(info))
+        }
+    }
+
     companion object {
         const val KEY_CONTAINER_V2 = "profile_container_v2"
         const val KEY_CONTAINER_V2_PREV = "profile_container_v2_prev"
@@ -1107,6 +1123,8 @@ class ProfileRepository(
         const val KEY_PRESET_MIGRATION_VER = "preset_migration_ver"
         const val TARGET_PRESET_MIGRATION_VER = "4"
         const val KEY_LEARNED_NET_STRATEGIES = "learned_net_strategies_v1"
+        const val KEY_LAST_PROMPTED_UPDATE_TAG = "last_prompted_update_tag_v1"
+        const val KEY_CACHED_UPDATE_INFO = "cached_update_info_v1"
         const val MAX_LEARNED_NET_STRATEGIES = 16
     }
 }

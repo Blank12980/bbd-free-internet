@@ -49,6 +49,7 @@ pub enum BlockRootCause {
     ServiceGeoBlocked,
     ServiceWafChallenge,
     BothPathAndService,
+    ServiceOutage,
     NetworkOffline,
 }
 
@@ -573,6 +574,7 @@ pub enum TcpDesyncMode {
     #[default]
     Auto,
     RawSplit,
+    #[serde(rename = "raw_multisplit", alias = "raw_multi_split")]
     RawMultiSplit,
     MssSplit,
     Disorder,

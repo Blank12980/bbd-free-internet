@@ -6,6 +6,7 @@ import android.net.LinkProperties
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
+import android.net.VpnService
 import android.os.Build
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
@@ -136,15 +137,32 @@ object NetworkIdentityClassifier {
 }
 
 /**
+ * Pure JVM-testable competing VPN detector filtering out inactive carrier IMS/VoWiFi IPsec tunnels.
+ */
+object OtherVpnDetector {
+    fun isCompetingVpnActive(
+        ownVpnActive: Boolean,
+        activeNetworkHasVpnTransport: Boolean,
+        activeNetworkHasInternetCapability: Boolean,
+        vpnPrepareIntentRequired: Boolean,
+    ): Boolean = !ownVpnActive &&
+        activeNetworkHasVpnTransport &&
+        activeNetworkHasInternetCapability &&
+        vpnPrepareIntentRequired
+}
+
+/**
  * Tracks underlying physical networks independently of Compose UI with 1000ms debounce,
  * excluding VPN interfaces themselves.
  */
 class NetworkMonitor(
     context: Context,
     private val scope: CoroutineScope,
+    private val isOwnVpnActive: () -> Boolean = { false },
     private val onNetworkChanged: (NetworkStateDto, Array<Network>?) -> Unit,
 ) {
-    private val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+    private val appContext = context.applicationContext
+    private val cm = appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
     private val generation = AtomicLong(1L)
     private var debounceJob: Job? = null
     private var lastSignature: String? = null
@@ -226,11 +244,7 @@ class NetworkMonitor(
         )
         val dnsServers = linkProps?.dnsServers?.mapNotNull { it.hostAddress }.orEmpty()
 
-        @Suppress("DEPRECATION")
-        val anyVpnTransport = cm.allNetworks.any { net ->
-            cm.getNetworkCapabilities(net)?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true
-        }
-        _hasOtherActiveVpn.value = anyVpnTransport
+        _hasOtherActiveVpn.value = detectOtherActiveVpn(appContext, isOwnVpnActive())
 
         val netHandle = physicalNetwork?.networkHandle ?: 0L
         val res = NetworkIdentityClassifier.classify(
@@ -277,6 +291,25 @@ class NetworkMonitor(
             c != null &&
                 !c.hasTransport(NetworkCapabilities.TRANSPORT_VPN) &&
                 c.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+        }
+    }
+
+    companion object {
+        fun detectOtherActiveVpn(context: Context, ownVpnActive: Boolean): Boolean {
+            if (ownVpnActive) return false
+            val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+                ?: return false
+            val activeNet = cm.activeNetwork
+            val caps = activeNet?.let { cm.getNetworkCapabilities(it) }
+            val hasVpn = caps?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true
+            val hasInternet = caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) == true
+            val prepareRequired = runCatching { VpnService.prepare(context) != null }.getOrDefault(false)
+            return OtherVpnDetector.isCompetingVpnActive(
+                ownVpnActive = ownVpnActive,
+                activeNetworkHasVpnTransport = hasVpn,
+                activeNetworkHasInternetCapability = hasInternet,
+                vpnPrepareIntentRequired = prepareRequired,
+            )
         }
     }
 }

@@ -10,21 +10,33 @@ import org.bootfi.android.data.ProfileRepository
 import org.bootfi.android.model.AutoTuneOverlaySource
 import org.bootfi.android.model.AutoTunePhase
 import org.bootfi.android.model.AutoTuneRuntimeOverlay
+import org.bootfi.android.model.AutoTuneServiceBadge
+import org.bootfi.android.model.AutoTuneSnapshot
+import org.bootfi.android.model.AvailabilityDiagMode
+import org.bootfi.android.model.AvailabilityDiagReportDto
+import org.bootfi.android.model.AvailabilityDiagSummaryDto
+import org.bootfi.android.model.BlockRootCause
+import org.bootfi.android.model.DiagProgressEventDto
 import org.bootfi.android.model.DnsConfig
 import org.bootfi.android.model.DomainStrategyMethod
 import org.bootfi.android.model.KillSwitchMode
 import org.bootfi.android.model.NetworkConfidence
 import org.bootfi.android.model.NetworkKnowledgeEntryV2
+import org.bootfi.android.model.NodeConfig
 import org.bootfi.android.model.NodeKind
 import org.bootfi.android.model.PrivacyConsentState
 import org.bootfi.android.model.ProfileConfig
 import org.bootfi.android.model.ResolvedDomainStrategy
 import org.bootfi.android.model.ScopeConfig
+import org.bootfi.android.model.ServiceCheckStatus
+import org.bootfi.android.model.ServiceTargetReportDto
 import org.bootfi.android.model.StrategyControlMode
 import org.bootfi.android.model.TcpDesyncMode
 import org.bootfi.android.service.AutoTuneContextFingerprint
 import org.bootfi.android.service.AutoTuneScheduler
+import org.bootfi.android.service.AutonomousStrategyPlanner
 import org.bootfi.android.service.NetworkIdentityClassifier
+import org.bootfi.android.service.OtherVpnDetector
 import org.bootfi.android.service.PhysicalLinkObservation
 import org.bootfi.android.service.SchedulerBudget
 import org.bootfi.android.service.SchedulerEffect
@@ -366,19 +378,43 @@ class AutoTuneAndNetworkLayerTests {
     @Test
     fun t16_domainDefaultsAndKnowledgeStoreResolvedStrategies() {
         val catalog = DomainProfileDefaults.defaultSmartDnsCatalog()
-        assertEquals(18, catalog.size)
-        assertTrue(catalog.any { it.host == "dns.dns-ai.ru" && it.enabled })
-        assertTrue(catalog.any { it.host == "dot.dns.astracat.ru" && it.enabled })
+        assertTrue(catalog.isEmpty())
 
         val seeded = DomainProfileDefaults.seedDefaultsIfEmpty(ProfileConfig())
         assertEquals(listOf("pack_base", "pack_social", "pack_ai"), seeded.domainProfiles.map { it.id })
-        assertTrue(seeded.domainProfiles.all { it.enabled })
-        assertEquals(18, seeded.smartDnsCatalog.size)
+        assertTrue(seeded.domainProfiles.first { it.id == "pack_base" }.enabled)
+        assertFalse(seeded.domainProfiles.first { it.id == "pack_social" }.enabled)
+        assertFalse(seeded.domainProfiles.first { it.id == "pack_ai" }.enabled)
+        assertTrue(seeded.smartDnsCatalog.isEmpty())
+
+        // Base Pack Telegram rule always includes kws2 WS gateway probe
+        val tgRule = seeded.domainProfiles.first { it.id == "pack_base" }.rules.first { it.id == "telegram" }
+        assertTrue(tgRule.probes.any { it.host == "kws2.web.telegram.org" && it.checkWsUpgrade })
+
+        // Enabling Social/AI requires an enabled external node; without one, enforceExternalNodeGate disables them
+        val withoutExtNode = seeded.copy(
+            domainProfiles = seeded.domainProfiles.map { it.copy(enabled = true) },
+        )
+        val gated = DomainProfileDefaults.enforceExternalNodeGate(withoutExtNode)
+        assertTrue(gated.domainProfiles.first { it.id == "pack_base" }.enabled)
+        assertFalse(gated.domainProfiles.first { it.id == "pack_social" }.enabled)
+        assertFalse(gated.domainProfiles.first { it.id == "pack_ai" }.enabled)
+
+        val withExtNode = withoutExtNode.copy(
+            nodes = withoutExtNode.nodes + NodeConfig(
+                id = "relay_1",
+                name = "Relay",
+                enabled = true,
+                priority = 10,
+                kind = NodeKind.WssRelay(url = "wss://relay.example.com/tunnel"),
+            ),
+        )
+        assertTrue(DomainProfileDefaults.enforceExternalNodeGate(withExtNode).domainProfiles.all { it.enabled })
 
         val firstAiRule = seeded.domainProfiles.first { it.id == "pack_ai" }.rules.first()
         val binding = ResolvedDomainStrategy(
-            method = DomainStrategyMethod.SMART_DNS,
-            smartDnsId = "zapret_moe",
+            method = DomainStrategyMethod.WSS_RELAY,
+            proxyNodeId = "relay_1",
         )
         val resolvedKey = "pack_ai:${firstAiRule.id}"
 
@@ -391,14 +427,12 @@ class AutoTuneAndNetworkLayerTests {
                 desyncMode = TcpDesyncMode.SPLIT,
                 updatedAtMs = now,
                 resolvedServiceStrategies = mapOf(resolvedKey to binding),
-                workingSmartDns = listOf("dns.zapret.moe"),
                 confidence = NetworkConfidence.CONTINUOUS_LINK,
             ),
             rememberPersistent = true,
             nowMs = now,
         )
         val loaded = store.get("wifi:home", rememberPersistent = true, nowMs = now)!!
-        assertEquals(listOf("dns.zapret.moe"), loaded.workingSmartDns)
         assertEquals(binding, loaded.resolvedServiceStrategies[resolvedKey])
 
         val overlay = AutoTuneRuntimeOverlay(
@@ -416,7 +450,6 @@ class AutoTuneAndNetworkLayerTests {
             userProfile = seeded,
             consents = PrivacyConsentState(
                 backgroundAutoTuneProbes = true,
-                allowSmartDnsRelay = true,
                 rememberNetworkStrategies = true,
                 consentRevision = 1L,
             ),
@@ -429,5 +462,145 @@ class AutoTuneAndNetworkLayerTests {
             .first { it.id == firstAiRule.id }
         assertEquals(binding, effectiveAiRule.resolvedBinding)
         assertNull(seeded.domainProfiles.first { it.id == "pack_ai" }.rules.first().resolvedBinding)
+    }
+
+    @Test
+    fun t17_otherVpnDetectorFiltersInactiveImsAndOwnVpn() {
+        // Xiaomi VoWiFi/IMS creates an inactive TRANSPORT_VPN on secondary networks -> must not trigger false positive.
+        assertFalse(
+            OtherVpnDetector.isCompetingVpnActive(
+                ownVpnActive = false,
+                activeNetworkHasVpnTransport = false,
+                activeNetworkHasInternetCapability = true,
+                vpnPrepareIntentRequired = true,
+            ),
+        )
+        assertFalse(
+            OtherVpnDetector.isCompetingVpnActive(
+                ownVpnActive = false,
+                activeNetworkHasVpnTransport = true,
+                activeNetworkHasInternetCapability = false,
+                vpnPrepareIntentRequired = true,
+            ),
+        )
+        // BootFI's own VPN active -> never competing with itself.
+        assertFalse(
+            OtherVpnDetector.isCompetingVpnActive(
+                ownVpnActive = true,
+                activeNetworkHasVpnTransport = true,
+                activeNetworkHasInternetCapability = true,
+                vpnPrepareIntentRequired = false,
+            ),
+        )
+        // Real third-party active VPN with internet -> true.
+        assertTrue(
+            OtherVpnDetector.isCompetingVpnActive(
+                ownVpnActive = false,
+                activeNetworkHasVpnTransport = true,
+                activeNetworkHasInternetCapability = true,
+                vpnPrepareIntentRequired = true,
+            ),
+        )
+    }
+
+    @Test
+    fun t17_verifyOnlyOutcomeAndProgressEventCleanup() {
+        assertEquals(
+            AutonomousStrategyPlanner.VerifyOutcome.DEVICE_OFFLINE,
+            AutonomousStrategyPlanner.evaluateVerifyReport(null),
+        )
+        val offlineReport = AvailabilityDiagReportDto(
+            ok = true,
+            mode = AvailabilityDiagMode.VERIFY_ONLY,
+            elapsedMs = 300,
+            summary = AvailabilityDiagSummaryDto(baseInternetOk = false),
+        )
+        assertEquals(
+            AutonomousStrategyPlanner.VerifyOutcome.DEVICE_OFFLINE,
+            AutonomousStrategyPlanner.evaluateVerifyReport(offlineReport),
+        )
+
+        val outageAndOkReport = AvailabilityDiagReportDto(
+            ok = true,
+            mode = AvailabilityDiagMode.VERIFY_ONLY,
+            elapsedMs = 450,
+            summary = AvailabilityDiagSummaryDto(baseInternetOk = true),
+            targets = listOf(
+                ServiceTargetReportDto(
+                    id = "pack_base_youtube",
+                    category = "youtube",
+                    label = "YouTube",
+                    host = "www.youtube.com",
+                    port = 443,
+                    status = ServiceCheckStatus.OK_WITH_DESYNC,
+                    profileId = "pack_base",
+                    serviceId = "youtube",
+                ),
+                ServiceTargetReportDto(
+                    id = "pack_base_discord",
+                    category = "discord",
+                    label = "Discord",
+                    host = "discord.com",
+                    port = 443,
+                    status = ServiceCheckStatus.SERVICE_UNAVAILABLE,
+                    httpStatus = 503,
+                    profileId = "pack_base",
+                    serviceId = "discord",
+                    rootCause = BlockRootCause.SERVICE_OUTAGE,
+                ),
+            ),
+        )
+        // Service outage (HTTP 5xx) must NOT trigger a full strategy re-search.
+        assertEquals(
+            AutonomousStrategyPlanner.VerifyOutcome.STILL_HEALTHY,
+            AutonomousStrategyPlanner.evaluateVerifyReport(outageAndOkReport),
+        )
+
+        val brokenReport = outageAndOkReport.copy(
+            targets = outageAndOkReport.targets + ServiceTargetReportDto(
+                id = "telegram_ws2",
+                category = "telegram",
+                label = "Telegram",
+                host = "kws2.web.telegram.org",
+                port = 443,
+                status = ServiceCheckStatus.DPI_TLS_BLOCK,
+                profileId = "pack_base",
+                serviceId = "telegram",
+                rootCause = BlockRootCause.PATH_DPI_TLS,
+            ),
+        )
+        assertEquals(
+            AutonomousStrategyPlanner.VerifyOutcome.NEEDS_FULL_SEARCH,
+            AutonomousStrategyPlanner.evaluateVerifyReport(brokenReport),
+        )
+
+        val startSnap = AutoTuneSnapshot(
+            phase = AutoTunePhase.PROBING,
+            services = listOf(
+                AutoTuneServiceBadge("youtube", "YouTube", "probing", isProbing = true),
+                AutoTuneServiceBadge("discord", "Discord", "probing", isProbing = true),
+            ),
+        )
+        val afterOutage = AutonomousStrategyPlanner.applyProgressEvent(
+            startSnap,
+            DiagProgressEventDto(
+                category = "discord",
+                status = "service_unavailable",
+                rootCause = "service_outage",
+                stage = "direct",
+                progressPct = 40,
+            ),
+        )
+        val discordBadge = afterOutage.services.first { it.category == "discord" }
+        assertEquals("outage", discordBadge.status)
+        assertFalse(discordBadge.isProbing)
+
+        // Done event clears lingering probing badge on youtube cleanly
+        val afterDone = AutonomousStrategyPlanner.applyProgressEvent(
+            afterOutage,
+            DiagProgressEventDto(stage = "done", progressPct = 100),
+        )
+        assertFalse(afterDone.services.any { it.isProbing })
+        assertEquals("blocked", afterDone.services.first { it.category == "youtube" }.status)
     }
 }

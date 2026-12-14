@@ -6,45 +6,20 @@ import org.bootfi.android.model.DomainProfileConfig
 import org.bootfi.android.model.DomainRouteAction
 import org.bootfi.android.model.DomainServiceRule
 import org.bootfi.android.model.DomainStrategyMethod
-import org.bootfi.android.model.SmartDnsProtocol
+import org.bootfi.android.model.ProfileConfig
 import org.bootfi.android.model.SmartDnsProvider
 
 /**
- * Built-in out-of-the-box catalog of 18 Smart DNS providers and 3 domain-based service profiles:
- * Base Pack (YouTube/Telegram/Discord/WhatsApp), Social Networks, and AI Services — all enabled by default.
+ * Built-in domain-based service profiles:
+ * Base Pack (YouTube/Telegram/Discord/WhatsApp) enabled by default; Social Networks & AI Services
+ * require at least one enabled external node (VPN/Proxy/WSS Relay).
  */
 object DomainProfileDefaults {
     const val PACK_BASE_ID = "pack_base"
     const val PACK_SOCIAL_ID = "pack_social"
     const val PACK_AI_ID = "pack_ai"
 
-    fun defaultSmartDnsCatalog(): List<SmartDnsProvider> = listOf(
-        SmartDnsProvider("dns_ai_ru", "dns.dns-ai.ru", "dns.dns-ai.ru", 443, "/dns-query", SmartDnsProtocol.DOH),
-        SmartDnsProvider("dagami_ru", "dns.dagami.ru", "dns.dagami.ru", 443, "/dns-query", SmartDnsProtocol.DOH),
-        SmartDnsProvider("magicdns_ru", "dns.magicdns.ru", "dns.magicdns.ru", 443, "/dns-query", SmartDnsProtocol.DOH),
-        SmartDnsProvider("zapret_moe", "dns.zapret.moe", "dns.zapret.moe", 443, "/dns-query", SmartDnsProtocol.DOH),
-        SmartDnsProvider("bezmezhau_com", "dns.bezmezhau.com", "dns.bezmezhau.com", 443, "/dns-query", SmartDnsProtocol.DOH),
-        SmartDnsProvider("eu_geohide_ru", "eu.geohide.ru", "eu.geohide.ru", 443, "/dns-query", SmartDnsProtocol.DOH),
-        SmartDnsProvider("dns_geohide_ru", "dns.geohide.ru", "dns.geohide.ru", 443, "/dns-query", SmartDnsProtocol.DOH),
-        SmartDnsProvider("malw_link", "dns.malw.link", "dns.malw.link", 443, "/dns-query", SmartDnsProtocol.DOH),
-        SmartDnsProvider(
-            "cf_gw_5u35",
-            "5u35p8m9i7.cloudflare-gateway.com",
-            "5u35p8m9i7.cloudflare-gateway.com",
-            443,
-            "/dns-query",
-            SmartDnsProtocol.DOH,
-        ),
-        SmartDnsProvider("astracat_ru", "dns.astracat.ru", "dns.astracat.ru", 443, "/dns-query", SmartDnsProtocol.DOH),
-        SmartDnsProvider("dot_astracat_ru", "dot.dns.astracat.ru", "dot.dns.astracat.ru", 853, "", SmartDnsProtocol.DOT),
-        SmartDnsProvider("astracat_network", "dns.astracat.network", "dns.astracat.network", 443, "/dns-query", SmartDnsProtocol.DOH),
-        SmartDnsProvider("mafioznik_xyz", "dns.mafioznik.xyz", "dns.mafioznik.xyz", 443, "/dns-query", SmartDnsProtocol.DOH),
-        SmartDnsProvider("dns2_mafioznik_xyz", "dns2.mafioznik.xyz", "dns2.mafioznik.xyz", 443, "/dns-query", SmartDnsProtocol.DOH),
-        SmartDnsProvider("webshiftvpn_ru", "d.webshiftvpn.ru", "d.webshiftvpn.ru", 443, "/dns-query", SmartDnsProtocol.DOH),
-        SmartDnsProvider("wlrus_cfd", "dns.wlrus.cfd", "dns.wlrus.cfd", 443, "/dns-query", SmartDnsProtocol.DOH),
-        SmartDnsProvider("free_shecan_ir", "free.shecan.ir", "free.shecan.ir", 443, "/dns-query", SmartDnsProtocol.DOH),
-        SmartDnsProvider("pro_shecan_ir", "pro.shecan.ir", "pro.shecan.ir", 443, "/dns-query", SmartDnsProtocol.DOH),
-    )
+    fun defaultSmartDnsCatalog(): List<SmartDnsProvider> = emptyList()
 
     fun defaultDomainProfiles(): List<DomainProfileConfig> = listOf(
         basePackProfile(),
@@ -64,7 +39,6 @@ object DomainProfileDefaults {
             DomainStrategyMethod.TELEGRAM_WS,
             DomainStrategyMethod.USER_PROXY,
             DomainStrategyMethod.WSS_RELAY,
-            DomainStrategyMethod.SMART_DNS_WITH_DESYNC,
         ),
         rules = listOf(
             DomainServiceRule(
@@ -138,6 +112,11 @@ object DomainProfileDefaults {
                         isTls = false,
                     ),
                     DomainProbeSpec(
+                        host = "kws2.web.telegram.org",
+                        port = 443,
+                        checkWsUpgrade = true,
+                    ),
+                    DomainProbeSpec(
                         host = "web.telegram.org",
                         httpPath = "/",
                         okHttpStatuses = listOf(200, 301, 302),
@@ -172,7 +151,8 @@ object DomainProfileDefaults {
                     DomainProbeSpec(
                         host = "gateway.discord.gg",
                         httpPath = "/",
-                        checkWsUpgrade = true,
+                        okHttpStatuses = listOf(200, 301, 302, 400, 426),
+                        checkWsUpgrade = false,
                     ),
                 ),
             ),
@@ -192,8 +172,8 @@ object DomainProfileDefaults {
                 probes = listOf(
                     DomainProbeSpec(
                         host = "web.whatsapp.com",
-                        httpPath = "/",
-                        okHttpStatuses = listOf(200, 301, 302),
+                        httpPath = "/favicon.ico",
+                        okHttpStatuses = listOf(200, 301, 302, 304, 400),
                     ),
                 ),
             ),
@@ -204,12 +184,11 @@ object DomainProfileDefaults {
         id = PACK_SOCIAL_ID,
         name = "Соцсети",
         description = "Instagram, Facebook, Threads, X, Signal, Viber",
-        enabled = true,
+        enabled = false,
         builtin = true,
         strategyChain = listOf(
             DomainStrategyMethod.DIRECT,
             DomainStrategyMethod.DPI_DESYNC,
-            DomainStrategyMethod.SMART_DNS_WITH_DESYNC,
             DomainStrategyMethod.USER_PROXY,
             DomainStrategyMethod.WSS_RELAY,
         ),
@@ -225,7 +204,7 @@ object DomainProfileDefaults {
                     "*.cdninstagram.com",
                     "ig.me",
                 ),
-                dnsPolicy = DomainDnsPolicy.SmartDns(),
+                dnsPolicy = DomainDnsPolicy.CleanDoh,
                 blockQuic443 = true,
                 probes = listOf(
                     DomainProbeSpec(
@@ -256,7 +235,7 @@ object DomainProfileDefaults {
                     "messenger.com",
                     "*.messenger.com",
                 ),
-                dnsPolicy = DomainDnsPolicy.SmartDns(),
+                dnsPolicy = DomainDnsPolicy.CleanDoh,
                 blockQuic443 = true,
                 probes = listOf(
                     DomainProbeSpec(
@@ -272,7 +251,7 @@ object DomainProfileDefaults {
                 label = "Threads",
                 enabled = true,
                 domains = listOf("threads.net", "*.threads.net", "threads.com", "*.threads.com"),
-                dnsPolicy = DomainDnsPolicy.SmartDns(),
+                dnsPolicy = DomainDnsPolicy.CleanDoh,
                 blockQuic443 = true,
                 probes = listOf(
                     DomainProbeSpec(
@@ -334,12 +313,10 @@ object DomainProfileDefaults {
         id = PACK_AI_ID,
         name = "ИИ-сервисы",
         description = "ChatGPT, Claude, Google AI, Meta AI, Grok, Perplexity, Copilot",
-        enabled = true,
+        enabled = false,
         builtin = true,
         strategyChain = listOf(
             DomainStrategyMethod.DIRECT,
-            DomainStrategyMethod.SMART_DNS,
-            DomainStrategyMethod.SMART_DNS_WITH_DESYNC,
             DomainStrategyMethod.DPI_DESYNC,
             DomainStrategyMethod.USER_PROXY,
             DomainStrategyMethod.WSS_RELAY,
@@ -360,7 +337,7 @@ object DomainProfileDefaults {
                     "*.oaiusercontent.com",
                     "auth0.openai.com",
                 ),
-                dnsPolicy = DomainDnsPolicy.SmartDns(),
+                dnsPolicy = DomainDnsPolicy.CleanDoh,
                 blockQuic443 = true,
                 probes = listOf(
                     DomainProbeSpec(
@@ -382,7 +359,7 @@ object DomainProfileDefaults {
                 label = "Claude / Anthropic",
                 enabled = true,
                 domains = listOf("claude.ai", "*.claude.ai", "anthropic.com", "*.anthropic.com"),
-                dnsPolicy = DomainDnsPolicy.SmartDns(),
+                dnsPolicy = DomainDnsPolicy.CleanDoh,
                 blockQuic443 = true,
                 probes = listOf(
                     DomainProbeSpec(
@@ -411,7 +388,7 @@ object DomainProfileDefaults {
                     "notebooklm.google.com",
                     "aisandbox-pa.googleapis.com",
                 ),
-                dnsPolicy = DomainDnsPolicy.SmartDns(),
+                dnsPolicy = DomainDnsPolicy.CleanDoh,
                 blockQuic443 = true,
                 probes = listOf(
                     DomainProbeSpec(
@@ -434,7 +411,7 @@ object DomainProfileDefaults {
                 label = "Meta AI",
                 enabled = true,
                 domains = listOf("meta.ai", "*.meta.ai"),
-                dnsPolicy = DomainDnsPolicy.SmartDns(),
+                dnsPolicy = DomainDnsPolicy.CleanDoh,
                 blockQuic443 = true,
                 probes = listOf(
                     DomainProbeSpec(
@@ -451,7 +428,7 @@ object DomainProfileDefaults {
                 label = "Grok (xAI)",
                 enabled = true,
                 domains = listOf("grok.com", "*.grok.com", "x.ai", "*.x.ai", "api.x.ai"),
-                dnsPolicy = DomainDnsPolicy.SmartDns(),
+                dnsPolicy = DomainDnsPolicy.CleanDoh,
                 blockQuic443 = true,
                 probes = listOf(
                     DomainProbeSpec(
@@ -467,7 +444,7 @@ object DomainProfileDefaults {
                 label = "Perplexity",
                 enabled = true,
                 domains = listOf("perplexity.ai", "*.perplexity.ai"),
-                dnsPolicy = DomainDnsPolicy.SmartDns(),
+                dnsPolicy = DomainDnsPolicy.CleanDoh,
                 blockQuic443 = true,
                 probes = listOf(
                     DomainProbeSpec(
@@ -483,7 +460,7 @@ object DomainProfileDefaults {
                 label = "Microsoft Copilot",
                 enabled = true,
                 domains = listOf("copilot.microsoft.com", "sydney.bing.com", "edgeservices.bing.com"),
-                dnsPolicy = DomainDnsPolicy.SmartDns(),
+                dnsPolicy = DomainDnsPolicy.CleanDoh,
                 probes = listOf(
                     DomainProbeSpec(
                         host = "copilot.microsoft.com",
@@ -496,16 +473,87 @@ object DomainProfileDefaults {
         ),
     )
 
-    fun seedDefaultsIfEmpty(profile: org.bootfi.android.model.ProfileConfig): org.bootfi.android.model.ProfileConfig {
-        val nextCatalog = if (profile.smartDnsCatalog.isEmpty()) defaultSmartDnsCatalog() else profile.smartDnsCatalog
-        val nextProfiles = if (profile.domainProfiles.isEmpty()) defaultDomainProfiles() else profile.domainProfiles
-        return if (nextCatalog === profile.smartDnsCatalog && nextProfiles === profile.domainProfiles) {
-            profile
-        } else {
-            profile.copy(
-                domainProfiles = nextProfiles,
-                smartDnsCatalog = nextCatalog,
-            )
+    fun enforceExternalNodeGate(profile: ProfileConfig): ProfileConfig {
+        if (profile.hasEnabledExternalNode()) return profile
+        val updated = profile.domainProfiles.map { dp ->
+            if (dp.id == PACK_BASE_ID || !dp.enabled) dp else dp.copy(enabled = false)
         }
+        return if (updated == profile.domainProfiles) profile else profile.copy(domainProfiles = updated)
+    }
+
+    fun seedDefaultsIfEmpty(profile: ProfileConfig): ProfileConfig {
+        val rawProfiles = if (profile.domainProfiles.isEmpty()) defaultDomainProfiles() else profile.domainProfiles
+        val canonicalBase = basePackProfile()
+        val sanitizedProfiles = rawProfiles.map { dp ->
+            val filteredChain = dp.strategyChain.filterNot {
+                it == DomainStrategyMethod.SMART_DNS || it == DomainStrategyMethod.SMART_DNS_WITH_DESYNC
+            }
+            val cleanedRules = dp.rules.map { r ->
+                var nextRule = if (r.dnsPolicy is DomainDnsPolicy.SmartDns) {
+                    r.copy(dnsPolicy = DomainDnsPolicy.CleanDoh)
+                } else {
+                    r
+                }
+                if (nextRule.action is DomainRouteAction.SmartDns) {
+                    val dm = nextRule.action.desyncMode
+                    nextRule = nextRule.copy(
+                        action = if (dm != null) DomainRouteAction.DpiDesync(dm) else DomainRouteAction.Auto,
+                    )
+                }
+                if (nextRule.resolvedBinding != null &&
+                    (nextRule.resolvedBinding.method == DomainStrategyMethod.SMART_DNS ||
+                        nextRule.resolvedBinding.method == DomainStrategyMethod.SMART_DNS_WITH_DESYNC)
+                ) {
+                    nextRule = nextRule.copy(resolvedBinding = null)
+                }
+                if (dp.id == PACK_BASE_ID && dp.builtin && nextRule.id == "telegram") {
+                    val hasWs2 = nextRule.probes.any { it.host == "kws2.web.telegram.org" && it.checkWsUpgrade }
+                    if (!hasWs2) {
+                        val defaultTgProbes = canonicalBase.rules.first { it.id == "telegram" }.probes
+                        nextRule = nextRule.copy(telegramWsBridge = true, probes = defaultTgProbes)
+                    }
+                }
+                if (dp.id == PACK_BASE_ID && dp.builtin && nextRule.id == "discord") {
+                    val hasBadGatewayProbe = nextRule.probes.any { it.host == "gateway.discord.gg" && it.checkWsUpgrade }
+                    if (hasBadGatewayProbe) {
+                        nextRule = nextRule.copy(
+                            probes = nextRule.probes.map { p ->
+                                if (p.host == "gateway.discord.gg") {
+                                    p.copy(okHttpStatuses = listOf(200, 301, 302, 400, 426), checkWsUpgrade = false)
+                                } else {
+                                    p
+                                }
+                            },
+                        )
+                    }
+                }
+                if (dp.id == PACK_BASE_ID && dp.builtin && nextRule.id == "whatsapp") {
+                    val hasLegacyWhatsappProbe = nextRule.probes.any { p ->
+                        p.host == "web.whatsapp.com" && (p.httpPath == "/" || 400 !in p.okHttpStatuses)
+                    }
+                    if (hasLegacyWhatsappProbe) {
+                        nextRule = nextRule.copy(
+                            probes = nextRule.probes.map { p ->
+                                if (p.host == "web.whatsapp.com") {
+                                    p.copy(
+                                        httpPath = "/favicon.ico",
+                                        okHttpStatuses = listOf(200, 301, 302, 304, 400),
+                                    )
+                                } else {
+                                    p
+                                }
+                            },
+                        )
+                    }
+                }
+                nextRule
+            }
+            dp.copy(strategyChain = filteredChain, rules = cleanedRules)
+        }
+        val intermediate = profile.copy(
+            domainProfiles = sanitizedProfiles,
+            smartDnsCatalog = emptyList(),
+        )
+        return enforceExternalNodeGate(intermediate)
     }
 }

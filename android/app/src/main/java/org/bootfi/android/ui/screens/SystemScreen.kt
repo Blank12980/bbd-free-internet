@@ -81,6 +81,7 @@ import org.bootfi.android.data.BootfiDefaultPresets
 import org.bootfi.android.data.BootfiErrorTranslator
 import org.bootfi.android.data.BootfiJson
 import org.bootfi.android.data.ImportApplyMode
+import org.bootfi.android.data.ReleaseNotesFormatter
 import org.bootfi.android.data.UpdateStatus
 import org.bootfi.android.data.formatBytesHuman
 import org.bootfi.android.model.AvailabilityDiagMode
@@ -184,11 +185,11 @@ fun SystemScreen(
     onApplyBuiltinPreset: (String) -> Unit,
     onCheckUpdates: () -> Unit,
     onDownloadInstallUpdate: () -> Unit,
+    onOpenUpdateModal: () -> Unit = {},
     onSetAutoCheckUpdates: (Boolean) -> Unit,
     onCancelUpdate: () -> Unit = {},
     onSetBackgroundAutoTuneProbes: (Boolean) -> Unit = {},
     onSetAllowExternalCfProxyRelay: (Boolean) -> Unit = {},
-    onSetAllowSmartDnsRelay: (Boolean) -> Unit = {},
     onSetRememberNetworkStrategies: (Boolean) -> Unit = {},
     onSetHistoryRetentionPolicy: (HistoryRetentionPolicy) -> Unit = {},
     onRevokeAllOptionalConsents: () -> Unit = {},
@@ -285,7 +286,6 @@ fun SystemScreen(
                 onSetAutoCheckUpdates = onSetAutoCheckUpdates,
                 onSetBackgroundAutoTuneProbes = onSetBackgroundAutoTuneProbes,
                 onSetAllowExternalCfProxyRelay = onSetAllowExternalCfProxyRelay,
-                onSetAllowSmartDnsRelay = onSetAllowSmartDnsRelay,
                 onSetRememberNetworkStrategies = onSetRememberNetworkStrategies,
                 onSetHistoryRetentionPolicy = onSetHistoryRetentionPolicy,
                 onRevokeAllOptionalConsents = onRevokeAllOptionalConsents,
@@ -309,6 +309,7 @@ fun SystemScreen(
                 onOpenAppearance = onOpenAppearance,
                 onCheckUpdates = onCheckUpdates,
                 onDownloadInstallUpdate = onDownloadInstallUpdate,
+                onOpenUpdateModal = onOpenUpdateModal,
                 onSetAutoCheckUpdates = onSetAutoCheckUpdates,
                 onCancelUpdate = onCancelUpdate,
             )
@@ -2038,6 +2039,7 @@ private fun UpdatesSubSection(
     onOpenAppearance: () -> Unit,
     onCheckUpdates: () -> Unit,
     onDownloadInstallUpdate: () -> Unit,
+    onOpenUpdateModal: () -> Unit,
     onSetAutoCheckUpdates: (Boolean) -> Unit,
     onCancelUpdate: () -> Unit,
 ) {
@@ -2135,8 +2137,11 @@ private fun UpdatesSubSection(
     state.updateInfo?.let { info ->
         if (info.isUpdateAvailable) {
             val prog = state.updateProgress
+            val notesPreview = remember(info.releaseNotes) {
+                ReleaseNotesFormatter.formatForDisplay(info.releaseNotes, maxLines = 8).joinToString("\n")
+            }
             val progressText = when {
-                prog == null -> info.releaseNotes.ifBlank { info.htmlUrl }
+                prog == null -> notesPreview.ifBlank { info.htmlUrl }
                 prog.stage == "verify" -> stringResource(R.string.upd_verifying_sha)
                 else -> stringResource(
                     R.string.upd_downloading_fmt,
@@ -2145,33 +2150,59 @@ private fun UpdatesSubSection(
                     (prog.fraction * 100f).toInt().coerceIn(0, 100),
                 )
             }
+            val actionLabel = when {
+                state.updateDownloading -> null
+                state.updateCachedApkReady -> stringResource(R.string.upd_action_install_cached_fmt, info.latestTag)
+                else -> stringResource(R.string.action_download_install)
+            }
             QuietAlertStrip(
-                title = stringResource(R.string.adv_update_available, info.latestTag),
+                title = buildString {
+                    append(stringResource(R.string.adv_update_available, info.latestTag))
+                    if (state.updateCachedApkReady) {
+                        append(" · ")
+                        append(stringResource(R.string.upd_cached_verified_badge))
+                    }
+                },
                 body = progressText,
                 tone = SemanticTone.PROTECTED,
-                actionLabel = if (state.updateDownloading) null else stringResource(R.string.action_download_install),
+                actionLabel = actionLabel,
                 onAction = if (state.updateDownloading) null else onDownloadInstallUpdate,
                 progress = prog?.fraction,
                 reducedMotion = state.dev.reducedMotion,
             )
-        } else if (state.updateStatus == UpdateStatus.UP_TO_DATE) {
-            Text(stringResource(R.string.adv_update_latest), style = MaterialTheme.typography.labelMedium, color = colors.fgMuted)
+            if (state.updateWaitingInstallPermission) {
+                Text(
+                    text = stringResource(R.string.upd_perm_resume_hint),
+                    style = MaterialTheme.typography.labelMedium,
+                    color = colors.warnFg,
+                )
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.End,
+            ) {
+                TextButton(onClick = onOpenUpdateModal) {
+                    Text(stringResource(R.string.upd_details_action))
+                }
+            }
         }
     }
 
     state.updateStatusMessage?.let { msg ->
         val text = when (msg) {
-            "UP_TO_DATE" -> stringResource(R.string.adv_update_latest)
+            "UP_TO_DATE" -> null
             "INSTALL_LAUNCHED" -> stringResource(R.string.adv_update_verified)
             "INSTALL_PERM_NEEDED" -> stringResource(R.string.adv_update_perm_needed)
             "CANCELLED" -> stringResource(R.string.upd_status_cancelled)
             else -> msg
         }
-        Text(
-            text = text,
-            style = MaterialTheme.typography.labelMedium,
-            color = if (state.updateStatus == UpdateStatus.FAILED) colors.errFg else colors.fgMuted,
-        )
+        if (!text.isNullOrBlank()) {
+            Text(
+                text = text,
+                style = MaterialTheme.typography.labelMedium,
+                color = if (state.updateStatus == UpdateStatus.FAILED) colors.errFg else colors.fgMuted,
+            )
+        }
     }
 
     QuietSectionHeader(title = stringResource(R.string.appearance_title), showTopDivider = true)
@@ -2399,6 +2430,7 @@ private fun AvailabilityTargetRow(
         ServiceCheckStatus.GEO_BLOCKED -> "geo_block" to SemanticTone.WARNING
         ServiceCheckStatus.WAF_BLOCKED -> "waf_block" to SemanticTone.WARNING
         ServiceCheckStatus.BOTH_PATH_AND_GEO_BLOCKED -> "dpi+geo" to SemanticTone.BLOCKED
+        ServiceCheckStatus.SERVICE_UNAVAILABLE -> stringResource(R.string.avail_status_outage) to SemanticTone.WARNING
         ServiceCheckStatus.NETWORK_OFFLINE -> stringResource(R.string.avail_status_offline) to SemanticTone.NEUTRAL
     }
 

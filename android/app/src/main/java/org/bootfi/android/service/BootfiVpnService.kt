@@ -17,6 +17,7 @@ import android.os.ParcelFileDescriptor
 import android.os.Process
 import android.os.SystemClock
 import android.service.quicksettings.TileService
+import android.util.Log
 import androidx.core.app.NotificationCompat
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -138,6 +139,7 @@ class BootfiVpnService : VpnService() {
     private val applyTracker = ProfileApplyTracker()
 
     private var diagPollJob: Job? = null
+    private var periodicHealthJob: Job? = null
     private var autoTuneJob: Job? = null
     private var retryTuneJob: Job? = null
     private val autoTuneMutex = Mutex()
@@ -262,12 +264,18 @@ class BootfiVpnService : VpnService() {
             }
         }
 
-        networkMonitor = NetworkMonitor(applicationContext, serviceScope) { dto, underlying ->
+        networkMonitor = NetworkMonitor(
+            context = applicationContext,
+            scope = serviceScope,
+            isOwnVpnActive = { activeSessionId != null },
+        ) { dto, underlying ->
             handleNetworkUpdate(dto, underlying)
         }.also { monitor ->
             serviceScope.launch {
                 monitor.hasOtherActiveVpn.collect { otherVpn ->
-                    updateGlobalState { it.copy(hasOtherActiveVpn = otherVpn) }
+                    updateGlobalState {
+                        it.copy(hasOtherActiveVpn = otherVpn && activeSessionId == null)
+                    }
                 }
             }
             monitor.start()
@@ -359,6 +367,7 @@ class BootfiVpnService : VpnService() {
         activeInstance = null
         commandChannel.close()
         diagPollJob?.cancel()
+        periodicHealthJob?.cancel()
         autoTuneJob?.cancel()
         retryTuneJob?.cancel()
         networkMonitor?.stop()
@@ -706,6 +715,7 @@ class BootfiVpnService : VpnService() {
                     sessionId = resp.sessionId,
                     isAlwaysOn = isAlwaysOn,
                     isLockdownEnabled = isLockdownEnabled,
+                    hasOtherActiveVpn = false,
                     lastError = null,
                     applyStatus = applyTracker.snapshot(),
                     activeAutoOverride = currentAutoOverlay,
@@ -716,6 +726,7 @@ class BootfiVpnService : VpnService() {
             requestTileRefresh()
             refreshDiagnostics()
             startDiagnosticsPolling()
+            startPeriodicHealthMonitor()
             scheduleAutonomousTune(forceProbe = false)
             return true
         } else {
@@ -752,6 +763,8 @@ class BootfiVpnService : VpnService() {
     private fun stopSessionInternal(revokedBySystem: Boolean, stopServiceAfter: Boolean) {
         diagPollJob?.cancel()
         diagPollJob = null
+        periodicHealthJob?.cancel()
+        periodicHealthJob = null
         autoTuneJob?.cancel()
         autoTuneJob = null
         retryTuneJob?.cancel()
@@ -963,6 +976,38 @@ class BootfiVpnService : VpnService() {
         }
     }
 
+    private fun startPeriodicHealthMonitor() {
+        periodicHealthJob?.cancel()
+        periodicHealthJob = serviceScope.launch {
+            val pollIntervalMs = 15L * 60L * 1000L
+            while (isActive && activeSessionId != null) {
+                delay(pollIntervalMs)
+                if (!isActive || activeSessionId == null) break
+                val consents = profileRepo.getPrivacyConsents()
+                if (profileRepo.getStrategyControlMode() != StrategyControlMode.AUTONOMOUS ||
+                    !consents.backgroundAutoTuneProbes
+                ) {
+                    continue
+                }
+                val net = networkMonitor?.state?.value ?: globalState.value.networkState
+                if (net.transport == "none" || (!net.hasIpv4 && !net.hasIpv6)) {
+                    continue
+                }
+                val netKey = NetworkStrategyKey.fromNetworkState(net.transport, net.dnsServers)
+                val nowMs = System.currentTimeMillis()
+                val cachedEntry = netKey?.let {
+                    knowledgeStore.get(it, consents.rememberNetworkStrategies, nowMs)
+                }
+                val lastCheckMs = cachedEntry?.updatedAtMs ?: globalState.value.autoTune.lastUpdatedMs
+                val needsSixHourVerify = lastCheckMs == null ||
+                    (nowMs - lastCheckMs) >= AutonomousStrategyPlanner.CACHE_FRESH_TTL_MS
+                if (needsSixHourVerify) {
+                    scheduleAutonomousTune(forceProbe = false, verifyBeforeSearch = true)
+                }
+            }
+        }
+    }
+
     private fun establishTun(profile: ProfileConfig): ParcelFileDescriptor? {
         val effectiveIpv6 = computeEffectiveIpv6(profile)
         val effectiveMtu = computeEffectiveTunMtu(profile)
@@ -1146,7 +1191,10 @@ class BootfiVpnService : VpnService() {
         }
     }
 
-    private fun scheduleAutonomousTune(forceProbe: Boolean) {
+    private fun scheduleAutonomousTune(
+        forceProbe: Boolean,
+        verifyBeforeSearch: Boolean = false,
+    ) {
         if (!forceProbe) {
             val netNow = networkMonitor?.state?.value ?: globalState.value.networkState
             val keyNow = NetworkStrategyKey.fromNetworkState(netNow.transport, netNow.dnsServers)
@@ -1312,7 +1360,8 @@ class BootfiVpnService : VpnService() {
                 }
                 val cacheExpired = AutonomousStrategyPlanner.shouldRefreshCachedStrategy(learned, nowMs)
                 val degradedOverride = degradedFailureStreak >= AutoTuneScheduler.DEGRADATION_FAILURE_THRESHOLD
-                val needsBgRefresh = consents.backgroundAutoTuneProbes && (cacheExpired || degradedOverride)
+                val needsBgRefresh = consents.backgroundAutoTuneProbes &&
+                    (cacheExpired || degradedOverride || verifyBeforeSearch)
                 updateGlobalState { cur ->
                     cur.copy(
                         autoTune = cur.autoTune.copy(
@@ -1401,69 +1450,135 @@ class BootfiVpnService : VpnService() {
                 )
             }
 
+            var parsed: AvailabilityDiagReportDto? = null
+            var diagDecodeError: String? = null
+            if (!forceProbe && learned != null) {
+                inFlightProbeNetKey = netKey
+                val (verifyReport, verifyErr) = try {
+                    autoTuneMutex.withLock {
+                        if (!isActive || mySeq != autoTuneSeq.get()) return@withLock (null to null)
+                        runSingleDiagnosticsPass(
+                            profile = profile,
+                            consents = consents,
+                            compat = probeCompat,
+                            mode = AvailabilityDiagMode.VERIFY_ONLY,
+                            cachedHint = learned.desyncMode,
+                            mySeq = mySeq,
+                        )
+                    }
+                } finally {
+                    if (inFlightProbeNetKey == netKey) {
+                        inFlightProbeNetKey = null
+                    }
+                }
+                if (!isActive || mySeq != autoTuneSeq.get()) return@launch
+                if (verifyErr != null) {
+                    diagDecodeError = verifyErr
+                }
+                when (AutonomousStrategyPlanner.evaluateVerifyReport(verifyReport)) {
+                    AutonomousStrategyPlanner.VerifyOutcome.DEVICE_OFFLINE -> {
+                        val finishMs = System.currentTimeMillis()
+                        updateGlobalState { cur ->
+                            cur.copy(
+                                autoTune = cur.autoTune.copy(
+                                    phase = if (verifyReport?.summary?.baseInternetOk == false) {
+                                        AutoTunePhase.OFFLINE
+                                    } else {
+                                        cur.autoTune.phase
+                                    },
+                                    services = cur.autoTune.services.map { it.copy(isProbing = false) },
+                                    progressPct = if (verifyReport?.error == "cancelled") 0 else 100,
+                                    currentStage = if (verifyReport?.error == "cancelled") "cancelled" else "done",
+                                    lastReport = verifyReport ?: cur.autoTune.lastReport,
+                                    lastUpdatedMs = finishMs,
+                                ),
+                            )
+                        }
+                        return@launch
+                    }
+                    AutonomousStrategyPlanner.VerifyOutcome.STILL_HEALTHY -> {
+                        val verifiedReport = verifyReport ?: return@launch
+                        val renewMs = System.currentTimeMillis()
+                        val renewed = learned.copy(updatedAtMs = renewMs)
+                        if (netKey != null) {
+                            knowledgeStore.put(
+                                entry = NetworkKnowledgeEntryV2(
+                                    networkKey = netKey,
+                                    desyncMode = renewed.desyncMode,
+                                    categoryModes = renewed.categoryModes,
+                                    tcpMss = renewed.tcpMss,
+                                    telegramDcIps = renewed.telegramDcIps,
+                                    updatedAtMs = renewMs,
+                                    elapsedMs = verifiedReport.elapsedMs.toLong(),
+                                    directOkCount = verifiedReport.summary.directOkCount,
+                                    bypassOkCount = verifiedReport.summary.bypassOkCount,
+                                    blockedCount = 0,
+                                    serviceStatuses = verifiedReport.targets
+                                        .filter { it.category != "reference" }
+                                        .associate { (it.serviceId ?: it.category) to (AutonomousStrategyPlanner.buildServiceBadges(verifiedReport, renewed, profile).firstOrNull { b -> b.category == (it.serviceId ?: it.category) }?.status ?: "ok") },
+                                    resolvedServiceStrategies = renewed.resolvedServiceStrategies,
+                                    workingSmartDns = emptyList(),
+                                    confidence = NetworkConfidence.CONTINUOUS_LINK,
+                                ),
+                                rememberPersistent = consents.rememberNetworkStrategies,
+                                nowMs = renewMs,
+                            )
+                            if (consents.rememberNetworkStrategies) {
+                                profileRepo.saveLearnedNetworkStrategy(netKey, renewed)
+                            }
+                        }
+                        consecutiveDegradedRetries = 0
+                        degradedFailureStreak = 0
+                        updateGlobalState { cur ->
+                            cur.copy(
+                                autoTune = cur.autoTune.copy(
+                                    controlMode = controlMode,
+                                    phase = AutoTunePhase.APPLIED,
+                                    networkTransport = net.transport,
+                                    networkKey = netKey,
+                                    services = AutonomousStrategyPlanner.buildServiceBadges(verifiedReport, renewed, profile),
+                                    lastRunElapsedMs = verifiedReport.elapsedMs,
+                                    lastUpdatedMs = renewMs,
+                                    lastReport = verifiedReport,
+                                    progressPct = 100,
+                                    currentStage = "done",
+                                    nextRetryAtMs = null,
+                                    workingSmartDns = emptyList(),
+                                ),
+                            )
+                        }
+                        return@launch
+                    }
+                    AutonomousStrategyPlanner.VerifyOutcome.NEEDS_FULL_SEARCH -> {
+                        // Fall through to FULL strategy discovery.
+                    }
+                }
+            }
+
             inFlightProbeNetKey = netKey
-            val parsed: AvailabilityDiagReportDto? = try {
+            val fullPair: Pair<AvailabilityDiagReportDto?, String?> = try {
                 autoTuneMutex.withLock {
-                    if (!isActive || mySeq != autoTuneSeq.get()) return@withLock null
+                    if (!isActive || mySeq != autoTuneSeq.get()) return@withLock (null to null)
                     if (netKey != null) {
                         lastAutoProbeMsByKey[netKey] = System.currentTimeMillis()
                     }
-                    val req = AutonomousStrategyPlanner.buildDiagnosticsRequest(
+                    runSingleDiagnosticsPass(
                         profile = profile,
                         consents = consents,
                         compat = probeCompat,
                         mode = AvailabilityDiagMode.FULL,
                         cachedHint = learned?.desyncMode,
+                        mySeq = mySeq,
                     )
-                    val secretsJson = exportSecretsForProfileChecked(profile).getOrDefault("{}")
-                    val callbacks = object : NativeCallbacks {
-                        override fun protectSocket(fd: Int): Boolean = protect(fd)
-
-                        override fun getConnectionOwnerUid(
-                            protocol: Int,
-                            srcIp: String,
-                            srcPort: Int,
-                            dstIp: String,
-                            dstPort: Int,
-                        ): Int = -1
-
-                        override fun getPackageForUid(uid: Int): String = ""
-                        override fun onEngineEvent(eventJson: String) {
-                            if (mySeq != autoTuneSeq.get()) return
-                            val prog = runCatching {
-                                BootfiJson.decodeFromString<DiagProgressEventDto>(eventJson)
-                            }.getOrNull() ?: return
-                            if (prog.event == "diag_progress") {
-                                updateGlobalState { cur ->
-                                    if (cur.autoTune.phase != AutoTunePhase.PROBING) {
-                                        cur
-                                    } else {
-                                        cur.copy(
-                                            autoTune = AutonomousStrategyPlanner.applyProgressEvent(
-                                                cur.autoTune,
-                                                prog,
-                                            ),
-                                        )
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    val raw = runCatching {
-                        NativeEngine.nativeRunDiagnosticsWithSecrets(
-                            BootfiJson.encodeToString(req),
-                            secretsJson,
-                            callbacks,
-                        )
-                    }.getOrNull()
-                    raw?.let {
-                        runCatching { BootfiJson.decodeFromString<AvailabilityDiagReportDto>(it) }.getOrNull()
-                    }
                 }
             } finally {
                 if (inFlightProbeNetKey == netKey) {
                     inFlightProbeNetKey = null
                 }
+            }
+            parsed = fullPair.first
+            if (fullPair.second != null) {
+                diagDecodeError = fullPair.second
             }
 
             if (!isActive || mySeq != autoTuneSeq.get()) return@launch
@@ -1510,7 +1625,7 @@ class BootfiVpnService : VpnService() {
                 historyStore.record(
                     category = QualityEventCategory.PROBES,
                     outcome = if (parsed?.error == "cancelled") "cancelled" else "offline",
-                    reasonCode = parsed?.error,
+                    reasonCode = diagDecodeError ?: parsed?.error,
                     retention = latestConsents.historyRetention,
                     nowMs = finishedAtMs,
                 )
@@ -1642,6 +1757,75 @@ class BootfiVpnService : VpnService() {
                 )
             }
         }
+    }
+
+    private fun runSingleDiagnosticsPass(
+        profile: ProfileConfig,
+        consents: org.bootfi.android.model.PrivacyConsentState,
+        compat: NodeKind.LocalCompat,
+        mode: AvailabilityDiagMode,
+        cachedHint: TcpDesyncMode?,
+        mySeq: Long,
+    ): Pair<AvailabilityDiagReportDto?, String?> {
+        val req = AutonomousStrategyPlanner.buildDiagnosticsRequest(
+            profile = profile,
+            consents = consents,
+            compat = compat,
+            mode = mode,
+            cachedHint = cachedHint,
+        )
+        val secretsJson = exportSecretsForProfileChecked(profile).getOrDefault("{}")
+        val callbacks = object : NativeCallbacks {
+            override fun protectSocket(fd: Int): Boolean = protect(fd)
+
+            override fun getConnectionOwnerUid(
+                protocol: Int,
+                srcIp: String,
+                srcPort: Int,
+                dstIp: String,
+                dstPort: Int,
+            ): Int = -1
+
+            override fun getPackageForUid(uid: Int): String = ""
+
+            override fun onEngineEvent(eventJson: String) {
+                if (mySeq != autoTuneSeq.get()) return
+                val prog = runCatching {
+                    BootfiJson.decodeFromString<DiagProgressEventDto>(eventJson)
+                }.getOrNull() ?: return
+                if (prog.event == "diag_progress") {
+                    updateGlobalState { cur ->
+                        if (cur.autoTune.phase != AutoTunePhase.PROBING) {
+                            cur
+                        } else {
+                            cur.copy(
+                                autoTune = AutonomousStrategyPlanner.applyProgressEvent(
+                                    cur.autoTune,
+                                    prog,
+                                ),
+                            )
+                        }
+                    }
+                }
+            }
+        }
+        val rawResult = runCatching {
+            NativeEngine.nativeRunDiagnosticsWithSecrets(
+                BootfiJson.encodeToString(req),
+                secretsJson,
+                callbacks,
+            )
+        }
+        val raw = rawResult.getOrElse { err ->
+            Log.w("BootfiVpnService", "Native diagnostics call failed ($mode): ${err.message}", err)
+            return null to ("native_call_failed: ${err.message ?: err.javaClass.simpleName}")
+        }
+        val decodedResult = runCatching { BootfiJson.decodeFromString<AvailabilityDiagReportDto>(raw) }
+        val parsed = decodedResult.getOrElse { err ->
+            Log.w("BootfiVpnService", "Failed to decode diagnostics report ($mode): ${err.message}", err)
+            return null to ("diag_decode_failed: ${err.message ?: err.javaClass.simpleName}")
+        }
+        return parsed to null
     }
 
     private fun scheduleAutonomousRetryLocked(expectedSeq: Long, delayMs: Long) {
@@ -1851,7 +2035,7 @@ class BootfiVpnService : VpnService() {
 
         if (anyUnhealthy || degradedFailureStreak >= AutoTuneScheduler.DEGRADATION_FAILURE_THRESHOLD) {
             if (profileRepo.getPrivacyConsents().backgroundAutoTuneProbes) {
-                scheduleAutonomousTune(forceProbe = false)
+                scheduleAutonomousTune(forceProbe = false, verifyBeforeSearch = true)
             }
         }
     }
@@ -1954,6 +2138,12 @@ class BootfiVpnService : VpnService() {
 
         private fun updateGlobalState(transform: (ServiceSnapshot) -> ServiceSnapshot) {
             _globalState.value = transform(_globalState.value)
+        }
+
+        fun refreshOtherActiveVpn(context: Context) {
+            val ownActive = activeInstance?.activeSessionId != null
+            val other = NetworkMonitor.detectOtherActiveVpn(context.applicationContext, ownActive)
+            updateGlobalState { it.copy(hasOtherActiveVpn = other) }
         }
 
         fun currentAppliedProfile(): ProfileConfig? = activeInstance?.activeSessionProfile

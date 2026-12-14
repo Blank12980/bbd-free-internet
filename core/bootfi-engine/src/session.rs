@@ -11,7 +11,7 @@ use bootfi_model::{
     FailureClass, FlowKey, IpFamily, LanPolicy, LocalCompatProfile, NetworkGeneration,
     NetworkState, NodeConfig, NodeHealthState, NodeId, NodeKind, PolicyVersion,
     PreviewRouteRequest, PreviewRouteResponse, ProfileConfig, QualityProfile, RulePrecedenceMode,
-    SecretBundle, SessionId, SmartDnsProvider, TcpDesyncMode, TransportProto,
+    SecretBundle, SessionId, TcpDesyncMode, TransportProto,
 };
 use bootfi_policy::{
     evaluate_policy, normalize_domain, preview_route_with_engine, resolve_precedence_for_flow,
@@ -19,14 +19,13 @@ use bootfi_policy::{
     RouteEngine, RouteOutcome, RouteQuery, RouteSample, SystemClock,
 };
 use bootfi_transport::{
-    bind_udp_protected, build_dns_error_response, build_dns_nodata_response, build_dns_query,
-    classify_sni_category, connect_tcp_protected, connect_tcp_protected_with_opts,
-    connect_wss_tcp_relay, dns_response_rcode, extract_dns_answers, extract_dns_min_ttl,
-    extract_tls_sni_host, has_dns_rebinding_answer, http_connect, https_connect,
-    is_quic_443_datagram, is_telegram_dc_ip, parse_and_patch_mtproto_init, parse_dns_question,
-    resolve_dns_doh, resolve_dns_doh_desync, resolve_dns_doh_over_stream, resolve_dns_dot,
-    resolve_dns_dot_over_stream, resolve_dns_tcp_over_stream, resolve_dns_udp,
-    resolve_dns_via_smart_provider, resolve_sni_override_mode, resolve_strategy,
+    bind_udp_protected, build_dns_error_response, build_dns_nodata_response, classify_sni_category,
+    connect_tcp_protected, connect_tcp_protected_with_opts, connect_wss_tcp_relay,
+    dns_response_rcode, extract_dns_answers, extract_dns_min_ttl, extract_tls_sni_host,
+    has_dns_rebinding_answer, http_connect, https_connect, is_quic_443_datagram, is_telegram_dc_ip,
+    parse_and_patch_mtproto_init, parse_dns_question, resolve_dns_doh, resolve_dns_doh_desync,
+    resolve_dns_doh_over_stream, resolve_dns_dot, resolve_dns_dot_over_stream,
+    resolve_dns_tcp_over_stream, resolve_dns_udp, resolve_sni_override_mode, resolve_strategy,
     restore_tcp_window_clamp, send_udp_with_compat, socks5_connect, socks5_udp_associate,
     strategy_tcp_mss, strategy_tcp_window_clamp, telegram_dc_mtproto_fallback_addrs,
     telegram_ip_to_dc, tls_client_hello_expected_len, write_tcp_initial_with_compat,
@@ -390,17 +389,9 @@ impl DomainIpCache {
 }
 
 #[derive(Clone)]
-struct SmartDnsOverridePlan {
-    primary: SmartDnsProvider,
-    backup: Option<SmartDnsProvider>,
-    compat: LocalCompatProfile,
-}
-
-#[derive(Clone)]
 enum DnsOverridePlan {
     None,
     ExplicitDns(Box<DnsConfig>),
-    SmartDns(Box<SmartDnsOverridePlan>),
 }
 
 struct SessionState {
@@ -1190,18 +1181,6 @@ impl SessionState {
             DnsOverridePlan::ExplicitDns(cfg) => {
                 (cfg.as_ref().clone(), format!("ovr:{}", eff_node.id))
             }
-            DnsOverridePlan::SmartDns(sdns) => {
-                if sdns.primary.prefer_ipv4 && qtype == 28 && self.network.has_ipv4 {
-                    if let Some(nodata) = build_dns_nodata_response(&query) {
-                        self.send_udp_reply_to_tun(dns_dst, client_src, &nodata);
-                        return;
-                    }
-                }
-                (
-                    self.profile.dns.clone(),
-                    format!("smartdns:{}", sdns.primary.id),
-                )
-            }
         };
         let dns_fp = eff_dns_cfg.config_fingerprint();
         let cache_key = DnsCacheKey::for_node_and_dns(
@@ -1366,7 +1345,6 @@ impl SessionState {
         let expected_epoch = self.live_context_epoch.load(Ordering::Acquire);
         let net_gen = self.network.generation;
         let policy_ver = self.policy_version;
-        let has_ipv4 = self.network.has_ipv4;
         let block_rebinding = profile.lan_policy == LanPolicy::Block;
         let netstack_wake = Arc::clone(&self.netstack_wake);
 
@@ -1409,21 +1387,6 @@ impl SessionState {
                         ),
                         DnsOverridePlan::ExplicitDns(cfg) => {
                             (cfg.as_ref().clone(), format!("ovr:{}", eff_node.id))
-                        }
-                        DnsOverridePlan::SmartDns(sdns) => {
-                            if sdns.primary.prefer_ipv4 && qtype == 28 && has_ipv4 {
-                                if let Some(nodata) = build_dns_nodata_response(&query) {
-                                    let mut framed = Vec::with_capacity(2 + nodata.len());
-                                    framed.extend_from_slice(&(nodata.len() as u16).to_be_bytes());
-                                    framed.extend_from_slice(&nodata);
-                                    if from_upstream_tx.send(framed).await.is_err() {
-                                        return;
-                                    }
-                                    netstack_wake.notify_one();
-                                    continue;
-                                }
-                            }
-                            (profile.dns.clone(), format!("smartdns:{}", sdns.primary.id))
                         }
                     };
                     let key = DnsCacheKey::for_node_and_dns(
@@ -2094,7 +2057,6 @@ impl SessionState {
         let sid = self.session_id;
         let ngen = self.network.generation;
         let pver = self.policy_version;
-        let has_ipv4 = self.network.has_ipv4;
         let mapped_ip = self
             .connect_addr_map
             .get(&flow_key.dst_ip)
@@ -2288,11 +2250,6 @@ impl SessionState {
 
                 let mut target_node_id: Option<&str> = None;
                 let mut compat_override: Option<LocalCompatProfile> = None;
-                let mut smart_dns_pair: Option<(
-                    SmartDnsProvider,
-                    Option<SmartDnsProvider>,
-                    Option<TcpDesyncMode>,
-                )> = None;
 
                 match &dm.rule.action {
                     DomainRouteAction::Direct => {
@@ -2335,32 +2292,25 @@ impl SessionState {
                         c.desync_mode = *mode;
                         compat_override = Some(c);
                     }
-                    DomainRouteAction::SmartDns {
-                        provider_id,
-                        desync_mode,
-                    } => {
-                        if let Some((prim, bkup)) = pick_smart_dns_pair_from_catalog(
-                            &profile.smart_dns_catalog,
-                            provider_id.as_deref(),
+                    DomainRouteAction::SmartDns { desync_mode, .. } => {
+                        let dmode = (*desync_mode).or_else(|| {
                             dm.rule
                                 .resolved_binding
                                 .as_ref()
-                                .and_then(|rb| rb.backup_smart_dns_id.as_deref()),
-                        ) {
-                            let dmode = (*desync_mode).or_else(|| {
-                                dm.rule
-                                    .resolved_binding
-                                    .as_ref()
-                                    .and_then(|rb| rb.desync_mode)
-                            });
-                            smart_dns_pair = Some((prim, bkup, dmode));
+                                .and_then(|rb| rb.desync_mode)
+                        });
+                        if let Some(m) = dmode {
+                            let mut c = base_compat.clone();
+                            c.desync_mode = m;
+                            compat_override = Some(c);
                         }
                     }
                     DomainRouteAction::Auto => {
                         if let Some(ref rb) = dm.rule.resolved_binding {
                             match rb.method {
                                 DomainStrategyMethod::Direct => {}
-                                DomainStrategyMethod::DpiDesync => {
+                                DomainStrategyMethod::DpiDesync
+                                | DomainStrategyMethod::SmartDnsWithDesync => {
                                     let mut c = base_compat.clone();
                                     if let Some(m) = rb.desync_mode {
                                         c.desync_mode = m;
@@ -2379,35 +2329,7 @@ impl SessionState {
                                 | DomainStrategyMethod::WssRelay => {
                                     target_node_id = rb.proxy_node_id.as_deref();
                                 }
-                                DomainStrategyMethod::SmartDns
-                                | DomainStrategyMethod::SmartDnsWithDesync => {
-                                    if let Some((prim, bkup)) = pick_smart_dns_pair_from_catalog(
-                                        &profile.smart_dns_catalog,
-                                        rb.smart_dns_id.as_deref(),
-                                        rb.backup_smart_dns_id.as_deref(),
-                                    ) {
-                                        let dmode = if rb.method
-                                            == DomainStrategyMethod::SmartDnsWithDesync
-                                        {
-                                            Some(rb.desync_mode.unwrap_or(base_compat.desync_mode))
-                                        } else {
-                                            None
-                                        };
-                                        smart_dns_pair = Some((prim, bkup, dmode));
-                                    }
-                                }
-                            }
-                        } else if matches!(dm.rule.dns_policy, DomainDnsPolicy::SmartDns { .. }) {
-                            if let DomainDnsPolicy::SmartDns { ref provider_id } =
-                                dm.rule.dns_policy
-                            {
-                                if let Some((prim, bkup)) = pick_smart_dns_pair_from_catalog(
-                                    &profile.smart_dns_catalog,
-                                    provider_id.as_deref(),
-                                    None,
-                                ) {
-                                    smart_dns_pair = Some((prim, bkup, None));
-                                }
+                                DomainStrategyMethod::SmartDns => {}
                             }
                         } else if dm.rule.telegram_ws_bridge {
                             let mut c = base_compat.clone();
@@ -2458,91 +2380,7 @@ impl SessionState {
                     }
                 }
 
-                // B) Smart DNS (+ optional Desync): re-resolve domain over Smart DNS when needed
-                if let Some((primary_sdns, backup_sdns, desync_mode_opt)) = smart_dns_pair {
-                    let mut smart_dst = dst_sa;
-                    if let Some(ref dom) = extracted_domain {
-                        let tls = TlsClientProfile {
-                            extra_roots_pem: extra_roots.clone(),
-                            ..TlsClientProfile::default()
-                        };
-                        if let Some(resolved_ip) = resolve_single_smart_ip(
-                            &primary_sdns,
-                            backup_sdns.as_ref(),
-                            dom,
-                            has_ipv4,
-                            &tls,
-                            &base_compat,
-                            attempt_timeout.min(Duration::from_millis(2200)),
-                            protector.as_ref(),
-                        )
-                        .await
-                        {
-                            smart_dst = SocketAddr::new(resolved_ip, flow_key.dst_port);
-                        }
-                    }
-                    if let Some(dmode) = desync_mode_opt {
-                        let mut c = base_compat.clone();
-                        c.desync_mode = dmode;
-                        continue_local_compat_tcp_with_initial(
-                            default_node,
-                            c,
-                            default_family,
-                            smart_dst,
-                            quality,
-                            attempt_timeout,
-                            started,
-                            pre_up_bytes,
-                            client_done,
-                            initial,
-                            &extra_roots,
-                            protector,
-                            desync_cache,
-                            tg_ws_cache,
-                            to_upstream_rx,
-                            from_upstream_tx,
-                            wake,
-                            tel_tx,
-                            sid,
-                            ngen,
-                            pver,
-                        )
-                        .await;
-                    } else {
-                        let direct_node = NodeConfig {
-                            id: default_node.id.clone(),
-                            name: default_node.name.clone(),
-                            enabled: true,
-                            priority: default_node.priority,
-                            kind: NodeKind::Direct,
-                        };
-                        let _ = send_initial_and_pump_node(
-                            &direct_node,
-                            &ProxyTarget::SocketAddr(smart_dst),
-                            default_family,
-                            &initial,
-                            client_done,
-                            pre_up_bytes,
-                            started,
-                            &secrets,
-                            &extra_roots,
-                            attempt_timeout,
-                            protector.as_ref(),
-                            &mut to_upstream_rx,
-                            &from_upstream_tx,
-                            &wake,
-                            &tel_tx,
-                            sid,
-                            ngen,
-                            pver,
-                            quality,
-                        )
-                        .await;
-                    }
-                    return;
-                }
-
-                // C) Domain rule requested DPI Desync or Telegram WS
+                // B) Domain rule requested DPI Desync or Telegram WS
                 if let Some(c) = compat_override {
                     continue_local_compat_tcp_with_initial(
                         default_node,
@@ -2674,48 +2512,6 @@ impl SessionState {
                 .await;
         });
     }
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn resolve_single_smart_ip(
-    primary: &SmartDnsProvider,
-    backup: Option<&SmartDnsProvider>,
-    domain: &str,
-    has_ipv4: bool,
-    tls: &TlsClientProfile,
-    compat: &LocalCompatProfile,
-    timeout: Duration,
-    protector: &dyn bootfi_transport::SocketProtector,
-) -> Option<IpAddr> {
-    let qtype = if !primary.prefer_ipv4 && !has_ipv4 {
-        28
-    } else {
-        1
-    };
-    let query = build_dns_query(0x5210, domain, qtype).ok()?;
-    for provider in std::iter::once(primary).chain(backup) {
-        if let Ok((resp, _)) = resolve_dns_via_smart_provider(
-            provider,
-            &query,
-            SMART_DNS_BOOTSTRAP_DOH,
-            tls,
-            compat,
-            timeout,
-            protector,
-        )
-        .await
-        {
-            if let Some((ips, _)) = extract_dns_answers(&resp) {
-                if let Some(ip) = ips
-                    .into_iter()
-                    .find(|ip| !provider.prefer_ipv4 || ip.is_ipv4())
-                {
-                    return Some(ip);
-                }
-            }
-        }
-    }
-    None
 }
 
 async fn connect_external_or_direct(
@@ -2969,49 +2765,6 @@ fn parse_cidr_ip(raw: &str) -> Option<IpAddr> {
     raw.trim().parse::<IpAddr>().ok()
 }
 
-const SMART_DNS_BOOTSTRAP_DOH: &[(SocketAddr, &str, &str)] = &[
-    (
-        SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 443),
-        "cloudflare-dns.com",
-        "/dns-query",
-    ),
-    (
-        SocketAddr::new(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)), 443),
-        "dns.google",
-        "/dns-query",
-    ),
-    (
-        SocketAddr::new(IpAddr::V4(Ipv4Addr::new(9, 9, 9, 9)), 443),
-        "dns.quad9.net",
-        "/dns-query",
-    ),
-];
-
-fn pick_smart_dns_pair_from_catalog(
-    catalog: &[SmartDnsProvider],
-    preferred_id: Option<&str>,
-    backup_id: Option<&str>,
-) -> Option<(SmartDnsProvider, Option<SmartDnsProvider>)> {
-    let enabled: Vec<&SmartDnsProvider> = catalog.iter().filter(|p| p.enabled).collect();
-    if enabled.is_empty() {
-        return None;
-    }
-    let primary = preferred_id
-        .and_then(|id| enabled.iter().copied().find(|p| p.id == id))
-        .unwrap_or(enabled[0])
-        .clone();
-    let backup = backup_id
-        .and_then(|id| {
-            enabled
-                .iter()
-                .copied()
-                .find(|p| p.id == id && p.id != primary.id)
-        })
-        .or_else(|| enabled.iter().copied().find(|p| p.id != primary.id))
-        .cloned();
-    Some((primary, backup))
-}
-
 fn resolve_dns_plan_for_owner_parts(
     profile: &ProfileConfig,
     owner: &AppOwner,
@@ -3063,88 +2816,8 @@ fn resolve_dns_plan_for_owner_parts(
                 _ => default_node.clone(),
             };
 
-            let base_compat = profile
-                .nodes
-                .iter()
-                .filter(|n| n.enabled)
-                .find_map(|n| match &n.kind {
-                    NodeKind::LocalCompat(c) => Some(c.clone()),
-                    _ => None,
-                })
-                .unwrap_or_default();
-
             match &dm.rule.dns_policy {
-                DomainDnsPolicy::SmartDns { provider_id } => {
-                    let pref_id = provider_id.as_deref().or_else(|| {
-                        dm.rule
-                            .resolved_binding
-                            .as_ref()
-                            .and_then(|rb| rb.smart_dns_id.as_deref())
-                    });
-                    let backup_id = dm
-                        .rule
-                        .resolved_binding
-                        .as_ref()
-                        .and_then(|rb| rb.backup_smart_dns_id.as_deref());
-                    if let Some((primary, backup)) = pick_smart_dns_pair_from_catalog(
-                        &profile.smart_dns_catalog,
-                        pref_id,
-                        backup_id,
-                    ) {
-                        return (
-                            effective_node,
-                            DnsOverridePlan::SmartDns(Box::new(SmartDnsOverridePlan {
-                                primary,
-                                backup,
-                                compat: base_compat,
-                            })),
-                        );
-                    }
-                    (effective_node, DnsOverridePlan::None)
-                }
-                DomainDnsPolicy::Auto => {
-                    let wants_smart_dns =
-                        matches!(dm.rule.action, DomainRouteAction::SmartDns { .. })
-                            || dm.rule.resolved_binding.as_ref().is_some_and(|rb| {
-                                matches!(
-                                    rb.method,
-                                    DomainStrategyMethod::SmartDns
-                                        | DomainStrategyMethod::SmartDnsWithDesync
-                                )
-                            });
-                    if wants_smart_dns {
-                        let pref_id = match &dm.rule.action {
-                            DomainRouteAction::SmartDns { provider_id, .. } => {
-                                provider_id.as_deref()
-                            }
-                            _ => None,
-                        }
-                        .or_else(|| {
-                            dm.rule
-                                .resolved_binding
-                                .as_ref()
-                                .and_then(|rb| rb.smart_dns_id.as_deref())
-                        });
-                        let backup_id = dm
-                            .rule
-                            .resolved_binding
-                            .as_ref()
-                            .and_then(|rb| rb.backup_smart_dns_id.as_deref());
-                        if let Some((primary, backup)) = pick_smart_dns_pair_from_catalog(
-                            &profile.smart_dns_catalog,
-                            pref_id,
-                            backup_id,
-                        ) {
-                            return (
-                                effective_node,
-                                DnsOverridePlan::SmartDns(Box::new(SmartDnsOverridePlan {
-                                    primary,
-                                    backup,
-                                    compat: base_compat,
-                                })),
-                            );
-                        }
-                    }
+                DomainDnsPolicy::Auto | DomainDnsPolicy::SmartDns { .. } => {
                     (effective_node, DnsOverridePlan::None)
                 }
                 DomainDnsPolicy::CleanDoh => {
@@ -4196,7 +3869,7 @@ async fn resolve_dns_over_node_checked(
 async fn resolve_dns_for_plan(
     node: &NodeConfig,
     dns_cfg: &DnsConfig,
-    plan: &DnsOverridePlan,
+    _plan: &DnsOverridePlan,
     query: &[u8],
     fallback_dns: SocketAddr,
     secrets: &SecretBundle,
@@ -4209,60 +3882,6 @@ async fn resolve_dns_for_plan(
     expected_epoch: u64,
     protector: SharedProtector,
 ) -> DnsResolutionOutcome {
-    if let DnsOverridePlan::SmartDns(sdns) = plan {
-        if matches!(node.kind, NodeKind::Direct | NodeKind::LocalCompat(_)) {
-            let tls = TlsClientProfile {
-                extra_roots_pem: extra_roots.to_vec(),
-                ..TlsClientProfile::default()
-            };
-            let per_try = timeout.min(Duration::from_millis(2400));
-            match resolve_dns_via_smart_provider(
-                &sdns.primary,
-                query,
-                SMART_DNS_BOOTSTRAP_DOH,
-                &tls,
-                &sdns.compat,
-                per_try,
-                protector.as_ref(),
-            )
-            .await
-            {
-                Ok((resp, _)) => {
-                    return DnsResolutionOutcome {
-                        result: Ok(resp),
-                        transport: "smart_dns",
-                        provider_label: sdns.primary.host.clone(),
-                        using_fallback: false,
-                        fallback_reason: None,
-                    };
-                }
-                Err(first_err) => {
-                    if let Some(ref bk) = sdns.backup {
-                        if let Ok((resp, _)) = resolve_dns_via_smart_provider(
-                            bk,
-                            query,
-                            SMART_DNS_BOOTSTRAP_DOH,
-                            &tls,
-                            &sdns.compat,
-                            per_try,
-                            protector.as_ref(),
-                        )
-                        .await
-                        {
-                            return DnsResolutionOutcome {
-                                result: Ok(resp),
-                                transport: "smart_dns_backup",
-                                provider_label: bk.host.clone(),
-                                using_fallback: true,
-                                fallback_reason: Some(first_err.to_string()),
-                            };
-                        }
-                    }
-                }
-            }
-        }
-    }
-
     resolve_dns_over_node_checked(
         node,
         dns_cfg,
@@ -6635,8 +6254,7 @@ mod tests {
     #[test]
     fn split_dns_plan_and_precedence_respect_app_rules_first_vs_domain_profiles() {
         use bootfi_model::{
-            AppRule, AppRuleKind, DomainProfileConfig, DomainServiceRule, SmartDnsProtocol,
-            WssRelayConfig,
+            AppRule, AppRuleKind, DomainProfileConfig, DomainServiceRule, WssRelayConfig,
         };
         let mut profile = ProfileConfig::default();
         let direct = NodeConfig {
@@ -6660,18 +6278,6 @@ mod tests {
                 desync_mode: TcpDesyncMode::Auto,
             }),
         });
-        profile.smart_dns_catalog.push(SmartDnsProvider {
-            id: "dns_ai".to_string(),
-            label: "dns-ai".to_string(),
-            host: "dns.dns-ai.ru".to_string(),
-            port: 443,
-            path: "/dns-query".to_string(),
-            protocol: SmartDnsProtocol::Doh,
-            bootstrap_ips: vec!["185.1.1.1".to_string()],
-            enabled: true,
-            prefer_ipv4: true,
-            is_custom: false,
-        });
         profile.domain_profiles.push(DomainProfileConfig {
             id: "pack_ai".to_string(),
             name: "AI".to_string(),
@@ -6685,12 +6291,12 @@ mod tests {
                 enabled: true,
                 domains: vec!["chatgpt.com".to_string()],
                 cidrs: vec![],
-                action: DomainRouteAction::SmartDns {
-                    provider_id: Some("dns_ai".to_string()),
-                    desync_mode: Some(TcpDesyncMode::RawSplit),
+                action: DomainRouteAction::DpiDesync {
+                    mode: TcpDesyncMode::RawSplit,
                 },
-                dns_policy: DomainDnsPolicy::SmartDns {
-                    provider_id: Some("dns_ai".to_string()),
+                dns_policy: DomainDnsPolicy::CustomDoh {
+                    url: "https://dns.quad9.net/dns-query".to_string(),
+                    bootstrap_ips: vec!["9.9.9.9".to_string()],
                 },
                 block_quic_443: false,
                 udp_voice_compat: false,
@@ -6707,7 +6313,7 @@ mod tests {
                 allow_direct: true,
                 allowed_nodes: Vec::new(),
                 dns_override: Some(DnsConfig::PlainUdp {
-                    servers: vec!["9.9.9.9".to_string()],
+                    servers: vec!["8.8.8.8".to_string()],
                 }),
             },
         );
@@ -6722,7 +6328,7 @@ mod tests {
         };
         let dns_dst = IpAddr::V4(Ipv4Addr::new(198, 18, 0, 2));
 
-        // 1. Other app gets SmartDns plan for chatgpt.com
+        // 1. Other app gets CustomDoh plan for chatgpt.com
         let (_, plan_browser) = resolve_dns_plan_for_owner_parts(
             &profile,
             &other_owner,
@@ -6732,7 +6338,8 @@ mod tests {
         );
         assert!(matches!(
             plan_browser,
-            DnsOverridePlan::SmartDns(ref sdns) if sdns.primary.id == "dns_ai"
+            DnsOverridePlan::ExplicitDns(ref cfg)
+                if matches!(cfg.as_ref(), DnsConfig::DoH { url, .. } if url == "https://dns.quad9.net/dns-query")
         ));
 
         // 2. Default AppRulesFirst: manual app uses its explicit dns_override instead of domain pack
@@ -6743,9 +6350,13 @@ mod tests {
             dns_dst,
             &direct,
         );
-        assert!(matches!(plan_manual, DnsOverridePlan::ExplicitDns(_)));
+        assert!(matches!(
+            plan_manual,
+            DnsOverridePlan::ExplicitDns(ref cfg)
+                if matches!(cfg.as_ref(), DnsConfig::PlainUdp { .. })
+        ));
 
-        // 3. Switching to DomainProfilesFirst makes chatgpt.com SmartDns win over app rule
+        // 3. Switching to DomainProfilesFirst makes chatgpt.com CustomDoh win over app rule
         profile.rule_precedence = RulePrecedenceMode::DomainProfilesFirst;
         let (_, plan_flipped) = resolve_dns_plan_for_owner_parts(
             &profile,
@@ -6754,7 +6365,11 @@ mod tests {
             dns_dst,
             &direct,
         );
-        assert!(matches!(plan_flipped, DnsOverridePlan::SmartDns(_)));
+        assert!(matches!(
+            plan_flipped,
+            DnsOverridePlan::ExplicitDns(ref cfg)
+                if matches!(cfg.as_ref(), DnsConfig::DoH { url, .. } if url == "https://dns.quad9.net/dns-query")
+        ));
     }
 
     #[test]

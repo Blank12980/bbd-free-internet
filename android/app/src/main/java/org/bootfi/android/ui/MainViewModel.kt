@@ -12,6 +12,9 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -22,6 +25,8 @@ import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
 import org.bootfi.android.BuildConfig
@@ -46,6 +51,7 @@ import org.bootfi.android.data.GitHubUpdater
 import org.bootfi.android.data.ImportApplyMode
 import org.bootfi.android.data.InstalledAppEntry
 import org.bootfi.android.data.InstalledAppsRepository
+import org.bootfi.android.data.InstallLaunchResult
 import org.bootfi.android.data.LearnedNetworkStrategy
 import org.bootfi.android.data.NetworkKnowledgeStore
 import org.bootfi.android.data.NetworkStrategyKey
@@ -62,6 +68,7 @@ import org.bootfi.android.data.SecretExportResult
 import org.bootfi.android.data.SecretReadResult
 import org.bootfi.android.data.SecretSlot
 import org.bootfi.android.data.SecretStore
+import org.bootfi.android.data.SemVer
 import org.bootfi.android.data.UpdateCheckResult
 import org.bootfi.android.data.UpdateDownloadResult
 import org.bootfi.android.data.UpdateStatus
@@ -70,6 +77,7 @@ import org.bootfi.android.model.AppRuleKind
 import org.bootfi.android.model.AutoTuneOverlaySource
 import org.bootfi.android.model.AutoTunePhase
 import org.bootfi.android.model.AutoTuneRuntimeOverlay
+import org.bootfi.android.model.AutoTuneServiceBadge
 import org.bootfi.android.model.AutoTuneSnapshot
 import org.bootfi.android.model.AvailabilityDiagMode
 import org.bootfi.android.model.AvailabilityDiagReportDto
@@ -105,7 +113,6 @@ import org.bootfi.android.model.QualityHistoryEntry
 import org.bootfi.android.model.RoutePreviewState
 import org.bootfi.android.model.RulePrecedenceMode
 import org.bootfi.android.model.ScopeConfig
-import org.bootfi.android.model.SmartDnsProvider
 import org.bootfi.android.model.StrategyControlMode
 import org.bootfi.android.model.TcpDesyncMode
 import org.bootfi.android.model.ValidationReportDto
@@ -121,8 +128,10 @@ import org.bootfi.android.ui.components.ToastTone
 import org.bootfi.android.ui.theme.BootfiContrastSolver
 import org.bootfi.android.ui.theme.BootfiThemeMode
 import org.bootfi.android.ui.theme.DEFAULT_ACCENT_HEX
+import java.io.File
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
 data class DevUiSettings(
@@ -174,10 +183,37 @@ data class CalibrationUiState(
     val inProgress: Boolean = false,
     val progressPct: Int = 0,
     val stage: String = "",
+    val services: List<AutoTuneServiceBadge> = emptyList(),
     val lastReport: AvailabilityDiagReportDto? = null,
     val calibratedWifiAtMs: Long? = null,
     val calibratedCellularAtMs: Long? = null,
+    val wifiSummary: String? = null,
+    val cellularSummary: String? = null,
+    val activeNetworkKind: PhysicalNetworkKind = PhysicalNetworkKind.NONE,
+    val errorMessage: String? = null,
 )
+
+object UpdateNotificationPolicy {
+    fun shouldAutoShowModal(
+        info: AppUpdateInfo?,
+        lastPromptedTag: String?,
+        onboardingDone: Boolean,
+        needsRecovery: Boolean,
+    ): Boolean = onboardingDone &&
+        !needsRecovery &&
+        info != null &&
+        info.isUpdateAvailable &&
+        lastPromptedTag != info.latestTag
+
+    fun shouldShowTopBarIndicator(
+        info: AppUpdateInfo?,
+        onboardingDone: Boolean,
+        needsRecovery: Boolean,
+    ): Boolean = onboardingDone &&
+        !needsRecovery &&
+        info != null &&
+        info.isUpdateAvailable
+}
 
 data class UpdateDownloadProgress(
     val stage: String,
@@ -233,6 +269,10 @@ data class MainUiState(
     val updateInfo: AppUpdateInfo? = null,
     val updateStatusMessage: String? = null,
     val updateStatus: UpdateStatus = UpdateStatus.NOT_CHECKED,
+    val showUpdateModal: Boolean = false,
+    val updateCachedApkReady: Boolean = false,
+    val updateWaitingInstallPermission: Boolean = false,
+    val updateCachedSha256: String? = null,
     val themeMode: BootfiThemeMode = BootfiThemeMode.SYSTEM,
     val accentHex: String = DEFAULT_ACCENT_HEX,
     val appLanguage: AppLanguage = AppLanguage.SYSTEM,
@@ -338,6 +378,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _updateInfo = MutableStateFlow<AppUpdateInfo?>(null)
     private val _updateStatusMsg = MutableStateFlow<String?>(null)
     private val _updateStatus = MutableStateFlow(UpdateStatus.NOT_CHECKED)
+    private val _showUpdateModal = MutableStateFlow(false)
+    private val _updateCachedApkReady = MutableStateFlow(false)
+    private val _updateWaitingInstallPermission = MutableStateFlow(false)
+    private val _updateCachedSha256 = MutableStateFlow<String?>(null)
+
+    @Volatile
+    private var cachedVerifiedApkFile: File? = null
+
+    @Volatile
+    private var pendingInstallAfterPermission: Boolean = false
     private val _themeMode = MutableStateFlow(BootfiThemeMode.fromId(profileRepo.getThemeMode()))
     private val _accentHex = MutableStateFlow(BootfiContrastSolver.normalizeHex(profileRepo.getAccentHex()))
     private val _appLanguage = MutableStateFlow(profileRepo.getAppLanguage())
@@ -417,6 +467,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val updateInfo: AppUpdateInfo?,
         val updateMsg: String?,
         val updateStatus: UpdateStatus,
+        val showUpdateModal: Boolean,
+        val updateCachedApkReady: Boolean,
+        val updateWaitingInstallPermission: Boolean,
+        val updateCachedSha256: String?,
     )
 
     private data class VisualExtra(
@@ -482,6 +536,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         )
     }
 
+    private val updateModalStateFlow = combine(
+        _showUpdateModal,
+        _updateCachedApkReady,
+        _updateWaitingInstallPermission,
+        _updateCachedSha256,
+    ) { showModal, cachedReady, waitingPerm, cachedSha ->
+        Pair(showModal to cachedReady, waitingPerm to cachedSha)
+    }
+
     private val diagUpdateExtraFlow = combine(
         combine(_selectedDiagLevel, diagCoordinator.state, _updateChecking) { lvl, exp, uc -> Triple(lvl, exp, uc) },
         combine(_updateDownloading, _updateProgress) { ud, up -> ud to up },
@@ -489,7 +552,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         combine(_availabilityDiagRunning, _availabilityDiagReport, _routePreview) { ar, rep, rp ->
             Triple(ar, rep, rp)
         },
-    ) { g1, g2, g3, avail ->
+        updateModalStateFlow,
+    ) { g1, g2, g3, avail, modalState ->
         DiagUpdateExtra(
             selectedDiagLevel = g1.first,
             diagExport = g1.second,
@@ -502,6 +566,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             updateInfo = g3.first,
             updateMsg = g3.second,
             updateStatus = g3.third,
+            showUpdateModal = modalState.first.first,
+            updateCachedApkReady = modalState.first.second,
+            updateWaitingInstallPermission = modalState.second.first,
+            updateCachedSha256 = modalState.second.second,
         )
     }
 
@@ -635,6 +703,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             updateInfo = diagUpd.updateInfo,
             updateStatusMessage = diagUpd.updateMsg,
             updateStatus = diagUpd.updateStatus,
+            showUpdateModal = diagUpd.showUpdateModal,
+            updateCachedApkReady = diagUpd.updateCachedApkReady,
+            updateWaitingInstallPermission = diagUpd.updateWaitingInstallPermission,
+            updateCachedSha256 = diagUpd.updateCachedSha256,
             themeMode = visual.themeMode,
             accentHex = visual.accentHex,
             appLanguage = visual.appLanguage,
@@ -665,6 +737,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     init {
         registerPhysicalNetworkCallback()
+        BootfiVpnService.refreshOtherActiveVpn(application)
         viewModelScope.launch(Dispatchers.IO) {
             commandExecutor.recoverPendingJournal()
             if (_profileLoadResult.value is ProfileLoadResult.FirstRun ||
@@ -681,8 +754,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
         reloadApps()
-        if (_onboardingDone.value && _privacyConsents.value.autoCheckUpdates) {
-            checkForUpdates(quiet = true)
+        viewModelScope.launch(Dispatchers.IO) {
+            restoreCachedUpdateState(application)
+            if (_onboardingDone.value && _privacyConsents.value.autoCheckUpdates) {
+                checkForUpdates(quiet = true)
+            }
         }
         viewModelScope.launch {
             BootfiVpnService.globalState
@@ -1211,11 +1287,25 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         applyProfileUpdate(_profile.value.copy(nodes = renumbered))
     }
 
+    fun refreshOtherActiveVpn() {
+        BootfiVpnService.refreshOtherActiveVpn(getApplication())
+    }
+
     fun toggleNodeEnabled(nodeId: String) {
-        val list = _profile.value.nodes.map {
+        val cur = _profile.value
+        val list = cur.nodes.map {
             if (it.id == nodeId) it.copy(enabled = !it.enabled) else it
         }
-        applyProfileUpdate(_profile.value.copy(nodes = list))
+        val withNodes = cur.copy(nodes = list)
+        val gated = DomainProfileDefaults.enforceExternalNodeGate(withNodes)
+        applyProfileUpdate(gated)
+        if (gated != withNodes) {
+            pushToast(
+                title = appStr(R.string.profiles_need_external_node_title),
+                detail = appStr(R.string.toast_extra_profiles_paused_no_node),
+                tone = ToastTone.WARN,
+            )
+        }
     }
 
     fun deleteNode(nodeId: String) {
@@ -1224,10 +1314,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val res = commandExecutor.deleteNode(nodeId, expectedRevision = _profile.value.revision)
         if (res is ProfileCommandResult.Success) {
             handleCommandResult(res)
+            val after = _profile.value
+            val gated = DomainProfileDefaults.enforceExternalNodeGate(after)
+            val extraPaused = gated != after
+            if (extraPaused) {
+                applyProfileUpdate(gated)
+            }
             val undoOpId = res.undoOpId
             pushToast(
                 title = appStr(R.string.toast_node_deleted),
-                detail = snapshot.name,
+                detail = if (extraPaused) {
+                    "${snapshot.name} · ${appStr(R.string.toast_extra_profiles_paused_no_node)}"
+                } else {
+                    snapshot.name
+                },
                 tone = ToastTone.WARN,
                 actionLabel = if (undoOpId != null) appStr(R.string.action_undo) else null,
                 onAction = undoOpId?.let { id ->
@@ -1370,22 +1470,44 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun probeAllNodes() {
         if (_probeAllProgress.value != null) return
-        val enabledNodes = _profile.value.nodes.filter { it.enabled }.sortedBy { it.priority }
-        if (enabledNodes.isEmpty()) {
+        val allNodes = _profile.value.nodes.sortedBy { it.priority }
+        if (allNodes.isEmpty()) {
             pushToast(appStr(R.string.nodes_empty_title), tone = ToastTone.WARN)
             return
         }
+        val missingKeys = _missingSecretRefs.value
         viewModelScope.launch(Dispatchers.IO) {
-            val total = enabledNodes.size
+            val total = allNodes.size
+            val doneCount = AtomicInteger(0)
             val delayMs = _dev.value.artificialDelayMs
-            enabledNodes.forEachIndexed { idx, node ->
-                _probeAllProgress.value = ProbeAllProgress(idx, total, node.name)
-                _probingNodes.value = _probingNodes.value + node.id
-                if (delayMs > 0L) delay(delayMs / 2)
-                val parsed = runProbeBlocking(node)
-                _probeResults.value = _probeResults.value + (node.id to parsed)
-                _probingNodes.value = _probingNodes.value - node.id
-                _probeAllProgress.value = ProbeAllProgress(idx + 1, total, node.name)
+            val sem = Semaphore(3)
+            _probeAllProgress.value = ProbeAllProgress(0, total, allNodes.first().name)
+            coroutineScope {
+                allNodes.map { node ->
+                    async {
+                        sem.withPermit {
+                            _probingNodes.value = _probingNodes.value + node.id
+                            if (delayMs > 0L) delay(delayMs / 2)
+                            val missingForNode = when (val k = node.kind) {
+                                is NodeKind.WireGuard -> k.privateKeyRef in missingKeys
+                                is NodeKind.Socks5 -> k.passwordRef != null && k.passwordRef in missingKeys
+                                is NodeKind.HttpProxy -> k.passwordRef != null && k.passwordRef in missingKeys
+                                is NodeKind.HttpsProxy -> k.passwordRef != null && k.passwordRef in missingKeys
+                                is NodeKind.WssRelay -> k.authTokenRef != null && k.authTokenRef in missingKeys
+                                else -> false
+                            }
+                            val parsed = if (missingForNode) {
+                                ProbeNodeResponseDto(ok = false, error = "missing_secret_key")
+                            } else {
+                                runProbeBlocking(node)
+                            }
+                            _probeResults.value = _probeResults.value + (node.id to parsed)
+                            _probingNodes.value = _probingNodes.value - node.id
+                            val completed = doneCount.incrementAndGet()
+                            _probeAllProgress.value = ProbeAllProgress(completed, total, node.name)
+                        }
+                    }
+                }.awaitAll()
             }
             delay(150L)
             _probeAllProgress.value = null
@@ -1506,12 +1628,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun setAllowExternalCfProxyRelay(enabled: Boolean) {
         val updated = profileRepo.updatePrivacyConsents { it.copy(allowExternalCfProxyRelay = enabled) }
-        _privacyConsents.value = updated
-        controller.reloadPolicy()
-    }
-
-    fun setAllowSmartDnsRelay(enabled: Boolean) {
-        val updated = profileRepo.updatePrivacyConsents { it.copy(allowSmartDnsRelay = enabled) }
         _privacyConsents.value = updated
         controller.reloadPolicy()
     }
@@ -2370,7 +2486,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                 blockedCount = learned.blockedCount,
                                 serviceStatuses = learned.serviceStatuses,
                                 resolvedServiceStrategies = learned.resolvedServiceStrategies,
-                                workingSmartDns = learned.workingSmartDns,
+                                workingSmartDns = emptyList(),
                                 confidence = NetworkConfidence.CONTINUOUS_LINK,
                             ),
                             rememberPersistent = consentsNow.rememberNetworkStrategies,
@@ -2397,7 +2513,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         networkGeneration = BootfiVpnService.globalState.value.networkState.generation,
                         networkKey = netKey,
                         resolvedServiceStrategies = learned.resolvedServiceStrategies,
-                        workingSmartDns = learned.workingSmartDns,
+                        workingSmartDns = emptyList(),
                     )
                     _localRuntimeOverlay.value = overlay
                     qualityHistoryStore.record(
@@ -2508,6 +2624,81 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         applyProfileUpdate(_profile.value.copy(defaultRule = nextRule))
     }
 
+    private fun restoreCachedUpdateState(ctx: Context) {
+        val cached = profileRepo.getCachedUpdateInfo() ?: return
+        val curVer = SemVer.parse(BuildConfig.VERSION_NAME)
+        val cachedVer = SemVer.parse(cached.latestTag)
+        if (curVer == null || cachedVer == null || cachedVer <= curVer) {
+            profileRepo.saveCachedUpdateInfo(null)
+            GitHubUpdater.clearObsoleteCachedApks(ctx, keepFileName = null)
+            cachedVerifiedApkFile = null
+            _updateCachedApkReady.value = false
+            _updateCachedSha256.value = null
+            return
+        }
+        val activeInfo = cached.copy(isUpdateAvailable = true)
+        _updateInfo.value = activeInfo
+        val hit = GitHubUpdater.findReadyCachedApk(ctx, activeInfo)
+        if (hit != null) {
+            cachedVerifiedApkFile = hit.first
+            _updateCachedApkReady.value = true
+            _updateCachedSha256.value = hit.second
+            _updateStatus.value = UpdateStatus.READY_TO_INSTALL
+        } else {
+            cachedVerifiedApkFile = null
+            _updateCachedApkReady.value = false
+            _updateCachedSha256.value = null
+            _updateStatus.value = UpdateStatus.AVAILABLE
+        }
+        val lastPrompted = profileRepo.getLastPromptedUpdateTag()
+        if (UpdateNotificationPolicy.shouldAutoShowModal(
+                info = activeInfo,
+                lastPromptedTag = lastPrompted,
+                onboardingDone = _onboardingDone.value,
+                needsRecovery = _profileLoadResult.value !is ProfileLoadResult.Ready,
+            )
+        ) {
+            profileRepo.setLastPromptedUpdateTag(activeInfo.latestTag)
+            _showUpdateModal.value = true
+        }
+    }
+
+    fun openUpdateModal() {
+        val info = _updateInfo.value ?: return
+        if (info.isUpdateAvailable) {
+            _showUpdateModal.value = true
+        }
+    }
+
+    fun dismissUpdateModal() {
+        _showUpdateModal.value = false
+        _updateInfo.value?.let { info ->
+            if (info.isUpdateAvailable) {
+                profileRepo.setLastPromptedUpdateTag(info.latestTag)
+            }
+        }
+    }
+
+    fun onAppResumedForPendingUpdate() {
+        if (!pendingInstallAfterPermission) return
+        val ctx = getApplication<Application>()
+        if (!GitHubUpdater.canInstallPackages(ctx)) return
+        pendingInstallAfterPermission = false
+        _updateWaitingInstallPermission.value = false
+        viewModelScope.launch(Dispatchers.IO) {
+            val info = _updateInfo.value
+            val cachedFile = cachedVerifiedApkFile?.takeIf { it.isFile && it.length() > 0L }
+                ?: info?.let { GitHubUpdater.findReadyCachedApk(ctx, it)?.also { h ->
+                    cachedVerifiedApkFile = h.first
+                    _updateCachedApkReady.value = true
+                    _updateCachedSha256.value = h.second
+                }?.first }
+                ?: return@launch
+            val sha = _updateCachedSha256.value ?: ""
+            launchCachedApkInstall(ctx, cachedFile, sha)
+        }
+    }
+
     fun cancelUpdateOperation() {
         updateCheckCancelled.set(true)
         updateDownloadCancelled.set(true)
@@ -2518,22 +2709,35 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _updateChecking.value = false
         _updateDownloading.value = false
         _updateProgress.value = null
-        _updateStatus.value = UpdateStatus.CANCELLED
-        _updateStatusMsg.value = "CANCELLED"
+        if (cachedVerifiedApkFile?.isFile == true && _updateCachedApkReady.value) {
+            _updateStatus.value = UpdateStatus.READY_TO_INSTALL
+            _updateStatusMsg.value = null
+        } else {
+            _updateStatus.value = UpdateStatus.CANCELLED
+            _updateStatusMsg.value = "CANCELLED"
+        }
     }
 
     fun checkForUpdates(quiet: Boolean = false) {
         if (_updateChecking.value) return
         updateCheckCancelled.set(false)
         _updateChecking.value = true
-        _updateStatus.value = UpdateStatus.CHECKING
+        val prevInfo = _updateInfo.value
+        val prevStatus = _updateStatus.value
+        if (!quiet || prevInfo == null || !prevInfo.isUpdateAvailable) {
+            _updateStatus.value = UpdateStatus.CHECKING
+        }
         if (!quiet) _updateStatusMsg.value = null
         updateCheckJob = viewModelScope.launch(Dispatchers.IO) {
+            val ctx = getApplication<Application>()
             val delayMs = _dev.value.artificialDelayMs
             if (!quiet && delayMs > 0L) delay(delayMs)
             val nowMs = System.currentTimeMillis()
+            val cached = profileRepo.getCachedUpdateInfo()
             when (
                 val res = GitHubUpdater.fetchLatestRelease(
+                    cachedEtag = cached?.etag,
+                    cachedInfo = cached,
                     isCancelled = { updateCheckCancelled.get() },
                 )
             ) {
@@ -2546,12 +2750,38 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     if (updateCheckCancelled.get()) {
                         _updateStatus.value = UpdateStatus.CANCELLED
                     } else if (!res.info.isUpdateAvailable) {
+                        profileRepo.saveCachedUpdateInfo(null)
+                        GitHubUpdater.clearObsoleteCachedApks(ctx, keepFileName = null)
+                        cachedVerifiedApkFile = null
+                        _updateCachedApkReady.value = false
+                        _updateCachedSha256.value = null
+                        _showUpdateModal.value = false
                         _updateStatus.value = UpdateStatus.UP_TO_DATE
-                        if (!quiet) _updateStatusMsg.value = "UP_TO_DATE"
+                        _updateStatusMsg.value = if (!quiet) "UP_TO_DATE" else null
                     } else {
-                        _updateStatus.value = UpdateStatus.AVAILABLE
-                        if (!quiet) {
-                            pushToast(appStr(R.string.adv_update_available, res.info.latestTag), tone = ToastTone.OK)
+                        profileRepo.saveCachedUpdateInfo(res.info)
+                        val hit = GitHubUpdater.findReadyCachedApk(ctx, res.info)
+                        if (hit != null) {
+                            cachedVerifiedApkFile = hit.first
+                            _updateCachedApkReady.value = true
+                            _updateCachedSha256.value = hit.second
+                            _updateStatus.value = UpdateStatus.READY_TO_INSTALL
+                        } else {
+                            cachedVerifiedApkFile = null
+                            _updateCachedApkReady.value = false
+                            _updateCachedSha256.value = null
+                            _updateStatus.value = UpdateStatus.AVAILABLE
+                        }
+                        val lastPrompted = profileRepo.getLastPromptedUpdateTag()
+                        val autoShow = UpdateNotificationPolicy.shouldAutoShowModal(
+                            info = res.info,
+                            lastPromptedTag = lastPrompted,
+                            onboardingDone = _onboardingDone.value,
+                            needsRecovery = _profileLoadResult.value !is ProfileLoadResult.Ready,
+                        )
+                        if (!quiet || autoShow) {
+                            profileRepo.setLastPromptedUpdateTag(res.info.latestTag)
+                            _showUpdateModal.value = true
                         }
                     }
                 }
@@ -2559,6 +2789,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     if (updateCheckCancelled.get()) {
                         _updateStatus.value = UpdateStatus.CANCELLED
                         if (!quiet) _updateStatusMsg.value = "CANCELLED"
+                    } else if (quiet && prevInfo != null && prevInfo.isUpdateAvailable) {
+                        _updateStatus.value = if (_updateCachedApkReady.value) {
+                            UpdateStatus.READY_TO_INSTALL
+                        } else if (prevStatus != UpdateStatus.CHECKING) {
+                            prevStatus
+                        } else {
+                            UpdateStatus.AVAILABLE
+                        }
                     } else {
                         _updateStatus.value = UpdateStatus.FAILED
                         if (!quiet) {
@@ -2573,16 +2811,86 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    private suspend fun launchCachedApkInstall(ctx: Context, file: File, sha256Hex: String) {
+        val launchResult = withContext(Dispatchers.Main) {
+            runCatching {
+                GitHubUpdater.launchApkInstallOrPermissionWithResult(ctx, file)
+            }.getOrDefault(InstallLaunchResult.INCOMPATIBLE_APK)
+        }
+        when (launchResult) {
+            InstallLaunchResult.LAUNCHED_INSTALLER -> {
+                pendingInstallAfterPermission = false
+                _updateWaitingInstallPermission.value = false
+                _updateStatus.value = UpdateStatus.READY_TO_INSTALL
+                _updateStatusMsg.value = "INSTALL_LAUNCHED"
+            }
+            InstallLaunchResult.OPENED_UNKNOWN_SOURCES_SETTINGS -> {
+                pendingInstallAfterPermission = true
+                _updateWaitingInstallPermission.value = true
+                _updateStatus.value = UpdateStatus.READY_TO_INSTALL
+                _updateStatusMsg.value = "INSTALL_PERM_NEEDED"
+                withContext(Dispatchers.Main) {
+                    pushToast(
+                        title = appStr(R.string.adv_update_verified),
+                        detail = appStr(R.string.upd_perm_resume_hint),
+                        tone = ToastTone.WARN,
+                    )
+                }
+            }
+            InstallLaunchResult.INCOMPATIBLE_APK -> {
+                file.delete()
+                GitHubUpdater.clearObsoleteCachedApks(ctx, keepFileName = null)
+                cachedVerifiedApkFile = null
+                _updateCachedApkReady.value = false
+                _updateCachedSha256.value = null
+                _updateStatus.value = UpdateStatus.FAILED
+                _updateStatusMsg.value = appStr(R.string.upd_status_failed)
+            }
+        }
+        if (launchResult == InstallLaunchResult.LAUNCHED_INSTALLER && sha256Hex.isNotBlank()) {
+            withContext(Dispatchers.Main) {
+                pushToast(
+                    title = appStr(R.string.adv_update_verified),
+                    detail = "SHA-256: ${sha256Hex.take(12)}…",
+                    tone = ToastTone.OK,
+                )
+            }
+        }
+    }
+
     fun downloadAndInstallUpdate() {
         val info = _updateInfo.value ?: return
         if (_updateDownloading.value) return
+        val ctx = getApplication<Application>()
+        val cachedHit = cachedVerifiedApkFile?.takeIf { it.isFile && it.length() > 0L }?.let {
+            it to (_updateCachedSha256.value ?: "")
+        }
+        if (cachedHit != null) {
+            viewModelScope.launch(Dispatchers.IO) {
+                val validated = GitHubUpdater.findReadyCachedApk(ctx, info)
+                if (validated != null) {
+                    cachedVerifiedApkFile = validated.first
+                    _updateCachedApkReady.value = true
+                    _updateCachedSha256.value = validated.second
+                    launchCachedApkInstall(ctx, validated.first, validated.second)
+                } else {
+                    cachedVerifiedApkFile = null
+                    _updateCachedApkReady.value = false
+                    startNetworkApkDownload(ctx, info)
+                }
+            }
+            return
+        }
+        startNetworkApkDownload(ctx, info)
+    }
+
+    private fun startNetworkApkDownload(ctx: Context, info: AppUpdateInfo) {
         updateDownloadCancelled.set(false)
         _updateDownloading.value = true
         _updateStatus.value = UpdateStatus.DOWNLOADING
         _updateProgress.value = UpdateDownloadProgress("download", 0f, 0L, info.apkAsset?.size ?: 0L)
         _updateStatusMsg.value = null
         updateDownloadJob = viewModelScope.launch(Dispatchers.IO) {
-            val ctx = getApplication<Application>()
             val dl = GitHubUpdater.downloadAndVerifyApk(
                 context = ctx,
                 info = info,
@@ -2596,16 +2904,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
             when (dl) {
                 is UpdateDownloadResult.VerifiedApk -> {
+                    cachedVerifiedApkFile = dl.file
+                    _updateCachedApkReady.value = true
+                    _updateCachedSha256.value = dl.sha256Hex
                     _updateStatus.value = UpdateStatus.READY_TO_INSTALL
-                    val launched = runCatching {
-                        GitHubUpdater.launchApkInstallOrPermissionSettings(ctx, dl.file)
-                    }.getOrDefault(false)
-                    _updateStatusMsg.value = if (launched) "INSTALL_LAUNCHED" else "INSTALL_PERM_NEEDED"
-                    pushToast(
-                        title = appStr(R.string.adv_update_verified),
-                        detail = "SHA-256: ${dl.sha256Hex.take(12)}…",
-                        tone = ToastTone.OK,
-                    )
+                    _updateProgress.value = null
+                    _updateDownloading.value = false
+                    launchCachedApkInstall(ctx, dl.file, dl.sha256Hex)
+                    return@launch
                 }
                 UpdateDownloadResult.Cancelled -> {
                     _updateStatus.value = UpdateStatus.CANCELLED
@@ -2615,7 +2921,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     _updateStatus.value = UpdateStatus.FAILED
                     val tr = BootfiErrorTranslator.translateError(dl.message, isRussianUi())
                     _updateStatusMsg.value = tr
-                    pushToast(appStr(R.string.adv_updates_title), tr, ToastTone.ERR)
+                    withContext(Dispatchers.Main) {
+                        pushToast(appStr(R.string.adv_updates_title), tr, ToastTone.ERR)
+                    }
                 }
             }
             _updateProgress.value = null
@@ -2763,8 +3071,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun toggleDomainProfile(profileId: String) {
         val cur = _profile.value
+        val target = cur.domainProfiles.firstOrNull { it.id == profileId } ?: return
+        val willEnable = !target.enabled
+        if (willEnable && profileId != DomainProfileDefaults.PACK_BASE_ID && !cur.hasEnabledExternalNode()) {
+            pushToast(
+                title = appStr(R.string.profiles_need_external_node_title),
+                detail = appStr(R.string.toast_need_external_node_for_profile),
+                tone = ToastTone.WARN,
+            )
+            return
+        }
         val next = cur.domainProfiles.map { dp ->
-            if (dp.id == profileId) dp.copy(enabled = !dp.enabled) else dp
+            if (dp.id == profileId) dp.copy(enabled = willEnable) else dp
         }
         applyProfileUpdate(cur.copy(domainProfiles = next))
     }
@@ -2783,12 +3101,25 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun upsertDomainProfile(domainProfile: DomainProfileConfig) {
         val cur = _profile.value
-        val list = cur.domainProfiles.toMutableList()
-        val idx = list.indexOfFirst { it.id == domainProfile.id }
-        if (idx >= 0) {
-            list[idx] = domainProfile
+        val gatedItem = if (domainProfile.id != DomainProfileDefaults.PACK_BASE_ID &&
+            domainProfile.enabled &&
+            !cur.hasEnabledExternalNode()
+        ) {
+            pushToast(
+                title = appStr(R.string.profiles_need_external_node_title),
+                detail = appStr(R.string.toast_need_external_node_for_profile),
+                tone = ToastTone.WARN,
+            )
+            domainProfile.copy(enabled = false)
         } else {
-            list.add(0, domainProfile)
+            domainProfile
+        }
+        val list = cur.domainProfiles.toMutableList()
+        val idx = list.indexOfFirst { it.id == gatedItem.id }
+        if (idx >= 0) {
+            list[idx] = gatedItem
+        } else {
+            list.add(0, gatedItem)
         }
         applyProfileUpdate(cur.copy(domainProfiles = list))
     }
@@ -2848,27 +3179,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             else dp.copy(rules = dp.rules.filterNot { it.id == ruleId })
         }
         applyProfileUpdate(cur.copy(domainProfiles = next))
-    }
-
-    fun toggleSmartDnsProvider(providerId: String) {
-        val cur = _profile.value
-        val next = cur.smartDnsCatalog.map { p ->
-            if (p.id == providerId) p.copy(enabled = !p.enabled) else p
-        }
-        applyProfileUpdate(cur.copy(smartDnsCatalog = next))
-    }
-
-    fun addCustomSmartDnsProvider(provider: SmartDnsProvider) {
-        val cur = _profile.value
-        val clean = provider.copy(isCustom = true, enabled = true)
-        val next = cur.smartDnsCatalog.filterNot { it.id == clean.id } + clean
-        applyProfileUpdate(cur.copy(smartDnsCatalog = next))
-    }
-
-    fun deleteCustomSmartDnsProvider(providerId: String) {
-        val cur = _profile.value
-        val next = cur.smartDnsCatalog.filterNot { it.id == providerId && it.isCustom }
-        applyProfileUpdate(cur.copy(smartDnsCatalog = next))
     }
 
     fun setAppDnsOverride(packageName: String, dnsOverride: DnsConfig?) {
@@ -2957,6 +3267,26 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun cancelNetworkCalibration() {
+        runCatching { NativeEngine.nativeCancelDiagnostics() }
+        calibrationJob?.cancel()
+        calibrationJob = null
+        val cur = _calibration.value
+        _calibration.value = cur.copy(
+            inProgress = false,
+            progressPct = 0,
+            stage = "cancelled",
+            services = cur.services.map { badge ->
+                if (badge.isProbing || badge.status == "probing") {
+                    badge.copy(isProbing = false, status = "cancelled")
+                } else {
+                    badge
+                }
+            },
+            errorMessage = null,
+        )
+    }
+
     fun runNetworkCalibration(
         mode: AvailabilityDiagMode = AvailabilityDiagMode.FULL,
         overrideProfile: ProfileConfig? = null,
@@ -2967,13 +3297,23 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val phys = detectPhysicalNetworkNow()
         _livePhysicalNetwork.value = phys
         calibrationJob?.cancel()
+        val profileSnapInit = DomainProfileDefaults.enforceExternalNodeGate(overrideProfile ?: _profile.value)
+        val initialBadges = AutonomousStrategyPlanner.buildServiceBadges(
+            report = null,
+            learned = null,
+            profile = profileSnapInit,
+            isProbing = true,
+        )
         _calibration.value = _calibration.value.copy(
             inProgress = true,
             progressPct = 3,
             stage = "doh",
+            services = initialBadges,
+            activeNetworkKind = phys.kind,
+            errorMessage = null,
         )
         calibrationJob = viewModelScope.launch(Dispatchers.IO) {
-            val profileSnap = overrideProfile ?: _profile.value
+            val profileSnap = DomainProfileDefaults.enforceExternalNodeGate(overrideProfile ?: _profile.value)
             val consentsSnap = overrideConsents ?: _privacyConsents.value
             val compat = profileSnap.nodes
                 .firstOrNull { it.enabled && it.kind is NodeKind.LocalCompat }
@@ -3009,22 +3349,39 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         BootfiJson.decodeFromString<DiagProgressEventDto>(eventJson)
                     }.getOrNull() ?: return
                     if (prog.event == "diag_progress") {
-                        _calibration.value = _calibration.value.copy(
-                            progressPct = prog.progressPct.coerceIn(0, 100),
-                            stage = prog.stage.ifBlank { _calibration.value.stage },
+                        val curCal = _calibration.value
+                        val tempSnap = AutoTuneSnapshot(
+                            phase = AutoTunePhase.PROBING,
+                            services = curCal.services,
+                            progressPct = curCal.progressPct,
+                            currentStage = curCal.stage,
+                        )
+                        val updatedSnap = AutonomousStrategyPlanner.applyProgressEvent(tempSnap, prog)
+                        _calibration.value = curCal.copy(
+                            progressPct = updatedSnap.progressPct,
+                            stage = updatedSnap.currentStage,
+                            services = updatedSnap.services,
                         )
                     }
                 }
             }
+            var nativeErr: String? = null
             val raw = runCatching {
                 NativeEngine.nativeRunDiagnosticsWithSecrets(
                     BootfiJson.encodeToString(req),
                     secretsJson,
                     callbacks,
                 )
-            }.getOrNull()
-            val parsed = raw?.let {
-                runCatching { BootfiJson.decodeFromString<AvailabilityDiagReportDto>(it) }.getOrNull()
+            }.getOrElse { err ->
+                nativeErr = err.message ?: err.javaClass.simpleName
+                null
+            }
+            val parsed = raw?.let { rawStr ->
+                runCatching { BootfiJson.decodeFromString<AvailabilityDiagReportDto>(rawStr) }
+                    .getOrElse { err ->
+                        nativeErr = "Decode error: ${err.message ?: err.javaClass.simpleName}"
+                        null
+                    }
             }
             val nowMs = System.currentTimeMillis()
             if (parsed != null && parsed.ok) {
@@ -3071,7 +3428,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             blockedCount = learned.blockedCount,
                             serviceStatuses = learned.serviceStatuses,
                             resolvedServiceStrategies = learned.resolvedServiceStrategies,
-                            workingSmartDns = learned.workingSmartDns,
+                            workingSmartDns = emptyList(),
                             confidence = NetworkConfidence.CONTINUOUS_LINK,
                         ),
                         rememberPersistent = remember,
@@ -3082,13 +3439,32 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     }
                     _learnedNetworksCount.value = knowledgeStore.count(remember, nowMs)
                 }
+                val finalBadges = AutonomousStrategyPlanner.buildServiceBadges(
+                    report = parsed,
+                    learned = learned,
+                    profile = profileSnap,
+                    isProbing = false,
+                )
+                val okServices = finalBadges.count { b ->
+                    b.status !in setOf("blocked", "offline", "dpi_tls", "dpi_16k", "ip_block", "dns_block", "mitm", "geo_block", "waf_block", "both_block", "cancelled", "probing")
+                }
+                val netSummary = if (!parsed.summary.baseInternetOk) {
+                    appStr(R.string.avail_status_offline)
+                } else {
+                    "$okServices/${finalBadges.size} · ${(parsed.elapsedMs / 100) / 10.0}s"
+                }
                 _calibration.value = _calibration.value.copy(
                     inProgress = false,
                     progressPct = 100,
                     stage = "done",
+                    services = finalBadges,
                     lastReport = parsed,
                     calibratedWifiAtMs = if (phys.kind == PhysicalNetworkKind.WIFI) nowMs else _calibration.value.calibratedWifiAtMs,
                     calibratedCellularAtMs = if (phys.kind == PhysicalNetworkKind.CELLULAR) nowMs else _calibration.value.calibratedCellularAtMs,
+                    wifiSummary = if (phys.kind == PhysicalNetworkKind.WIFI) netSummary else _calibration.value.wifiSummary,
+                    cellularSummary = if (phys.kind == PhysicalNetworkKind.CELLULAR) netSummary else _calibration.value.cellularSummary,
+                    activeNetworkKind = phys.kind,
+                    errorMessage = null,
                 )
                 withContext(Dispatchers.Main) {
                     pushToast(
@@ -3104,16 +3480,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     onFinished?.invoke(true)
                 }
             } else {
+                val errText = nativeErr
+                    ?: parsed?.error?.let { BootfiErrorTranslator.translateError(it, isRussianUi()) }
+                    ?: appStr(R.string.calibration_failed_title)
                 _calibration.value = _calibration.value.copy(
                     inProgress = false,
                     progressPct = 0,
                     stage = "error",
+                    services = _calibration.value.services.map { it.copy(isProbing = false) },
                     lastReport = parsed,
+                    errorMessage = errText,
                 )
                 withContext(Dispatchers.Main) {
                     pushToast(
                         title = appStr(R.string.calibration_failed_title),
-                        detail = parsed?.error?.let { BootfiErrorTranslator.translateError(it, isRussianUi()) },
+                        detail = errText,
                         tone = ToastTone.ERR,
                     )
                     onFinished?.invoke(false)
@@ -3124,7 +3505,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun completeOnboardingWithProfiles(
         enabledProfileIds: Set<String>,
-        allowSmartDns: Boolean,
         startVpn: Boolean = false,
         onRequestPermission: (Intent) -> Unit = {},
     ) {
@@ -3132,10 +3512,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val updatedProfiles = cur.domainProfiles.map { dp ->
             dp.copy(enabled = dp.id in enabledProfileIds)
         }
-        val nextConsents = _privacyConsents.value.copy(allowSmartDnsRelay = allowSmartDns)
+        val gated = DomainProfileDefaults.enforceExternalNodeGate(
+            cur.copy(domainProfiles = updatedProfiles, smartDnsCatalog = emptyList()),
+        )
         completeOnboardingDraft(
-            draftProfile = cur.copy(domainProfiles = updatedProfiles),
-            draftConsents = nextConsents,
+            draftProfile = gated,
+            draftConsents = _privacyConsents.value.copy(allowSmartDnsRelay = false),
             startVpn = startVpn,
             onRequestPermission = onRequestPermission,
         )

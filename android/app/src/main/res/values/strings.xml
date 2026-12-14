@@ -718,18 +718,24 @@
     </plurals>
     <string name="tab_profiles">Profiles</string>
     <string name="profiles_header_title">Stacked Domain Profiles</string>
-    <string name="profiles_header_desc">Top profiles override lower ones. Calibration picks the best DPI, Smart DNS, proxy, or relay strategy per domain.</string>
+    <string name="profiles_header_desc">Top profiles override lower ones. Strategy Auto-Tune picks the best DPI, proxy, or WSS relay strategy per domain.</string>
     <string name="profiles_precedence_title">Conflict priority</string>
     <string name="profiles_precedence_apps_first">App rules first</string>
     <string name="profiles_precedence_domains_first">Profiles first</string>
-    <string name="profiles_calibrate_btn">Calibrate</string>
-    <string name="profiles_smart_dns_btn_fmt">Smart DNS (%1$d/%2$d)</string>
     <string name="profiles_create_btn">New profile</string>
     <string name="profiles_stack_title">Active priority stack (top = highest)</string>
     <string name="profiles_empty_title">No domain profiles</string>
     <string name="profiles_empty_desc">Create a custom profile or restore defaults to route blocked domains automatically.</string>
     <string name="profiles_builtin_badge">Built-in</string>
-    <string name="profiles_rule_summary_fmt">%1$d/%2$d rules active · %3$d calibrated</string>
+    <string name="profiles_rule_summary_fmt">%1$d/%2$d rules active · %3$d ok</string>
+    <string name="profiles_rules_ok_fmt">%1$d/%2$d rules · %3$d ok</string>
+    <string name="profiles_not_checked">Not checked</string>
+    <string name="profiles_need_external_node_title">External VPN or node required</string>
+    <string name="profiles_need_external_node_body">Base Pack works locally out of the box. To enable Social, AI, or custom profiles, add and enable a VPN, proxy, or WSS relay node in Nodes.</string>
+    <string name="profiles_locked_need_node">Needs VPN / Node</string>
+    <string name="profiles_open_nodes_action">Open Nodes</string>
+    <string name="toast_need_external_node_for_profile">Add and enable a VPN, proxy, or relay node in Nodes first</string>
+    <string name="toast_extra_profiles_paused_no_node">Extra domain profiles paused until an external node is enabled</string>
     <string name="profiles_move_up">Move up (higher priority)</string>
     <string name="profiles_move_down">Move down (lower priority)</string>
     <string name="profiles_edit_rules">Edit rules</string>
@@ -754,43 +760,32 @@
     <string name="profiles_select_node_label">Select external node</string>
     <string name="profiles_block_quic_label">Block QUIC/UDP:443 (force TLS)</string>
     <string name="profiles_udp_compat_label">UDP compatibility</string>
-    <string name="profiles_smart_dns_sheet_title">Smart DNS catalog</string>
-    <string name="profiles_smart_dns_sheet_desc">Encrypted DoH/DoT resolvers used automatically when a site returns geo-block or DNS poisoning.</string>
-    <string name="profiles_add_smart_dns_hint">Add doh:// or https:// or tls:// host:port</string>
 
-    <string name="calibration_done_title">Network calibration complete</string>
-    <string name="calibration_failed_title">Network calibration failed</string>
-    <string name="calibration_sheet_title">Live network calibration</string>
-    <string name="calibration_sheet_desc">Probes enabled domain profiles on your current network, classifies path vs origin blocks, and saves winning strategies locally.</string>
+    <string name="calibration_done_title">Strategy Auto-Tune complete</string>
+    <string name="calibration_failed_title">Strategy Auto-Tune failed</string>
     <string name="calibration_net_wifi">Wi-Fi</string>
     <string name="calibration_net_cellular">Mobile data</string>
     <string name="calibration_net_other">Ethernet / Other</string>
     <string name="calibration_net_none">Offline</string>
-    <string name="calibration_run_now">Calibrate current network</string>
 
-    <string name="onb_skip_calibration">Skip calibration</string>
-    <string name="onb_profiles_subtitle">Three domain packs are ready out of the box. You can prioritize or customize them anytime.</string>
-    <string name="onb_select_profiles_title">Default active packs</string>
-    <string name="onb_smart_dns_title">Allow Smart DNS fallback</string>
-    <string name="onb_smart_dns_sub">Uses built-in encrypted DoH/DoT resolvers for geo-restricted services during diagnostics and routing</string>
-    <string name="onb_defaults_title">Default architecture</string>
+    <string name="onb_skip_calibration">Skip Auto-Tune</string>
+    <string name="onb_profiles_subtitle">Base Pack is enabled out of the box for everyday messaging and media without extra servers.</string>
+    <string name="onb_select_profiles_title">Default profile</string>
+    <string name="onb_step1_extra_packs_title">Social &amp; AI profiles</string>
+    <string name="onb_step1_extra_packs_body">Available in Profiles once you add and enable a VPN, proxy, or WSS relay node in Nodes.</string>
+    <string name="onb_defaults_title">How BootFI works</string>
     <string name="onb_rule_precedence_title">Manual app rules priority</string>
     <string name="onb_rule_precedence_sub">Per-app rules stay strictly manual and override domain profiles by default</string>
-    <string name="onb_consent_remember">Remember calibrated strategies per network</string>
-    <string name="onb_to_calibration">Next: live calibration</string>
-    <string name="onb_cal_title">Optional live calibration</string>
-    <string name="onb_cal_desc">Test enabled packs on Home Wi-Fi first, then switch to Mobile data to save tailored strategies per network. You can skip either step.</string>
-    <string name="onb_cal_current_net">Detected transport</string>
-    <string name="onb_cal_wifi_title">Step A · Home Wi-Fi</string>
-    <string name="onb_cal_wifi_body">Connect to Wi-Fi and tap Calibrate Wi-Fi, or skip if not at home right now.</string>
-    <string name="onb_cal_skip_wifi">Skip Wi-Fi</string>
-    <string name="onb_cal_run_wifi">Calibrate Wi-Fi</string>
-    <string name="onb_cal_cell_title">Step B · Mobile data (4G/5G)</string>
-    <string name="onb_cal_cell_body">Turn off Wi-Fi so Mobile data becomes active, then tap Calibrate Cellular, or skip.</string>
-    <string name="onb_cal_skip_cell">Skip Mobile</string>
-    <string name="onb_cal_run_cell">Calibrate Cellular</string>
-    <string name="onb_cal_ready_title">Calibration finished</string>
-    <string name="onb_cal_ready_body">Saved network strategies are ready. Tap Save &amp; start below.</string>
+    <string name="onb_consent_remember">Remember tuned strategies per network</string>
+    <string name="onb_to_calibration">Next: Strategy Auto-Tune</string>
+    <string name="onb_cal_title">Strategy Auto-Tune</string>
+    <string name="onb_cal_desc">Run a quick live check on your current network (Home Wi-Fi and/or Mobile data) or skip and tune later from Home.</string>
+    <string name="onb_cal_current_net">Detected network</string>
+    <string name="onb_autotune_wifi_card">Home Wi-Fi</string>
+    <string name="onb_autotune_cell_card">Mobile data (4G/5G)</string>
+    <string name="onb_autotune_not_done">Not tuned yet</string>
+    <string name="onb_autotune_run">Run Strategy Auto-Tune</string>
+    <string name="onb_autotune_stop">Stop</string>
 
     <string name="field_wss_url">Relay URL (wss://...)</string>
     <string name="field_wss_token_opt">Bearer auth token (optional)</string>
@@ -805,15 +800,26 @@
     <string name="apps_dns_system">System DNS</string>
     <string name="apps_dns_custom_doh">Custom DoH URL (https://...)</string>
 
-    <string name="privacy_toggle_smart_dns">Smart DNS unblocking catalog</string>
-    <string name="privacy_smart_dns_active_fmt">%1$d of %2$d providers enabled</string>
-
     <string name="home_profiles_summary_fmt">Domain packs active: %1$d/%2$d</string>
     <string name="home_profiles_none_active">No domain packs enabled</string>
     <string name="home_precedence_apps_short">Apps &gt; Domains</string>
     <string name="home_precedence_domains_short">Domains &gt; Apps</string>
-    <string name="autotune_stage_smart_dns">Phase 2a · Smart DNS &amp; geo/WAF tournament</string>
-    <string name="autotune_stage_proxy_relay">Phase 2b · Proxy &amp; WSS Relay fallback</string>
+    <string name="avail_status_outage">Service outage</string>
+    <string name="autotune_stage_verify">Verifying active strategies…</string>
+    <string name="autotune_stage_external_nodes">Testing external proxies &amp; relays…</string>
+    <string name="autotune_stage_cf_proxy">Testing Telegram CF relay…</string>
     <string name="svc_detail_root_cause_fmt">Root cause: %1$s</string>
-    <string name="svc_detail_smart_dns_fmt">Winning Smart DNS: %1$s</string>
+    <string name="service_root_cause_outage">Origin returned HTTP 5xx (service-side outage). Active bypass strategy was kept intact.</string>
+
+    <string name="upd_modal_title">Update available</string>
+    <string name="upd_action_later">Later</string>
+    <string name="upd_action_minimize">Minimize</string>
+    <string name="upd_action_install_cached_fmt">Install %1$s</string>
+    <string name="upd_cached_verified_badge">Downloaded &amp; SHA-256 verified</string>
+    <string name="upd_perm_needed_badge">Install permission required</string>
+    <string name="upd_perm_resume_hint">The APK is already cached. Allow "Install unknown apps" in system settings — installation will resume automatically when you return.</string>
+    <string name="upd_notes_empty">Release notes were not provided for this build.</string>
+    <string name="upd_top_icon_desc_fmt">Update %1$s</string>
+    <string name="upd_details_action">Release notes</string>
+    <string name="upd_version_transition_fmt">v%1$s → %2$s</string>
 </resources>

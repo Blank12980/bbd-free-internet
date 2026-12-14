@@ -2,8 +2,12 @@ package org.bootfi.android
 
 import org.bootfi.android.data.ApkArchiveIdentity
 import org.bootfi.android.data.ApkSignatureComparator
+import org.bootfi.android.data.AppUpdateInfo
 import org.bootfi.android.data.BootfiDefaultPresets
+import org.bootfi.android.data.CachedApkMetadata
+import org.bootfi.android.data.CachedApkStore
 import org.bootfi.android.data.DomainProfileDefaults
+import org.bootfi.android.data.GitHubAssetDto
 import org.bootfi.android.data.InMemoryProfileStorage
 import org.bootfi.android.data.InMemorySecretBackend
 import org.bootfi.android.data.LearnedNetworkStrategy
@@ -13,6 +17,7 @@ import org.bootfi.android.data.ProfileCommandExecutor
 import org.bootfi.android.data.ProfileCommandResult
 import org.bootfi.android.data.ProfileRepository
 import org.bootfi.android.data.ProfileSanitizer
+import org.bootfi.android.data.ReleaseNotesFormatter
 import org.bootfi.android.data.SecretSlot
 import org.bootfi.android.data.SecretStore
 import org.bootfi.android.data.Sha256ChecksumsParser
@@ -27,6 +32,9 @@ import org.bootfi.android.model.PrivacyConsentState
 import org.bootfi.android.model.ProfileLoadResult
 import org.bootfi.android.model.TcpDesyncMode
 import org.bootfi.android.model.ValidationReportDto
+import org.bootfi.android.ui.UpdateNotificationPolicy
+import java.io.File
+import java.nio.file.Files
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -292,21 +300,180 @@ class PrivacyConsentAndUpdaterTests {
     }
 
     @Test
-    fun t16_smartDnsConsentMasksCatalogInRuntimeProfile() {
+    fun t16_smartDnsCatalogIsClearedAndStrippedByConsentMask() {
         val seeded = DomainProfileDefaults.seedDefaultsIfEmpty(BootfiDefaultPresets.defaultServicesProfile())
-        assertTrue(seeded.smartDnsCatalog.any { it.enabled })
+        assertTrue(seeded.smartDnsCatalog.isEmpty())
 
-        val masked = ProfileSanitizer.applyConsentMask(
-            seeded,
-            PrivacyConsentState(allowSmartDnsRelay = false),
+        val withLegacySmartDns = seeded.copy(
+            smartDnsCatalog = listOf(
+                org.bootfi.android.model.SmartDnsProvider(
+                    id = "legacy",
+                    label = "legacy",
+                    host = "dns.example.com",
+                ),
+            ),
         )
-        assertTrue(masked.smartDnsCatalog.none { it.enabled })
-        assertTrue(seeded.smartDnsCatalog.any { it.enabled })
+        val masked = ProfileSanitizer.applyConsentMask(
+            withLegacySmartDns,
+            PrivacyConsentState(allowSmartDnsRelay = true),
+        )
+        assertTrue(masked.smartDnsCatalog.isEmpty())
+        assertFalse(OutboundEndpointRegistry.entries.any { it.category.name == "SMART_DNS_RELAY" })
+    }
 
-        val smartDnsEntry = OutboundEndpointRegistry.entries.first {
-            it.category == OutboundEndpointCategory.SMART_DNS_RELAY
+    @Test
+    fun t17_cachedApkStoreReusesVerifiedApkAndPrunesStaleFiles() {
+        val dir = Files.createTempDirectory("bootfi_upd_cache_test").toFile()
+        try {
+            val apkName = "bootfi-v1.0.2-release.apk"
+            val apkFile = File(dir, apkName)
+            apkFile.writeText("fake-apk-bytes-v102", Charsets.UTF_8)
+            val sha = CachedApkStore.computeFileSha256(apkFile)
+            CachedApkStore.writeMetadata(
+                dir,
+                CachedApkMetadata(
+                    tag = "v1.0.2",
+                    fileName = apkName,
+                    sha256Hex = sha,
+                    sizeBytes = apkFile.length(),
+                ),
+            )
+
+            val hit = CachedApkStore.findValidCachedApk(dir, apkName, "v1.0.2")
+            assertEquals(apkFile.absolutePath, hit?.first?.absolutePath)
+            assertEquals(sha, hit?.second)
+
+            assertNull(CachedApkStore.findValidCachedApk(dir, apkName, "v1.0.3"))
+            assertNull(CachedApkStore.findValidCachedApk(dir, apkName, "v1.0.2", expectedSha256 = "0".repeat(64)))
+
+            val staleApk = File(dir, "bootfi-v1.0.1-release.apk").apply { writeText("old") }
+            val stalePart = File(dir, "bootfi-v1.0.2-release.apk.part").apply { writeText("partial") }
+            CachedApkStore.pruneStaleApks(dir, keepFileName = apkName)
+            assertTrue(apkFile.isFile)
+            assertTrue(CachedApkStore.metadataFile(dir, apkName).isFile)
+            assertFalse(staleApk.exists())
+            assertFalse(stalePart.exists())
+
+            apkFile.writeText("corrupted-bytes", Charsets.UTF_8)
+            assertNull(CachedApkStore.findValidCachedApk(dir, apkName, "v1.0.2"))
+        } finally {
+            dir.deleteRecursively()
         }
-        assertFalse(smartDnsEntry.isEnabled(PrivacyConsentState(allowSmartDnsRelay = false)))
-        assertTrue(smartDnsEntry.isEnabled(PrivacyConsentState(allowSmartDnsRelay = true)))
+    }
+
+    @Test
+    fun t18_updateNotificationPolicyShowsModalOnceAndShowsTopBarBadgeAfter() {
+        val updateV102 = AppUpdateInfo(
+            latestTag = "v1.0.2",
+            isUpdateAvailable = true,
+            releaseNotes = "### Fixes\n- Cached APK",
+            htmlUrl = "https://github.com/iliam317/BootFI/releases/tag/v1.0.2",
+            apkAsset = GitHubAssetDto(
+                name = "bootfi-v1.0.2-release.apk",
+                downloadUrl = "https://github.com/iliam317/BootFI/releases/download/v1.0.2/bootfi-v1.0.2-release.apk",
+                size = 12_000_000L,
+            ),
+            checksumsAsset = null,
+        )
+
+        assertTrue(UpdateNotificationPolicy.shouldAutoShowModal(updateV102, null, onboardingDone = true, needsRecovery = false))
+        assertTrue(UpdateNotificationPolicy.shouldShowTopBarIndicator(updateV102, onboardingDone = true, needsRecovery = false))
+
+        assertFalse(UpdateNotificationPolicy.shouldAutoShowModal(updateV102, "v1.0.2", onboardingDone = true, needsRecovery = false))
+        assertTrue(UpdateNotificationPolicy.shouldShowTopBarIndicator(updateV102, onboardingDone = true, needsRecovery = false))
+
+        val updateV103 = updateV102.copy(latestTag = "v1.0.3")
+        assertTrue(UpdateNotificationPolicy.shouldAutoShowModal(updateV103, "v1.0.2", onboardingDone = true, needsRecovery = false))
+
+        assertFalse(UpdateNotificationPolicy.shouldAutoShowModal(updateV102, null, onboardingDone = false, needsRecovery = false))
+        assertFalse(UpdateNotificationPolicy.shouldShowTopBarIndicator(updateV102, onboardingDone = false, needsRecovery = false))
+        assertFalse(UpdateNotificationPolicy.shouldShowTopBarIndicator(updateV102, onboardingDone = true, needsRecovery = true))
+        assertFalse(UpdateNotificationPolicy.shouldShowTopBarIndicator(updateV102.copy(isUpdateAvailable = false), onboardingDone = true, needsRecovery = false))
+    }
+
+    @Test
+    fun t19_releaseNotesFormatterStripsMarkdownAndRespectsLineLimit() {
+        val raw = """
+            ## Release v1.0.2
+            ---
+            - **Cached APK**: see [notes](https://example.com) and `SHA-256`
+            * Extra bullet
+        """.trimIndent()
+        val formatted = ReleaseNotesFormatter.formatForDisplay(raw, maxLines = 3)
+        assertEquals(
+            listOf(
+                "Release v1.0.2",
+                "• Cached APK: see notes and SHA-256",
+                "• Extra bullet",
+            ),
+            formatted,
+        )
+        assertTrue(ReleaseNotesFormatter.formatForDisplay("   \n---", maxLines = 10).isEmpty())
+    }
+
+    @Test
+    fun t20_profileRepositoryPersistsPromptedTagAndCachedInfoWithoutExportLeak() {
+        val storage = InMemoryProfileStorage()
+        val secretStore = SecretStore(InMemorySecretBackend())
+        val repo = ProfileRepository(storage, "org.bootfi.android")
+        val ready = repo.initialize(secretStore) as ProfileLoadResult.Ready
+        val info = AppUpdateInfo(
+            latestTag = "v1.0.2",
+            isUpdateAvailable = true,
+            releaseNotes = "- Update",
+            htmlUrl = "https://github.com/iliam317/BootFI/releases/tag/v1.0.2",
+            apkAsset = null,
+            checksumsAsset = null,
+            etag = "\"abc123\"",
+            publishedAt = "2026-12-14T12:00:00Z",
+        )
+        repo.setLastPromptedUpdateTag("v1.0.2")
+        repo.saveCachedUpdateInfo(info)
+
+        assertEquals("v1.0.2", repo.getLastPromptedUpdateTag())
+        assertEquals(info, repo.getCachedUpdateInfo())
+
+        val exported = repo.exportProfileJson(ready.activeProfile)
+        assertFalse(exported.contains("last_prompted_update_tag"))
+        assertFalse(exported.contains("cached_update_info"))
+    }
+
+    @Test
+    fun t21_whatsappProbeUsesFaviconAndMigratesLegacyRootProbe() {
+        val base = DomainProfileDefaults.basePackProfile()
+        val waProbe = base.rules.first { it.id == "whatsapp" }.probes.first { it.host == "web.whatsapp.com" }
+        assertEquals("/favicon.ico", waProbe.httpPath)
+        assertTrue(200 in waProbe.okHttpStatuses)
+        assertTrue(400 in waProbe.okHttpStatuses)
+
+        val legacyBase = base.copy(
+            rules = base.rules.map { rule ->
+                if (rule.id == "whatsapp") {
+                    rule.copy(
+                        probes = listOf(
+                            org.bootfi.android.model.DomainProbeSpec(
+                                host = "web.whatsapp.com",
+                                httpPath = "/",
+                                okHttpStatuses = listOf(200, 301, 302),
+                            ),
+                        ),
+                    )
+                } else {
+                    rule
+                }
+            },
+        )
+        val profileWithLegacy = BootfiDefaultPresets.defaultServicesProfile().copy(
+            domainProfiles = listOf(legacyBase),
+        )
+        val migrated = DomainProfileDefaults.seedDefaultsIfEmpty(profileWithLegacy)
+        val migratedWaProbe = migrated.domainProfiles
+            .first { it.id == DomainProfileDefaults.PACK_BASE_ID }
+            .rules
+            .first { it.id == "whatsapp" }
+            .probes
+            .first { it.host == "web.whatsapp.com" }
+        assertEquals("/favicon.ico", migratedWaProbe.httpPath)
+        assertEquals(listOf(200, 301, 302, 304, 400), migratedWaProbe.okHttpStatuses)
     }
 }

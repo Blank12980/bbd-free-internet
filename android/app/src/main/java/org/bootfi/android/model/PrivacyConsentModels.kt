@@ -20,7 +20,7 @@ data class PrivacyConsentState(
     val autoCheckUpdates: Boolean = true,
     val backgroundAutoTuneProbes: Boolean = false,
     val allowExternalCfProxyRelay: Boolean = false,
-    val allowSmartDnsRelay: Boolean = true,
+    val allowSmartDnsRelay: Boolean = false,
     val rememberNetworkStrategies: Boolean = false,
     val historyRetention: HistoryRetentionPolicy = HistoryRetentionPolicy.SESSION_ONLY,
     val consentRevision: Long = 1L,
@@ -29,5 +29,5 @@ data class PrivacyConsentState(
     val lastActiveProbeMs: Long? = null,
 ) {
     fun allowsAnyOptionalBackgroundTraffic(): Boolean =
-        autoCheckUpdates || backgroundAutoTuneProbes || allowExternalCfProxyRelay || allowSmartDnsRelay
+        autoCheckUpdates || backgroundAutoTuneProbes || allowExternalCfProxyRelay
 }

@@ -12,6 +12,7 @@ pub enum AvailabilityDiagMode {
     #[default]
     Quick,
     Full,
+    VerifyOnly,
 }
 
 /// Request payload passed from Kotlin UI through JNI into the native diagnostics runner.
@@ -50,6 +51,7 @@ pub enum ServiceCheckStatus {
     GeoBlocked,
     WafBlocked,
     BothPathAndGeoBlocked,
+    ServiceUnavailable,
     NetworkOffline,
 }
 

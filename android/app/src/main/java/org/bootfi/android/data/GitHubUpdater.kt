@@ -10,6 +10,7 @@ import android.provider.Settings
 import androidx.core.content.FileProvider
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.encodeToString
 import org.bootfi.android.BuildConfig
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -69,6 +70,7 @@ data class GitHubReleaseDto(
     val draft: Boolean = false,
     val prerelease: Boolean = false,
     @SerialName("html_url") val htmlUrl: String = "",
+    @SerialName("published_at") val publishedAt: String = "",
     val assets: List<GitHubAssetDto> = emptyList(),
 )
 
@@ -84,6 +86,13 @@ enum class UpdateStatus {
     FAILED,
 }
 
+enum class InstallLaunchResult {
+    LAUNCHED_INSTALLER,
+    OPENED_UNKNOWN_SOURCES_SETTINGS,
+    INCOMPATIBLE_APK,
+}
+
+@Serializable
 data class AppUpdateInfo(
     val latestTag: String,
     val isUpdateAvailable: Boolean,
@@ -91,6 +100,8 @@ data class AppUpdateInfo(
     val htmlUrl: String,
     val apkAsset: GitHubAssetDto?,
     val checksumsAsset: GitHubAssetDto?,
+    val etag: String? = null,
+    @SerialName("published_at") val publishedAt: String? = null,
 )
 
 sealed class UpdateCheckResult {
@@ -266,26 +277,147 @@ object UpdaterStreamReader {
     }
 }
 
+object ReleaseNotesFormatter {
+    private val linkRegex = Regex("\\[([^\\]]+)]\\(([^)]+)\\)")
+
+    fun formatForDisplay(rawMarkdown: String, maxLines: Int = 24): List<String> {
+        if (rawMarkdown.isBlank()) return emptyList()
+        val out = mutableListOf<String>()
+        for (rawLine in rawMarkdown.lineSequence()) {
+            var line = rawLine.trim()
+            if (line.isEmpty() || line == "---" || line == "***") continue
+            line = linkRegex.replace(line, "$1")
+            line = line.replace("**", "").replace("__", "").replace("`", "")
+            line = when {
+                line.startsWith("### ") -> line.removePrefix("### ").trim()
+                line.startsWith("## ") -> line.removePrefix("## ").trim()
+                line.startsWith("# ") -> line.removePrefix("# ").trim()
+                line.startsWith("- ") -> "• ${line.removePrefix("- ").trim()}"
+                line.startsWith("* ") -> "• ${line.removePrefix("* ").trim()}"
+                else -> line
+            }
+            if (line.isNotBlank()) {
+                out.add(line)
+                if (out.size >= maxLines) break
+            }
+        }
+        return out
+    }
+}
+
+@Serializable
+data class CachedApkMetadata(
+    val tag: String,
+    val fileName: String,
+    val sha256Hex: String,
+    val sizeBytes: Long,
+)
+
+object CachedApkStore {
+    fun metadataFile(updatesDir: File, apkName: String): File =
+        File(updatesDir, "$apkName.meta.json")
+
+    fun computeFileSha256(file: File, isCancelled: () -> Boolean = { false }): String {
+        val digest = MessageDigest.getInstance("SHA-256")
+        val buf = ByteArray(8192)
+        file.inputStream().use { input ->
+            while (true) {
+                if (isCancelled()) throw UpdateCancelledException()
+                val read = input.read(buf)
+                if (read <= 0) break
+                digest.update(buf, 0, read)
+            }
+        }
+        return digest.digest().joinToString("") { "%02x".format(it) }
+    }
+
+    fun writeMetadata(updatesDir: File, meta: CachedApkMetadata) {
+        if (!updatesDir.exists()) updatesDir.mkdirs()
+        metadataFile(updatesDir, meta.fileName).writeText(BootfiJson.encodeToString(meta), Charsets.UTF_8)
+    }
+
+    fun readMetadata(updatesDir: File, apkName: String): CachedApkMetadata? {
+        val f = metadataFile(updatesDir, apkName)
+        if (!f.isFile) return null
+        return runCatching {
+            BootfiJson.decodeFromString<CachedApkMetadata>(f.readText(Charsets.UTF_8))
+        }.getOrNull()
+    }
+
+    fun findValidCachedApk(
+        updatesDir: File,
+        expectedFileName: String,
+        expectedTag: String,
+        expectedSha256: String? = null,
+        isCancelled: () -> Boolean = { false },
+    ): Pair<File, String>? {
+        val target = File(updatesDir, expectedFileName)
+        if (!target.isFile || target.length() <= 0L) return null
+        val meta = readMetadata(updatesDir, expectedFileName)
+        if (expectedSha256 == null) {
+            if (meta == null ||
+                meta.tag != expectedTag ||
+                meta.fileName != expectedFileName ||
+                meta.sizeBytes != target.length() ||
+                meta.sha256Hex.length != 64
+            ) {
+                return null
+            }
+            val actualHash = computeFileSha256(target, isCancelled)
+            return if (actualHash.equals(meta.sha256Hex, ignoreCase = true)) {
+                target to actualHash
+            } else {
+                null
+            }
+        } else {
+            val actualHash = computeFileSha256(target, isCancelled)
+            return if (actualHash.equals(expectedSha256, ignoreCase = true)) {
+                target to actualHash
+            } else {
+                null
+            }
+        }
+    }
+
+    fun pruneStaleApks(updatesDir: File, keepFileName: String? = null) {
+        val keepMetaName = keepFileName?.let { "$it.meta.json" }
+        updatesDir.listFiles()?.forEach { file ->
+            if (file.name != keepFileName && file.name != keepMetaName) {
+                file.delete()
+            }
+        }
+    }
+}
+
 object GitHubUpdater {
     fun fetchLatestRelease(
         repo: String = BuildConfig.GITHUB_REPO,
         currentVersion: String = BuildConfig.VERSION_NAME,
+        cachedEtag: String? = null,
+        cachedInfo: AppUpdateInfo? = null,
         isCancelled: () -> Boolean = { false },
     ): UpdateCheckResult = runCatching {
         val cleanRepo = repo.trim().trim('/')
         require(cleanRepo.count { it == '/' } == 1 && !cleanRepo.contains("..")) {
             "Invalid GitHub repository coordinate '$repo'"
         }
-        val json = httpGetText(
+        val currentSem = SemVer.parse(currentVersion)
+        val res = httpGetTextWithEtag(
             urlStr = "https://api.github.com/repos/$cleanRepo/releases/latest",
             maxBytes = UpdaterUrlPolicy.MAX_RELEASE_JSON_BYTES,
             accept = "application/vnd.github+json",
+            ifNoneMatch = if (cachedInfo != null) cachedEtag else null,
             isCancelled = isCancelled,
         )
-        val release = BootfiJson.decodeFromString<GitHubReleaseDto>(json)
-        val currentSem = SemVer.parse(currentVersion)
+        if (res.notModified && cachedInfo != null) {
+            val cachedSem = SemVer.parse(cachedInfo.latestTag)
+            val newer = currentSem != null && cachedSem != null && cachedSem > currentSem
+            return@runCatching UpdateCheckResult.Success(cachedInfo.copy(isUpdateAvailable = newer))
+        }
+        val release = BootfiJson.decodeFromString<GitHubReleaseDto>(res.body)
         val latestSem = SemVer.parse(release.tagName)
-        val newer = !release.draft && currentSem != null && latestSem != null && latestSem > currentSem
+        val newer = !release.draft && !release.prerelease &&
+            currentSem != null && latestSem != null && latestSem > currentSem
 
         val apkAsset = release.assets.firstOrNull {
             it.name.endsWith("-release.apk", ignoreCase = true) ||
@@ -307,11 +439,47 @@ object GitHubUpdater {
                 htmlUrl = safeHtmlUrl,
                 apkAsset = apkAsset,
                 checksumsAsset = checksumsAsset,
+                etag = res.etag ?: cachedEtag,
+                publishedAt = release.publishedAt.takeIf { it.isNotBlank() },
             ),
         )
     }.getOrElse { err ->
+        if (err is UpdateCancelledException) {
+            return UpdateCheckResult.Failure("Update check cancelled", code = "cancelled")
+        }
         val code = (err as? UpdateSecurityException)?.code ?: "check_failed"
         UpdateCheckResult.Failure(err.message ?: "Failed to check GitHub Releases", code = code)
+    }
+
+    fun findReadyCachedApk(
+        context: Context,
+        info: AppUpdateInfo,
+    ): Pair<File, String>? {
+        val apkName = info.apkAsset?.name
+            ?.substringAfterLast('/')
+            ?.substringAfterLast('\\')
+            ?.trim()
+            ?.takeIf { it.endsWith(".apk", ignoreCase = true) }
+            ?: return null
+        val updatesDir = File(context.cacheDir, "updates")
+        if (!updatesDir.isDirectory) return null
+        val hit = runCatching {
+            CachedApkStore.findValidCachedApk(
+                updatesDir = updatesDir,
+                expectedFileName = apkName,
+                expectedTag = info.latestTag,
+                expectedSha256 = null,
+            )
+        }.getOrNull() ?: return null
+        val compat = verifyApkArchiveCompatibility(context, hit.first)
+        return if (compat is ApkSignatureComparator.CompatibilityResult.Compatible) hit else null
+    }
+
+    fun clearObsoleteCachedApks(context: Context, keepFileName: String? = null) {
+        val updatesDir = File(context.cacheDir, "updates")
+        if (updatesDir.isDirectory) {
+            CachedApkStore.pruneStaleApks(updatesDir, keepFileName = keepFileName)
+        }
     }
 
     fun downloadAndVerifyApk(
@@ -340,6 +508,23 @@ object GitHubUpdater {
                 )
             }
 
+            val updatesDir = File(context.cacheDir, "updates").apply { mkdirs() }
+            val fastCacheHit = CachedApkStore.findValidCachedApk(
+                updatesDir = updatesDir,
+                expectedFileName = safeApkName,
+                expectedTag = info.latestTag,
+                expectedSha256 = null,
+                isCancelled = isCancelled,
+            )
+            if (fastCacheHit != null &&
+                verifyApkArchiveCompatibility(context, fastCacheHit.first) is ApkSignatureComparator.CompatibilityResult.Compatible
+            ) {
+                val len = fastCacheHit.first.length()
+                onProgress(len, len, "verify")
+                CachedApkStore.pruneStaleApks(updatesDir, keepFileName = safeApkName)
+                return UpdateDownloadResult.VerifiedApk(fastCacheHit.first, fastCacheHit.second)
+            }
+
             val sumsText = httpGetText(
                 urlStr = checksums.downloadUrl,
                 maxBytes = UpdaterUrlPolicy.MAX_CHECKSUMS_BYTES,
@@ -350,10 +535,26 @@ object GitHubUpdater {
             val expectedHash = parsedSums[safeApkName]
                 ?: return UpdateDownloadResult.Failure("No SHA-256 entry for $safeApkName in SHA256SUMS.txt", "missing_checksum_entry")
 
-            val updatesDir = File(context.cacheDir, "updates").apply { mkdirs() }
-            updatesDir.listFiles()?.forEach { old ->
-                if (old.name != safeApkName) old.delete()
+            val hashCacheHit = CachedApkStore.findValidCachedApk(
+                updatesDir = updatesDir,
+                expectedFileName = safeApkName,
+                expectedTag = info.latestTag,
+                expectedSha256 = expectedHash,
+                isCancelled = isCancelled,
+            )
+            if (hashCacheHit != null &&
+                verifyApkArchiveCompatibility(context, hashCacheHit.first) is ApkSignatureComparator.CompatibilityResult.Compatible
+            ) {
+                val len = hashCacheHit.first.length()
+                onProgress(len, len, "verify")
+                CachedApkStore.writeMetadata(
+                    updatesDir,
+                    CachedApkMetadata(info.latestTag, safeApkName, hashCacheHit.second, len),
+                )
+                CachedApkStore.pruneStaleApks(updatesDir, keepFileName = safeApkName)
+                return UpdateDownloadResult.VerifiedApk(hashCacheHit.first, hashCacheHit.second)
             }
+
             val targetFile = File(updatesDir, safeApkName)
             val partFile = File(updatesDir, "$safeApkName.part").also { it.delete() }
             partialFile = partFile
@@ -385,6 +586,11 @@ object GitHubUpdater {
                 partFile.copyTo(targetFile, overwrite = true)
                 partFile.delete()
             }
+            CachedApkStore.writeMetadata(
+                updatesDir,
+                CachedApkMetadata(info.latestTag, safeApkName, actualHash, targetFile.length()),
+            )
+            CachedApkStore.pruneStaleApks(updatesDir, keepFileName = safeApkName)
             UpdateDownloadResult.VerifiedApk(targetFile, actualHash)
         }.getOrElse { err ->
             partialFile?.delete()
@@ -425,19 +631,20 @@ object GitHubUpdater {
         return ApkSignatureComparator.verify(installedId, candidateId)
     }
 
-    fun launchApkInstallOrPermissionSettings(context: Context, apkFile: File): Boolean {
+    fun canInstallPackages(context: Context): Boolean =
+        Build.VERSION.SDK_INT < Build.VERSION_CODES.O || context.packageManager.canRequestPackageInstalls()
+
+    fun launchApkInstallOrPermissionWithResult(context: Context, apkFile: File): InstallLaunchResult {
         if (verifyApkArchiveCompatibility(context, apkFile) !is ApkSignatureComparator.CompatibilityResult.Compatible) {
-            return false
+            return InstallLaunchResult.INCOMPATIBLE_APK
         }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
-            !context.packageManager.canRequestPackageInstalls()
-        ) {
+        if (!canInstallPackages(context)) {
             val settingsIntent = Intent(
                 Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
                 Uri.parse("package:${context.packageName}"),
             ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             context.startActivity(settingsIntent)
-            return false
+            return InstallLaunchResult.OPENED_UNKNOWN_SOURCES_SETTINGS
         }
         val uri = FileProvider.getUriForFile(
             context,
@@ -449,8 +656,11 @@ object GitHubUpdater {
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
         }
         context.startActivity(installIntent)
-        return true
+        return InstallLaunchResult.LAUNCHED_INSTALLER
     }
+
+    fun launchApkInstallOrPermissionSettings(context: Context, apkFile: File): Boolean =
+        launchApkInstallOrPermissionWithResult(context, apkFile) == InstallLaunchResult.LAUNCHED_INSTALLER
 
     // API < 28 PackageManager compat fallback
     @Suppress("DEPRECATION")
@@ -502,10 +712,18 @@ object GitHubUpdater {
         }.toSet()
     }
 
+    private data class EtagTextResponse(
+        val body: String,
+        val etag: String?,
+        val notModified: Boolean,
+    )
+
     private fun openValidatedConnection(
         initialUrlStr: String,
         accept: String?,
         readTimeoutMs: Int,
+        ifNoneMatch: String? = null,
+        allowNotModified: Boolean = false,
         isCancelled: () -> Boolean,
     ): HttpURLConnection {
         var currentUrl = UpdaterUrlPolicy.validateUrl(initialUrlStr).getOrElse { err ->
@@ -521,8 +739,14 @@ object GitHubUpdater {
                 if (accept != null) {
                     setRequestProperty("Accept", accept)
                 }
+                if (ifNoneMatch != null) {
+                    setRequestProperty("If-None-Match", ifNoneMatch)
+                }
             }
             val code = conn.responseCode
+            if (allowNotModified && code == HttpURLConnection.HTTP_NOT_MODIFIED) {
+                return conn
+            }
             if (code in 300..399) {
                 val loc = conn.getHeaderField("Location")
                 conn.disconnect()
@@ -543,30 +767,52 @@ object GitHubUpdater {
         throw UpdateSecurityException("too_many_redirects", "Exceeded max redirects")
     }
 
+    private fun httpGetTextWithEtag(
+        urlStr: String,
+        maxBytes: Long,
+        accept: String?,
+        ifNoneMatch: String?,
+        isCancelled: () -> Boolean,
+    ): EtagTextResponse {
+        val conn = openValidatedConnection(
+            initialUrlStr = urlStr,
+            accept = accept,
+            readTimeoutMs = 15_000,
+            ifNoneMatch = ifNoneMatch,
+            allowNotModified = ifNoneMatch != null,
+            isCancelled = isCancelled,
+        )
+        return try {
+            val code = conn.responseCode
+            val etag = conn.getHeaderField("ETag")?.trim()?.takeIf { it.isNotEmpty() }
+            if (code == HttpURLConnection.HTTP_NOT_MODIFIED) {
+                return EtagTextResponse(body = "", etag = etag ?: ifNoneMatch, notModified = true)
+            }
+            val contentLength = conn.contentLengthLong
+            if (contentLength > maxBytes) {
+                throw UpdateSecurityException("size_exceeded", "Response exceeds max size ($maxBytes bytes)")
+            }
+            val body = conn.inputStream.use { input ->
+                UpdaterStreamReader.readBoundedUtf8(input, maxBytes = maxBytes, isCancelled = isCancelled)
+            }
+            EtagTextResponse(body = body, etag = etag, notModified = false)
+        } finally {
+            conn.disconnect()
+        }
+    }
+
     private fun httpGetText(
         urlStr: String,
         maxBytes: Long,
         accept: String?,
         isCancelled: () -> Boolean,
-    ): String {
-        val conn = openValidatedConnection(
-            initialUrlStr = urlStr,
-            accept = accept,
-            readTimeoutMs = 15_000,
-            isCancelled = isCancelled,
-        )
-        return try {
-            val contentLength = conn.contentLengthLong
-            if (contentLength > maxBytes) {
-                throw UpdateSecurityException("size_exceeded", "Response exceeds max size ($maxBytes bytes)")
-            }
-            conn.inputStream.use { input ->
-                UpdaterStreamReader.readBoundedUtf8(input, maxBytes = maxBytes, isCancelled = isCancelled)
-            }
-        } finally {
-            conn.disconnect()
-        }
-    }
+    ): String = httpGetTextWithEtag(
+        urlStr = urlStr,
+        maxBytes = maxBytes,
+        accept = accept,
+        ifNoneMatch = null,
+        isCancelled = isCancelled,
+    ).body
 
     private fun downloadFileWithSha256(
         urlStr: String,
