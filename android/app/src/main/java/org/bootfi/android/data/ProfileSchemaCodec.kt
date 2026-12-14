@@ -114,6 +114,12 @@ object ProfileSchemaCodec {
                 } else {
                     node
                 }
+                is NodeKind.WssRelay -> if (!k.authTokenRef.isNullOrBlank()) {
+                    nodesNeedingKeys += node.id
+                    node.copy(kind = k.copy(authTokenRef = newUnboundRef(node.id, "tok")))
+                } else {
+                    node
+                }
                 NodeKind.Direct, is NodeKind.LocalCompat -> node
             }
         }

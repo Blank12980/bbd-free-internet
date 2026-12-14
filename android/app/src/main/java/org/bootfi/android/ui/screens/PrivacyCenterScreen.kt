@@ -52,10 +52,12 @@ fun PrivacyCenterScreen(
     onSetAutoCheckUpdates: (Boolean) -> Unit,
     onSetBackgroundAutoTuneProbes: (Boolean) -> Unit,
     onSetAllowExternalCfProxyRelay: (Boolean) -> Unit,
+    onSetAllowSmartDnsRelay: (Boolean) -> Unit = {},
     onSetRememberNetworkStrategies: (Boolean) -> Unit,
     onSetHistoryRetentionPolicy: (HistoryRetentionPolicy) -> Unit,
     onRevokeAllOptionalConsents: () -> Unit,
     onClearLearnedNetworks: () -> Unit,
+    onClearQualityHistory: () -> Unit = {},
     onOpenUpdates: () -> Unit,
     onOpenNetworkSettings: () -> Unit,
     onOpenDiagnostics: () -> Unit,
@@ -66,11 +68,13 @@ fun PrivacyCenterScreen(
     val colors = LocalBootfiColors.current
     val consents = state.privacyConsents
     var showClearDialog by remember { mutableStateOf(false) }
+    var showClearHistoryDialog by remember { mutableStateOf(false) }
 
     val enabledOptionalBgCount = listOf(
         consents.autoCheckUpdates,
         consents.backgroundAutoTuneProbes,
         consents.allowExternalCfProxyRelay,
+        consents.allowSmartDnsRelay,
     ).count { it }
 
     val cfProxyNodeCount = state.profile.nodes.count {
@@ -103,6 +107,37 @@ fun PrivacyCenterScreen(
             },
             dismissButton = {
                 TextButton(onClick = { showClearDialog = false }) {
+                    Text(stringResource(R.string.action_cancel), color = colors.fgMuted)
+                }
+            },
+        )
+    }
+
+    if (showClearHistoryDialog) {
+        AlertDialog(
+            onDismissRequest = { showClearHistoryDialog = false },
+            containerColor = colors.surface,
+            title = { Text(stringResource(R.string.history_clear_dialog_title), color = colors.fg) },
+            text = {
+                Text(
+                    text = stringResource(R.string.history_clear_dialog_body),
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = colors.fgMuted,
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showClearHistoryDialog = false
+                        onClearQualityHistory()
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = colors.errFg, contentColor = colors.onAccent),
+                ) {
+                    Text(stringResource(R.string.privacy_clear_confirm))
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showClearHistoryDialog = false }) {
                     Text(stringResource(R.string.action_cancel), color = colors.fgMuted)
                 }
             },
@@ -160,6 +195,17 @@ fun PrivacyCenterScreen(
                 color = colors.fg,
             )
         }
+        OutlinedButton(
+            onClick = { showClearHistoryDialog = true },
+            shape = RoundedCornerShape(999.dp),
+            border = BorderStroke(colors.borderWidth, colors.borderStrong),
+            modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+        ) {
+            Text(
+                text = "${stringResource(R.string.history_clear_action)} (${state.qualityHistory.size})",
+                color = colors.fg,
+            )
+        }
     }
 
     QuietSectionHeader(title = stringResource(R.string.privacy_endpoints_section), showTopDivider = true)
@@ -169,6 +215,7 @@ fun PrivacyCenterScreen(
                 OutboundEndpointCategory.UPDATES_CHECK -> consents.lastAutoUpdateCheckMs
                 OutboundEndpointCategory.CF_DIRECTORY_REFRESH -> consents.lastCfDirectoryFetchMs
                 OutboundEndpointCategory.ACTIVE_DPI_PROBES -> consents.lastActiveProbeMs
+                OutboundEndpointCategory.SMART_DNS_RELAY -> consents.lastActiveProbeMs
                 OutboundEndpointCategory.NODE_PROBES,
                 OutboundEndpointCategory.DNS_RESOLVER,
                 OutboundEndpointCategory.CF_PROXY_RELAY,
@@ -248,6 +295,20 @@ fun PrivacyCenterScreen(
                             trailing = {
                                 Text(dnsLabel, style = BootfiMonoStyle, color = colors.fgMuted)
                             },
+                        )
+                    }
+                    OutboundEndpointCategory.SMART_DNS_RELAY -> {
+                        val enabledCatalogCount = state.profile.smartDnsCatalog.count { it.enabled }
+                        QuietSwitchRow(
+                            title = stringResource(R.string.privacy_toggle_smart_dns),
+                            subtitle = stringResource(
+                                R.string.privacy_smart_dns_active_fmt,
+                                enabledCatalogCount,
+                                state.profile.smartDnsCatalog.size,
+                            ),
+                            checked = consents.allowSmartDnsRelay,
+                            onCheckedChange = onSetAllowSmartDnsRelay,
+                            showDivider = false,
                         )
                     }
                 }

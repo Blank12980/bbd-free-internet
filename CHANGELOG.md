@@ -4,7 +4,27 @@
 
 ## [Unreleased]
 
+## [1.0.1] - 2026-12-14
+
 ### Добавлено и улучшено
+
+- **Слоёные доменные профили «из коробки», Smart DNS, диагностика первопричин и `WSS Relay` (`bootfi-model`, `bootfi-policy`, `bootfi-transport`, `bootfi-engine`, `bootfi-jni`, Android UI):**
+  - Добавлены 3 встроенных доменных профиля (все 3 включены по умолчанию: **Base Pack**, **Соцсети**, **ИИ-сервисы**), поддержка пользовательских профилей, изменение приоритета `▲`/`▼` (выше = приоритетнее) и настраиваемый приоритет конфликтов `RulePrecedenceMode` (`AppRulesFirst` по умолчанию, переключаемо на `DomainProfilesFirst`).
+  - Добавлен каталог **Smart DNS** (`18` встроенных DoH/DoT-резолверов + пользовательские адреса), маршрутизация по SNI/Host + `DomainIpCache` в `bootfi-engine` и поддержка per-app ручного `AppRule.dns_override` (`AppsScreen` переведён в строго ручной режим без участия в автоподборе).
+  - Реализованы классификация первопричин недоступности (`DNS_POISONED`, `PATH_DPI_TLS`, `PATH_DPI_16K_THROTTLE`, `PATH_IP_BLOCKED`, `SERVICE_GEO_BLOCKED`, `SERVICE_WAF_CHALLENGE`, `BOTH_PATH_AND_SERVICE`), двухфазный турнир подбора (`Direct + DPI` → `Smart DNS / Proxy / WSS Relay`), узел **`NodeKind::WssRelay`** для serverless-релеев на Cloudflare Workers и Google Cloud Run (`docs/serverless-relay.md`) и JNI `nativeRunDiagnosticsWithSecrets`.
+  - Обновлена навигация (`Главная`, `Профили`, `Узлы`, `Защита` + `Система`), добавлен экран `ProfilesScreen` (редактор профилей и правил, выбор Smart DNS, проверка домена, калибровка сетей) и обновлён 3-шаговый онбординг с опциональной живой калибровкой **Домашний Wi-Fi → Мобильная сеть**.
+
+- **Неразрушающие оверлеи AutoTune, разделение памяти сетей и планировщик по монотонным часам (`EffectiveConfigurationResolver`, `NetworkKnowledgeStore`, `NetworkIdentityClassifier`, `AutoTuneScheduler`):**
+  - Фоновый автоподбор и восстановление знаний о сети больше не перезаписывают `UserProfile`: сервис применяет временный `AutoTuneRuntimeOverlay` через `EffectiveConfigurationResolver` (с маской `PrivacyConsentState` и диффом полей `EffectiveFieldDiff`), а на главном экране доступны явные действия «Вернуть мой» и «Сохранить в профиль».
+  - Память сетей перенесена в отдельное ограниченное хранилище `NetworkKnowledgeStore` (`network_knowledge_v2`, до 16 записей / `<= 64 KiB`, 7-дневный TTL без продления на чтении, отбраковка будущих меток времени в `UNVERIFIED`, мгновенное удаление с диска при отзыве) с устойчивым `NetworkIdentityClassifier` (нормализованный список DNS, распознавание переподключения и непрерывного дескриптора).
+  - Оркестрация `BootfiVpnService` вынесена в чистый детерминированный автомат `AutoTuneScheduler`: объединение частых сигналов, контекстное ограждение для отбрасывания устаревших результатов, монотонный срок повтора (`max(finished+60s, started+90s)`), перебивание свежего кэша при устойчивой деградации (`>= 6` сбоев), 10-минутное подавление повторных запусков после частичного подбора и однократный ручной зонд без эскалации.
+- **Честная телеметрия трафика и очередей, адаптивный опрос UI и энергоэффективность (`DiagnosticSnapshot`, `BootfiSession`, `BootfiVpnService`):**
+  - В Rust (`bootfi-model` / `bootfi-engine`) и Android (`DiagnosticSnapshotDto`) добавлен раздельный учёт байтов и потоков (`direct_*` / `tunnel_*`, `cancelled_flows`, `dns_failed_flows`) и раздельные счётчики переполнения/закрытия очередей (`queue_drop_full`, `queue_drop_closed`), обновляемые строго при `try_send`; таймеры `smoltcp` и WireGuard переведены на `MissedTickBehavior::Delay`.
+  - В `BootfiVpnService` добавлен адаптивный интервал опроса телеметрии (`2.5 с` при открытом экране `MainActivity` по жизненному циклу `ON_START`/`ON_STOP`, `15 с` в фоне).
+- **Локальная история качества, детали сервисов, разбивка трафика и улучшения UI (`QualityHistoryStore`, `TrafficShareCalculator`, `ServiceDetailSheet`, `HomeScreen`, `AppearanceSheet`, `SystemScreen`):**
+  - Реализовано ограниченное хранилище локальной истории (`QualityHistoryStore`: `<= 200` записей / `<= 64 KiB`, только RAM при `SESSION_ONLY`, мгновенная обрезка при уменьшении срока хранения и независимая очистка) и калькулятор распределения трафика (`TrafficShareCalculator`).
+  - На `HomeScreen` убрана некорректная привязка заголовка к первому узлу (показывается активная область перехвата), добавлены карточка «Как идёт трафик», строка маршрутизации DNS, баннер временного авто-переопределения, `ServiceDetailSheet` (без сетевых обращений при открытии) и TalkBack-подписи; в `SystemScreen` добавлены таймлайн «Локальная история качества» с фильтрами и честная сводка границ гарантий BootFI; в `AppearanceSheet` добавлены валидация Hex, живое превью контраста токенов и явное применение/сброс.
+  - Добавлены модульные и поведенческие тесты для Rust (`t14_t15_queue_drop_accounting_and_path_share_metrics`) и Android (`AutoTuneAndNetworkLayerTests`, `MetricsHistoryAndUiProjectionTests`).
 
 - **Надёжность хранения, миграции и управления секретами (`ProfileContainerV2`, `ProfileSchemaCodec`, `PresetMigrationEngine`, `ProfileCommandExecutor`, `SecretStore`, `RecoveryScreen`):**
   - Внедрены версионированный внутренний контейнер `ProfileContainerV2` с проверкой SHA-256 и атомарным staging-сохранением с read-back верификацией, строгий парсер `ProfileSchemaCodec` (`ignoreUnknownKeys = false` и отказ при неподдерживаемой `schema_version` в Android и Rust `bootfi-model`), а также bounded SAF I/O (`BoundedDocumentIo`: ограничение размера, глубины JSON `<= 16`, строгий UTF-8 и кооперативная отмена).

@@ -71,6 +71,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import org.bootfi.android.BuildConfig
@@ -91,6 +92,7 @@ import org.bootfi.android.model.HistoryRetentionPolicy
 import org.bootfi.android.model.LocalCompatFormatters
 import org.bootfi.android.model.NodeKind
 import org.bootfi.android.model.PreviewDestinationKindDto
+import org.bootfi.android.model.QualityEventCategory
 import org.bootfi.android.model.ServiceCheckStatus
 import org.bootfi.android.model.ServiceTargetReportDto
 import org.bootfi.android.model.StrategyControlMode
@@ -122,6 +124,8 @@ import java.util.Date
 enum class SystemDestination { HUB, NET, DIAGNOSTICS, PROFILES, PRIVACY, UPDATES, DEV }
 
 private enum class EventFilter { ALL, BLOCKED }
+
+private enum class HistoryCategoryFilter { ALL, NETWORK, POLICY, PROBES }
 
 @Composable
 fun SystemScreen(
@@ -184,9 +188,11 @@ fun SystemScreen(
     onCancelUpdate: () -> Unit = {},
     onSetBackgroundAutoTuneProbes: (Boolean) -> Unit = {},
     onSetAllowExternalCfProxyRelay: (Boolean) -> Unit = {},
+    onSetAllowSmartDnsRelay: (Boolean) -> Unit = {},
     onSetRememberNetworkStrategies: (Boolean) -> Unit = {},
     onSetHistoryRetentionPolicy: (HistoryRetentionPolicy) -> Unit = {},
     onRevokeAllOptionalConsents: () -> Unit = {},
+    onClearQualityHistory: () -> Unit = {},
     onNavigateApps: () -> Unit = {},
     onNavigateConnections: () -> Unit = {},
     onNavigateProtection: () -> Unit = {},
@@ -237,6 +243,7 @@ fun SystemScreen(
                 onApplyRecommendedDesync = onApplyRecommendedDesync,
                 onProbeAllNodes = onProbeAllNodes,
                 onPushToast = onPushToast,
+                onClearQualityHistory = onClearQualityHistory,
             )
             SystemDestination.NET -> NetworkSubSection(
                 state = state,
@@ -278,10 +285,12 @@ fun SystemScreen(
                 onSetAutoCheckUpdates = onSetAutoCheckUpdates,
                 onSetBackgroundAutoTuneProbes = onSetBackgroundAutoTuneProbes,
                 onSetAllowExternalCfProxyRelay = onSetAllowExternalCfProxyRelay,
+                onSetAllowSmartDnsRelay = onSetAllowSmartDnsRelay,
                 onSetRememberNetworkStrategies = onSetRememberNetworkStrategies,
                 onSetHistoryRetentionPolicy = onSetHistoryRetentionPolicy,
                 onRevokeAllOptionalConsents = onRevokeAllOptionalConsents,
                 onClearLearnedNetworks = onClearLearnedNetworks,
+                onClearQualityHistory = onClearQualityHistory,
                 onOpenUpdates = { onSelectDestination(SystemDestination.UPDATES) },
                 onOpenNetworkSettings = { onSelectDestination(SystemDestination.NET) },
                 onOpenDiagnostics = { onSelectDestination(SystemDestination.DIAGNOSTICS) },
@@ -695,11 +704,14 @@ private fun LogSubSection(
     onApplyRecommendedDesync: (TcpDesyncMode, Map<String, TcpDesyncMode>) -> Unit,
     onProbeAllNodes: () -> Unit,
     onPushToast: (title: String, detail: String?, tone: ToastTone, actionLabel: String?, onAction: (() -> Unit)?) -> Unit,
+    onClearQualityHistory: () -> Unit = {},
 ) {
     val colors = LocalBootfiColors.current
     val context = LocalContext.current
     val copiedMsg = stringResource(R.string.feedback_copied)
     var eventFilter by remember { mutableStateOf(EventFilter.ALL) }
+    var historyFilter by remember { mutableStateOf(HistoryCategoryFilter.ALL) }
+    var showClearHistoryDialog by remember { mutableStateOf(false) }
     var pendingSaveArtifactId by remember { mutableStateOf<String?>(null) }
     var showExtendedConfirm by remember { mutableStateOf(false) }
 
@@ -1028,6 +1040,93 @@ private fun LogSubSection(
                 QuietRow(
                     title = ev,
                     showDivider = idx < state.service.recentEventJsons.take(20).lastIndex,
+                )
+            }
+        }
+    }
+
+    if (showClearHistoryDialog) {
+        AlertDialog(
+            onDismissRequest = { showClearHistoryDialog = false },
+            containerColor = colors.surface,
+            title = { Text(stringResource(R.string.history_clear_dialog_title), color = colors.fg) },
+            text = {
+                Text(
+                    text = stringResource(R.string.history_clear_dialog_body),
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = colors.fgMuted,
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showClearHistoryDialog = false
+                        onClearQualityHistory()
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = colors.errFg, contentColor = colors.onAccent),
+                ) {
+                    Text(stringResource(R.string.privacy_clear_confirm))
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showClearHistoryDialog = false }) {
+                    Text(stringResource(R.string.action_cancel), color = colors.fgMuted)
+                }
+            },
+        )
+    }
+
+    val filteredHistory = state.qualityHistory.filter { entry ->
+        when (historyFilter) {
+            HistoryCategoryFilter.ALL -> true
+            HistoryCategoryFilter.NETWORK -> entry.category == QualityEventCategory.NETWORK
+            HistoryCategoryFilter.POLICY -> entry.category == QualityEventCategory.POLICY || entry.category == QualityEventCategory.OVERRIDE
+            HistoryCategoryFilter.PROBES -> entry.category == QualityEventCategory.PROBES
+        }
+    }
+    QuietSectionHeader(
+        title = "${stringResource(R.string.history_section_title)} · ${pluralStringResource(R.plurals.history_entries_plurals, filteredHistory.size, filteredHistory.size)}",
+        showTopDivider = true,
+        trailing = {
+            if (state.qualityHistory.isNotEmpty()) {
+                TextButton(onClick = { showClearHistoryDialog = true }) {
+                    Text(stringResource(R.string.history_clear_action), color = colors.warnFg)
+                }
+            }
+        },
+    )
+    FlowRow(
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        QuietChip(stringResource(R.string.history_filter_all), historyFilter == HistoryCategoryFilter.ALL) {
+            historyFilter = HistoryCategoryFilter.ALL
+        }
+        QuietChip(stringResource(R.string.history_filter_network), historyFilter == HistoryCategoryFilter.NETWORK) {
+            historyFilter = HistoryCategoryFilter.NETWORK
+        }
+        QuietChip(stringResource(R.string.history_filter_policy), historyFilter == HistoryCategoryFilter.POLICY) {
+            historyFilter = HistoryCategoryFilter.POLICY
+        }
+        QuietChip(stringResource(R.string.history_filter_probes), historyFilter == HistoryCategoryFilter.PROBES) {
+            historyFilter = HistoryCategoryFilter.PROBES
+        }
+    }
+    if (filteredHistory.isEmpty()) {
+        Text(
+            text = stringResource(R.string.history_empty),
+            style = MaterialTheme.typography.bodySmall,
+            color = colors.fgMuted,
+        )
+    } else {
+        Column {
+            filteredHistory.take(25).forEachIndexed { idx, entry ->
+                val timeStr = DateFormat.getTimeInstance(DateFormat.SHORT).format(Date(entry.timestampMs))
+                QuietRow(
+                    title = "$timeStr · ${entry.category.name.lowercase()} · ${entry.outcome}",
+                    subtitle = entry.reasonCode ?: entry.detailKey,
+                    monoSubtitle = true,
+                    showDivider = idx < filteredHistory.take(25).lastIndex,
                 )
             }
         }
@@ -2099,6 +2198,12 @@ private fun UpdatesSubSection(
             modifier = Modifier.weight(1f),
         )
     }
+    Text(
+        text = stringResource(R.string.adv_about_guarantees),
+        style = MaterialTheme.typography.bodySmall,
+        color = colors.fgMuted,
+        modifier = Modifier.padding(top = 6.dp),
+    )
 }
 
 private fun formatEventHuman(ev: EngineEventDto): String {
@@ -2283,11 +2388,17 @@ private fun AvailabilityTargetRow(
     val (statusText, tone) = when (target.status) {
         ServiceCheckStatus.OK_DIRECT -> stringResource(R.string.avail_status_direct) to SemanticTone.PROTECTED
         ServiceCheckStatus.OK_WITH_DESYNC -> (target.bestDesync ?: "bypass") to SemanticTone.DIRECT
+        ServiceCheckStatus.OK_VIA_SMART_DNS -> (target.smartDnsId ?: "smart_dns") to SemanticTone.PROTECTED
+        ServiceCheckStatus.OK_VIA_PROXY -> "proxy" to SemanticTone.PROTECTED
+        ServiceCheckStatus.OK_VIA_RELAY -> "relay" to SemanticTone.PROTECTED
         ServiceCheckStatus.DPI_TLS_BLOCK -> stringResource(R.string.avail_status_dpi_tls) to SemanticTone.BLOCKED
         ServiceCheckStatus.DPI_THROTTLE_16K -> stringResource(R.string.avail_status_dpi_16k) to SemanticTone.WARNING
         ServiceCheckStatus.IP_TCP_BLOCKED -> stringResource(R.string.avail_status_ip_block) to SemanticTone.BLOCKED
         ServiceCheckStatus.DNS_BLOCKED -> stringResource(R.string.avail_status_dns_block) to SemanticTone.BLOCKED
         ServiceCheckStatus.CERT_MITM -> stringResource(R.string.avail_status_mitm) to SemanticTone.BLOCKED
+        ServiceCheckStatus.GEO_BLOCKED -> "geo_block" to SemanticTone.WARNING
+        ServiceCheckStatus.WAF_BLOCKED -> "waf_block" to SemanticTone.WARNING
+        ServiceCheckStatus.BOTH_PATH_AND_GEO_BLOCKED -> "dpi+geo" to SemanticTone.BLOCKED
         ServiceCheckStatus.NETWORK_OFFLINE -> stringResource(R.string.avail_status_offline) to SemanticTone.NEUTRAL
     }
 

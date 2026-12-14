@@ -50,7 +50,7 @@ dependencies = [
 
 [[package]]
 name = "bootfi-bench"
-version = "0.3.0"
+version = "1.0.1"
 dependencies = [
  "base64",
  "bootfi-engine",
@@ -67,7 +67,7 @@ dependencies = [
 
 [[package]]
 name = "bootfi-engine"
-version = "0.3.0"
+version = "1.0.1"
 dependencies = [
  "bootfi-model",
  "bootfi-policy",
@@ -85,7 +85,7 @@ dependencies = [
 
 [[package]]
 name = "bootfi-jni"
-version = "0.3.0"
+version = "1.0.1"
 dependencies = [
  "bootfi-engine",
  "bootfi-model",
@@ -101,7 +101,7 @@ dependencies = [
 
 [[package]]
 name = "bootfi-model"
-version = "0.3.0"
+version = "1.0.1"
 dependencies = [
  "base64",
  "hex",
@@ -115,15 +115,16 @@ dependencies = [
 
 [[package]]
 name = "bootfi-policy"
-version = "0.3.0"
+version = "1.0.1"
 dependencies = [
  "bootfi-model",
+ "ipnet",
  "serde",
 ]
 
 [[package]]
 name = "bootfi-transport"
-version = "0.3.0"
+version = "1.0.1"
 dependencies = [
  "base64",
  "bootfi-model",

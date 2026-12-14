@@ -47,7 +47,10 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -58,12 +61,15 @@ import org.bootfi.android.data.BootfiErrorTranslator
 import org.bootfi.android.data.formatBytesHuman
 import org.bootfi.android.model.AutoTunePhase
 import org.bootfi.android.model.AutoTuneServiceBadge
+import org.bootfi.android.model.BlockRootCause
 import org.bootfi.android.model.CaptivePortalPolicy
 import org.bootfi.android.model.NodeHealthBadge
 import org.bootfi.android.model.NodeKind
+import org.bootfi.android.model.RulePrecedenceMode
 import org.bootfi.android.model.ScopeConfig
 import org.bootfi.android.model.StrategyControlMode
 import org.bootfi.android.model.TcpDesyncMode
+import org.bootfi.android.model.TrafficShareCalculator
 import org.bootfi.android.service.ApplyPhase
 import org.bootfi.android.service.AutonomousStrategyPlanner
 import org.bootfi.android.service.BootfiSurfaceProjection
@@ -78,6 +84,7 @@ import org.bootfi.android.ui.components.QuietRow
 import org.bootfi.android.ui.components.QuietSectionHeader
 import org.bootfi.android.ui.components.QuietSpinner
 import org.bootfi.android.ui.components.SemanticTone
+import org.bootfi.android.ui.components.ServiceDetailSheet
 import org.bootfi.android.ui.components.StatusDot
 import org.bootfi.android.ui.components.devTouchTargetBorder
 import org.bootfi.android.ui.components.toneForeground
@@ -103,6 +110,8 @@ fun HomeScreen(
     onApplyBuiltinPreset: (String) -> Unit,
     onGrantCaptiveBypass: () -> Unit,
     onRestoreCaptiveBlock: () -> Unit,
+    onRevertAutoTuneOverride: () -> Unit = {},
+    onPromoteAutoTuneOverride: () -> Unit = {},
 ) {
     val colors = LocalBootfiColors.current
     val context = LocalContext.current
@@ -153,13 +162,11 @@ fun HomeScreen(
         else -> stringResource(R.string.status_stopped) to SemanticTone.NEUTRAL
     }
 
-    val primaryNode = state.profile.nodes
-        .sortedBy { it.priority }
-        .firstOrNull { it.enabled && it.kind !is NodeKind.Direct }
-    val primaryDiag = primaryNode?.let { state.service.diagnostics.nodes[it.id] }
-    val degradedReason = state.service.recentEvents
-        .firstOrNull { it.isBlockAction || it.reason != null }
-        ?.reason
+    val scopeLabel = when (val s = state.profile.scope) {
+        ScopeConfig.AllApps -> stringResource(R.string.scope_all_short)
+        is ScopeConfig.DenyList -> "${stringResource(R.string.scope_deny_short)} (${pluralStringResource(R.plurals.apps_selected_plurals, s.packages.size, s.packages.size)})"
+        is ScopeConfig.AllowList -> "${stringResource(R.string.scope_allow_short)} (${pluralStringResource(R.plurals.apps_selected_plurals, s.packages.size, s.packages.size)})"
+    }
 
     val heroSubtitle = when {
         projection.primaryAction == SurfacePrimaryAction.OPEN_RECOVERY ->
@@ -169,20 +176,10 @@ fun HomeScreen(
         state.service.runState == VpnRunState.STOPPING -> stringResource(R.string.notif_stopping)
         state.service.runState == VpnRunState.AWAITING_PERMISSION -> stringResource(R.string.error_vpn_revoked)
         isStarting -> stringResource(R.string.notif_starting)
-        state.service.runState == VpnRunState.DEGRADED_BLOCKING && !degradedReason.isNullOrBlank() -> degradedReason
+        state.service.runState == VpnRunState.DEGRADED_BLOCKING && !state.service.lastError.isNullOrBlank() -> state.service.lastError.orEmpty()
         state.service.runState == VpnRunState.ERROR && !state.service.lastError.isNullOrBlank() -> state.service.lastError.orEmpty()
-        isActive && primaryNode != null -> buildString {
-            append(primaryNode.name)
-            primaryDiag?.lastRttMs?.let { append(" · $it ms") }
-        }
-        isActive -> stringResource(R.string.home_sub_running)
+        isActive -> stringResource(R.string.home_scope_active_fmt, scopeLabel)
         else -> stringResource(R.string.home_sub_stopped)
-    }
-
-    val scopeLabel = when (val s = state.profile.scope) {
-        ScopeConfig.AllApps -> stringResource(R.string.scope_all_short)
-        is ScopeConfig.DenyList -> "${stringResource(R.string.scope_deny_short)} (${s.packages.size})"
-        is ScopeConfig.AllowList -> "${stringResource(R.string.scope_allow_short)} (${s.packages.size})"
     }
 
     BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
@@ -302,6 +299,7 @@ fun HomeScreen(
                                 Text(stringResource(R.string.action_open_recovery))
                             }
                         } else if (isActive) {
+                            val stopVpnLabel = stringResource(R.string.action_stop)
                             OutlinedButton(
                                 onClick = onToggleVpn,
                                 enabled = !isBusyTransition,
@@ -311,6 +309,7 @@ fun HomeScreen(
                                     .widthIn(max = 300.dp)
                                     .fillMaxWidth()
                                     .heightIn(min = 48.dp)
+                                    .semantics { contentDescription = stopVpnLabel }
                                     .devTouchTargetBorder(state.dev.debugTouchTargets),
                             ) {
                                 if (isBusyTransition) {
@@ -371,7 +370,77 @@ fun HomeScreen(
                         onCancelAutoTune = onCancelAutoTune,
                         onRestoreAutonomousMode = onRestoreAutonomousMode,
                         onNavigateNetworkSettings = onNavigateNetworkSettings,
+                        onNavigateProfiles = onNavigateProfiles,
+                        onRevertAutoTuneOverride = onRevertAutoTuneOverride,
+                        onPromoteAutoTuneOverride = onPromoteAutoTuneOverride,
                     )
+
+                    val trafficShare = TrafficShareCalculator.compute(state.service.diagnostics)
+                    val dnsObs = state.service.diagnostics.dnsStatus
+                    QuietSectionHeader(title = stringResource(R.string.home_traffic_flow_title), showTopDivider = true)
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        if (!trafficShare.hasByteData && !trafficShare.hasFlowData &&
+                            trafficShare.blockedFlows == 0L && trafficShare.cancelledFlows == 0L
+                        ) {
+                            Text(
+                                text = stringResource(R.string.home_traffic_no_obs),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = colors.fgMuted,
+                            )
+                        } else {
+                            if (trafficShare.hasByteData) {
+                                Text(
+                                    text = stringResource(
+                                        R.string.home_traffic_share_bytes_fmt,
+                                        trafficShare.directBytePct,
+                                        formatBytesHuman(trafficShare.directBytes),
+                                        trafficShare.tunnelBytePct,
+                                        formatBytesHuman(trafficShare.tunnelBytes),
+                                    ),
+                                    style = BootfiMonoStyle,
+                                    color = colors.fg,
+                                )
+                            }
+                            Text(
+                                text = stringResource(
+                                    R.string.home_traffic_share_flows_fmt,
+                                    trafficShare.directFlows,
+                                    trafficShare.tunnelFlows,
+                                    trafficShare.blockedFlows,
+                                    trafficShare.cancelledFlows,
+                                ),
+                                style = BootfiMonoStyle,
+                                color = colors.fgMuted,
+                            )
+                            if (trafficShare.queueDropsFull > 0L || trafficShare.queueDropsClosed > 0L || trafficShare.dnsFailedFlows > 0L) {
+                                Text(
+                                    text = stringResource(
+                                        R.string.home_traffic_drops_fmt,
+                                        trafficShare.queueDropsFull,
+                                        trafficShare.queueDropsClosed,
+                                        trafficShare.dnsFailedFlows,
+                                    ),
+                                    style = BootfiMonoStyle,
+                                    color = colors.warnFg,
+                                )
+                            }
+                        }
+                        QuietRow(
+                            title = stringResource(R.string.home_dns_row_title),
+                            subtitle = dnsObs?.let {
+                                if (it.usingFallback) {
+                                    "${it.providerLabel} (${it.transport} · ${it.fallbackReason ?: "backup"})"
+                                } else {
+                                    "${it.providerLabel} (${it.transport})"
+                                }
+                            } ?: stringResource(R.string.home_dns_no_obs),
+                            showDivider = false,
+                            onClick = onNavigateProtection,
+                            trailing = {
+                                Icon(Icons.AutoMirrored.Outlined.KeyboardArrowRight, contentDescription = null, tint = colors.fgMuted, modifier = Modifier.size(16.dp))
+                            },
+                        )
+                    }
 
                     QuietSectionHeader(title = stringResource(R.string.home_state_title), showTopDivider = true)
                     Column {
@@ -513,12 +582,14 @@ private fun HomeAutoTuneSection(
     onCancelAutoTune: () -> Unit,
     onRestoreAutonomousMode: () -> Unit,
     onNavigateNetworkSettings: () -> Unit,
+    onNavigateProfiles: () -> Unit,
+    onRevertAutoTuneOverride: () -> Unit,
+    onPromoteAutoTuneOverride: () -> Unit,
 ) {
     val colors = LocalBootfiColors.current
-    val isRussian = LocalConfiguration.current.locales[0].language.equals("ru", ignoreCase = true)
     val auto = state.service.autoTune
     val isManual = state.strategyControlMode == StrategyControlMode.MANUAL
-    var selectedCategory by remember { mutableStateOf<String?>(null) }
+    var sheetBadge by remember { mutableStateOf<AutoTuneServiceBadge?>(null) }
 
     val transportLabel = when (state.service.networkState.transport.lowercase()) {
         "wifi" -> stringResource(R.string.net_transport_wifi)
@@ -572,6 +643,55 @@ private fun HomeAutoTuneSection(
     }
 
     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        val activeDomainProfiles = state.profile.domainProfiles
+            .filter { it.enabled }
+        if (state.profile.domainProfiles.isNotEmpty()) {
+            val precedenceTag = when (state.profile.rulePrecedence) {
+                RulePrecedenceMode.APP_RULES_FIRST -> stringResource(R.string.home_precedence_apps_short)
+                RulePrecedenceMode.DOMAIN_PROFILES_FIRST -> stringResource(R.string.home_precedence_domains_short)
+            }
+            val namesSummary = if (activeDomainProfiles.isEmpty()) {
+                stringResource(R.string.home_profiles_none_active)
+            } else {
+                activeDomainProfiles.joinToString(" · ") { it.name }
+            }
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(colors.surface)
+                    .border(colors.borderWidth, colors.border, RoundedCornerShape(8.dp))
+                    .clickable(onClick = onNavigateProfiles)
+                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = stringResource(
+                            R.string.home_profiles_summary_fmt,
+                            activeDomainProfiles.size,
+                            state.profile.domainProfiles.size,
+                        ),
+                        style = MaterialTheme.typography.labelMedium,
+                        color = colors.fg,
+                    )
+                    Text(
+                        text = "$namesSummary · $precedenceTag",
+                        style = BootfiMonoStyle,
+                        color = colors.fgMuted,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                Icon(
+                    imageVector = Icons.AutoMirrored.Outlined.KeyboardArrowRight,
+                    contentDescription = null,
+                    tint = colors.fgMuted,
+                )
+            }
+        }
+
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
@@ -605,6 +725,8 @@ private fun HomeAutoTuneSection(
                 "direct" -> stringResource(R.string.autotune_stage_direct)
                 "wave1" -> stringResource(R.string.autotune_stage_wave1)
                 "wave2" -> stringResource(R.string.autotune_stage_wave2)
+                "smart_dns" -> stringResource(R.string.autotune_stage_smart_dns)
+                "proxy_relay" -> stringResource(R.string.autotune_stage_proxy_relay)
                 else -> stringResource(R.string.autotune_stage_direct)
             }
             val pct = auto.progressPct.coerceIn(4, 100)
@@ -649,11 +771,15 @@ private fun HomeAutoTuneSection(
             services.forEach { svc ->
                 val svcBlocked = svc.status.contains("block") ||
                     svc.status.startsWith("dpi_") ||
+                    svc.status == "dns_poison" ||
                     svc.status == "mitm" ||
                     svc.status == "offline"
                 val svcPassing = !svc.isProbing && (
                     svc.status == "ok" ||
                         svc.status == "ws" ||
+                        svc.status == "smart_dns" ||
+                        svc.status == "proxy" ||
+                        svc.status == "wss_relay" ||
                         svc.strategy != null ||
                         (!svcBlocked && svc.status != "probing" && svc.status != "cancelled")
                     )
@@ -663,12 +789,30 @@ private fun HomeAutoTuneSection(
                     svcPassing -> SemanticTone.PROTECTED
                     else -> SemanticTone.NEUTRAL
                 }
-                val isSelected = selectedCategory == svc.category
+                val isSelected = sheetBadge?.category == svc.category
+                val causeSuffix = svc.rootCause
+                    ?.takeIf { it != BlockRootCause.NONE }
+                    ?.let { cause ->
+                        when (cause) {
+                            BlockRootCause.NONE -> ""
+                            BlockRootCause.DNS_POISONED -> " · dns"
+                            BlockRootCause.PATH_DPI_TLS -> " · dpi"
+                            BlockRootCause.PATH_DPI_16K_THROTTLE -> " · 16k"
+                            BlockRootCause.PATH_IP_BLOCKED -> " · ip"
+                            BlockRootCause.PATH_CERT_MITM -> " · mitm"
+                            BlockRootCause.SERVICE_GEO_BLOCKED -> " · geo"
+                            BlockRootCause.SERVICE_WAF_CHALLENGE -> " · waf"
+                            BlockRootCause.BOTH_PATH_AND_SERVICE -> " · dpi+geo"
+                            BlockRootCause.NETWORK_OFFLINE -> " · offline"
+                        }
+                    }
+                    .orEmpty()
+                val dnsSuffix = svc.smartDnsHost?.let { " · $it" }.orEmpty()
                 val chipText = when {
                     svc.isProbing -> "${svc.label}: ${stringResource(R.string.autotune_svc_probing)}"
-                    svc.rttMs != null && svcPassing -> "${svc.label} ✓ ${svc.status} · ${svc.rttMs}ms"
-                    svcPassing && svc.status != "auto" && svc.status != "ws+auto" -> "${svc.label} ✓ ${svc.status}"
-                    svcBlocked -> "${svc.label} ✗ ${svc.status}"
+                    svc.rttMs != null && svcPassing -> "${svc.label} ✓ ${svc.status}$dnsSuffix · ${svc.rttMs}ms"
+                    svcPassing && svc.status != "auto" && svc.status != "ws+auto" -> "${svc.label} ✓ ${svc.status}$dnsSuffix"
+                    svcBlocked -> "${svc.label} ✗ ${svc.status}$causeSuffix"
                     else -> "${svc.label}: ${svc.status}"
                 }
                 Row(
@@ -682,7 +826,7 @@ private fun HomeAutoTuneSection(
                             RoundedCornerShape(8.dp),
                         )
                         .clickable {
-                            selectedCategory = if (isSelected) null else svc.category
+                            sheetBadge = svc
                         }
                         .padding(horizontal = 9.dp, vertical = 6.dp),
                     horizontalArrangement = Arrangement.spacedBy(5.dp),
@@ -702,49 +846,44 @@ private fun HomeAutoTuneSection(
             }
         }
 
-        val activeDetailBadge = selectedCategory?.let { cat -> services.firstOrNull { it.category == cat } }
-        if (activeDetailBadge != null) {
+        sheetBadge?.let { activeBadge ->
+            ServiceDetailSheet(
+                badge = activeBadge,
+                configuredMode = primaryCompat?.desyncMode ?: TcpDesyncMode.AUTO,
+                lastReport = auto.lastReport ?: state.availabilityDiagReport,
+                lastUpdatedMs = auto.lastUpdatedMs,
+                onRunCheckOnce = onRetuneStrategiesNow,
+                onOpenNetworkSettings = onNavigateNetworkSettings,
+                onDismiss = { sheetBadge = null },
+            )
+        }
+
+        state.activeAutoOverride?.let { ov ->
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
                     .background(colors.surface, RoundedCornerShape(8.dp))
                     .border(colors.borderWidth, colors.border, RoundedCornerShape(8.dp))
                     .padding(10.dp),
-                verticalArrangement = Arrangement.spacedBy(4.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                ) {
-                    Text(
-                        text = activeDetailBadge.label,
-                        style = MaterialTheme.typography.labelMedium,
-                        color = colors.fg,
-                    )
-                    activeDetailBadge.rttMs?.let { rtt ->
-                        Text("${rtt}ms", style = BootfiMonoStyle, color = colors.accentFg)
+                Text(
+                    text = stringResource(R.string.home_override_title),
+                    style = MaterialTheme.typography.labelMedium,
+                    color = colors.fg,
+                )
+                Text(
+                    text = stringResource(R.string.home_override_body_fmt, ov.desyncMode.name.lowercase()),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = colors.fgMuted,
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    TextButton(onClick = onRevertAutoTuneOverride, modifier = Modifier.heightIn(min = 44.dp)) {
+                        Text(stringResource(R.string.home_override_revert), color = colors.warnFg)
                     }
-                }
-                activeDetailBadge.strategy?.let { st ->
-                    Text(
-                        text = stringResource(R.string.autotune_svc_detail_strategy, st),
-                        style = BootfiMonoStyle,
-                        color = colors.fgMuted,
-                    )
-                }
-                activeDetailBadge.gatewayIp?.let { gw ->
-                    Text(
-                        text = stringResource(R.string.autotune_svc_detail_gw, gw),
-                        style = BootfiMonoStyle,
-                        color = colors.fgMuted,
-                    )
-                }
-                activeDetailBadge.detail?.let { rawDet ->
-                    Text(
-                        text = BootfiErrorTranslator.translateError(rawDet, isRussian),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = colors.fgMuted,
-                    )
+                    TextButton(onClick = onPromoteAutoTuneOverride, modifier = Modifier.heightIn(min = 44.dp)) {
+                        Text(stringResource(R.string.home_override_promote), color = colors.accentFg)
+                    }
                 }
             }
         }
@@ -768,11 +907,14 @@ private fun HomeAutoTuneSection(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             if (isProbingNow) {
+                val stopCheckDesc = stringResource(R.string.autotune_action_stop)
                 TextButton(
                     onClick = onCancelAutoTune,
-                    modifier = Modifier.heightIn(min = 44.dp),
+                    modifier = Modifier
+                        .heightIn(min = 44.dp)
+                        .semantics { contentDescription = stopCheckDesc },
                 ) {
-                    Text(stringResource(R.string.autotune_action_stop), color = colors.errFg)
+                    Text(stopCheckDesc, color = colors.errFg)
                 }
             } else if (isManual) {
                 TextButton(

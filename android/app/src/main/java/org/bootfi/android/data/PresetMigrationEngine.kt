@@ -275,13 +275,29 @@ object PresetMigrationEngine {
 
         val nextMtu = if (current.mtu == oldBase.mtu) newBase.mtu else current.mtu
         val nextAutoRouting = if (current.autoRouting == oldBase.autoRouting) newBase.autoRouting else current.autoRouting
-        val nonSecurityChanged = nodesChanged || nextMtu != current.mtu || nextAutoRouting != current.autoRouting
+        val nextDomainProfiles = if (current.domainProfiles.isEmpty() && newBase.domainProfiles.isNotEmpty()) {
+            newBase.domainProfiles
+        } else {
+            current.domainProfiles
+        }
+        val nextSmartDnsCatalog = if (current.smartDnsCatalog.isEmpty() && newBase.smartDnsCatalog.isNotEmpty()) {
+            newBase.smartDnsCatalog
+        } else {
+            current.smartDnsCatalog
+        }
+        val nonSecurityChanged = nodesChanged ||
+            nextMtu != current.mtu ||
+            nextAutoRouting != current.autoRouting ||
+            nextDomainProfiles != current.domainProfiles ||
+            nextSmartDnsCatalog != current.smartDnsCatalog
 
         val merged = if (nonSecurityChanged) {
             current.copy(
                 nodes = mergedNodes,
                 mtu = nextMtu,
                 autoRouting = nextAutoRouting,
+                domainProfiles = nextDomainProfiles,
+                smartDnsCatalog = nextSmartDnsCatalog,
                 revision = current.revision + 1,
             )
         } else {

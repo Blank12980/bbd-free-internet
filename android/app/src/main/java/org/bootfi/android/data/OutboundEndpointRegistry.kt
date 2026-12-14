@@ -9,6 +9,7 @@ enum class OutboundEndpointCategory {
     NODE_PROBES,
     DNS_RESOLVER,
     CF_PROXY_RELAY,
+    SMART_DNS_RELAY,
 }
 
 enum class OutboundConsentMode {
@@ -34,6 +35,7 @@ data class OutboundEndpointEntry(
         OutboundEndpointCategory.NODE_PROBES -> true
         OutboundEndpointCategory.DNS_RESOLVER -> true
         OutboundEndpointCategory.CF_PROXY_RELAY -> consents.allowExternalCfProxyRelay
+        OutboundEndpointCategory.SMART_DNS_RELAY -> consents.allowSmartDnsRelay
     }
 }
 
@@ -68,7 +70,7 @@ object OutboundEndpointRegistry {
         ),
         OutboundEndpointEntry(
             category = OutboundEndpointCategory.NODE_PROBES,
-            recipient = "Your configured proxy/tunnel servers (SOCKS5, HTTP, Trojan, Shadowsocks, VLESS, VMess, LocalCompat)",
+            recipient = "Your configured proxy/tunnel servers (WireGuard, AmneziaWG, SOCKS5, HTTP, HTTPS, WSS Relay, LocalCompat)",
             endpointSummary = "TCP/TLS connect & optional probe to node endpoints",
             purpose = "Verify node reachability and latency when you test nodes or connect",
             dataDisclosed = "Node handshake credentials/headers only to your configured node",
@@ -92,6 +94,15 @@ object OutboundEndpointRegistry {
             dataDisclosed = "Traffic routed through the external relay sees destination & relay session metadata",
             consentMode = OutboundConsentMode.OPT_IN_DEFAULT_OFF,
             revocationEffect = "Immediately strips telegramCfProxyEnabled from runtime policy and reloads active VPN engine",
+        ),
+        OutboundEndpointEntry(
+            category = OutboundEndpointCategory.SMART_DNS_RELAY,
+            recipient = "Selected Smart DNS DoH/DoT providers (18 built-in + custom resolvers) for geo-blocked domains",
+            endpointSummary = "Encrypted DoH/DoT queries only for domains matching Smart DNS rules",
+            purpose = "Resolve AI and social domains without routing bulk media traffic through a third-party tunnel",
+            dataDisclosed = "Only hostnames of domains matched by Smart DNS rules; no traffic payloads",
+            consentMode = OutboundConsentMode.OPT_OUT_DEFAULT_ON,
+            revocationEffect = "Disables Smart DNS providers in runtime policy and falls back to primary DoH/direct",
         ),
     )
 }

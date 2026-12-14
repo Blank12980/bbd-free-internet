@@ -5,6 +5,7 @@ import org.bootfi.android.data.BootfiDefaultPresets
 import org.bootfi.android.data.BootfiJson
 import org.bootfi.android.data.BootfiStrictJson
 import org.bootfi.android.data.BoundedDocumentIo
+import org.bootfi.android.data.ConfigParsers
 import org.bootfi.android.data.DocumentReadResult
 import org.bootfi.android.data.ImportApplyMode
 import org.bootfi.android.data.InMemoryProfileStorage
@@ -13,6 +14,7 @@ import org.bootfi.android.data.ProfileCommandExecutor
 import org.bootfi.android.data.ProfileCommandResult
 import org.bootfi.android.data.ProfileDecodeResult
 import org.bootfi.android.data.ProfileRepository
+import org.bootfi.android.data.ProfileSanitizer
 import org.bootfi.android.data.ProfileSchemaCodec
 import org.bootfi.android.data.SecretExportResult
 import org.bootfi.android.data.SecretReadResult
@@ -359,5 +361,55 @@ class StorageMigrationAndSecretsTests {
         val depthCheck = BoundedDocumentIo.validateJsonObjectBounded(deepJson, 4096, maxDepth = 16)
         assertTrue(depthCheck.isFailure)
         assertEquals("json_too_deep", depthCheck.exceptionOrNull()?.message)
+    }
+
+    @Test
+    fun t16_wssRelayParsingSecretIsolationAndExportRedaction() {
+        val parsed = ConfigParsers.parseImportText(
+            "wss://relay.example.com:8443/tunnel?token=SECRET_WSS_TOKEN&sni=cdn.example.com&desync=split#MyRelay",
+        ).getOrThrow()
+        val relayKind = parsed.node.kind as NodeKind.WssRelay
+        assertEquals("MyRelay", parsed.node.name)
+        assertEquals("wss://relay.example.com:8443/tunnel", relayKind.url)
+        assertEquals("cdn.example.com", relayKind.sniOverride)
+        assertEquals(TcpDesyncMode.SPLIT, relayKind.desyncMode)
+        val tokRef = relayKind.authTokenRef!!
+        assertEquals("SECRET_WSS_TOKEN", parsed.secrets[tokRef])
+
+        val storage = InMemoryProfileStorage()
+        val secretBackend = InMemorySecretBackend()
+        val secretStore = SecretStore(secretBackend)
+        val repo = ProfileRepository(storage, "org.bootfi.android")
+        val exec = ProfileCommandExecutor(
+            profileRepo = repo,
+            secretStore = secretStore,
+            ownPackageName = "org.bootfi.android",
+            validator = { ValidationReportDto(valid = true) },
+        )
+        repo.initialize(secretStore)
+
+        val saveRes = exec.upsertNode(
+            node = parsed.node,
+            newSecrets = mapOf(SecretSlot.WSS_AUTH_TOKEN to "SECRET_WSS_TOKEN"),
+        ) as ProfileCommandResult.Success
+        val savedRelay = saveRes.activeProfile.nodes.first { it.id == parsed.node.id }.kind as NodeKind.WssRelay
+        val savedTokRef = savedRelay.authTokenRef!!
+        assertTrue(savedTokRef in ProfileSanitizer.collectSecretRefs(saveRes.activeProfile))
+        assertEquals("SECRET_WSS_TOKEN", secretStore.getSecret(savedTokRef))
+
+        val exported = repo.exportProfileJson(saveRes.activeProfile)
+        assertFalse(exported.contains("SECRET_WSS_TOKEN"))
+        assertTrue(exported.contains(savedTokRef))
+
+        val foreign = ProfileConfig(
+            profileId = "foreign_wss",
+            name = "ForeignWSS",
+            nodes = listOf(saveRes.activeProfile.nodes.first { it.id == parsed.node.id }, NodeConfig.directDefault()),
+        )
+        val imp = exec.importProfile(foreign, ImportApplyMode.CREATE_NEW) as ProfileCommandResult.Success
+        val importedRef = (imp.activeProfile.nodes.first { it.id == parsed.node.id }.kind as NodeKind.WssRelay).authTokenRef!!
+        assertNotEquals(savedTokRef, importedRef)
+        assertTrue(ProfileSchemaCodec.isUnboundImportRef(importedRef))
+        assertTrue(parsed.node.id in imp.nodesRequiringKeys)
     }
 }

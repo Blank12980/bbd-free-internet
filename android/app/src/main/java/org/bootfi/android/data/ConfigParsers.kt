@@ -2,6 +2,7 @@ package org.bootfi.android.data
 
 import org.bootfi.android.model.NodeConfig
 import org.bootfi.android.model.NodeKind
+import org.bootfi.android.model.TcpDesyncMode
 import java.net.URI
 import java.net.URLDecoder
 import java.util.UUID
@@ -198,6 +199,35 @@ object ConfigParsers {
                 allowIpv6 = queryParams["ipv6"] == "true",
                 allowClassicalCurvesFallback = queryParams["classical_fallback"] != "false",
             )
+            "wss" -> {
+                val cleanUrl = buildString {
+                    append("wss://")
+                    append(host)
+                    if (uri.port > 0) append(":${uri.port}")
+                    append(uri.rawPath?.takeIf { it.isNotBlank() } ?: "/")
+                }
+                val token = queryParams["token"]?.takeIf { it.isNotBlank() } ?: password
+                val tokRef = if (token != null) "${id}_tok" else null
+                val desync = queryParams["desync"]?.let { rawD ->
+                    TcpDesyncMode.entries.firstOrNull { it.name.equals(rawD, ignoreCase = true) }
+                } ?: TcpDesyncMode.AUTO
+                return@runCatching ParsedNodeImport(
+                    node = NodeConfig(
+                        id = id,
+                        name = label ?: "Relay $host",
+                        enabled = true,
+                        priority = priority,
+                        kind = NodeKind.WssRelay(
+                            url = cleanUrl,
+                            sniOverride = queryParams["sni"]?.takeIf { it.isNotBlank() },
+                            authTokenRef = tokRef,
+                            desyncMode = desync,
+                            allowIpv6 = queryParams["ipv6"] == "true",
+                        ),
+                    ),
+                    secrets = if (token != null && tokRef != null) mapOf(tokRef to token) else emptyMap(),
+                )
+            }
             else -> throw IllegalArgumentException("Unsupported URI scheme: $scheme")
         }
 

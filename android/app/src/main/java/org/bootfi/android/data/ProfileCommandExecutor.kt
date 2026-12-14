@@ -20,6 +20,7 @@ enum class SecretSlot {
     WG_PRIVATE_KEY,
     WG_PRESHARED_KEY,
     PROXY_PASSWORD,
+    WSS_AUTH_TOKEN,
 }
 
 enum class ImportApplyMode {
@@ -213,6 +214,25 @@ class ProfileCommandExecutor(
                 val nextRef = resolvePasswordRef(node.id, k.passwordRef, oldRef, newSecrets, clearSecrets, stagedRefs, replacedRefs, stagedValues)
                 node.copy(kind = k.copy(passwordRef = nextRef))
             }
+            is NodeKind.WssRelay -> {
+                val oldRef = (existingNode?.kind as? NodeKind.WssRelay)?.authTokenRef
+                val newTok = newSecrets[SecretSlot.WSS_AUTH_TOKEN]?.takeIf { it.isNotBlank() }
+                val nextRef = when {
+                    SecretSlot.WSS_AUTH_TOKEN in clearSecrets -> {
+                        oldRef?.let { replacedRefs += it }
+                        null
+                    }
+                    newTok != null -> {
+                        val fresh = secretStore.generateOpaqueRef("${node.id}_wss_tok")
+                        stagedRefs += fresh
+                        stagedValues[fresh] = newTok
+                        oldRef?.let { replacedRefs += it }
+                        fresh
+                    }
+                    else -> k.authTokenRef
+                }
+                node.copy(kind = k.copy(authTokenRef = nextRef))
+            }
             NodeKind.Direct, is NodeKind.LocalCompat -> node
         }
 
@@ -327,6 +347,7 @@ class ProfileCommandExecutor(
             is NodeKind.Socks5 -> k.passwordRef?.let { ref -> parsed.secrets[ref]?.let { slots[SecretSlot.PROXY_PASSWORD] = it } }
             is NodeKind.HttpProxy -> k.passwordRef?.let { ref -> parsed.secrets[ref]?.let { slots[SecretSlot.PROXY_PASSWORD] = it } }
             is NodeKind.HttpsProxy -> k.passwordRef?.let { ref -> parsed.secrets[ref]?.let { slots[SecretSlot.PROXY_PASSWORD] = it } }
+            is NodeKind.WssRelay -> k.authTokenRef?.let { ref -> parsed.secrets[ref]?.let { slots[SecretSlot.WSS_AUTH_TOKEN] = it } }
             NodeKind.Direct, is NodeKind.LocalCompat -> {}
         }
         upsertNode(parsed.node, newSecrets = slots, expectedRevision = expectedRevision)

@@ -105,7 +105,12 @@ object BootfiErrorTranslator {
                 val strat = text.removePrefix("Bypassed with ").trim()
                 "Обход выполнен: $strat"
             }
-            text == "Direct TLS OK" -> "Прямое TLS-соединение работает"
+            text.startsWith("Smart DNS") -> "Smart DNS: $text"
+            text.startsWith("Geo-blocked") || text.contains("location is not supported", ignoreCase = true) ->
+                "Геоблокировка на стороне сервиса (нужен Smart DNS, прокси или WSS Relay)"
+            text.contains("WAF", ignoreCase = true) || text.contains("challenge", ignoreCase = true) ->
+                "Проверка WAF / антибот на стороне сервиса"
+            text.startsWith("HTTP 200") || text == "Direct TLS OK" -> "Прямое TLS/HTTP-соединение работает"
             text == "WS 101 Switching Protocols OK" -> "WebSocket-мост Telegram работает (HTTP 101)"
             text.startsWith("CF Proxy ") -> {
                 val tail = text.removePrefix("CF Proxy ").trim()

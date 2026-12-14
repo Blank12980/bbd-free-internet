@@ -68,6 +68,7 @@ fn policy_intersects_mandatory_tunnel_and_rejects_unknown_uid() {
             quality: QualityProfile::Default,
             allow_direct: true,
             allowed_nodes: Vec::new(),
+            dns_override: None,
         },
     );
 
@@ -407,6 +408,7 @@ fn captive_portal_temporary_bypass_allows_direct_until_expiry() {
             quality: QualityProfile::Default,
             allow_direct: false,
             allowed_nodes: Vec::new(),
+            dns_override: None,
         },
     );
 
@@ -582,6 +584,7 @@ fn policy_separates_direct_only_and_service_specific_local_compat_nodes() {
             quality: QualityProfile::Default,
             allow_direct: true,
             allowed_nodes: Vec::new(),
+            dns_override: None,
         },
         nodes: vec![
             NodeConfig {
@@ -615,6 +618,7 @@ fn policy_separates_direct_only_and_service_specific_local_compat_nodes() {
             quality: QualityProfile::Video,
             allow_direct: true,
             allowed_nodes: vec!["compat_video".to_string()],
+            dns_override: None,
         },
     );
     profile.app_rules.insert(
@@ -624,6 +628,7 @@ fn policy_separates_direct_only_and_service_specific_local_compat_nodes() {
             quality: QualityProfile::Default,
             allow_direct: true,
             allowed_nodes: vec!["compat_messengers".to_string()],
+            dns_override: None,
         },
     );
 
@@ -820,6 +825,7 @@ fn policy_allows_tun_dns_and_auto_unknown_udp_while_strict_selective_fail_closed
             quality: QualityProfile::Default,
             allow_direct: true,
             allowed_nodes: Vec::new(),
+            dns_override: None,
         },
         nodes: vec![
             NodeConfig {
@@ -951,6 +957,7 @@ fn policy_allows_tun_dns_and_auto_unknown_udp_while_strict_selective_fail_closed
         quality: QualityProfile::Default,
         allow_direct: false,
         allowed_nodes: Vec::new(),
+        dns_override: None,
     };
     assert_eq!(
         evaluate_policy(
@@ -1016,6 +1023,7 @@ fn t05_d4_priority_order_blocks_explicit_app_and_prevents_mandatory_lan_escape()
             quality: QualityProfile::Default,
             allow_direct: false,
             allowed_nodes: Vec::new(),
+            dns_override: None,
         },
     );
     profile.app_rules.insert(
@@ -1025,6 +1033,7 @@ fn t05_d4_priority_order_blocks_explicit_app_and_prevents_mandatory_lan_escape()
             quality: QualityProfile::Default,
             allow_direct: false,
             allowed_nodes: vec!["wg1".to_string()],
+            dns_override: None,
         },
     );
 
@@ -1105,6 +1114,7 @@ fn t05_preview_route_is_readonly_and_matches_engine() {
             quality: QualityProfile::Default,
             allow_direct: false,
             allowed_nodes: Vec::new(),
+            dns_override: None,
         },
     );
 
@@ -1145,6 +1155,7 @@ fn t05_preview_route_is_readonly_and_matches_engine() {
             now_ms: 1_500,
             profile: None,
             network: net.clone(),
+            domain: None,
         };
         let resp_unknown =
             preview_route_with_engine(&req_unknown, &profile, &engine, 2, &net, true);
@@ -1182,6 +1193,7 @@ fn t05_preview_route_is_readonly_and_matches_engine() {
         now_ms: 1_500,
         profile: Some(profile.clone()),
         network: net.clone(),
+        domain: None,
     };
     let excluded_resp = preview_route_static(&excluded_req, &profile);
     assert_eq!(
@@ -1199,4 +1211,157 @@ fn t05_preview_route_is_readonly_and_matches_engine() {
     let bad_resp = preview_route_static(&bad_schema, &profile);
     assert!(!bad_resp.ok);
     assert_eq!(bad_resp.reason_code, "unsupported_preview_schema");
+}
+
+#[test]
+fn stacked_domain_profiles_respect_order_and_rule_precedence_toggle() {
+    let mut prof = ProfileConfig {
+        kill_switch: KillSwitchMode::AutoDirectAllowed,
+        rule_precedence: RulePrecedenceMode::AppRulesFirst,
+        nodes: vec![wg_node("wg1", 10, false), NodeConfig::direct_default()],
+        domain_profiles: vec![
+            DomainProfileConfig {
+                id: "pack_top".to_string(),
+                name: "Top Profile".to_string(),
+                description: String::new(),
+                enabled: true,
+                builtin: false,
+                strategy_chain: Vec::new(),
+                rules: vec![DomainServiceRule {
+                    id: "openai_top".to_string(),
+                    label: "ChatGPT Top".to_string(),
+                    enabled: true,
+                    domains: vec!["chatgpt.com".to_string(), "openai.com".to_string()],
+                    cidrs: Vec::new(),
+                    action: DomainRouteAction::Node {
+                        node_id: "wg1".to_string(),
+                    },
+                    dns_policy: DomainDnsPolicy::CleanDoh,
+                    block_quic_443: false,
+                    udp_voice_compat: false,
+                    telegram_ws_bridge: false,
+                    probes: Vec::new(),
+                    resolved_binding: None,
+                }],
+            },
+            DomainProfileConfig {
+                id: "pack_ai".to_string(),
+                name: "AI Services".to_string(),
+                description: String::new(),
+                enabled: true,
+                builtin: true,
+                strategy_chain: Vec::new(),
+                rules: vec![DomainServiceRule {
+                    id: "openai_ai".to_string(),
+                    label: "ChatGPT AI".to_string(),
+                    enabled: true,
+                    domains: vec!["chatgpt.com".to_string(), "claude.ai".to_string()],
+                    cidrs: Vec::new(),
+                    action: DomainRouteAction::SmartDns {
+                        provider_id: Some("dns_ai_ru".to_string()),
+                        desync_mode: None,
+                    },
+                    dns_policy: DomainDnsPolicy::SmartDns {
+                        provider_id: Some("dns_ai_ru".to_string()),
+                    },
+                    block_quic_443: false,
+                    udp_voice_compat: false,
+                    telegram_ws_bridge: false,
+                    probes: Vec::new(),
+                    resolved_binding: None,
+                }],
+            },
+        ],
+        ..Default::default()
+    };
+
+    // Profile #0 beats Profile #1 for sub.chatgpt.com, while claude.ai falls through to Profile #1.
+    let m1 = match_domain_in_profiles(&prof.domain_profiles, "Sub.ChatGPT.com.");
+    assert_eq!(m1.as_ref().map(|m| m.profile_id), Some("pack_top"));
+    let m2 = match_domain_in_profiles(&prof.domain_profiles, "claude.ai");
+    assert_eq!(m2.as_ref().map(|m| m.profile_id), Some("pack_ai"));
+
+    // Move pack_ai above pack_top -> pack_ai wins for chatgpt.com!
+    prof.domain_profiles.swap(0, 1);
+    let m1_swapped = match_domain_in_profiles(&prof.domain_profiles, "chatgpt.com");
+    assert_eq!(m1_swapped.as_ref().map(|m| m.profile_id), Some("pack_ai"));
+
+    // Manual AppRule beats DomainProfile under AppRulesFirst.
+    prof.app_rules.insert(
+        "com.android.chrome".to_string(),
+        AppRule {
+            kind: AppRuleKind::DirectOnly,
+            quality: QualityProfile::Default,
+            allow_direct: true,
+            allowed_nodes: Vec::new(),
+            dns_override: Some(DnsConfig::PlainUdp {
+                servers: vec!["1.1.1.1".to_string()],
+            }),
+        },
+    );
+    let chrome = AppOwner::Known {
+        uid: 10123,
+        package_name: "com.android.chrome".to_string(),
+    };
+    let ip = IpAddr::V4(Ipv4Addr::new(104, 18, 32, 47));
+    assert!(matches!(
+        resolve_precedence_for_flow(&prof, &chrome, Some("chatgpt.com"), ip),
+        PrecedenceWinner::AppRule { .. }
+    ));
+
+    // Switch to DomainProfilesFirst -> DomainProfile wins over non-Blocked AppRule.
+    prof.rule_precedence = RulePrecedenceMode::DomainProfilesFirst;
+    assert!(matches!(
+        resolve_precedence_for_flow(&prof, &chrome, Some("chatgpt.com"), ip),
+        PrecedenceWinner::DomainProfile(dm) if dm.profile_id == "pack_ai"
+    ));
+
+    // Explicit AppRuleKind::Blocked ALWAYS stays blocked even under DomainProfilesFirst.
+    prof.app_rules.insert(
+        "com.blocked.browser".to_string(),
+        AppRule {
+            kind: AppRuleKind::Blocked,
+            quality: QualityProfile::Default,
+            allow_direct: false,
+            allowed_nodes: Vec::new(),
+            dns_override: None,
+        },
+    );
+    let blocked_app = AppOwner::Known {
+        uid: 10124,
+        package_name: "com.blocked.browser".to_string(),
+    };
+    assert!(matches!(
+        resolve_precedence_for_flow(&prof, &blocked_app, Some("chatgpt.com"), ip),
+        PrecedenceWinner::SafetyBlock(DecisionReason::ExplicitAppBlock)
+    ));
+
+    // PreviewRouteRequest with domain accurately reports matched_profile_id & effective_dns.
+    let preview_req = PreviewRouteRequest {
+        preview_schema_version: SUPPORTED_PREVIEW_SCHEMA_VERSION,
+        source: PreviewSource::DraftProfile,
+        own_package_name: "org.bootfi.android".to_string(),
+        owner: PreviewOwnerKind::KnownApp {
+            package_name: "com.android.chrome".to_string(),
+            installed: true,
+        },
+        proto: TransportProto::Tcp,
+        destination: PreviewDestinationKind::PublicV4,
+        dst_port: Some(443),
+        now_ms: 1_000,
+        profile: Some(prof.clone()),
+        network: NetworkState::default(),
+        domain: Some("chatgpt.com".to_string()),
+    };
+    let preview_resp = preview_route_static(&preview_req, &prof);
+    assert_eq!(preview_resp.matched_profile_id.as_deref(), Some("pack_ai"));
+    assert_eq!(preview_resp.matched_rule_id.as_deref(), Some("openai_ai"));
+    assert_eq!(
+        preview_resp.effective_dns.as_deref(),
+        Some("smart_dns:dns_ai_ru")
+    );
+    assert_eq!(
+        preview_resp.precedence_winner.as_deref(),
+        Some("domain_profile")
+    );
 }

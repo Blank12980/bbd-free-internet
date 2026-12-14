@@ -126,4 +126,24 @@ pub struct DiagnosticSnapshot {
     pub recent_events: Vec<EngineEvent>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dns_status: Option<DnsRuntimeStatus>,
+    #[serde(default)]
+    pub direct_up_bytes: u64,
+    #[serde(default)]
+    pub direct_down_bytes: u64,
+    #[serde(default)]
+    pub tunnel_up_bytes: u64,
+    #[serde(default)]
+    pub tunnel_down_bytes: u64,
+    #[serde(default)]
+    pub direct_established_flows: u64,
+    #[serde(default)]
+    pub tunnel_established_flows: u64,
+    #[serde(default)]
+    pub cancelled_flows: u64,
+    #[serde(default)]
+    pub queue_drop_full: u64,
+    #[serde(default)]
+    pub queue_drop_closed: u64,
+    #[serde(default)]
+    pub dns_failed_flows: u64,
 }

@@ -56,4 +56,13 @@ class ServiceController(private val context: Context) {
             )
         }
     }
+
+    fun revertAutoTuneOverride() {
+        if (BootfiVpnService.globalState.value.sessionId != null) {
+            context.startService(
+                Intent(context, BootfiVpnService::class.java)
+                    .setAction(BootfiVpnService.ACTION_REVERT_AUTOTUNE_OVERRIDE),
+            )
+        }
+    }
 }

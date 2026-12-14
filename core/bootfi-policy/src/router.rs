@@ -81,6 +81,14 @@ impl NodeRuntime {
                 encrypted_to_node: true,
                 remote_dns: true,
             },
+            NodeKind::WssRelay(wr) => CapabilitySet {
+                tcp: true,
+                udp: false,
+                ipv4: true,
+                ipv6: wr.allow_ipv6,
+                encrypted_to_node: true,
+                remote_dns: true,
+            },
         };
         Self {
             is_direct: matches!(cfg.kind, NodeKind::Direct),

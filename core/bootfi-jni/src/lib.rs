@@ -19,12 +19,12 @@ use bootfi_transport::{
     cloudflare_relay_edge_fallbacks, connect_tcp_protected, connect_tcp_protected_with_opts,
     connect_tls_stream, extract_dns_answers, http_connect, https_connect,
     parse_telegram_ws_relay_url, probe_cf_proxy_for_dc, probe_telegram_ws_upgrade,
-    probe_telegram_ws_upgrade_with_path, probe_tls_body_20kb, resolve_dns_doh,
+    probe_telegram_ws_upgrade_with_path, probe_tls_body_20kb, probe_wss_relay, resolve_dns_doh,
     resolve_sni_override_mode, resolve_strategy, run_availability_diagnostics_with_progress,
-    socks5_connect, socks5_udp_associate, strategy_name, strategy_tcp_mss,
-    strategy_tcp_window_clamp, DesyncFirstWriteStream, DesyncStrategy, DiagProgressSink,
-    MaybeDesyncStream, ProxyAuth, ProxyTarget, SharedProtector, SocketProtector, TelegramWsStream,
-    TlsClientProfile, TransportError, WireGuardTunnel,
+    run_availability_diagnostics_with_secrets, socks5_connect, socks5_udp_associate, strategy_name,
+    strategy_tcp_mss, strategy_tcp_window_clamp, DesyncFirstWriteStream, DesyncStrategy,
+    DiagProgressSink, MaybeDesyncStream, ProxyAuth, ProxyTarget, SharedProtector, SocketProtector,
+    TelegramWsStream, TlsClientProfile, TransportError, WireGuardTunnel,
 };
 use jni::objects::{GlobalRef, JClass, JObject, JString, JValue};
 use jni::sys::{jboolean, jint, jlong, JNI_FALSE, JNI_TRUE};
@@ -349,6 +349,10 @@ pub extern "system" fn Java_org_bootfi_android_nativebridge_NativeEngine_nativeP
                 policy_version: 0,
                 network_generation: 0,
                 profile_revision: 0,
+                matched_profile_id: None,
+                matched_rule_id: None,
+                effective_dns: None,
+                precedence_winner: None,
                 limitations: vec!["preview_unavailable".to_string()],
             };
             serde_json::to_string(&err_resp).unwrap_or_else(|_| "{\"ok\":false}".to_string())
@@ -745,13 +749,10 @@ pub extern "system" fn Java_org_bootfi_android_nativebridge_NativeEngine_nativeC
     }
 }
 
-#[no_mangle]
-pub extern "system" fn Java_org_bootfi_android_nativebridge_NativeEngine_nativeRunDiagnostics<
-    'local,
->(
+fn execute_diagnostics_jni<'local>(
     mut env: JNIEnv<'local>,
-    _class: JClass<'local>,
     request_json: JString<'local>,
+    secrets_json: Option<JString<'local>>,
     callbacks: JObject<'local>,
 ) -> JString<'local> {
     let res = catch_unwind(AssertUnwindSafe(|| -> AvailabilityDiagReport {
@@ -763,6 +764,18 @@ pub extern "system" fn Java_org_bootfi_android_nativebridge_NativeEngine_nativeR
                 AvailabilityDiagMode::Quick,
                 "Malformed availability diagnostics request",
             );
+        };
+        let secrets = match secrets_json {
+            Some(sj) => {
+                let Ok(sec_str) = read_jstring(&mut env, &sj) else {
+                    return diag_error_report(req.mode, "Invalid secrets JSON string");
+                };
+                match serde_json::from_str::<SecretBundle>(&sec_str) {
+                    Ok(bundle) => bundle,
+                    Err(_) => return diag_error_report(req.mode, "Malformed secrets bundle"),
+                }
+            }
+            None => SecretBundle::default(),
         };
         let mode = req.mode;
         let Ok(jvm) = env.get_java_vm() else {
@@ -796,8 +809,19 @@ pub extern "system" fn Java_org_bootfi_android_nativebridge_NativeEngine_nativeR
         };
 
         let report = rt.block_on(async move {
-            run_availability_diagnostics_with_progress(&req, protector, Some(sink), cancel_flag)
+            if secrets.secrets.is_empty() {
+                run_availability_diagnostics_with_progress(&req, protector, Some(sink), cancel_flag)
+                    .await
+            } else {
+                run_availability_diagnostics_with_secrets(
+                    &req,
+                    &secrets,
+                    protector,
+                    Some(sink),
+                    cancel_flag,
+                )
                 .await
+            }
         });
         *diag_cancel_slot().lock() = None;
         report
@@ -814,6 +838,31 @@ pub extern "system" fn Java_org_bootfi_android_nativebridge_NativeEngine_nativeR
         "{\"ok\":false,\"mode\":\"quick\",\"elapsed_ms\":0,\"summary\":{\"base_internet_ok\":false,\"quic_blocked\":false,\"telegram_ip_blocked\":false,\"direct_ok_count\":0,\"bypass_ok_count\":0,\"blocked_count\":0,\"verdict_code\":\"error\"},\"targets\":[]}".to_string()
     });
     new_jstring(&mut env, &json)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_bootfi_android_nativebridge_NativeEngine_nativeRunDiagnostics<
+    'local,
+>(
+    env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    request_json: JString<'local>,
+    callbacks: JObject<'local>,
+) -> JString<'local> {
+    execute_diagnostics_jni(env, request_json, None, callbacks)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_bootfi_android_nativebridge_NativeEngine_nativeRunDiagnosticsWithSecrets<
+    'local,
+>(
+    env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    request_json: JString<'local>,
+    secrets_json: JString<'local>,
+    callbacks: JObject<'local>,
+) -> JString<'local> {
+    execute_diagnostics_jni(env, request_json, Some(secrets_json), callbacks)
 }
 
 async fn resolve_probe_addr(host: &str, port: u16, allow_ipv6: bool) -> Result<SocketAddr, String> {
@@ -1563,6 +1612,30 @@ async fn probe_node_async(
                     udp: false,
                     ipv4: true,
                     ipv6: hsp.allow_ipv6,
+                    encrypted: true,
+                    remote_dns: true,
+                    failure_class: None,
+                    error: None,
+                    service_checks: Vec::new(),
+                },
+                Err(e) => ProbeNodeResponse::err(true, Some(e.failure_class()), e.to_string()),
+            }
+        }
+        NodeKind::WssRelay(wr) => {
+            let token = wr
+                .auth_token_ref
+                .as_deref()
+                .and_then(|r| secrets.get(r))
+                .map(|v| v.expose());
+            let tls = TlsClientProfile::default();
+            match probe_wss_relay(wr, token, &tls, timeout, protector).await {
+                Ok(rtt_ms) => ProbeNodeResponse {
+                    ok: true,
+                    rtt_ms: Some(rtt_ms),
+                    tcp: true,
+                    udp: false,
+                    ipv4: true,
+                    ipv6: wr.allow_ipv6,
                     encrypted: true,
                     remote_dns: true,
                     failure_class: None,

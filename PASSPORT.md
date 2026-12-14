@@ -33,9 +33,9 @@
 │   └── app/src/main/java/org/bootfi/android/
 │       ├── nativebridge/       # `NativeEngine`, `NativeCallbacks`
 │       ├── model/              # `@Serializable` DTO и парсеры статусов ядра
-│       ├── data/               # `SecretStore` (AndroidKeyStore), `ProfileRepository`, `ConfigParsers`, `GitHubUpdater`
-│       ├── service/            # `BootfiVpnService`, `NetworkMonitor`, `BootfiQuickTileService`, `BootfiBootReceiver`
-│       └── ui/                 # Тема (4 режима + WCAG solver), компоненты, `MainViewModel`, `MainActivity`, Compose-экраны (`SystemScreen`, `DeveloperSection` и др.)
+│       ├── data/               # `SecretStore` (AndroidKeyStore), `ProfileRepository`, `EffectiveConfigurationResolver`, `NetworkKnowledgeStore`, `QualityHistoryStore`, `ConfigParsers`, `GitHubUpdater`
+│       ├── service/            # `BootfiVpnService`, `AutoTuneScheduler`, `NetworkMonitor`, `BootfiQuickTileService`, `BootfiBootReceiver`
+│       └── ui/                 # Тема (4 режима + WCAG solver), компоненты (`ServiceDetailSheet`, `AppearanceSheet`), `MainViewModel`, `MainActivity`, Compose-экраны (`HomeScreen`, `PrivacyCenterScreen`, `SystemScreen`, `DeveloperSection` и др.)
 └── scripts/
     ├── build-native-android.ps1
     ├── audit-apk.py

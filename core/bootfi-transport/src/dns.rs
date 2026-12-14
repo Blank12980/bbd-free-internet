@@ -2,7 +2,10 @@ use crate::error::TransportError;
 use crate::local_compat::DesyncFirstWriteStream;
 use crate::socket::{bind_udp_protected, connect_tcp_protected, SocketProtector};
 use crate::tls::{connect_tls_stream, TlsClientProfile};
-use bootfi_model::{is_private_or_lan_ip, LocalCompatProfile, NetworkGeneration, PolicyVersion};
+use bootfi_model::{
+    is_private_or_lan_ip, LocalCompatProfile, NetworkGeneration, PolicyVersion, SmartDnsProtocol,
+    SmartDnsProvider,
+};
 use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -656,4 +659,205 @@ pub async fn resolve_dns_doh_desync(
     let tcp = connect_tcp_protected(server, timeout, protector, true).await?;
     let desync = DesyncFirstWriteStream::new(tcp, compat.clone());
     resolve_dns_doh_over_stream(desync, host_header, path, query, tls_profile, timeout).await
+}
+
+/// Resolves a raw DNS wire query over DoT while applying local TLS ClientHello desync on connect.
+pub async fn resolve_dns_dot_desync(
+    server: SocketAddr,
+    sni_host: &str,
+    query: &[u8],
+    tls_profile: &TlsClientProfile,
+    compat: &LocalCompatProfile,
+    timeout: Duration,
+    protector: &dyn SocketProtector,
+) -> Result<Vec<u8>, TransportError> {
+    let tcp = connect_tcp_protected(server, timeout, protector, true).await?;
+    let desync = DesyncFirstWriteStream::new(tcp, compat.clone());
+    resolve_dns_dot_over_stream(desync, sni_host, query, tls_profile, timeout).await
+}
+
+/// Resolves `provider.host` using preconfigured bootstrap IPs, clean DoH bootstrap servers, or OS fallback.
+pub async fn resolve_smart_dns_addrs(
+    provider: &SmartDnsProvider,
+    bootstrap_doh: &[(SocketAddr, &str, &str)],
+    tls_profile: &TlsClientProfile,
+    timeout: Duration,
+    protector: &dyn SocketProtector,
+) -> Vec<SocketAddr> {
+    let mut addrs = Vec::with_capacity(4);
+    for raw_ip in &provider.bootstrap_ips {
+        if let Ok(ip) = raw_ip.trim().parse::<IpAddr>() {
+            if !is_private_or_lan_ip(ip) && (!provider.prefer_ipv4 || ip.is_ipv4()) {
+                let sa = SocketAddr::new(ip, provider.port);
+                if !addrs.contains(&sa) {
+                    addrs.push(sa);
+                }
+            }
+        }
+    }
+    if let Ok(ip) = provider.host.trim().parse::<IpAddr>() {
+        let sa = SocketAddr::new(ip, provider.port);
+        if !addrs.contains(&sa) {
+            addrs.push(sa);
+        }
+        return addrs;
+    }
+    if addrs.is_empty() {
+        for &(doh_addr, doh_host, doh_path) in bootstrap_doh {
+            if let Ok(q) = build_dns_query(0x7109, &provider.host, 1) {
+                if let Ok(resp) = resolve_dns_doh(
+                    doh_addr,
+                    doh_host,
+                    doh_path,
+                    &q,
+                    tls_profile,
+                    timeout.min(Duration::from_millis(1200)),
+                    protector,
+                )
+                .await
+                {
+                    if let Some((ips, _)) = extract_dns_answers(&resp) {
+                        for ip in ips {
+                            if !is_private_or_lan_ip(ip) && (!provider.prefer_ipv4 || ip.is_ipv4())
+                            {
+                                let sa = SocketAddr::new(ip, provider.port);
+                                if !addrs.contains(&sa) {
+                                    addrs.push(sa);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if !addrs.is_empty() {
+                break;
+            }
+        }
+    }
+    if addrs.is_empty() {
+        if let Ok(Ok(sys)) = tokio::time::timeout(
+            timeout.min(Duration::from_millis(1200)),
+            tokio::net::lookup_host((provider.host.as_str(), provider.port)),
+        )
+        .await
+        {
+            for sa in sys {
+                if !is_private_or_lan_ip(sa.ip())
+                    && (!provider.prefer_ipv4 || sa.is_ipv4())
+                    && !addrs.contains(&sa)
+                {
+                    addrs.push(sa);
+                }
+            }
+        }
+    }
+    addrs
+}
+
+/// Queries a `SmartDnsProvider` (DoH or DoT), retrying with local TLS desync if ISP DPI interferes,
+/// while strictly aborting on `TlsCert` MITM errors.
+#[allow(clippy::too_many_arguments)]
+pub async fn resolve_dns_via_smart_provider(
+    provider: &SmartDnsProvider,
+    query: &[u8],
+    bootstrap_doh: &[(SocketAddr, &str, &str)],
+    tls_profile: &TlsClientProfile,
+    compat: &LocalCompatProfile,
+    timeout: Duration,
+    protector: &dyn SocketProtector,
+) -> Result<(Vec<u8>, SocketAddr), TransportError> {
+    let addrs =
+        resolve_smart_dns_addrs(provider, bootstrap_doh, tls_profile, timeout, protector).await;
+    if addrs.is_empty() {
+        return Err(TransportError::InvalidConfig(format!(
+            "Smart DNS '{}' resolved no usable IP",
+            provider.host
+        )));
+    }
+    let mut last_err = TransportError::Protocol("Smart DNS unreachable".to_string());
+    let path = if provider.path.trim().is_empty() {
+        "/dns-query"
+    } else {
+        provider.path.as_str()
+    };
+
+    for addr in addrs.into_iter().take(2) {
+        match provider.protocol {
+            SmartDnsProtocol::Doh => {
+                let mut paths_to_try = vec![path];
+                if path != "/" {
+                    paths_to_try.push("/");
+                }
+                for try_path in paths_to_try {
+                    match resolve_dns_doh(
+                        addr,
+                        &provider.host,
+                        try_path,
+                        query,
+                        tls_profile,
+                        timeout,
+                        protector,
+                    )
+                    .await
+                    {
+                        Ok(resp) => return Ok((resp, addr)),
+                        Err(e @ TransportError::TlsCert(_)) => return Err(e),
+                        Err(e) => {
+                            let is_404_405 = matches!(
+                                &e,
+                                TransportError::Protocol(msg)
+                                    if msg.contains("404") || msg.contains("405")
+                            );
+                            last_err = e;
+                            if is_404_405 && try_path != "/" {
+                                continue;
+                            }
+                            match resolve_dns_doh_desync(
+                                addr,
+                                &provider.host,
+                                try_path,
+                                query,
+                                tls_profile,
+                                compat,
+                                timeout,
+                                protector,
+                            )
+                            .await
+                            {
+                                Ok(resp) => return Ok((resp, addr)),
+                                Err(e2 @ TransportError::TlsCert(_)) => return Err(e2),
+                                Err(e2) => last_err = e2,
+                            }
+                        }
+                    }
+                }
+            }
+            SmartDnsProtocol::Dot => {
+                match resolve_dns_dot(addr, &provider.host, query, tls_profile, timeout, protector)
+                    .await
+                {
+                    Ok(resp) => return Ok((resp, addr)),
+                    Err(e @ TransportError::TlsCert(_)) => return Err(e),
+                    Err(_e) => {
+                        match resolve_dns_dot_desync(
+                            addr,
+                            &provider.host,
+                            query,
+                            tls_profile,
+                            compat,
+                            timeout,
+                            protector,
+                        )
+                        .await
+                        {
+                            Ok(resp) => return Ok((resp, addr)),
+                            Err(e2 @ TransportError::TlsCert(_)) => return Err(e2),
+                            Err(e2) => last_err = e2,
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Err(last_err)
 }

@@ -65,5 +65,11 @@ object NativeEngine {
         callbacks: NativeCallbacks,
     ): String
 
+    external fun nativeRunDiagnosticsWithSecrets(
+        requestJson: String,
+        secretsJson: String,
+        callbacks: NativeCallbacks,
+    ): String
+
     external fun nativeCancelDiagnostics()
 }

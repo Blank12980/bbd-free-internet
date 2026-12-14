@@ -1,4 +1,7 @@
-use crate::config::{AppRuleKind, KillSwitchMode, NodeKind, ProfileConfig, ScopeConfig};
+use crate::config::{
+    AppRuleKind, DnsConfig, DomainDnsPolicy, DomainRouteAction, KillSwitchMode, NodeKind,
+    ProfileConfig, ScopeConfig,
+};
 use base64::Engine as _;
 use ipnet::IpNet;
 use serde::{Deserialize, Serialize};
@@ -335,6 +338,15 @@ pub fn validate_profile(profile: &ProfileConfig, own_package_name: &str) -> Vali
                     });
                 }
             }
+            NodeKind::WssRelay(wr) => {
+                if !is_valid_wss_relay_url(&wr.url) {
+                    errors.push(ValidationError {
+                        path: format!("{prefix}.url"),
+                        code: ValidationCode::InvalidAddress,
+                        message: "WSS relay URL must be a valid wss:// or https:// URL".to_string(),
+                    });
+                }
+            }
         }
     }
 
@@ -372,11 +384,123 @@ pub fn validate_profile(profile: &ProfileConfig, own_package_name: &str) -> Vali
                 });
             }
         }
+        if let Some(ref dns_override) = rule.dns_override {
+            validate_dns_config(dns_override, &format!("{path}.dns_override"), &mut errors);
+        }
     };
 
     check_rule("default_rule", &profile.default_rule);
     for (pkg, rule) in &profile.app_rules {
         check_rule(&format!("app_rules.{pkg}"), rule);
+    }
+
+    for (dp_idx, dp) in profile.domain_profiles.iter().enumerate() {
+        let dp_prefix = format!("domain_profiles[{dp_idx}]");
+        if dp.id.trim().is_empty() {
+            errors.push(ValidationError {
+                path: format!("{dp_prefix}.id"),
+                code: ValidationCode::EmptyIdentifier,
+                message: "Domain profile ID must not be empty".to_string(),
+            });
+        }
+        for (r_idx, rule) in dp.rules.iter().enumerate() {
+            let r_prefix = format!("{dp_prefix}.rules[{r_idx}]");
+            if rule.id.trim().is_empty() {
+                errors.push(ValidationError {
+                    path: format!("{r_prefix}.id"),
+                    code: ValidationCode::EmptyIdentifier,
+                    message: "Domain rule ID must not be empty".to_string(),
+                });
+            }
+            for cidr in &rule.cidrs {
+                if cidr.parse::<IpNet>().is_err() {
+                    errors.push(ValidationError {
+                        path: format!("{r_prefix}.cidrs"),
+                        code: ValidationCode::InvalidAddress,
+                        message: format!("Invalid domain rule CIDR '{cidr}'"),
+                    });
+                }
+            }
+            if let DomainRouteAction::Node { node_id } = &rule.action {
+                if !seen_nodes.contains(node_id) {
+                    errors.push(ValidationError {
+                        path: format!("{r_prefix}.action.node_id"),
+                        code: ValidationCode::MissingNodeReference,
+                        message: format!("Referenced node '{node_id}' does not exist"),
+                    });
+                }
+            }
+            match &rule.dns_policy {
+                DomainDnsPolicy::CustomDoh { url, bootstrap_ips } => {
+                    if !url.starts_with("https://") {
+                        errors.push(ValidationError {
+                            path: format!("{r_prefix}.dns_policy.url"),
+                            code: ValidationCode::InvalidAddress,
+                            message: "Custom DoH URL must start with https://".to_string(),
+                        });
+                    }
+                    for ip in bootstrap_ips {
+                        if ip.parse::<IpAddr>().is_err() {
+                            errors.push(ValidationError {
+                                path: format!("{r_prefix}.dns_policy.bootstrap_ips"),
+                                code: ValidationCode::InvalidAddress,
+                                message: format!("Invalid bootstrap IP '{ip}'"),
+                            });
+                        }
+                    }
+                }
+                DomainDnsPolicy::CustomDot {
+                    host,
+                    port,
+                    bootstrap_ips,
+                } => {
+                    if host.trim().is_empty() || *port == 0 {
+                        errors.push(ValidationError {
+                            path: format!("{r_prefix}.dns_policy.host"),
+                            code: ValidationCode::InvalidAddress,
+                            message: "Custom DoT host and port must be set".to_string(),
+                        });
+                    }
+                    for ip in bootstrap_ips {
+                        if ip.parse::<IpAddr>().is_err() {
+                            errors.push(ValidationError {
+                                path: format!("{r_prefix}.dns_policy.bootstrap_ips"),
+                                code: ValidationCode::InvalidAddress,
+                                message: format!("Invalid bootstrap IP '{ip}'"),
+                            });
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    for (sd_idx, sd) in profile.smart_dns_catalog.iter().enumerate() {
+        let sd_prefix = format!("smart_dns_catalog[{sd_idx}]");
+        if sd.id.trim().is_empty() {
+            errors.push(ValidationError {
+                path: format!("{sd_prefix}.id"),
+                code: ValidationCode::EmptyIdentifier,
+                message: "Smart DNS provider ID must not be empty".to_string(),
+            });
+        }
+        if sd.host.trim().is_empty() || sd.port == 0 {
+            errors.push(ValidationError {
+                path: format!("{sd_prefix}.host"),
+                code: ValidationCode::InvalidAddress,
+                message: "Smart DNS host and non-zero port are required".to_string(),
+            });
+        }
+        for ip in &sd.bootstrap_ips {
+            if ip.parse::<IpAddr>().is_err() {
+                errors.push(ValidationError {
+                    path: format!("{sd_prefix}.bootstrap_ips"),
+                    code: ValidationCode::InvalidAddress,
+                    message: format!("Invalid Smart DNS bootstrap IP '{ip}'"),
+                });
+            }
+        }
     }
 
     if profile.kill_switch == KillSwitchMode::Strict && !has_enabled_protected_tunnel {
@@ -394,11 +518,20 @@ pub fn validate_profile(profile: &ProfileConfig, own_package_name: &str) -> Vali
         }
     }
 
-    match &profile.dns {
-        crate::config::DnsConfig::PlainUdp { servers } => {
+    validate_dns_config(&profile.dns, "dns", &mut errors);
+
+    ValidationReport {
+        valid: errors.is_empty(),
+        errors,
+    }
+}
+
+fn validate_dns_config(dns: &DnsConfig, prefix: &str, errors: &mut Vec<ValidationError>) {
+    match dns {
+        DnsConfig::PlainUdp { servers } => {
             if servers.is_empty() {
                 errors.push(ValidationError {
-                    path: "dns.servers".to_string(),
+                    path: format!("{prefix}.servers"),
                     code: ValidationCode::EmptyDnsServers,
                     message: "Plain UDP DNS requires at least one resolver IP".to_string(),
                 });
@@ -406,14 +539,14 @@ pub fn validate_profile(profile: &ProfileConfig, own_package_name: &str) -> Vali
             for s in servers {
                 if s.parse::<IpAddr>().is_err() {
                     errors.push(ValidationError {
-                        path: "dns.servers".to_string(),
+                        path: format!("{prefix}.servers"),
                         code: ValidationCode::InvalidAddress,
                         message: format!("Invalid DNS IP '{s}'"),
                     });
                 }
             }
         }
-        crate::config::DnsConfig::DoH {
+        DnsConfig::DoH {
             url,
             bootstrap_ips,
             backup_doh,
@@ -421,7 +554,7 @@ pub fn validate_profile(profile: &ProfileConfig, own_package_name: &str) -> Vali
         } => {
             if !url.starts_with("https://") {
                 errors.push(ValidationError {
-                    path: "dns.url".to_string(),
+                    path: format!("{prefix}.url"),
                     code: ValidationCode::InvalidAddress,
                     message: "DoH URL must start with https://".to_string(),
                 });
@@ -429,7 +562,7 @@ pub fn validate_profile(profile: &ProfileConfig, own_package_name: &str) -> Vali
             for ip in bootstrap_ips {
                 if ip.parse::<IpAddr>().is_err() {
                     errors.push(ValidationError {
-                        path: "dns.bootstrap_ips".to_string(),
+                        path: format!("{prefix}.bootstrap_ips"),
                         code: ValidationCode::InvalidAddress,
                         message: format!("Invalid bootstrap IP '{ip}'"),
                     });
@@ -438,7 +571,7 @@ pub fn validate_profile(profile: &ProfileConfig, own_package_name: &str) -> Vali
             for (idx, ep) in backup_doh.iter().enumerate() {
                 if !ep.url.starts_with("https://") {
                     errors.push(ValidationError {
-                        path: format!("dns.backup_doh[{idx}].url"),
+                        path: format!("{prefix}.backup_doh[{idx}].url"),
                         code: ValidationCode::InvalidAddress,
                         message: "Backup DoH URL must start with https://".to_string(),
                     });
@@ -446,7 +579,7 @@ pub fn validate_profile(profile: &ProfileConfig, own_package_name: &str) -> Vali
                 for ip in &ep.bootstrap_ips {
                     if ip.parse::<IpAddr>().is_err() {
                         errors.push(ValidationError {
-                            path: format!("dns.backup_doh[{idx}].bootstrap_ips"),
+                            path: format!("{prefix}.backup_doh[{idx}].bootstrap_ips"),
                             code: ValidationCode::InvalidAddress,
                             message: format!("Invalid backup bootstrap IP '{ip}'"),
                         });
@@ -454,7 +587,7 @@ pub fn validate_profile(profile: &ProfileConfig, own_package_name: &str) -> Vali
                 }
             }
         }
-        crate::config::DnsConfig::DoT {
+        DnsConfig::DoT {
             host,
             port,
             bootstrap_ips,
@@ -463,7 +596,7 @@ pub fn validate_profile(profile: &ProfileConfig, own_package_name: &str) -> Vali
         } => {
             if host.trim().is_empty() || *port == 0 {
                 errors.push(ValidationError {
-                    path: "dns.host".to_string(),
+                    path: format!("{prefix}.host"),
                     code: ValidationCode::InvalidAddress,
                     message: "DoT host and port must be set".to_string(),
                 });
@@ -471,7 +604,7 @@ pub fn validate_profile(profile: &ProfileConfig, own_package_name: &str) -> Vali
             for ip in bootstrap_ips {
                 if ip.parse::<IpAddr>().is_err() {
                     errors.push(ValidationError {
-                        path: "dns.bootstrap_ips".to_string(),
+                        path: format!("{prefix}.bootstrap_ips"),
                         code: ValidationCode::InvalidAddress,
                         message: format!("Invalid bootstrap IP '{ip}'"),
                     });
@@ -480,7 +613,7 @@ pub fn validate_profile(profile: &ProfileConfig, own_package_name: &str) -> Vali
             for (idx, ep) in backup_doh.iter().enumerate() {
                 if !ep.url.starts_with("https://") {
                     errors.push(ValidationError {
-                        path: format!("dns.backup_doh[{idx}].url"),
+                        path: format!("{prefix}.backup_doh[{idx}].url"),
                         code: ValidationCode::InvalidAddress,
                         message: "Backup DoH URL must start with https://".to_string(),
                     });
@@ -488,7 +621,7 @@ pub fn validate_profile(profile: &ProfileConfig, own_package_name: &str) -> Vali
                 for ip in &ep.bootstrap_ips {
                     if ip.parse::<IpAddr>().is_err() {
                         errors.push(ValidationError {
-                            path: format!("dns.backup_doh[{idx}].bootstrap_ips"),
+                            path: format!("{prefix}.backup_doh[{idx}].bootstrap_ips"),
                             code: ValidationCode::InvalidAddress,
                             message: format!("Invalid backup bootstrap IP '{ip}'"),
                         });
@@ -496,12 +629,47 @@ pub fn validate_profile(profile: &ProfileConfig, own_package_name: &str) -> Vali
                 }
             }
         }
-        crate::config::DnsConfig::SystemTunnel => {}
+        DnsConfig::SystemTunnel => {}
     }
+}
 
-    ValidationReport {
-        valid: errors.is_empty(),
-        errors,
+fn is_valid_wss_relay_url(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.bytes().any(|b| b.is_ascii_whitespace() || b < 0x20) {
+        return false;
+    }
+    let Some(idx) = trimmed.find("://") else {
+        return false;
+    };
+    let scheme = trimmed[..idx].to_ascii_lowercase();
+    if !matches!(scheme.as_str(), "wss" | "https") {
+        return false;
+    }
+    let authority = trimmed[idx + 3..].split('/').next().unwrap_or("");
+    if authority.is_empty() {
+        return false;
+    }
+    if let Some(rest) = authority.strip_prefix('[') {
+        let Some(end_bracket) = rest.find(']') else {
+            return false;
+        };
+        let ip_part = &rest[..end_bracket];
+        if ip_part.parse::<IpAddr>().is_err() {
+            return false;
+        }
+        let port_tail = &rest[end_bracket + 1..];
+        if let Some(port_str) = port_tail.strip_prefix(':') {
+            return port_str.parse::<u16>().is_ok_and(|p| p > 0);
+        }
+        return port_tail.is_empty();
+    }
+    if let Some((host, port_str)) = authority.rsplit_once(':') {
+        !host.is_empty()
+            && !host.contains(':')
+            && (host.contains('.') || host.parse::<IpAddr>().is_ok())
+            && port_str.parse::<u16>().is_ok_and(|p| p > 0)
+    } else {
+        !authority.contains(':') && (authority.contains('.') || authority.parse::<IpAddr>().is_ok())
     }
 }
 

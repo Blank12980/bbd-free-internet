@@ -66,6 +66,8 @@ pub struct PreviewRouteRequest {
     pub profile: Option<ProfileConfig>,
     #[serde(default)]
     pub network: NetworkState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub domain: Option<String>,
 }
 
 fn default_preview_schema() -> u32 {
@@ -91,4 +93,12 @@ pub struct PreviewRouteResponse {
     pub profile_revision: u64,
     #[serde(default)]
     pub limitations: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matched_profile_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matched_rule_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_dns: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub precedence_winner: Option<String>,
 }

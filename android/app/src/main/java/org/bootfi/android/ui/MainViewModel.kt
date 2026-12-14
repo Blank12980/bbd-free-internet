@@ -4,6 +4,7 @@ import android.app.Application
 import android.content.Context
 import android.content.Intent
 import android.net.ConnectivityManager
+import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.Uri
 import android.os.CancellationSignal
@@ -38,12 +39,15 @@ import org.bootfi.android.data.ConfigParsers
 import org.bootfi.android.data.DiagnosticExportCoordinator
 import org.bootfi.android.data.DiagnosticReportBuilder
 import org.bootfi.android.data.DocumentReadResult
+import org.bootfi.android.data.DomainProfileDefaults
+import org.bootfi.android.data.EffectiveConfigurationResolver
 import org.bootfi.android.data.EncryptedSecretBackend
 import org.bootfi.android.data.GitHubUpdater
 import org.bootfi.android.data.ImportApplyMode
 import org.bootfi.android.data.InstalledAppEntry
 import org.bootfi.android.data.InstalledAppsRepository
 import org.bootfi.android.data.LearnedNetworkStrategy
+import org.bootfi.android.data.NetworkKnowledgeStore
 import org.bootfi.android.data.NetworkStrategyKey
 import org.bootfi.android.data.NativeRoutePreviewBridge
 import org.bootfi.android.data.PolicyStrictnessGuard
@@ -52,7 +56,9 @@ import org.bootfi.android.data.ProfileCommandExecutor
 import org.bootfi.android.data.ProfileCommandResult
 import org.bootfi.android.data.ProfileRepository
 import org.bootfi.android.data.ProfileSanitizer
+import org.bootfi.android.data.QualityHistoryStore
 import org.bootfi.android.data.RoutePreviewEvaluator
+import org.bootfi.android.data.SecretExportResult
 import org.bootfi.android.data.SecretReadResult
 import org.bootfi.android.data.SecretSlot
 import org.bootfi.android.data.SecretStore
@@ -61,11 +67,11 @@ import org.bootfi.android.data.UpdateDownloadResult
 import org.bootfi.android.data.UpdateStatus
 import org.bootfi.android.model.AppRule
 import org.bootfi.android.model.AppRuleKind
+import org.bootfi.android.model.AutoTuneOverlaySource
 import org.bootfi.android.model.AutoTunePhase
+import org.bootfi.android.model.AutoTuneRuntimeOverlay
 import org.bootfi.android.model.AutoTuneSnapshot
 import org.bootfi.android.model.AvailabilityDiagMode
-import org.bootfi.android.model.HistoryRetentionPolicy
-import org.bootfi.android.model.PrivacyConsentState
 import org.bootfi.android.model.AvailabilityDiagReportDto
 import org.bootfi.android.model.AvailabilityDiagRequestDto
 import org.bootfi.android.model.CaptivePortalPolicy
@@ -73,22 +79,33 @@ import org.bootfi.android.model.DiagProgressEventDto
 import org.bootfi.android.model.DiagnosticExportState
 import org.bootfi.android.model.DiagnosticReportLevel
 import org.bootfi.android.model.DnsConfig
+import org.bootfi.android.model.DomainProfileConfig
+import org.bootfi.android.model.DomainServiceRule
+import org.bootfi.android.model.EffectiveFieldDiff
+import org.bootfi.android.model.HistoryRetentionPolicy
 import org.bootfi.android.model.KillSwitchMode
 import org.bootfi.android.model.LanPolicy
 import org.bootfi.android.model.LocalCompatFormatters
 import org.bootfi.android.model.MtuConfig
+import org.bootfi.android.model.NetworkConfidence
+import org.bootfi.android.model.NetworkKnowledgeEntryV2
 import org.bootfi.android.model.NodeConfig
 import org.bootfi.android.model.NodeKind
 import org.bootfi.android.model.PresetUpgradeProposal
 import org.bootfi.android.model.PreviewDestinationKindDto
 import org.bootfi.android.model.PreviewOwnerKindDto
 import org.bootfi.android.model.PreviewSourceDto
+import org.bootfi.android.model.PrivacyConsentState
 import org.bootfi.android.model.ProbeNodeResponseDto
 import org.bootfi.android.model.ProfileConfig
 import org.bootfi.android.model.ProfileDifferenceItem
 import org.bootfi.android.model.ProfileLoadResult
+import org.bootfi.android.model.QualityEventCategory
+import org.bootfi.android.model.QualityHistoryEntry
 import org.bootfi.android.model.RoutePreviewState
+import org.bootfi.android.model.RulePrecedenceMode
 import org.bootfi.android.model.ScopeConfig
+import org.bootfi.android.model.SmartDnsProvider
 import org.bootfi.android.model.StrategyControlMode
 import org.bootfi.android.model.TcpDesyncMode
 import org.bootfi.android.model.ValidationReportDto
@@ -139,6 +156,29 @@ data class PendingRollbackConfirmation(
     val relaxations: List<ProfileDifferenceItem>,
 )
 
+enum class PhysicalNetworkKind {
+    NONE,
+    WIFI,
+    CELLULAR,
+    OTHER,
+}
+
+data class LivePhysicalNetwork(
+    val kind: PhysicalNetworkKind = PhysicalNetworkKind.NONE,
+    val transport: String = "none",
+    val networkKey: String? = null,
+    val dnsServers: List<String> = emptyList(),
+)
+
+data class CalibrationUiState(
+    val inProgress: Boolean = false,
+    val progressPct: Int = 0,
+    val stage: String = "",
+    val lastReport: AvailabilityDiagReportDto? = null,
+    val calibratedWifiAtMs: Long? = null,
+    val calibratedCellularAtMs: Long? = null,
+)
+
 data class UpdateDownloadProgress(
     val stage: String,
     val fraction: Float,
@@ -177,8 +217,14 @@ data class MainUiState(
     val availabilityDiagRunning: AvailabilityDiagMode? = null,
     val availabilityDiagReport: AvailabilityDiagReportDto? = null,
     val routePreview: RoutePreviewState = RoutePreviewState.Idle,
+    val domainPreviewState: RoutePreviewState = RoutePreviewState.Idle,
+    val livePhysicalNetwork: LivePhysicalNetwork = LivePhysicalNetwork(),
+    val calibration: CalibrationUiState = CalibrationUiState(),
     val strategyControlMode: StrategyControlMode = StrategyControlMode.AUTONOMOUS,
     val learnedNetworksCount: Int = 0,
+    val qualityHistory: List<QualityHistoryEntry> = emptyList(),
+    val activeAutoOverride: AutoTuneRuntimeOverlay? = null,
+    val effectiveDiffs: List<EffectiveFieldDiff> = emptyList(),
     val cfProxyDomainsRefreshing: Boolean = false,
     val cfProxyDraft: CfProxyRefreshDraft? = null,
     val updateChecking: Boolean = false,
@@ -219,6 +265,7 @@ data class MainUiState(
             importBusy ||
             cfProxyDomainsRefreshing ||
             availabilityDiagRunning != null ||
+            calibration.inProgress ||
             updateChecking ||
             updateDownloading
 
@@ -228,6 +275,8 @@ data class MainUiState(
 
 class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val profileRepo = ProfileRepository(application)
+    private val knowledgeStore = NetworkKnowledgeStore(profileRepo.exposeStorage())
+    private val qualityHistoryStore = QualityHistoryStore(profileRepo.exposeStorage())
     private val secretStore = SecretStore(EncryptedSecretBackend(application))
     private val appsRepo = InstalledAppsRepository(application)
     private val controller = ServiceController(application)
@@ -293,10 +342,22 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _accentHex = MutableStateFlow(BootfiContrastSolver.normalizeHex(profileRepo.getAccentHex()))
     private val _appLanguage = MutableStateFlow(profileRepo.getAppLanguage())
     private val _strategyControlMode = MutableStateFlow(profileRepo.getStrategyControlMode())
-    private val _learnedNetworksCount = MutableStateFlow(profileRepo.listLearnedNetworkStrategies().size)
+    private val _learnedNetworksCount = MutableStateFlow(
+        maxOf(
+            profileRepo.listLearnedNetworkStrategies().size,
+            knowledgeStore.count(_privacyConsents.value.rememberNetworkStrategies, System.currentTimeMillis()),
+        ),
+    )
+    private val _qualityHistory = MutableStateFlow(
+        qualityHistoryStore.list(_privacyConsents.value.historyRetention, System.currentTimeMillis()),
+    )
+    private val _localRuntimeOverlay = MutableStateFlow<AutoTuneRuntimeOverlay?>(null)
     private val _cfProxyRefreshing = MutableStateFlow(false)
     private val _cfProxyDraft = MutableStateFlow<CfProxyRefreshDraft?>(null)
     private val _localAutoTuneOverride = MutableStateFlow<AutoTuneSnapshot?>(null)
+    private val _livePhysicalNetwork = MutableStateFlow(detectPhysicalNetworkNow())
+    private val _calibration = MutableStateFlow(CalibrationUiState())
+    private val _domainPreview = MutableStateFlow<RoutePreviewState>(RoutePreviewState.Idle)
     private val _toasts = MutableStateFlow<List<BootfiToast>>(emptyList())
     private val _dev = MutableStateFlow(
         DevUiSettings(devModeEnabled = profileRepo.isDevModeEnabled(BuildConfig.DEBUG)),
@@ -304,6 +365,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private var timedSkelJob: Job? = null
     private var importJob: Job? = null
+    private var calibrationJob: Job? = null
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
     private var importCancelSignal: CancellationSignal? = null
     private var updateCheckJob: Job? = null
     private var updateDownloadJob: Job? = null
@@ -362,9 +425,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val appLanguage: AppLanguage,
         val strategyControlMode: StrategyControlMode,
         val learnedNetworksCount: Int,
+        val qualityHistory: List<QualityHistoryEntry>,
+        val localRuntimeOverlay: AutoTuneRuntimeOverlay?,
         val cfProxyRefreshing: Boolean,
         val cfProxyDraft: CfProxyRefreshDraft?,
         val localAutoTune: AutoTuneSnapshot?,
+        val livePhysicalNetwork: LivePhysicalNetwork,
+        val calibration: CalibrationUiState,
+        val domainPreview: RoutePreviewState,
         val toasts: List<BootfiToast>,
         val dev: DevUiSettings,
     )
@@ -437,25 +505,38 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         )
     }
 
+    private val domainExtraFlow = combine(
+        _livePhysicalNetwork,
+        _calibration,
+        _domainPreview,
+    ) { phys, cal, dprev -> Triple(phys, cal, dprev) }
+
     private val visualExtraFlow = combine(
         combine(_themeMode, _accentHex, _appLanguage) { m, a, l -> Triple(m, a, l) },
         combine(_strategyControlMode, _learnedNetworksCount, _localAutoTuneOverride) { cm, lc, loc ->
             Triple(cm, lc, loc)
         },
-        combine(_cfProxyRefreshing, _cfProxyDraft) { ref, draft -> ref to draft },
-        _toasts,
+        combine(_cfProxyRefreshing, _cfProxyDraft, domainExtraFlow) { ref, draft, dom ->
+            Triple(ref, draft, dom)
+        },
+        combine(_qualityHistory, _localRuntimeOverlay, _toasts) { hist, ov, ts -> Triple(hist, ov, ts) },
         _dev,
-    ) { themeTriple, autoTriple, cfPair, toasts, dev ->
+    ) { themeTriple, autoTriple, cfDomTriple, histTriple, dev ->
         VisualExtra(
             themeMode = themeTriple.first,
             accentHex = themeTriple.second,
             appLanguage = themeTriple.third,
             strategyControlMode = autoTriple.first,
             learnedNetworksCount = autoTriple.second,
-            cfProxyRefreshing = cfPair.first,
-            cfProxyDraft = cfPair.second,
+            qualityHistory = histTriple.first,
+            localRuntimeOverlay = histTriple.second,
+            cfProxyRefreshing = cfDomTriple.first,
+            cfProxyDraft = cfDomTriple.second,
             localAutoTune = autoTriple.third,
-            toasts = toasts,
+            livePhysicalNetwork = cfDomTriple.third.first,
+            calibration = cfDomTriple.third.second,
+            domainPreview = cfDomTriple.third.third,
+            toasts = histTriple.third,
             dev = dev,
         )
     }
@@ -485,6 +566,27 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             rawSvc.copy(autoTune = visual.localAutoTune)
         } else {
             rawSvc
+        }
+        val effectiveLocal = if (rawSvc.sessionId == null && visual.localRuntimeOverlay != null) {
+            EffectiveConfigurationResolver.resolve(
+                userProfile = profile,
+                consents = settings.privacyConsents,
+                overlay = visual.localRuntimeOverlay,
+                strategyControlMode = visual.strategyControlMode,
+                currentNetworkGeneration = rawSvc.networkState.generation,
+            )
+        } else {
+            null
+        }
+        val activeOverlay = if (rawSvc.sessionId != null) {
+            rawSvc.activeAutoOverride
+        } else {
+            effectiveLocal?.activeOverlay
+        }
+        val effectiveDiffs = if (rawSvc.sessionId != null) {
+            rawSvc.effectiveDiffs
+        } else {
+            effectiveLocal?.diffs.orEmpty()
         }
         MainUiState(
             onboardingDone = onboardingDone,
@@ -517,8 +619,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             availabilityDiagRunning = diagUpd.availabilityDiagRunning,
             availabilityDiagReport = diagUpd.availabilityDiagReport,
             routePreview = diagUpd.routePreview,
+            domainPreviewState = visual.domainPreview,
+            livePhysicalNetwork = visual.livePhysicalNetwork,
+            calibration = visual.calibration,
             strategyControlMode = visual.strategyControlMode,
             learnedNetworksCount = visual.learnedNetworksCount,
+            qualityHistory = visual.qualityHistory,
+            activeAutoOverride = activeOverlay,
+            effectiveDiffs = effectiveDiffs,
             cfProxyDomainsRefreshing = visual.cfProxyRefreshing,
             cfProxyDraft = visual.cfProxyDraft,
             updateChecking = diagUpd.updateChecking,
@@ -556,6 +664,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     )
 
     init {
+        registerPhysicalNetworkCallback()
         viewModelScope.launch(Dispatchers.IO) {
             commandExecutor.recoverPendingJournal()
             if (_profileLoadResult.value is ProfileLoadResult.FirstRun ||
@@ -563,6 +672,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             ) {
                 val initialized = profileRepo.initialize(secretStore)
                 applyLoadedState(initialized)
+            } else {
+                val cur = _profile.value
+                val seeded = DomainProfileDefaults.seedDefaultsIfEmpty(cur)
+                if (seeded != cur) {
+                    applyProfileUpdate(seeded)
+                }
             }
         }
         reloadApps()
@@ -596,6 +711,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     if (rep != null) {
                         _availabilityDiagReport.value = rep
                     }
+                }
+        }
+        viewModelScope.launch {
+            BootfiVpnService.globalState
+                .map { it.historySyncSeq }
+                .distinctUntilChanged()
+                .drop(1)
+                .collect {
+                    _qualityHistory.value = qualityHistoryStore.list(
+                        _privacyConsents.value.historyRetention,
+                        System.currentTimeMillis(),
+                    )
                 }
         }
     }
@@ -1053,6 +1180,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             is NodeKind.HttpsProxy -> k.passwordRef?.let { ref ->
                 secretsMap[ref]?.takeIf { it.isNotEmpty() }?.let { slots[SecretSlot.PROXY_PASSWORD] = it }
             }
+            is NodeKind.WssRelay -> k.authTokenRef?.let { ref ->
+                secretsMap[ref]?.takeIf { it.isNotEmpty() }?.let { slots[SecretSlot.WSS_AUTH_TOKEN] = it }
+            }
             NodeKind.Direct, is NodeKind.LocalCompat -> {}
         }
         val expectedRev = _profile.value.revision
@@ -1380,17 +1510,75 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         controller.reloadPolicy()
     }
 
+    fun setAllowSmartDnsRelay(enabled: Boolean) {
+        val updated = profileRepo.updatePrivacyConsents { it.copy(allowSmartDnsRelay = enabled) }
+        _privacyConsents.value = updated
+        controller.reloadPolicy()
+    }
+
     fun setRememberNetworkStrategies(enabled: Boolean) {
         val updated = profileRepo.updatePrivacyConsents { it.copy(rememberNetworkStrategies = enabled) }
         _privacyConsents.value = updated
+        knowledgeStore.setPersistenceEnabled(enabled)
         if (!enabled) {
             clearLearnedNetworkStrategies()
         }
     }
 
     fun setHistoryRetentionPolicy(policy: HistoryRetentionPolicy) {
+        val nowMs = System.currentTimeMillis()
         val updated = profileRepo.updatePrivacyConsents { it.copy(historyRetention = policy) }
         _privacyConsents.value = updated
+        qualityHistoryStore.applyRetentionPolicy(policy, nowMs)
+        _qualityHistory.value = qualityHistoryStore.list(policy, nowMs)
+    }
+
+    fun clearQualityHistory() {
+        qualityHistoryStore.clearAll()
+        _qualityHistory.value = emptyList()
+        pushToast(appStr(R.string.history_cleared_toast), tone = ToastTone.OK)
+    }
+
+    fun revertAutoTuneOverride() {
+        _localRuntimeOverlay.value = null
+        qualityHistoryStore.record(
+            category = QualityEventCategory.OVERRIDE,
+            outcome = "reverted",
+            reasonCode = "user_action",
+            retention = _privacyConsents.value.historyRetention,
+            nowMs = System.currentTimeMillis(),
+        )
+        _qualityHistory.value = qualityHistoryStore.list(
+            _privacyConsents.value.historyRetention,
+            System.currentTimeMillis(),
+        )
+        if (BootfiVpnService.globalState.value.sessionId != null) {
+            controller.revertAutoTuneOverride()
+        }
+        pushToast(appStr(R.string.override_reverted_toast), tone = ToastTone.OK)
+    }
+
+    fun promoteAutoTuneOverrideToProfile() {
+        val overlay = uiState.value.activeAutoOverride ?: return
+        val updatedProfile = EffectiveConfigurationResolver.applyOverlayToUserProfile(
+            _profile.value,
+            overlay,
+        )
+        if (applyProfileUpdate(updatedProfile)) {
+            _localRuntimeOverlay.value = null
+            qualityHistoryStore.record(
+                category = QualityEventCategory.OVERRIDE,
+                outcome = "promoted_to_profile",
+                reasonCode = overlay.desyncMode.name.lowercase(),
+                retention = _privacyConsents.value.historyRetention,
+                nowMs = System.currentTimeMillis(),
+            )
+            _qualityHistory.value = qualityHistoryStore.list(
+                _privacyConsents.value.historyRetention,
+                System.currentTimeMillis(),
+            )
+            pushToast(appStr(R.string.override_promoted_toast), tone = ToastTone.OK)
+        }
     }
 
     fun revokeAllOptionalBackgroundConsents() {
@@ -1403,6 +1591,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
         cancelAutoTuneNow()
         profileRepo.clearLearnedNetworkStrategies()
+        knowledgeStore.clearAll()
+        qualityHistoryStore.applyRetentionPolicy(HistoryRetentionPolicy.SESSION_ONLY, System.currentTimeMillis())
         _learnedNetworksCount.value = 0
         controller.syncStrategyControlMode()
         val updated = profileRepo.updatePrivacyConsents {
@@ -1875,12 +2065,24 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch(Dispatchers.IO) {
             val delayMs = _dev.value.artificialDelayMs
             if (delayMs > 0L) delay(delayMs)
-            val compat = _profile.value.nodes
+            val profileSnap = _profile.value
+            val consentsSnap = _privacyConsents.value
+            val compat = profileSnap.nodes
                 .firstOrNull { it.enabled && it.kind is NodeKind.LocalCompat }
                 ?.kind as? NodeKind.LocalCompat
-                ?: (_profile.value.nodes.firstOrNull { it.kind is NodeKind.LocalCompat }?.kind as? NodeKind.LocalCompat)
+                ?: (profileSnap.nodes.firstOrNull { it.kind is NodeKind.LocalCompat }?.kind as? NodeKind.LocalCompat)
                 ?: NodeKind.LocalCompat()
-            val req = AvailabilityDiagRequestDto(mode = mode, compatProfile = compat)
+            val req = AutonomousStrategyPlanner.buildDiagnosticsRequest(
+                profile = profileSnap,
+                consents = consentsSnap,
+                compat = compat,
+                mode = mode,
+                cachedHint = null,
+            )
+            val secretsJson = when (val exp = secretStore.exportForNativeChecked(ProfileSanitizer.collectSecretRefs(profileSnap))) {
+                is SecretExportResult.Ok -> BootfiJson.encodeToString(exp.bundle)
+                is SecretExportResult.Incomplete -> "{}"
+            }
             val callbacks = object : NativeCallbacks {
                 override fun protectSocket(fd: Int): Boolean =
                     BootfiVpnService.protectSocketIfRunning(fd)
@@ -1897,7 +2099,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 override fun onEngineEvent(eventJson: String) {}
             }
             val raw = runCatching {
-                NativeEngine.nativeRunDiagnostics(BootfiJson.encodeToString(req), callbacks)
+                NativeEngine.nativeRunDiagnosticsWithSecrets(
+                    BootfiJson.encodeToString(req),
+                    secretsJson,
+                    callbacks,
+                )
             }.getOrNull()
             val parsed = raw?.let { jsonStr ->
                 runCatching { BootfiJson.decodeFromString<AvailabilityDiagReportDto>(jsonStr) }.getOrNull()
@@ -2078,15 +2284,24 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             learnedNetworksCount = _learnedNetworksCount.value,
         )
         viewModelScope.launch(Dispatchers.IO) {
-            val compat = _profile.value.nodes
+            val profileSnap = _profile.value
+            val consentsSnap = _privacyConsents.value
+            val compat = profileSnap.nodes
                 .firstOrNull { it.enabled && it.kind is NodeKind.LocalCompat }
                 ?.kind as? NodeKind.LocalCompat
-                ?: (_profile.value.nodes.firstOrNull { it.kind is NodeKind.LocalCompat }?.kind as? NodeKind.LocalCompat)
+                ?: (profileSnap.nodes.firstOrNull { it.kind is NodeKind.LocalCompat }?.kind as? NodeKind.LocalCompat)
                 ?: NodeKind.LocalCompat()
-            val req = AvailabilityDiagRequestDto(
+            val req = AutonomousStrategyPlanner.buildDiagnosticsRequest(
+                profile = profileSnap,
+                consents = consentsSnap,
+                compat = compat,
                 mode = AvailabilityDiagMode.FULL,
-                compatProfile = compat,
+                cachedHint = null,
             )
+            val secretsJson = when (val exp = secretStore.exportForNativeChecked(ProfileSanitizer.collectSecretRefs(profileSnap))) {
+                is SecretExportResult.Ok -> BootfiJson.encodeToString(exp.bundle)
+                is SecretExportResult.Incomplete -> "{}"
+            }
             val callbacks = object : NativeCallbacks {
                 override fun protectSocket(fd: Int): Boolean =
                     BootfiVpnService.protectSocketIfRunning(fd)
@@ -2115,7 +2330,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
             val raw = runCatching {
-                NativeEngine.nativeRunDiagnostics(BootfiJson.encodeToString(req), callbacks)
+                NativeEngine.nativeRunDiagnosticsWithSecrets(
+                    BootfiJson.encodeToString(req),
+                    secretsJson,
+                    callbacks,
+                )
             }.getOrNull()
             val parsed = raw?.let { jsonStr ->
                 runCatching { BootfiJson.decodeFromString<AvailabilityDiagReportDto>(jsonStr) }.getOrNull()
@@ -2126,28 +2345,83 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val nowMs = System.currentTimeMillis()
                 if (parsed.ok && parsed.summary.baseInternetOk &&
                     _strategyControlMode.value == StrategyControlMode.AUTONOMOUS &&
-                    AutonomousStrategyPlanner.hasManagedLocalCompat(_profile.value)
+                    (AutonomousStrategyPlanner.hasManagedLocalCompat(_profile.value) ||
+                        AutonomousStrategyPlanner.hasDomainProfilesToCalibrate(_profile.value))
                 ) {
-                    val (nextNodes, learned) = AutonomousStrategyPlanner.buildLearnedAndNodesFromReport(
+                    val (_, learned) = AutonomousStrategyPlanner.buildLearnedAndNodesFromReport(
                         profile = _profile.value,
                         report = parsed,
                         nowMs = nowMs,
                     )
                     val netKey = resolveCurrentNetworkStrategyKey()
-                    if (netKey != null && _privacyConsents.value.rememberNetworkStrategies) {
-                        profileRepo.saveLearnedNetworkStrategy(netKey, learned)
-                        _learnedNetworksCount.value = profileRepo.listLearnedNetworkStrategies().size
+                    val consentsNow = _privacyConsents.value
+                    if (netKey != null) {
+                        knowledgeStore.put(
+                            entry = NetworkKnowledgeEntryV2(
+                                networkKey = netKey,
+                                desyncMode = learned.desyncMode,
+                                categoryModes = learned.categoryModes,
+                                tcpMss = learned.tcpMss,
+                                telegramDcIps = learned.telegramDcIps,
+                                updatedAtMs = nowMs,
+                                elapsedMs = parsed.elapsedMs.toLong(),
+                                directOkCount = learned.directOkCount,
+                                bypassOkCount = learned.bypassOkCount,
+                                blockedCount = learned.blockedCount,
+                                serviceStatuses = learned.serviceStatuses,
+                                resolvedServiceStrategies = learned.resolvedServiceStrategies,
+                                workingSmartDns = learned.workingSmartDns,
+                                confidence = NetworkConfidence.CONTINUOUS_LINK,
+                            ),
+                            rememberPersistent = consentsNow.rememberNetworkStrategies,
+                            nowMs = nowMs,
+                        )
+                        if (consentsNow.rememberNetworkStrategies) {
+                            profileRepo.saveLearnedNetworkStrategy(netKey, learned)
+                        }
+                        _learnedNetworksCount.value = knowledgeStore.count(
+                            consentsNow.rememberNetworkStrategies,
+                            nowMs,
+                        )
                     }
-                    if (nextNodes != _profile.value.nodes) {
-                        applyProfileUpdate(_profile.value.copy(nodes = nextNodes))
-                    }
+                    val overlay = AutoTuneRuntimeOverlay(
+                        desyncMode = learned.desyncMode,
+                        categoryModes = learned.categoryModes,
+                        tcpMss = learned.tcpMss,
+                        telegramDcIps = learned.telegramDcIps,
+                        source = AutoTuneOverlaySource.MEASURED_NOW,
+                        appliedAtMs = nowMs,
+                        profileId = _profile.value.profileId,
+                        userRevision = _profile.value.revision,
+                        consentRevision = consentsNow.consentRevision,
+                        networkGeneration = BootfiVpnService.globalState.value.networkState.generation,
+                        networkKey = netKey,
+                        resolvedServiceStrategies = learned.resolvedServiceStrategies,
+                        workingSmartDns = learned.workingSmartDns,
+                    )
+                    _localRuntimeOverlay.value = overlay
+                    qualityHistoryStore.record(
+                        category = QualityEventCategory.PROBES,
+                        outcome = "measured",
+                        reasonCode = learned.desyncMode.name.lowercase(),
+                        retention = consentsNow.historyRetention,
+                        nowMs = nowMs,
+                    )
+                    _qualityHistory.value = qualityHistoryStore.list(consentsNow.historyRetention, nowMs)
+                    val resolvedProfile = EffectiveConfigurationResolver.resolve(
+                        userProfile = _profile.value,
+                        consents = consentsNow,
+                        overlay = overlay,
+                        strategyControlMode = _strategyControlMode.value,
+                        currentNetworkGeneration = BootfiVpnService.globalState.value.networkState.generation,
+                    ).runtimeProfile
                     val effBlocked = AutonomousStrategyPlanner.effectiveBlockedCount(parsed)
                     _localAutoTuneOverride.value = AutoTuneSnapshot(
                         controlMode = _strategyControlMode.value,
                         phase = if (effBlocked == 0) AutoTunePhase.APPLIED else AutoTunePhase.PARTIAL,
                         activeGlobalMode = learned.desyncMode,
                         activeCategoryModes = learned.categoryModes,
-                        services = AutonomousStrategyPlanner.buildServiceBadges(parsed, learned, _profile.value),
+                        services = AutonomousStrategyPlanner.buildServiceBadges(parsed, learned, resolvedProfile),
                         lastRunElapsedMs = parsed.elapsedMs,
                         lastUpdatedMs = nowMs,
                         lastReport = parsed,
@@ -2207,6 +2481,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun clearLearnedNetworkStrategies() {
         profileRepo.clearLearnedNetworkStrategies()
+        knowledgeStore.clearAll()
         _learnedNetworksCount.value = 0
         controller.syncStrategyControlMode()
         pushToast(title = appStr(R.string.net_learned_cleared), tone = ToastTone.OK)
@@ -2415,5 +2690,454 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         )
         return runCatching { BootfiJson.decodeFromString<ValidationReportDto>(raw) }
             .getOrElse { ValidationReportDto(valid = false) }
+    }
+
+    // --- Stacked Domain Profiles, Smart DNS, Manual App DNS, WSS Relay & Live Calibration ---
+
+    private fun detectPhysicalNetworkNow(): LivePhysicalNetwork {
+        val cm = getApplication<Application>()
+            .getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            ?: return LivePhysicalNetwork()
+        val active = cm.activeNetwork ?: return LivePhysicalNetwork()
+        val caps = cm.getNetworkCapabilities(active) ?: return LivePhysicalNetwork()
+        val kind = when {
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> PhysicalNetworkKind.WIFI
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> PhysicalNetworkKind.CELLULAR
+            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) -> PhysicalNetworkKind.OTHER
+            else -> PhysicalNetworkKind.NONE
+        }
+        val transportStr = when (kind) {
+            PhysicalNetworkKind.WIFI -> "wifi"
+            PhysicalNetworkKind.CELLULAR -> "cellular"
+            PhysicalNetworkKind.OTHER -> "other"
+            PhysicalNetworkKind.NONE -> "none"
+        }
+        val dns = cm.getLinkProperties(active)?.dnsServers
+            ?.mapNotNull { it.hostAddress }
+            .orEmpty()
+        val key = NetworkStrategyKey.fromNetworkState(transportStr, dns)
+        return LivePhysicalNetwork(
+            kind = kind,
+            transport = transportStr,
+            networkKey = key,
+            dnsServers = dns,
+        )
+    }
+
+    private fun registerPhysicalNetworkCallback() {
+        val cm = getApplication<Application>()
+            .getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
+        val cb = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) {
+                _livePhysicalNetwork.value = detectPhysicalNetworkNow()
+            }
+
+            override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
+                _livePhysicalNetwork.value = detectPhysicalNetworkNow()
+            }
+
+            override fun onLost(network: Network) {
+                _livePhysicalNetwork.value = detectPhysicalNetworkNow()
+            }
+        }
+        runCatching {
+            cm.registerDefaultNetworkCallback(cb)
+            networkCallback = cb
+        }
+    }
+
+    override fun onCleared() {
+        super.onCleared()
+        val cb = networkCallback ?: return
+        networkCallback = null
+        val cm = getApplication<Application>()
+            .getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+        runCatching { cm?.unregisterNetworkCallback(cb) }
+    }
+
+    fun setRulePrecedence(mode: RulePrecedenceMode) {
+        val cur = _profile.value
+        if (cur.rulePrecedence == mode) return
+        applyProfileUpdate(cur.copy(rulePrecedence = mode))
+    }
+
+    fun toggleDomainProfile(profileId: String) {
+        val cur = _profile.value
+        val next = cur.domainProfiles.map { dp ->
+            if (dp.id == profileId) dp.copy(enabled = !dp.enabled) else dp
+        }
+        applyProfileUpdate(cur.copy(domainProfiles = next))
+    }
+
+    fun moveDomainProfile(profileId: String, delta: Int) {
+        val cur = _profile.value
+        val list = cur.domainProfiles.toMutableList()
+        val idx = list.indexOfFirst { it.id == profileId }
+        val targetIdx = (idx + delta).coerceIn(0, list.lastIndex.coerceAtLeast(0))
+        if (idx >= 0 && idx != targetIdx) {
+            val item = list.removeAt(idx)
+            list.add(targetIdx, item)
+            applyProfileUpdate(cur.copy(domainProfiles = list))
+        }
+    }
+
+    fun upsertDomainProfile(domainProfile: DomainProfileConfig) {
+        val cur = _profile.value
+        val list = cur.domainProfiles.toMutableList()
+        val idx = list.indexOfFirst { it.id == domainProfile.id }
+        if (idx >= 0) {
+            list[idx] = domainProfile
+        } else {
+            list.add(0, domainProfile)
+        }
+        applyProfileUpdate(cur.copy(domainProfiles = list))
+    }
+
+    fun deleteDomainProfile(profileId: String) {
+        val cur = _profile.value
+        val target = cur.domainProfiles.firstOrNull { it.id == profileId } ?: return
+        if (target.builtin) return
+        applyProfileUpdate(cur.copy(domainProfiles = cur.domainProfiles.filterNot { it.id == profileId }))
+    }
+
+    fun toggleDomainRule(profileId: String, ruleId: String) {
+        val cur = _profile.value
+        val next = cur.domainProfiles.map { dp ->
+            if (dp.id != profileId) dp
+            else dp.copy(rules = dp.rules.map { r -> if (r.id == ruleId) r.copy(enabled = !r.enabled) else r })
+        }
+        applyProfileUpdate(cur.copy(domainProfiles = next))
+    }
+
+    fun moveDomainRule(profileId: String, ruleId: String, delta: Int) {
+        val cur = _profile.value
+        val next = cur.domainProfiles.map { dp ->
+            if (dp.id != profileId) dp
+            else {
+                val list = dp.rules.toMutableList()
+                val idx = list.indexOfFirst { it.id == ruleId }
+                val dst = (idx + delta).coerceIn(0, list.lastIndex.coerceAtLeast(0))
+                if (idx >= 0 && idx != dst) {
+                    val item = list.removeAt(idx)
+                    list.add(dst, item)
+                    dp.copy(rules = list)
+                } else dp
+            }
+        }
+        applyProfileUpdate(cur.copy(domainProfiles = next))
+    }
+
+    fun upsertDomainRule(profileId: String, rule: DomainServiceRule) {
+        val cur = _profile.value
+        val next = cur.domainProfiles.map { dp ->
+            if (dp.id != profileId) dp
+            else {
+                val list = dp.rules.toMutableList()
+                val idx = list.indexOfFirst { it.id == rule.id }
+                if (idx >= 0) list[idx] = rule else list.add(0, rule)
+                dp.copy(rules = list)
+            }
+        }
+        applyProfileUpdate(cur.copy(domainProfiles = next))
+    }
+
+    fun deleteDomainRule(profileId: String, ruleId: String) {
+        val cur = _profile.value
+        val next = cur.domainProfiles.map { dp ->
+            if (dp.id != profileId) dp
+            else dp.copy(rules = dp.rules.filterNot { it.id == ruleId })
+        }
+        applyProfileUpdate(cur.copy(domainProfiles = next))
+    }
+
+    fun toggleSmartDnsProvider(providerId: String) {
+        val cur = _profile.value
+        val next = cur.smartDnsCatalog.map { p ->
+            if (p.id == providerId) p.copy(enabled = !p.enabled) else p
+        }
+        applyProfileUpdate(cur.copy(smartDnsCatalog = next))
+    }
+
+    fun addCustomSmartDnsProvider(provider: SmartDnsProvider) {
+        val cur = _profile.value
+        val clean = provider.copy(isCustom = true, enabled = true)
+        val next = cur.smartDnsCatalog.filterNot { it.id == clean.id } + clean
+        applyProfileUpdate(cur.copy(smartDnsCatalog = next))
+    }
+
+    fun deleteCustomSmartDnsProvider(providerId: String) {
+        val cur = _profile.value
+        val next = cur.smartDnsCatalog.filterNot { it.id == providerId && it.isCustom }
+        applyProfileUpdate(cur.copy(smartDnsCatalog = next))
+    }
+
+    fun setAppDnsOverride(packageName: String, dnsOverride: DnsConfig?) {
+        val cur = _profile.value
+        val existing = cur.appRules[packageName] ?: AppRule(
+            kind = AppRuleKind.AUTO,
+            allowDirect = cur.defaultRule.allowDirect,
+            allowedNodes = emptyList(),
+        )
+        val updated = existing.copy(dnsOverride = dnsOverride)
+        val nextRules = cur.appRules.toMutableMap()
+        nextRules[packageName] = updated
+        applyProfileUpdate(cur.copy(appRules = nextRules))
+    }
+
+    fun saveWssRelayNode(
+        existingId: String?,
+        name: String,
+        url: String,
+        authToken: String?,
+        clearToken: Boolean = false,
+        sniOverride: String? = null,
+        desyncMode: TcpDesyncMode = TcpDesyncMode.AUTO,
+        allowIpv6: Boolean = false,
+    ) {
+        val id = existingId ?: ("wss_" + UUID.randomUUID().toString().take(8))
+        val existing = _profile.value.nodes.firstOrNull { it.id == id }
+        val existingRelay = existing?.kind as? NodeKind.WssRelay
+        val node = NodeConfig(
+            id = id,
+            name = name.ifBlank { "WSS Relay" },
+            enabled = existing?.enabled ?: true,
+            priority = existing?.priority ?: 15,
+            kind = NodeKind.WssRelay(
+                url = url.trim(),
+                sniOverride = sniOverride?.trim()?.takeIf { it.isNotEmpty() },
+                authTokenRef = if (clearToken) null else existingRelay?.authTokenRef,
+                desyncMode = desyncMode,
+                allowIpv6 = allowIpv6,
+            ),
+        )
+        val slots = linkedMapOf<SecretSlot, String>()
+        if (!clearToken && !authToken.isNullOrBlank()) {
+            slots[SecretSlot.WSS_AUTH_TOKEN] = authToken.trim()
+        }
+        val clears = if (clearToken) setOf(SecretSlot.WSS_AUTH_TOKEN) else emptySet()
+        val res = commandExecutor.upsertNode(
+            node = node,
+            newSecrets = slots,
+            clearSecrets = clears,
+            expectedRevision = _profile.value.revision,
+        )
+        if (handleCommandResult(res)) {
+            pushToast(appStr(R.string.toast_node_saved), detail = node.name, tone = ToastTone.OK)
+        }
+    }
+
+    fun previewDomainRoute(domain: String, packageName: String? = null) {
+        val cleanDomain = domain.trim().lowercase()
+        if (cleanDomain.isEmpty()) {
+            _domainPreview.value = RoutePreviewState.Idle
+            return
+        }
+        val svc = BootfiVpnService.globalState.value
+        val capturedProfile = _profile.value
+        val netState = svc.networkState
+        viewModelScope.launch(Dispatchers.IO) {
+            val owner = if (packageName.isNullOrBlank()) {
+                PreviewOwnerKindDto.UnknownUid
+            } else {
+                PreviewOwnerKindDto.KnownApp(packageName = packageName, installed = true)
+            }
+            val result = RoutePreviewEvaluator.preview(
+                bridge = NativeRoutePreviewBridge,
+                sessionId = null,
+                ownPackageName = ownPackage,
+                source = PreviewSourceDto.DRAFT_PROFILE,
+                profile = capturedProfile,
+                networkState = netState,
+                owner = owner,
+                protocol = "tcp",
+                destination = PreviewDestinationKindDto.PUBLIC_V4,
+                domain = cleanDomain,
+            )
+            _domainPreview.value = result
+        }
+    }
+
+    fun runNetworkCalibration(
+        mode: AvailabilityDiagMode = AvailabilityDiagMode.FULL,
+        overrideProfile: ProfileConfig? = null,
+        overrideConsents: PrivacyConsentState? = null,
+        onFinished: ((Boolean) -> Unit)? = null,
+    ) {
+        if (_calibration.value.inProgress) return
+        val phys = detectPhysicalNetworkNow()
+        _livePhysicalNetwork.value = phys
+        calibrationJob?.cancel()
+        _calibration.value = _calibration.value.copy(
+            inProgress = true,
+            progressPct = 3,
+            stage = "doh",
+        )
+        calibrationJob = viewModelScope.launch(Dispatchers.IO) {
+            val profileSnap = overrideProfile ?: _profile.value
+            val consentsSnap = overrideConsents ?: _privacyConsents.value
+            val compat = profileSnap.nodes
+                .firstOrNull { it.enabled && it.kind is NodeKind.LocalCompat }
+                ?.kind as? NodeKind.LocalCompat ?: NodeKind.LocalCompat()
+            val req = AutonomousStrategyPlanner.buildDiagnosticsRequest(
+                profile = profileSnap,
+                consents = consentsSnap,
+                compat = compat,
+                mode = mode,
+                cachedHint = null,
+            )
+            val secretsJson = when (
+                val exp = secretStore.exportForNativeChecked(ProfileSanitizer.collectSecretRefs(profileSnap))
+            ) {
+                is SecretExportResult.Ok -> BootfiJson.encodeToString(exp.bundle)
+                is SecretExportResult.Incomplete -> "{}"
+            }
+            val callbacks = object : NativeCallbacks {
+                override fun protectSocket(fd: Int): Boolean =
+                    BootfiVpnService.protectSocketIfRunning(fd)
+
+                override fun getConnectionOwnerUid(
+                    protocol: Int,
+                    srcIp: String,
+                    srcPort: Int,
+                    dstIp: String,
+                    dstPort: Int,
+                ): Int = -1
+
+                override fun getPackageForUid(uid: Int): String = ""
+                override fun onEngineEvent(eventJson: String) {
+                    val prog = runCatching {
+                        BootfiJson.decodeFromString<DiagProgressEventDto>(eventJson)
+                    }.getOrNull() ?: return
+                    if (prog.event == "diag_progress") {
+                        _calibration.value = _calibration.value.copy(
+                            progressPct = prog.progressPct.coerceIn(0, 100),
+                            stage = prog.stage.ifBlank { _calibration.value.stage },
+                        )
+                    }
+                }
+            }
+            val raw = runCatching {
+                NativeEngine.nativeRunDiagnosticsWithSecrets(
+                    BootfiJson.encodeToString(req),
+                    secretsJson,
+                    callbacks,
+                )
+            }.getOrNull()
+            val parsed = raw?.let {
+                runCatching { BootfiJson.decodeFromString<AvailabilityDiagReportDto>(it) }.getOrNull()
+            }
+            val nowMs = System.currentTimeMillis()
+            if (parsed != null && parsed.ok) {
+                _availabilityDiagReport.value = parsed
+                val resolvedMap = parsed.summary.resolvedServiceStrategies
+                if (resolvedMap.isNotEmpty() && overrideProfile == null) {
+                    val updatedDomainProfiles = profileSnap.domainProfiles.map { dp ->
+                        dp.copy(
+                            rules = dp.rules.map { r ->
+                                val res = resolvedMap["${dp.id}:${r.id}"]
+                                if (res != null) r.copy(resolvedBinding = res) else r
+                            },
+                        )
+                    }
+                    withContext(Dispatchers.Main) {
+                        applyProfileUpdate(_profile.value.copy(domainProfiles = updatedDomainProfiles))
+                    }
+                }
+                val (_, learned) = AutonomousStrategyPlanner.buildLearnedAndNodesFromReport(
+                    profile = profileSnap,
+                    report = parsed,
+                    nowMs = nowMs,
+                )
+                val netKey = phys.networkKey
+                    ?: NetworkStrategyKey.fromNetworkState(phys.transport, phys.dnsServers)
+                val remember = consentsSnap.rememberNetworkStrategies
+                if (netKey != null) {
+                    val updatedConsents = profileRepo.updatePrivacyConsents {
+                        it.copy(lastActiveProbeMs = nowMs)
+                    }
+                    _privacyConsents.value = updatedConsents
+                    knowledgeStore.setPersistenceEnabled(remember)
+                    knowledgeStore.put(
+                        entry = NetworkKnowledgeEntryV2(
+                            networkKey = netKey,
+                            desyncMode = learned.desyncMode,
+                            categoryModes = learned.categoryModes,
+                            tcpMss = learned.tcpMss,
+                            telegramDcIps = learned.telegramDcIps,
+                            updatedAtMs = nowMs,
+                            elapsedMs = parsed.elapsedMs.toLong(),
+                            directOkCount = learned.directOkCount,
+                            bypassOkCount = learned.bypassOkCount,
+                            blockedCount = learned.blockedCount,
+                            serviceStatuses = learned.serviceStatuses,
+                            resolvedServiceStrategies = learned.resolvedServiceStrategies,
+                            workingSmartDns = learned.workingSmartDns,
+                            confidence = NetworkConfidence.CONTINUOUS_LINK,
+                        ),
+                        rememberPersistent = remember,
+                        nowMs = nowMs,
+                    )
+                    if (remember) {
+                        profileRepo.saveLearnedNetworkStrategy(netKey, learned)
+                    }
+                    _learnedNetworksCount.value = knowledgeStore.count(remember, nowMs)
+                }
+                _calibration.value = _calibration.value.copy(
+                    inProgress = false,
+                    progressPct = 100,
+                    stage = "done",
+                    lastReport = parsed,
+                    calibratedWifiAtMs = if (phys.kind == PhysicalNetworkKind.WIFI) nowMs else _calibration.value.calibratedWifiAtMs,
+                    calibratedCellularAtMs = if (phys.kind == PhysicalNetworkKind.CELLULAR) nowMs else _calibration.value.calibratedCellularAtMs,
+                )
+                withContext(Dispatchers.Main) {
+                    pushToast(
+                        title = appStr(R.string.calibration_done_title),
+                        detail = appStr(
+                            R.string.avail_diag_counts_fmt,
+                            parsed.summary.directOkCount,
+                            parsed.summary.bypassOkCount,
+                            parsed.summary.blockedCount,
+                        ),
+                        tone = if (parsed.summary.blockedCount == 0) ToastTone.OK else ToastTone.WARN,
+                    )
+                    onFinished?.invoke(true)
+                }
+            } else {
+                _calibration.value = _calibration.value.copy(
+                    inProgress = false,
+                    progressPct = 0,
+                    stage = "error",
+                    lastReport = parsed,
+                )
+                withContext(Dispatchers.Main) {
+                    pushToast(
+                        title = appStr(R.string.calibration_failed_title),
+                        detail = parsed?.error?.let { BootfiErrorTranslator.translateError(it, isRussianUi()) },
+                        tone = ToastTone.ERR,
+                    )
+                    onFinished?.invoke(false)
+                }
+            }
+        }
+    }
+
+    fun completeOnboardingWithProfiles(
+        enabledProfileIds: Set<String>,
+        allowSmartDns: Boolean,
+        startVpn: Boolean = false,
+        onRequestPermission: (Intent) -> Unit = {},
+    ) {
+        val cur = _profile.value
+        val updatedProfiles = cur.domainProfiles.map { dp ->
+            dp.copy(enabled = dp.id in enabledProfileIds)
+        }
+        val nextConsents = _privacyConsents.value.copy(allowSmartDnsRelay = allowSmartDns)
+        completeOnboardingDraft(
+            draftProfile = cur.copy(domainProfiles = updatedProfiles),
+            draftConsents = nextConsents,
+            startVpn = startVpn,
+            onRequestPermission = onRequestPermission,
+        )
     }
 }

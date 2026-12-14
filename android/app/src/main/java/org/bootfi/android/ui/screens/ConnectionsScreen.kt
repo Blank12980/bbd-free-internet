@@ -75,9 +75,11 @@ import org.bootfi.android.data.BootfiErrorTranslator
 import org.bootfi.android.model.NodeConfig
 import org.bootfi.android.model.NodeHealthBadge
 import org.bootfi.android.model.NodeKind
+import org.bootfi.android.model.TcpDesyncMode
 import org.bootfi.android.ui.MainUiState
 import org.bootfi.android.ui.components.InlineStatusTag
 import org.bootfi.android.ui.components.NodesSkeleton
+import org.bootfi.android.ui.components.QuietChip
 import org.bootfi.android.ui.components.QuietEmptyState
 import org.bootfi.android.ui.components.QuietProgressBar
 import org.bootfi.android.ui.components.QuietRow
@@ -91,7 +93,7 @@ import org.bootfi.android.ui.theme.BootfiMonoStyle
 import org.bootfi.android.ui.theme.LocalBootfiColors
 import java.util.UUID
 
-private enum class NewNodeType { WIREGUARD, SOCKS5, HTTPS, HTTP }
+private enum class NewNodeType { WIREGUARD, SOCKS5, HTTPS, HTTP, WSS_RELAY }
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
@@ -103,6 +105,16 @@ fun ConnectionsScreen(
     onProbeNode: (NodeConfig) -> Unit,
     onProbeAllNodes: () -> Unit,
     onSaveNode: (NodeConfig, Map<String, String>) -> Unit,
+    onSaveWssRelay: (
+        existingId: String?,
+        name: String,
+        url: String,
+        authToken: String?,
+        clearToken: Boolean,
+        sniOverride: String?,
+        desyncMode: TcpDesyncMode,
+        allowIpv6: Boolean,
+    ) -> Unit = { _, _, _, _, _, _, _, _ -> },
     onGetSecret: (String?) -> String,
     onGetSecretStatus: (String?) -> SecretReadResult = { SecretReadResult.Missing },
     onImportNodeText: (String) -> Boolean,
@@ -252,6 +264,7 @@ fun ConnectionsScreen(
                                 is NodeKind.Socks5 -> k.passwordRef != null && k.passwordRef in state.missingSecretRefs
                                 is NodeKind.HttpProxy -> k.passwordRef != null && k.passwordRef in state.missingSecretRefs
                                 is NodeKind.HttpsProxy -> k.passwordRef != null && k.passwordRef in state.missingSecretRefs
+                                is NodeKind.WssRelay -> k.authTokenRef != null && k.authTokenRef in state.missingSecretRefs
                                 else -> false
                             }
                             if (nodeMissingKey) {
@@ -608,6 +621,11 @@ fun ConnectionsScreen(
                 initial = editingNode,
                 onGetSecret = onGetSecret,
                 onGetSecretStatus = onGetSecretStatus,
+                onSaveWssRelay = { existingId, name, url, authToken, clearToken, sniOverride, desyncMode, allowIpv6 ->
+                    onSaveWssRelay(existingId, name, url, authToken, clearToken, sniOverride, desyncMode, allowIpv6)
+                    showEditorSheet = false
+                    editingNode = null
+                },
                 onSave = { node, secretsMap ->
                     onSaveNode(node, secretsMap)
                     showEditorSheet = false
@@ -691,11 +709,22 @@ private fun buildCapSummary(tcp: Boolean, udp: Boolean, ipv6: Boolean, enc: Bool
         if (enc) add("Encrypted")
     }.joinToString(" · ")
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun NodeEditorSheetContent(
     initial: NodeConfig?,
     onGetSecret: (String?) -> String,
     onGetSecretStatus: (String?) -> SecretReadResult,
+    onSaveWssRelay: (
+        existingId: String?,
+        name: String,
+        url: String,
+        authToken: String?,
+        clearToken: Boolean,
+        sniOverride: String?,
+        desyncMode: TcpDesyncMode,
+        allowIpv6: Boolean,
+    ) -> Unit = { _, _, _, _, _, _, _, _ -> },
     onSave: (NodeConfig, Map<String, String>) -> Unit,
 ) {
     val colors = LocalBootfiColors.current
@@ -706,6 +735,7 @@ private fun NodeEditorSheetContent(
         is NodeKind.Socks5 -> NewNodeType.SOCKS5
         is NodeKind.HttpsProxy -> NewNodeType.HTTPS
         is NodeKind.HttpProxy -> NewNodeType.HTTP
+        is NodeKind.WssRelay -> NewNodeType.WSS_RELAY
         else -> NewNodeType.WIREGUARD
     }
     var type by remember { mutableStateOf(initType) }
@@ -766,6 +796,7 @@ private fun NodeEditorSheetContent(
         is NodeKind.Socks5 -> k.passwordRef
         is NodeKind.HttpProxy -> k.passwordRef
         is NodeKind.HttpsProxy -> k.passwordRef
+        is NodeKind.WssRelay -> k.authTokenRef
         else -> null
     }
     val pwStatus = remember(initPwRef) { onGetSecretStatus(initPwRef) }
@@ -784,8 +815,19 @@ private fun NodeEditorSheetContent(
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
+    val initWss = initial?.kind as? NodeKind.WssRelay
+    var wssUrl by remember { mutableStateOf(initWss?.url.orEmpty()) }
+    var clearWssToken by remember { mutableStateOf(false) }
+    var wssDesyncMode by remember { mutableStateOf(initWss?.desyncMode ?: TcpDesyncMode.AUTO) }
+
     var sniOverride by remember {
-        mutableStateOf((initial?.kind as? NodeKind.HttpsProxy)?.sniOverride.orEmpty())
+        mutableStateOf(
+            when (val k = initial?.kind) {
+                is NodeKind.HttpsProxy -> k.sniOverride.orEmpty()
+                is NodeKind.WssRelay -> k.sniOverride.orEmpty()
+                else -> ""
+            },
+        )
     }
     var allowIpv6 by remember {
         mutableStateOf(
@@ -793,6 +835,7 @@ private fun NodeEditorSheetContent(
                 is NodeKind.Socks5 -> k.allowIpv6
                 is NodeKind.HttpProxy -> k.allowIpv6
                 is NodeKind.HttpsProxy -> k.allowIpv6
+                is NodeKind.WssRelay -> k.allowIpv6
                 else -> false
             },
         )
@@ -819,6 +862,7 @@ private fun NodeEditorSheetContent(
 
     val errHostPort = stringResource(R.string.field_err_host_port)
     val errWgPub = stringResource(R.string.field_err_wg_pub)
+    val errWssUrl = stringResource(R.string.field_err_wss_url)
 
     Column(
         modifier = Modifier
@@ -834,20 +878,35 @@ private fun NodeEditorSheetContent(
         )
 
         if (initial == null) {
-            QuietSegmentedRow(
-                items = NewNodeType.entries.map { it to it.name },
-                selected = type,
-                onSelect = { t ->
-                    type = t
-                    port = when (t) {
-                        NewNodeType.WIREGUARD -> "51820"
-                        NewNodeType.SOCKS5 -> "1080"
-                        NewNodeType.HTTPS -> "443"
-                        NewNodeType.HTTP -> "8080"
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                NewNodeType.entries.forEach { t ->
+                    val label = when (t) {
+                        NewNodeType.WIREGUARD -> "WireGuard"
+                        NewNodeType.SOCKS5 -> "SOCKS5"
+                        NewNodeType.HTTPS -> "HTTPS"
+                        NewNodeType.HTTP -> "HTTP"
+                        NewNodeType.WSS_RELAY -> "WSS Relay"
                     }
-                    validationError = null
-                },
-            )
+                    QuietChip(
+                        label = label,
+                        selected = type == t,
+                        onClick = {
+                            type = t
+                            port = when (t) {
+                                NewNodeType.WIREGUARD -> "51820"
+                                NewNodeType.SOCKS5 -> "1080"
+                                NewNodeType.HTTPS -> "443"
+                                NewNodeType.HTTP -> "8080"
+                                NewNodeType.WSS_RELAY -> "443"
+                            }
+                            validationError = null
+                        },
+                    )
+                }
+            }
         }
 
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -868,23 +927,35 @@ private fun NodeEditorSheetContent(
             )
         }
 
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        if (type == NewNodeType.WSS_RELAY) {
             OutlinedTextField(
-                value = host,
-                onValueChange = { host = it },
-                label = { Text(stringResource(R.string.field_host)) },
+                value = wssUrl,
+                onValueChange = { wssUrl = it },
+                label = { Text(stringResource(R.string.field_wss_url)) },
+                placeholder = { Text("wss://relay.example.com/tunnel") },
                 textStyle = BootfiMonoStyle,
-                modifier = Modifier.weight(1.4f),
+                modifier = Modifier.fillMaxWidth(),
                 singleLine = true,
             )
-            OutlinedTextField(
-                value = port,
-                onValueChange = { port = it },
-                label = { Text(stringResource(R.string.field_port)) },
-                textStyle = BootfiMonoStyle,
-                modifier = Modifier.weight(0.8f),
-                singleLine = true,
-            )
+        } else {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedTextField(
+                    value = host,
+                    onValueChange = { host = it },
+                    label = { Text(stringResource(R.string.field_host)) },
+                    textStyle = BootfiMonoStyle,
+                    modifier = Modifier.weight(1.4f),
+                    singleLine = true,
+                )
+                OutlinedTextField(
+                    value = port,
+                    onValueChange = { port = it },
+                    label = { Text(stringResource(R.string.field_port)) },
+                    textStyle = BootfiMonoStyle,
+                    modifier = Modifier.weight(0.8f),
+                    singleLine = true,
+                )
+            }
         }
 
         if (type == NewNodeType.WIREGUARD) {
@@ -1104,6 +1175,87 @@ private fun NodeEditorSheetContent(
                     Text(stringResource(R.string.wg_awg_randomize), color = colors.accentFg)
                 }
             }
+        } else if (type == NewNodeType.WSS_RELAY) {
+            OutlinedTextField(
+                value = sniOverride,
+                onValueChange = { sniOverride = it },
+                label = { Text(stringResource(R.string.field_sni_override)) },
+                textStyle = BootfiMonoStyle,
+                modifier = Modifier.fillMaxWidth(),
+                singleLine = true,
+            )
+            val tokStatusText = when {
+                clearWssToken -> stringResource(R.string.secret_status_unset)
+                password.isNotBlank() -> stringResource(R.string.secret_status_replace)
+                pwStatus is SecretReadResult.Present -> stringResource(R.string.secret_status_saved)
+                pwStatus is SecretReadResult.TemporarilyUnavailable || pwStatus is SecretReadResult.Corrupted ->
+                    stringResource(R.string.secret_status_unavailable)
+                else -> stringResource(R.string.secret_status_unset)
+            }
+            OutlinedTextField(
+                value = password,
+                onValueChange = {
+                    password = it
+                    if (it.isNotBlank()) clearWssToken = false
+                },
+                label = { Text(stringResource(R.string.field_wss_token_opt)) },
+                supportingText = { Text(tokStatusText, style = BootfiMonoStyle, color = colors.fgMuted) },
+                textStyle = BootfiMonoStyle,
+                visualTransformation = if (showSecret) VisualTransformation.None else PasswordVisualTransformation(),
+                trailingIcon = {
+                    IconButton(onClick = {
+                        if (!showSecret && password.isEmpty() && pwStatus is SecretReadResult.Present) {
+                            password = onGetSecret(initPwRef)
+                        }
+                        showSecret = !showSecret
+                    }) {
+                        Icon(
+                            imageVector = if (showSecret) Icons.Outlined.VisibilityOff else Icons.Outlined.Visibility,
+                            contentDescription = null,
+                        )
+                    }
+                },
+                modifier = Modifier.fillMaxWidth(),
+                singleLine = true,
+            )
+            if (initPwRef != null) {
+                QuietSwitchRow(
+                    title = stringResource(R.string.field_wss_clear_token),
+                    checked = clearWssToken,
+                    onCheckedChange = {
+                        clearWssToken = it
+                        if (it) password = ""
+                    },
+                )
+            }
+            QuietSwitchRow(
+                title = stringResource(R.string.field_allow_ipv6),
+                checked = allowIpv6,
+                onCheckedChange = { allowIpv6 = it },
+            )
+            Text(
+                text = stringResource(R.string.field_wss_desync_mode),
+                style = MaterialTheme.typography.labelMedium,
+                color = colors.fgMuted,
+            )
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                listOf(
+                    TcpDesyncMode.AUTO,
+                    TcpDesyncMode.SPLIT,
+                    TcpDesyncMode.RAW_SPLIT,
+                    TcpDesyncMode.DISORDER,
+                    TcpDesyncMode.OOB,
+                ).forEach { mode ->
+                    QuietChip(
+                        label = mode.name.lowercase(),
+                        selected = wssDesyncMode == mode,
+                        onClick = { wssDesyncMode = mode },
+                    )
+                }
+            }
         } else {
             if (type == NewNodeType.HTTPS) {
                 OutlinedTextField(
@@ -1198,6 +1350,26 @@ private fun NodeEditorSheetContent(
 
         Button(
             onClick = {
+                if (type == NewNodeType.WSS_RELAY) {
+                    val trimmedUrl = wssUrl.trim()
+                    if (!trimmedUrl.startsWith("wss://", ignoreCase = true) || trimmedUrl.length <= 6) {
+                        validationError = errWssUrl
+                        return@Button
+                    }
+                    validationError = null
+                    val displayName = name.trim().ifBlank { "WSS Relay" }
+                    onSaveWssRelay(
+                        initial?.id,
+                        displayName,
+                        trimmedUrl,
+                        password.trim().ifEmpty { null },
+                        clearWssToken,
+                        sniOverride.trim().ifEmpty { null },
+                        wssDesyncMode,
+                        allowIpv6,
+                    )
+                    return@Button
+                }
                 val trimmedHost = host.trim()
                 val portNum = port.toIntOrNull()
                 if (trimmedHost.isEmpty() || portNum == null || portNum !in 1..65535) {
@@ -1329,6 +1501,7 @@ private fun NodeEditorSheetContent(
                             allowInsecurePlaintextAuth = allowPlaintextAuth,
                         )
                     }
+                    NewNodeType.WSS_RELAY -> NodeKind.WssRelay(url = wssUrl.trim())
                 }
 
                 onSave(
@@ -1375,4 +1548,5 @@ private fun describeNode(node: NodeConfig): String = when (val k = node.kind) {
         "SOCKS5 ${k.host}:${k.port} (UDP=${k.udpAssociate}, RemoteDNS=${k.remoteDns})"
     is NodeKind.HttpProxy -> "HTTP CONNECT ${k.host}:${k.port}"
     is NodeKind.HttpsProxy -> "HTTPS CONNECT ${k.host}:${k.port}"
+    is NodeKind.WssRelay -> "WSS Relay · ${k.url}"
 }

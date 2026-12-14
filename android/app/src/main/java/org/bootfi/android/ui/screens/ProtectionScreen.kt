@@ -67,6 +67,7 @@ fun ProtectionScreen(
     onSetStartOnBoot: (Boolean) -> Unit,
     onSetMandatoryTunnelDefault: (Boolean) -> Unit,
     onNavigateConnections: () -> Unit,
+    onOpenManualApps: () -> Unit = {},
     onOpenPrivacyCenter: () -> Unit = {},
 ) {
     val colors = LocalBootfiColors.current
@@ -515,6 +516,11 @@ fun ProtectionScreen(
                 color = colors.warnFg,
             )
         }
+        QuietRow(
+            title = stringResource(R.string.profiles_manual_apps_title),
+            subtitle = stringResource(R.string.profiles_manual_apps_desc_fmt, state.profile.appRules.size),
+            onClick = onOpenManualApps,
+        )
         QuietRow(
             title = stringResource(R.string.privacy_center_open),
             subtitle = stringResource(R.string.privacy_center_open_sub),

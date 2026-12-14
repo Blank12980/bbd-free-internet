@@ -65,6 +65,7 @@ async fn main() {
             quality: QualityProfile::Default,
             allow_direct: true,
             allowed_nodes: Vec::new(),
+            dns_override: None,
         },
     );
     profile.app_rules.insert(
@@ -74,6 +75,7 @@ async fn main() {
             quality: QualityProfile::Default,
             allow_direct: false,
             allowed_nodes: vec!["wg1".to_string()],
+            dns_override: None,
         },
     );
     let mut secrets = SecretBundle::default();

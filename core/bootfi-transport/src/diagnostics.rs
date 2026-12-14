@@ -1,8 +1,13 @@
+use crate::diag_l7::{
+    filter_working_smart_dns, parse_desync_strategy_name, probe_target_via_external_node,
+    probe_target_via_smart_dns, probe_tls_http_l7, L7ProbeSpec,
+};
 use crate::dns::{build_dns_query, extract_dns_answers, resolve_dns_doh};
 use crate::error::TransportError;
 use crate::local_compat::{
-    strategy_name, strategy_tcp_mss, strategy_tcp_window_clamp, strategy_to_desync_mode,
-    DesyncFirstWriteStream, DesyncStrategy, WAVE1_STRATEGIES, WAVE2_STRATEGIES,
+    resolve_strategy, strategy_name, strategy_tcp_mss, strategy_tcp_window_clamp,
+    strategy_to_desync_mode, DesyncFirstWriteStream, DesyncStrategy, WAVE1_STRATEGIES,
+    WAVE2_STRATEGIES,
 };
 use crate::socket::{
     bind_udp_protected, connect_tcp_protected, connect_tcp_protected_with_opts, SharedProtector,
@@ -16,8 +21,9 @@ use crate::telegram_ws::{
 use crate::tls::{connect_tls_stream, TlsClientProfile};
 use bootfi_model::{
     is_private_or_lan_ip, AvailabilityDiagMode, AvailabilityDiagReport, AvailabilityDiagRequest,
-    AvailabilityDiagSummary, DiagProgressEvent, LocalCompatProfile, ServiceCheckStatus,
-    ServiceTargetReport, StrategyProbeResult, TcpDesyncMode,
+    AvailabilityDiagSummary, BlockRootCause, DiagProgressEvent, DomainProfileConfig,
+    DomainRouteAction, DomainStrategyMethod, LocalCompatProfile, NodeKind, ResolvedDomainStrategy,
+    SecretBundle, ServiceCheckStatus, ServiceTargetReport, StrategyProbeResult, TcpDesyncMode,
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -30,7 +36,7 @@ use tokio::task::JoinSet;
 
 pub type DiagProgressSink = Arc<dyn Fn(DiagProgressEvent) + Send + Sync>;
 
-const MAX_PARALLEL_PROBES: usize = 36;
+const MAX_PARALLEL_PROBES: usize = 24;
 const BODY_PROBE_CAP_BYTES: usize = 20_480;
 
 #[derive(Clone, Copy)]
@@ -46,6 +52,158 @@ struct TargetSpec {
     check_body_probe: bool,
     check_quic: bool,
     check_ws_upgrade: bool,
+}
+
+#[derive(Clone)]
+struct DynTargetSpec {
+    id: String,
+    category: String,
+    label: String,
+    host: String,
+    port: u16,
+    is_tls: bool,
+    fixed_ip: Option<[u8; 4]>,
+    check_http80: bool,
+    check_body_probe: bool,
+    check_quic: bool,
+    check_ws_upgrade: bool,
+    profile_id: Option<String>,
+    service_id: Option<String>,
+    strategy_chain: Vec<DomainStrategyMethod>,
+    l7_spec: Option<L7ProbeSpec>,
+}
+
+impl From<TargetSpec> for DynTargetSpec {
+    fn from(s: TargetSpec) -> Self {
+        Self {
+            id: s.id.to_string(),
+            category: s.category.to_string(),
+            label: s.label.to_string(),
+            host: s.host.to_string(),
+            port: s.port,
+            is_tls: s.is_tls,
+            fixed_ip: s.fixed_ip,
+            check_http80: s.check_http80,
+            check_body_probe: s.check_body_probe,
+            check_quic: s.check_quic,
+            check_ws_upgrade: s.check_ws_upgrade,
+            profile_id: None,
+            service_id: None,
+            strategy_chain: Vec::new(),
+            l7_spec: None,
+        }
+    }
+}
+
+fn build_targets_from_domain_profiles(
+    profiles: &[DomainProfileConfig],
+    mode: AvailabilityDiagMode,
+) -> Vec<DynTargetSpec> {
+    let mut out = Vec::new();
+    let mut seen_keys = HashSet::new();
+
+    for prof in profiles {
+        if !prof.enabled {
+            continue;
+        }
+        let chain = if prof.strategy_chain.is_empty() {
+            vec![
+                DomainStrategyMethod::Direct,
+                DomainStrategyMethod::DpiDesync,
+                DomainStrategyMethod::UserProxy,
+                DomainStrategyMethod::WssRelay,
+                DomainStrategyMethod::SmartDns,
+                DomainStrategyMethod::SmartDnsWithDesync,
+            ]
+        } else {
+            prof.strategy_chain.clone()
+        };
+
+        for rule in &prof.rules {
+            if !rule.enabled || matches!(rule.action, DomainRouteAction::Block) {
+                continue;
+            }
+            if rule.probes.is_empty() {
+                if let Some(first_domain) = rule.domains.first() {
+                    let norm = first_domain
+                        .trim()
+                        .trim_start_matches("*.")
+                        .to_ascii_lowercase();
+                    if norm.is_empty() || !seen_keys.insert(norm.clone()) {
+                        continue;
+                    }
+                    out.push(DynTargetSpec {
+                        id: format!("{}_{}", prof.id, rule.id),
+                        category: rule.id.clone(),
+                        label: rule.label.clone(),
+                        host: norm,
+                        port: 443,
+                        is_tls: true,
+                        fixed_ip: None,
+                        check_http80: false,
+                        check_body_probe: false,
+                        check_quic: false,
+                        check_ws_upgrade: rule.telegram_ws_bridge,
+                        profile_id: Some(prof.id.clone()),
+                        service_id: Some(rule.id.clone()),
+                        strategy_chain: chain.clone(),
+                        l7_spec: Some(L7ProbeSpec {
+                            http_path: "/".to_string(),
+                            ok_http_statuses: Vec::new(),
+                            geo_block_markers: Vec::new(),
+                            check_geo_block: false,
+                            check_body_20kb: false,
+                        }),
+                    });
+                }
+                continue;
+            }
+
+            let probe_limit = if mode == AvailabilityDiagMode::Quick {
+                2
+            } else {
+                rule.probes.len()
+            };
+            for (p_idx, probe) in rule.probes.iter().take(probe_limit).enumerate() {
+                let norm_host = probe.host.trim().to_ascii_lowercase();
+                if norm_host.is_empty() {
+                    continue;
+                }
+                let dedup_key = format!("{}:{}", norm_host, probe.port);
+                if !seen_keys.insert(dedup_key) {
+                    continue;
+                }
+                let fixed_ip = norm_host.parse::<Ipv4Addr>().ok().map(|v4| v4.octets());
+                let suffix = if p_idx == 0 {
+                    String::new()
+                } else {
+                    format!("_{}", p_idx + 1)
+                };
+                out.push(DynTargetSpec {
+                    id: format!("{}_{}{}", prof.id, rule.id, suffix),
+                    category: rule.id.clone(),
+                    label: if p_idx == 0 {
+                        rule.label.clone()
+                    } else {
+                        format!("{} ({})", rule.label, probe.host)
+                    },
+                    host: norm_host,
+                    port: probe.port,
+                    is_tls: probe.is_tls,
+                    fixed_ip,
+                    check_http80: false,
+                    check_body_probe: probe.check_body_20kb,
+                    check_quic: probe.check_quic,
+                    check_ws_upgrade: probe.check_ws_upgrade,
+                    profile_id: Some(prof.id.clone()),
+                    service_id: Some(rule.id.clone()),
+                    strategy_chain: chain.clone(),
+                    l7_spec: probe.is_tls.then(|| L7ProbeSpec::from(probe)),
+                });
+            }
+        }
+    }
+    out
 }
 
 const QUICK_TARGETS: &[TargetSpec] = &[
@@ -605,6 +763,12 @@ async fn probe_base_host(
         .is_ok()
 }
 
+struct StrategyAttemptOutcome {
+    probe: StrategyProbeResult,
+    l7_root_cause: Option<BlockRootCause>,
+    strategy: DesyncStrategy,
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn probe_single_strategy(
     ip: IpAddr,
@@ -614,12 +778,13 @@ async fn probe_single_strategy(
     strategy: DesyncStrategy,
     do_body_probe: bool,
     do_ws_upgrade: bool,
+    l7_spec: Option<L7ProbeSpec>,
     ws_request_path: Option<String>,
     ws_target_hdr: Option<String>,
     timeout: Duration,
     sem: Arc<Semaphore>,
     protector: SharedProtector,
-) -> StrategyProbeResult {
+) -> StrategyAttemptOutcome {
     let sname = strategy_name(strategy).to_string();
     let _permit = sem.acquire().await.ok();
     let started = Instant::now();
@@ -637,12 +802,16 @@ async fn probe_single_strategy(
     {
         Ok(s) => s,
         Err(e) => {
-            return StrategyProbeResult {
-                strategy: sname,
-                ok: false,
-                tls_rtt_ms: None,
-                body_ok: None,
-                error: Some(e.to_string()),
+            return StrategyAttemptOutcome {
+                probe: StrategyProbeResult {
+                    strategy: sname,
+                    ok: false,
+                    tls_rtt_ms: None,
+                    body_ok: None,
+                    error: Some(e.to_string()),
+                },
+                l7_root_cause: None,
+                strategy,
             };
         }
     };
@@ -654,19 +823,35 @@ async fn probe_single_strategy(
     match connect_tls_stream(wrapped, &host, &tls_profile, timeout).await {
         Ok(mut tls) => {
             let tls_ms = started.elapsed().as_millis() as u32;
-            let body_ok = if do_body_probe {
+            let mut body_ok = None;
+            let mut l7_root_cause = None;
+            let mut l7_ok = true;
+            let mut err_msg = None;
+
+            if let Some(ref l7) = l7_spec {
+                let l7_out =
+                    probe_tls_http_l7(&mut tls, &host, l7, Duration::from_millis(2200)).await;
+                if l7.check_body_20kb {
+                    body_ok = Some(
+                        !l7_out.stalled_16k
+                            && l7_out.root_cause != BlockRootCause::PathDpi16kThrottle,
+                    );
+                }
+                if !l7_out.ok {
+                    l7_ok = false;
+                    l7_root_cause = Some(l7_out.root_cause);
+                    err_msg = Some(l7_out.detail);
+                }
+            } else if do_body_probe {
                 let (ok, _) =
                     probe_tls_body_20kb(&mut tls, &host, Duration::from_millis(2200)).await;
-                Some(ok)
-            } else {
-                None
-            };
+                body_ok = Some(ok);
+                if !ok {
+                    err_msg = Some("16-20 KB body stalled".to_string());
+                }
+            }
+
             let mut ws_ok = true;
-            let mut err_msg = if body_ok == Some(false) {
-                Some("16-20 KB body stalled".to_string())
-            } else {
-                None
-            };
             if do_ws_upgrade {
                 let path = ws_request_path.as_deref().unwrap_or("/apiws");
                 if let Err(e) = probe_telegram_ws_upgrade_with_path(
@@ -682,21 +867,29 @@ async fn probe_single_strategy(
                     err_msg = Some(format!("WS upgrade failed ({e})"));
                 }
             }
-            let full_ok = body_ok.unwrap_or(true) && ws_ok;
-            StrategyProbeResult {
-                strategy: sname,
-                ok: full_ok,
-                tls_rtt_ms: Some(tls_ms),
-                body_ok,
-                error: if full_ok { None } else { err_msg },
+            let full_ok = body_ok.unwrap_or(true) && l7_ok && ws_ok;
+            StrategyAttemptOutcome {
+                probe: StrategyProbeResult {
+                    strategy: sname,
+                    ok: full_ok,
+                    tls_rtt_ms: Some(tls_ms),
+                    body_ok,
+                    error: if full_ok { None } else { err_msg },
+                },
+                l7_root_cause,
+                strategy,
             }
         }
-        Err(e) => StrategyProbeResult {
-            strategy: sname,
-            ok: false,
-            tls_rtt_ms: None,
-            body_ok: None,
-            error: Some(e.to_string()),
+        Err(e) => StrategyAttemptOutcome {
+            probe: StrategyProbeResult {
+                strategy: sname,
+                ok: false,
+                tls_rtt_ms: None,
+                body_ok: None,
+                error: Some(e.to_string()),
+            },
+            l7_root_cause: None,
+            strategy,
         },
     }
 }
@@ -797,14 +990,18 @@ pub(crate) fn build_interleaved_ws_endpoints(
 /// Discovers up to 3 TCP-443 reachable verified Telegram WebSocket gateway endpoints `(ip, domain)` across
 /// user overrides, proven `*.web.telegram.org` gateways, and DoH A/AAAA records (excluding raw MTProto test DCs).
 async fn discover_telegram_ws_endpoints(
-    spec: &TargetSpec,
+    spec: &DynTargetSpec,
     doh_list: &[WorkingDoh],
     compat: &LocalCompatProfile,
     sem: &Arc<Semaphore>,
     protector: SharedProtector,
 ) -> Vec<(IpAddr, String)> {
     let dc_id: u8 = if spec.id.contains('4') { 4 } else { 2 };
-    let primary_host = spec.host.to_string();
+    let primary_host = if spec.host.contains("web.telegram.org") {
+        spec.host.clone()
+    } else {
+        format!("kws{dc_id}.web.telegram.org")
+    };
     let alt_host = format!("zws{dc_id}.web.telegram.org");
     let planet_host = match dc_id {
         4 => "vesta.web.telegram.org".to_string(),
@@ -981,6 +1178,8 @@ struct DirectStageOutcome {
     resolved_ip: Option<IpAddr>,
     ws_endpoints: Vec<(IpAddr, String)>,
     needs_desync: bool,
+    needs_geo_ip_bypass: bool,
+    combo_desync: Option<DesyncStrategy>,
     port_override: Option<u16>,
     ws_request_path: Option<String>,
     ws_target_hdr: Option<String>,
@@ -1007,7 +1206,24 @@ fn emit_stage_progress(
             strategy: strategy.map(str::to_string),
             rtt_ms: None,
             detail: detail.map(str::to_string),
+            profile_id: None,
+            root_cause: None,
         });
+    }
+}
+
+fn root_cause_token(rc: BlockRootCause) -> &'static str {
+    match rc {
+        BlockRootCause::None => "none",
+        BlockRootCause::DnsPoisoned => "dns_poisoned",
+        BlockRootCause::PathDpiTls => "path_dpi_tls",
+        BlockRootCause::PathDpi16kThrottle => "path_dpi_16k_throttle",
+        BlockRootCause::PathIpBlocked => "path_ip_blocked",
+        BlockRootCause::PathCertMitm => "path_cert_mitm",
+        BlockRootCause::ServiceGeoBlocked => "service_geo_blocked",
+        BlockRootCause::ServiceWafChallenge => "service_waf_challenge",
+        BlockRootCause::BothPathAndService => "both_path_and_service",
+        BlockRootCause::NetworkOffline => "network_offline",
     }
 }
 
@@ -1016,7 +1232,7 @@ fn emit_target_progress(
     stage: &str,
     progress_pct: u8,
     started: Instant,
-    spec: TargetSpec,
+    spec: &DynTargetSpec,
     status: &str,
     report: &ServiceTargetReport,
 ) {
@@ -1038,20 +1254,22 @@ fn emit_target_progress(
             stage: stage.to_string(),
             progress_pct: progress_pct.min(100),
             elapsed_ms: started.elapsed().as_millis() as u32,
-            category: Some(spec.category.to_string()),
-            target_id: Some(spec.id.to_string()),
-            target_label: Some(spec.label.to_string()),
+            category: Some(spec.category.clone()),
+            target_id: Some(spec.id.clone()),
+            target_label: Some(spec.label.clone()),
             status: Some(status.to_string()),
             strategy: report.best_desync.clone(),
             rtt_ms: best_rtt,
             detail: report.detail.clone(),
+            profile_id: spec.profile_id.clone(),
+            root_cause: Some(root_cause_token(report.root_cause).to_string()),
         });
     }
 }
 
 #[allow(clippy::too_many_arguments)]
 async fn probe_telegram_ws_relay_direct(
-    spec: TargetSpec,
+    spec: &DynTargetSpec,
     relay_raw: &str,
     doh_list: &[WorkingDoh],
     compat: &LocalCompatProfile,
@@ -1102,7 +1320,7 @@ async fn probe_telegram_ws_relay_direct(
         return None;
     }
 
-    let relay_path = build_ws_relay_request_path(&relay.base_path, spec.host);
+    let relay_path = build_ws_relay_request_path(&relay.base_path, &spec.host);
     let tls_profile = TlsClientProfile {
         alpn_http11: true,
         ..TlsClientProfile::default()
@@ -1134,7 +1352,7 @@ async fn probe_telegram_ws_relay_direct(
                     &mut tls,
                     &relay.host,
                     &relay_path,
-                    Some(spec.host),
+                    Some(&spec.host),
                     tls_timeout,
                 )
                 .await
@@ -1163,13 +1381,22 @@ async fn probe_telegram_ws_relay_direct(
                             best_desync: Some("ws_relay".to_string()),
                             strategies: Vec::new(),
                             detail: Some(format!("WS Relay 101 OK ({})", relay.host)),
+                            profile_id: spec.profile_id.clone(),
+                            service_id: spec.service_id.clone(),
+                            root_cause: BlockRootCause::PathIpBlocked,
+                            winning_method: Some(DomainStrategyMethod::TelegramWs),
+                            smart_dns_id: None,
+                            backup_smart_dns_id: None,
+                            proxy_node_id: None,
                         },
                         resolved_ip: Some(ip),
                         ws_endpoints: vec![(ip, relay.host)],
                         needs_desync: false,
+                        needs_geo_ip_bypass: false,
+                        combo_desync: None,
                         port_override: Some(relay.port),
                         ws_request_path: Some(relay_path),
-                        ws_target_hdr: Some(spec.host.to_string()),
+                        ws_target_hdr: Some(spec.host.clone()),
                     });
                 }
             }
@@ -1182,7 +1409,7 @@ async fn probe_telegram_ws_relay_direct(
             &mut plain,
             &relay.host,
             &relay_path,
-            Some(spec.host),
+            Some(&spec.host),
             tls_timeout,
         )
         .await
@@ -1214,13 +1441,22 @@ async fn probe_telegram_ws_relay_direct(
                         "Plain WS Relay 101 OK ({}:{})",
                         relay.host, relay.port
                     )),
+                    profile_id: spec.profile_id.clone(),
+                    service_id: spec.service_id.clone(),
+                    root_cause: BlockRootCause::PathIpBlocked,
+                    winning_method: Some(DomainStrategyMethod::TelegramWs),
+                    smart_dns_id: None,
+                    backup_smart_dns_id: None,
+                    proxy_node_id: None,
                 },
                 resolved_ip: Some(ip),
                 ws_endpoints: vec![(ip, relay.host)],
                 needs_desync: false,
+                needs_geo_ip_bypass: false,
+                combo_desync: None,
                 port_override: Some(relay.port),
                 ws_request_path: Some(relay_path),
-                ws_target_hdr: Some(spec.host.to_string()),
+                ws_target_hdr: Some(spec.host.clone()),
             });
         }
 
@@ -1243,7 +1479,7 @@ async fn probe_telegram_ws_relay_direct(
                 &mut wrapped,
                 &relay.host,
                 &relay_path,
-                Some(spec.host),
+                Some(&spec.host),
                 tls_timeout,
             )
             .await
@@ -1275,13 +1511,22 @@ async fn probe_telegram_ws_relay_direct(
                             "Split HTTP WS Relay 101 OK ({}:{})",
                             relay.host, relay.port
                         )),
+                        profile_id: spec.profile_id.clone(),
+                        service_id: spec.service_id.clone(),
+                        root_cause: BlockRootCause::PathIpBlocked,
+                        winning_method: Some(DomainStrategyMethod::TelegramWs),
+                        smart_dns_id: None,
+                        backup_smart_dns_id: None,
+                        proxy_node_id: None,
                     },
                     resolved_ip: Some(ip),
                     ws_endpoints: vec![(ip, relay.host)],
                     needs_desync: false,
+                    needs_geo_ip_bypass: false,
+                    combo_desync: None,
                     port_override: Some(relay.port),
                     ws_request_path: Some(relay_path),
-                    ws_target_hdr: Some(spec.host.to_string()),
+                    ws_target_hdr: Some(spec.host.clone()),
                 });
             }
         }
@@ -1317,20 +1562,29 @@ async fn probe_telegram_ws_relay_direct(
                 best_desync: None,
                 strategies: Vec::new(),
                 detail: Some(format!("WS Relay TLS DPI on {}", relay.host)),
+                profile_id: spec.profile_id.clone(),
+                service_id: spec.service_id.clone(),
+                root_cause: BlockRootCause::PathDpiTls,
+                winning_method: None,
+                smart_dns_id: None,
+                backup_smart_dns_id: None,
+                proxy_node_id: None,
             },
             resolved_ip: Some(first_ip),
             ws_endpoints: ws_eps,
             needs_desync: true,
+            needs_geo_ip_bypass: false,
+            combo_desync: None,
             port_override: Some(relay.port),
             ws_request_path: Some(relay_path),
-            ws_target_hdr: Some(spec.host.to_string()),
+            ws_target_hdr: Some(spec.host.clone()),
         });
     }
     None
 }
 
 async fn probe_telegram_cf_proxy_direct(
-    spec: TargetSpec,
+    spec: &DynTargetSpec,
     compat: &LocalCompatProfile,
     timeout: Duration,
     protector: &dyn SocketProtector,
@@ -1383,10 +1637,19 @@ async fn probe_telegram_cf_proxy_direct(
                 "CF Proxy {} 101 OK ({} @ {})",
                 transport_tag, hit.domain, hit.edge_ip
             )),
+            profile_id: spec.profile_id.clone(),
+            service_id: spec.service_id.clone(),
+            root_cause: BlockRootCause::PathIpBlocked,
+            winning_method: Some(DomainStrategyMethod::TelegramWs),
+            smart_dns_id: None,
+            backup_smart_dns_id: None,
+            proxy_node_id: None,
         },
         resolved_ip: Some(hit.edge_ip),
         ws_endpoints: Vec::new(),
         needs_desync: false,
+        needs_geo_ip_bypass: false,
+        combo_desync: None,
         port_override: Some(if hit.use_tls { 443 } else { 80 }),
         ws_request_path: None,
         ws_target_hdr: None,
@@ -1395,7 +1658,7 @@ async fn probe_telegram_cf_proxy_direct(
 
 #[allow(clippy::too_many_arguments)]
 async fn probe_target_direct_stage(
-    spec: TargetSpec,
+    spec: DynTargetSpec,
     mode: AvailabilityDiagMode,
     base_internet_ok: bool,
     doh_list: Vec<WorkingDoh>,
@@ -1433,7 +1696,7 @@ async fn probe_target_direct_stage(
             if base_internet_ok {
                 if let Some(ref relay_url) = compat.telegram_ws_relay_url {
                     if let Some(relay_outcome) = probe_telegram_ws_relay_direct(
-                        spec,
+                        &spec,
                         relay_url,
                         &doh_list,
                         &compat,
@@ -1448,7 +1711,7 @@ async fn probe_target_direct_stage(
                     }
                 }
                 if let Some(cf_outcome) =
-                    probe_telegram_cf_proxy_direct(spec, &compat, tls_timeout, protector.as_ref())
+                    probe_telegram_cf_proxy_direct(&spec, &compat, tls_timeout, protector.as_ref())
                         .await
                 {
                     return cf_outcome;
@@ -1459,10 +1722,10 @@ async fn probe_target_direct_stage(
                     let strat = format!("mtproto_port_{alt_port}");
                     return DirectStageOutcome {
                         report: ServiceTargetReport {
-                            id: spec.id.to_string(),
-                            category: spec.category.to_string(),
-                            label: spec.label.to_string(),
-                            host: spec.host.to_string(),
+                            id: spec.id.clone(),
+                            category: spec.category.clone(),
+                            label: spec.label.clone(),
+                            host: spec.host.clone(),
                             port: alt_port,
                             status: ServiceCheckStatus::OkWithDesync,
                             resolved_ip: Some(alt_ip.to_string()),
@@ -1482,10 +1745,19 @@ async fn probe_target_direct_stage(
                             detail: Some(format!(
                                 "TCP 443 blocked; Telegram MTProto port {alt_port} reachable ({alt_ip})"
                             )),
+                            profile_id: spec.profile_id.clone(),
+                            service_id: spec.service_id.clone(),
+                            root_cause: BlockRootCause::PathIpBlocked,
+                            winning_method: Some(DomainStrategyMethod::TelegramWs),
+                            smart_dns_id: None,
+                            backup_smart_dns_id: None,
+                            proxy_node_id: None,
                         },
                         resolved_ip: Some(alt_ip),
                         ws_endpoints,
                         needs_desync: false,
+                        needs_geo_ip_bypass: false,
+                        combo_desync: None,
                         port_override: Some(alt_port),
                         ws_request_path: None,
                         ws_target_hdr: None,
@@ -1499,10 +1771,10 @@ async fn probe_target_direct_stage(
             };
             return DirectStageOutcome {
                 report: ServiceTargetReport {
-                    id: spec.id.to_string(),
-                    category: spec.category.to_string(),
-                    label: spec.label.to_string(),
-                    host: spec.host.to_string(),
+                    id: spec.id.clone(),
+                    category: spec.category.clone(),
+                    label: spec.label.clone(),
+                    host: spec.host.clone(),
                     port: spec.port,
                     status,
                     resolved_ip: ip_str,
@@ -1523,10 +1795,23 @@ async fn probe_target_direct_stage(
                         "Carrier IP-blocked all Telegram DC subnets (443/5222/80) — set Telegram WS Relay (CF Worker) or external node"
                             .to_string(),
                     ),
+                    profile_id: spec.profile_id.clone(),
+                    service_id: spec.service_id.clone(),
+                    root_cause: if base_internet_ok {
+                        BlockRootCause::PathIpBlocked
+                    } else {
+                        BlockRootCause::NetworkOffline
+                    },
+                    winning_method: None,
+                    smart_dns_id: None,
+                    backup_smart_dns_id: None,
+                    proxy_node_id: None,
                 },
                 resolved_ip: None,
                 ws_endpoints,
                 needs_desync: false,
+                needs_geo_ip_bypass: base_internet_ok,
+                combo_desync: None,
                 port_override: None,
                 ws_request_path: None,
                 ws_target_hdr: None,
@@ -1569,9 +1854,9 @@ async fn probe_target_direct_stage(
                         } else {
                             return DirectStageOutcome {
                                 report: ServiceTargetReport {
-                                    id: spec.id.to_string(),
-                                    category: spec.category.to_string(),
-                                    label: spec.label.to_string(),
+                                    id: spec.id.clone(),
+                                    category: spec.category.clone(),
+                                    label: spec.label.clone(),
                                     host: test_host.clone(),
                                     port: spec.port,
                                     status: ServiceCheckStatus::OkDirect,
@@ -1590,10 +1875,19 @@ async fn probe_target_direct_stage(
                                     best_desync: None,
                                     strategies: Vec::new(),
                                     detail: Some("WS 101 Switching Protocols OK".to_string()),
+                                    profile_id: spec.profile_id.clone(),
+                                    service_id: spec.service_id.clone(),
+                                    root_cause: BlockRootCause::None,
+                                    winning_method: Some(DomainStrategyMethod::Direct),
+                                    smart_dns_id: None,
+                                    backup_smart_dns_id: None,
+                                    proxy_node_id: None,
                                 },
                                 resolved_ip: Some(*test_ip),
                                 ws_endpoints,
                                 needs_desync: false,
+                                needs_geo_ip_bypass: false,
+                                combo_desync: None,
                                 port_override: None,
                                 ws_request_path: None,
                                 ws_target_hdr: None,
@@ -1610,10 +1904,10 @@ async fn probe_target_direct_stage(
 
         return DirectStageOutcome {
             report: ServiceTargetReport {
-                id: spec.id.to_string(),
-                category: spec.category.to_string(),
-                label: spec.label.to_string(),
-                host: spec.host.to_string(),
+                id: spec.id.clone(),
+                category: spec.category.clone(),
+                label: spec.label.clone(),
+                host: spec.host.clone(),
                 port: spec.port,
                 status: ServiceCheckStatus::DpiTlsBlock,
                 resolved_ip: ip_str,
@@ -1631,10 +1925,19 @@ async fn probe_target_direct_stage(
                 best_desync: None,
                 strategies: Vec::new(),
                 detail: direct_err,
+                profile_id: spec.profile_id.clone(),
+                service_id: spec.service_id.clone(),
+                root_cause: BlockRootCause::PathDpiTls,
+                winning_method: None,
+                smart_dns_id: None,
+                backup_smart_dns_id: None,
+                proxy_node_id: None,
             },
             resolved_ip: primary_ip,
             ws_endpoints,
             needs_desync: true,
+            needs_geo_ip_bypass: false,
+            combo_desync: None,
             port_override: None,
             ws_request_path: None,
             ws_target_hdr: None,
@@ -1645,7 +1948,7 @@ async fn probe_target_direct_stage(
         (Some(IpAddr::V4(Ipv4Addr::from(octets))), None, false)
     } else {
         resolve_target_ip(
-            spec.host,
+            &spec.host,
             spec.port,
             &doh_list,
             dns_timeout,
@@ -1660,12 +1963,17 @@ async fn probe_target_direct_stage(
         } else {
             ServiceCheckStatus::DnsBlocked
         };
+        let rc = if status == ServiceCheckStatus::NetworkOffline {
+            BlockRootCause::NetworkOffline
+        } else {
+            BlockRootCause::DnsPoisoned
+        };
         return DirectStageOutcome {
             report: ServiceTargetReport {
-                id: spec.id.to_string(),
-                category: spec.category.to_string(),
-                label: spec.label.to_string(),
-                host: spec.host.to_string(),
+                id: spec.id.clone(),
+                category: spec.category.clone(),
+                label: spec.label.clone(),
+                host: spec.host.clone(),
                 port: spec.port,
                 status,
                 resolved_ip: None,
@@ -1687,10 +1995,19 @@ async fn probe_target_direct_stage(
                 } else {
                     "DNS lookup failed or timed out".to_string()
                 }),
+                profile_id: spec.profile_id.clone(),
+                service_id: spec.service_id.clone(),
+                root_cause: rc,
+                winning_method: None,
+                smart_dns_id: None,
+                backup_smart_dns_id: None,
+                proxy_node_id: None,
             },
             resolved_ip: None,
             ws_endpoints: Vec::new(),
             needs_desync: false,
+            needs_geo_ip_bypass: base_internet_ok,
+            combo_desync: None,
             port_override: None,
             ws_request_path: None,
             ws_target_hdr: None,
@@ -1719,12 +2036,17 @@ async fn probe_target_direct_stage(
             } else {
                 ServiceCheckStatus::NetworkOffline
             };
+            let rc = if base_internet_ok {
+                BlockRootCause::PathIpBlocked
+            } else {
+                BlockRootCause::NetworkOffline
+            };
             return DirectStageOutcome {
                 report: ServiceTargetReport {
-                    id: spec.id.to_string(),
-                    category: spec.category.to_string(),
-                    label: spec.label.to_string(),
-                    host: spec.host.to_string(),
+                    id: spec.id.clone(),
+                    category: spec.category.clone(),
+                    label: spec.label.clone(),
+                    host: spec.host.clone(),
                     port: spec.port,
                     status,
                     resolved_ip: Some(ip_str),
@@ -1742,10 +2064,19 @@ async fn probe_target_direct_stage(
                     best_desync: None,
                     strategies: Vec::new(),
                     detail: Some(format!("TCP port {} unreachable ({e})", spec.port)),
+                    profile_id: spec.profile_id.clone(),
+                    service_id: spec.service_id.clone(),
+                    root_cause: rc,
+                    winning_method: None,
+                    smart_dns_id: None,
+                    backup_smart_dns_id: None,
+                    proxy_node_id: None,
                 },
                 resolved_ip: None,
                 ws_endpoints: Vec::new(),
                 needs_desync: false,
+                needs_geo_ip_bypass: base_internet_ok,
+                combo_desync: None,
                 port_override: None,
                 ws_request_path: None,
                 ws_target_hdr: None,
@@ -1756,10 +2087,10 @@ async fn probe_target_direct_stage(
     if !spec.is_tls {
         return DirectStageOutcome {
             report: ServiceTargetReport {
-                id: spec.id.to_string(),
-                category: spec.category.to_string(),
-                label: spec.label.to_string(),
-                host: spec.host.to_string(),
+                id: spec.id.clone(),
+                category: spec.category.clone(),
+                label: spec.label.clone(),
+                host: spec.host.clone(),
                 port: spec.port,
                 status: ServiceCheckStatus::OkDirect,
                 resolved_ip: Some(ip_str),
@@ -1777,10 +2108,19 @@ async fn probe_target_direct_stage(
                 best_desync: None,
                 strategies: Vec::new(),
                 detail: Some("TCP SYN-ACK OK".to_string()),
+                profile_id: spec.profile_id.clone(),
+                service_id: spec.service_id.clone(),
+                root_cause: BlockRootCause::None,
+                winning_method: Some(DomainStrategyMethod::Direct),
+                smart_dns_id: None,
+                backup_smart_dns_id: None,
+                proxy_node_id: None,
             },
             resolved_ip: Some(ip),
             ws_endpoints: Vec::new(),
             needs_desync: false,
+            needs_geo_ip_bypass: false,
+            combo_desync: None,
             port_override: None,
             ws_request_path: None,
             ws_target_hdr: None,
@@ -1791,7 +2131,7 @@ async fn probe_target_direct_stage(
         if is_full && spec.check_http80 {
             probe_http80(
                 ip,
-                spec.host,
+                &spec.host,
                 Duration::from_millis(1000),
                 protector.as_ref(),
             )
@@ -1812,8 +2152,8 @@ async fn probe_target_direct_stage(
 
     let tls_profile = TlsClientProfile::default();
     let tls_started = Instant::now();
-    let tls_fut = connect_tls_stream(tcp_stream, spec.host, &tls_profile, tls_timeout);
-    let ((http_status, http_dpi_redirect), (quic_ok, quic_rtt_ms), tls_res) =
+    let tls_fut = connect_tls_stream(tcp_stream, &spec.host, &tls_profile, tls_timeout);
+    let ((mut http_status, mut http_dpi_redirect), (quic_ok, quic_rtt_ms), tls_res) =
         tokio::join!(http_fut, quic_fut, tls_fut);
 
     let mut direct_tls_ok = false;
@@ -1822,26 +2162,44 @@ async fn probe_target_direct_stage(
     let mut body_ok = true;
     let mut cert_mitm = false;
     let mut direct_err = None;
+    let mut l7_root_cause = BlockRootCause::None;
 
     match tls_res {
         Ok(mut tls) => {
             direct_tls_ok = true;
             tls_rtt_ms = Some(tls_started.elapsed().as_millis() as u32);
-            if spec.check_body_probe {
+            if let Some(ref l7_spec) = spec.l7_spec {
+                let l7 =
+                    probe_tls_http_l7(&mut tls, &spec.host, l7_spec, Duration::from_millis(2200))
+                        .await;
+                if http_status.is_none() {
+                    http_status = l7.http_status;
+                }
+                http_dpi_redirect = http_dpi_redirect || l7.http_dpi_redirect;
+                body_probe_kb = Some(l7.body_kb);
+                if !l7.ok {
+                    body_ok = false;
+                    l7_root_cause = l7.root_cause;
+                    direct_err = Some(l7.detail);
+                }
+            } else if spec.check_body_probe {
                 let (ok, kb) =
-                    probe_tls_body_20kb(&mut tls, spec.host, Duration::from_millis(2200)).await;
+                    probe_tls_body_20kb(&mut tls, &spec.host, Duration::from_millis(2200)).await;
                 body_ok = ok;
                 body_probe_kb = Some(kb);
                 if !ok {
+                    l7_root_cause = BlockRootCause::PathDpi16kThrottle;
                     direct_err = Some(format!("Body stalled at {kb} KB (16KB throttle)"));
                 }
             }
         }
         Err(TransportError::TlsCert(msg)) => {
             cert_mitm = true;
+            l7_root_cause = BlockRootCause::PathCertMitm;
             direct_err = Some(format!("TLS certificate mismatch/MITM ({msg})"));
         }
         Err(e) => {
+            l7_root_cause = BlockRootCause::PathDpiTls;
             direct_err = Some(format!("TLS handshake failed ({e})"));
         }
     }
@@ -1849,10 +2207,10 @@ async fn probe_target_direct_stage(
     if direct_tls_ok && body_ok {
         return DirectStageOutcome {
             report: ServiceTargetReport {
-                id: spec.id.to_string(),
-                category: spec.category.to_string(),
-                label: spec.label.to_string(),
-                host: spec.host.to_string(),
+                id: spec.id.clone(),
+                category: spec.category.clone(),
+                label: spec.label.clone(),
+                host: spec.host.clone(),
                 port: spec.port,
                 status: ServiceCheckStatus::OkDirect,
                 resolved_ip: Some(ip_str),
@@ -1869,11 +2227,20 @@ async fn probe_target_direct_stage(
                 quic_rtt_ms,
                 best_desync: None,
                 strategies: Vec::new(),
-                detail: Some("Direct TLS OK".to_string()),
+                detail: Some("Direct TLS + L7 OK".to_string()),
+                profile_id: spec.profile_id.clone(),
+                service_id: spec.service_id.clone(),
+                root_cause: BlockRootCause::None,
+                winning_method: Some(DomainStrategyMethod::Direct),
+                smart_dns_id: None,
+                backup_smart_dns_id: None,
+                proxy_node_id: None,
             },
             resolved_ip: Some(ip),
             ws_endpoints: Vec::new(),
             needs_desync: false,
+            needs_geo_ip_bypass: false,
+            combo_desync: None,
             port_override: None,
             ws_request_path: None,
             ws_target_hdr: None,
@@ -1883,10 +2250,10 @@ async fn probe_target_direct_stage(
     if cert_mitm {
         return DirectStageOutcome {
             report: ServiceTargetReport {
-                id: spec.id.to_string(),
-                category: spec.category.to_string(),
-                label: spec.label.to_string(),
-                host: spec.host.to_string(),
+                id: spec.id.clone(),
+                category: spec.category.clone(),
+                label: spec.label.clone(),
+                host: spec.host.clone(),
                 port: spec.port,
                 status: ServiceCheckStatus::CertMitm,
                 resolved_ip: Some(ip_str),
@@ -1904,10 +2271,73 @@ async fn probe_target_direct_stage(
                 best_desync: None,
                 strategies: Vec::new(),
                 detail: direct_err,
+                profile_id: spec.profile_id.clone(),
+                service_id: spec.service_id.clone(),
+                root_cause: BlockRootCause::PathCertMitm,
+                winning_method: None,
+                smart_dns_id: None,
+                backup_smart_dns_id: None,
+                proxy_node_id: None,
             },
             resolved_ip: None,
             ws_endpoints: Vec::new(),
             needs_desync: false,
+            needs_geo_ip_bypass: base_internet_ok,
+            combo_desync: None,
+            port_override: None,
+            ws_request_path: None,
+            ws_target_hdr: None,
+        };
+    }
+
+    // Pure L7 geo-block or WAF refusal (TLS succeeded cleanly, no DPI path block!) -> skip DPI desync!
+    if direct_tls_ok
+        && matches!(
+            l7_root_cause,
+            BlockRootCause::ServiceGeoBlocked | BlockRootCause::ServiceWafChallenge
+        )
+    {
+        let status = if l7_root_cause == BlockRootCause::ServiceWafChallenge {
+            ServiceCheckStatus::WafBlocked
+        } else {
+            ServiceCheckStatus::GeoBlocked
+        };
+        return DirectStageOutcome {
+            report: ServiceTargetReport {
+                id: spec.id.clone(),
+                category: spec.category.clone(),
+                label: spec.label.clone(),
+                host: spec.host.clone(),
+                port: spec.port,
+                status,
+                resolved_ip: Some(ip_str),
+                dns_ms,
+                dns_hijacked,
+                tcp_ok: true,
+                tcp_rtt_ms,
+                tls_ok: Some(true),
+                tls_rtt_ms,
+                http_status,
+                http_dpi_redirect,
+                body_probe_kb,
+                quic_ok,
+                quic_rtt_ms,
+                best_desync: None,
+                strategies: Vec::new(),
+                detail: direct_err,
+                profile_id: spec.profile_id.clone(),
+                service_id: spec.service_id.clone(),
+                root_cause: l7_root_cause,
+                winning_method: None,
+                smart_dns_id: None,
+                backup_smart_dns_id: None,
+                proxy_node_id: None,
+            },
+            resolved_ip: Some(ip),
+            ws_endpoints: Vec::new(),
+            needs_desync: false,
+            needs_geo_ip_bypass: true,
+            combo_desync: None,
             port_override: None,
             ws_request_path: None,
             ws_target_hdr: None,
@@ -1922,10 +2352,10 @@ async fn probe_target_direct_stage(
 
     DirectStageOutcome {
         report: ServiceTargetReport {
-            id: spec.id.to_string(),
-            category: spec.category.to_string(),
-            label: spec.label.to_string(),
-            host: spec.host.to_string(),
+            id: spec.id.clone(),
+            category: spec.category.clone(),
+            label: spec.label.clone(),
+            host: spec.host.clone(),
             port: spec.port,
             status,
             resolved_ip: Some(ip_str),
@@ -1943,21 +2373,36 @@ async fn probe_target_direct_stage(
             best_desync: None,
             strategies: Vec::new(),
             detail: direct_err,
+            profile_id: spec.profile_id.clone(),
+            service_id: spec.service_id.clone(),
+            root_cause: l7_root_cause,
+            winning_method: None,
+            smart_dns_id: None,
+            backup_smart_dns_id: None,
+            proxy_node_id: None,
         },
         resolved_ip: Some(ip),
         ws_endpoints: Vec::new(),
         needs_desync: true,
+        needs_geo_ip_bypass: false,
+        combo_desync: None,
         port_override: None,
         ws_request_path: None,
         ws_target_hdr: None,
     }
 }
 
-/// Runs a single strategy wave (`WAVE1_STRATEGIES` or `WAVE2_STRATEGIES`) for one blocked target
-/// with early exit once enough passing strategies are observed or the wave timeout hits.
+struct WaveExecutionResult {
+    results: Vec<StrategyProbeResult>,
+    winning_ep: Option<(IpAddr, String)>,
+    combo_geo_desync: Option<(DesyncStrategy, BlockRootCause, String)>,
+}
+
+/// Runs a single strategy wave (`WAVE1_STRATEGIES`, `WAVE2_STRATEGIES`, or Wave 0 hot winner)
+/// for one DPI-blocked target with early exit on win or when L7 proves `BothPathAndService`.
 #[allow(clippy::too_many_arguments)]
 async fn run_target_strategy_wave(
-    spec: TargetSpec,
+    spec: DynTargetSpec,
     primary_ip: Option<IpAddr>,
     ws_endpoints: Vec<(IpAddr, String)>,
     port_override: Option<u16>,
@@ -1971,14 +2416,18 @@ async fn run_target_strategy_wave(
     sem: Arc<Semaphore>,
     protector: SharedProtector,
     cancel: Arc<AtomicBool>,
-) -> (Vec<StrategyProbeResult>, Option<(IpAddr, String)>) {
+) -> WaveExecutionResult {
     let mut set = JoinSet::new();
     let endpoints: Vec<(IpAddr, String)> = if spec.check_ws_upgrade && !ws_endpoints.is_empty() {
         ws_endpoints.into_iter().take(3).collect()
     } else if let Some(ip) = primary_ip {
-        vec![(ip, spec.host.to_string())]
+        vec![(ip, spec.host.clone())]
     } else {
-        return (Vec::new(), None);
+        return WaveExecutionResult {
+            results: Vec::new(),
+            winning_ep: None,
+            combo_geo_desync: None,
+        };
     };
     let target_port = port_override.unwrap_or(spec.port);
 
@@ -1991,6 +2440,7 @@ async fn run_target_strategy_wave(
             let prot_copy = Arc::clone(&protector);
             let do_body = spec.check_body_probe;
             let do_ws = spec.check_ws_upgrade;
+            let l7_c = spec.l7_spec.clone();
             let ws_path_c = ws_request_path.clone();
             let ws_hdr_c = ws_target_hdr.clone();
             set.spawn(async move {
@@ -2002,6 +2452,7 @@ async fn run_target_strategy_wave(
                     strat,
                     do_body,
                     do_ws,
+                    l7_c,
                     ws_path_c,
                     ws_hdr_c,
                     tls_timeout,
@@ -2016,6 +2467,7 @@ async fn run_target_strategy_wave(
 
     let mut results: Vec<StrategyProbeResult> = Vec::new();
     let mut winning_ep: Option<(IpAddr, String)> = None;
+    let mut combo_geo_desync: Option<(DesyncStrategy, BlockRootCause, String)> = None;
     let mut ok_count = 0usize;
     let wave_deadline = tokio::time::Instant::now() + wave_budget;
     let mut grace_deadline: Option<tokio::time::Instant> = None;
@@ -2034,7 +2486,23 @@ async fn run_target_strategy_wave(
         }
         let rem = next_stop.saturating_duration_since(now);
         match tokio::time::timeout(rem, set.join_next()).await {
-            Ok(Some(Ok((item, ep_ip, ep_host)))) => {
+            Ok(Some(Ok((attempt, ep_ip, ep_host)))) => {
+                let item = attempt.probe;
+                if matches!(
+                    attempt.l7_root_cause,
+                    Some(BlockRootCause::ServiceGeoBlocked | BlockRootCause::ServiceWafChallenge)
+                ) && combo_geo_desync.is_none()
+                {
+                    let detail = item
+                        .error
+                        .clone()
+                        .unwrap_or_else(|| "Geo/WAF block after DPI desync".to_string());
+                    if let Some(rc) = attempt.l7_root_cause {
+                        combo_geo_desync = Some((attempt.strategy, rc, detail));
+                    }
+                    results.push(item);
+                    break;
+                }
                 if item.ok {
                     ok_count += 1;
                     if winning_ep.is_none() {
@@ -2064,7 +2532,11 @@ async fn run_target_strategy_wave(
         }
     }
     set.abort_all();
-    (results, winning_ep)
+    WaveExecutionResult {
+        results,
+        winning_ep,
+        combo_geo_desync,
+    }
 }
 
 fn canonical_strategy_info(name: &str) -> Option<(DesyncStrategy, &'static str, u8)> {
@@ -2142,12 +2614,29 @@ fn rank_winning_strategy(
 }
 
 /// Pure summary builder computing counts, blockers, and winning desync recommendation
-/// both globally and per service category (`youtube`, `discord`, `telegram`, etc.).
+/// both globally and per service category (`youtube`, `discord`, `telegram`, etc.),
+/// plus per-service `ResolvedDomainStrategy` bindings across stacked domain profiles.
 pub fn build_summary(
     base_internet_ok: bool,
     working_doh_servers: Vec<String>,
     quic_blocked: bool,
     targets: &[ServiceTargetReport],
+) -> AvailabilityDiagSummary {
+    build_summary_with_smart_dns(
+        base_internet_ok,
+        working_doh_servers,
+        quic_blocked,
+        targets,
+        Vec::new(),
+    )
+}
+
+fn build_summary_with_smart_dns(
+    base_internet_ok: bool,
+    working_doh_servers: Vec<String>,
+    quic_blocked: bool,
+    targets: &[ServiceTargetReport],
+    working_smart_dns: Vec<String>,
 ) -> AvailabilityDiagSummary {
     let mut direct_ok_count = 0u32;
     let mut bypass_ok_count = 0u32;
@@ -2156,24 +2645,34 @@ pub fn build_summary(
     let mut strat_wins: HashMap<&'static str, (u32, u64)> = HashMap::new();
     let mut cat_wins: HashMap<String, HashMap<&'static str, (u32, u64)>> = HashMap::new();
     let mut recommended_telegram_dc_ips = BTreeMap::new();
+    let mut resolved_service_strategies: BTreeMap<String, ResolvedDomainStrategy> = BTreeMap::new();
 
     let mut telegram_ws_passing = false;
 
     for t in targets {
         match t.status {
             ServiceCheckStatus::OkDirect => direct_ok_count += 1,
-            ServiceCheckStatus::OkWithDesync => bypass_ok_count += 1,
+            ServiceCheckStatus::OkWithDesync
+            | ServiceCheckStatus::OkViaSmartDns
+            | ServiceCheckStatus::OkViaProxy
+            | ServiceCheckStatus::OkViaRelay => bypass_ok_count += 1,
             ServiceCheckStatus::DpiTlsBlock
             | ServiceCheckStatus::DpiThrottle16k
             | ServiceCheckStatus::IpTcpBlocked
             | ServiceCheckStatus::DnsBlocked
             | ServiceCheckStatus::CertMitm
+            | ServiceCheckStatus::GeoBlocked
+            | ServiceCheckStatus::WafBlocked
+            | ServiceCheckStatus::BothPathAndGeoBlocked
             | ServiceCheckStatus::NetworkOffline => blocked_count += 1,
         }
-        if t.id.starts_with("telegram_ws")
+        if (t.id.starts_with("telegram_ws") || t.service_id.as_deref() == Some("telegram"))
             && matches!(
                 t.status,
-                ServiceCheckStatus::OkDirect | ServiceCheckStatus::OkWithDesync
+                ServiceCheckStatus::OkDirect
+                    | ServiceCheckStatus::OkWithDesync
+                    | ServiceCheckStatus::OkViaProxy
+                    | ServiceCheckStatus::OkViaRelay
             )
         {
             telegram_ws_passing = true;
@@ -2211,6 +2710,74 @@ pub fn build_summary(
                 }
             }
         }
+
+        if let (Some(ref pid), Some(ref sid)) = (&t.profile_id, &t.service_id) {
+            let key = format!("{pid}:{sid}");
+            let is_ok = matches!(
+                t.status,
+                ServiceCheckStatus::OkDirect
+                    | ServiceCheckStatus::OkWithDesync
+                    | ServiceCheckStatus::OkViaSmartDns
+                    | ServiceCheckStatus::OkViaProxy
+                    | ServiceCheckStatus::OkViaRelay
+            );
+            let method = t.winning_method.unwrap_or(match t.status {
+                ServiceCheckStatus::OkDirect => DomainStrategyMethod::Direct,
+                ServiceCheckStatus::OkWithDesync => {
+                    if t.best_desync.as_deref().is_some_and(|s| {
+                        s.contains("ws") || s.contains("cf_") || s.contains("mtproto")
+                    }) {
+                        DomainStrategyMethod::TelegramWs
+                    } else {
+                        DomainStrategyMethod::DpiDesync
+                    }
+                }
+                ServiceCheckStatus::OkViaSmartDns => {
+                    if t.best_desync.is_some() {
+                        DomainStrategyMethod::SmartDnsWithDesync
+                    } else {
+                        DomainStrategyMethod::SmartDns
+                    }
+                }
+                ServiceCheckStatus::OkViaProxy => DomainStrategyMethod::UserProxy,
+                ServiceCheckStatus::OkViaRelay => DomainStrategyMethod::WssRelay,
+                _ => DomainStrategyMethod::Direct,
+            });
+            let desync_mode = t
+                .best_desync
+                .as_deref()
+                .and_then(parse_desync_strategy_name)
+                .map(strategy_to_desync_mode);
+            let tcp_mss = t
+                .best_desync
+                .as_deref()
+                .and_then(parse_desync_strategy_name)
+                .and_then(|s| strategy_tcp_mss(s, &LocalCompatProfile::default()));
+            let should_insert = match resolved_service_strategies.get(&key) {
+                None => true,
+                Some(prev) => {
+                    let prev_ok = prev.method != DomainStrategyMethod::Direct
+                        || prev.root_cause == BlockRootCause::None;
+                    is_ok && !prev_ok
+                }
+            };
+            if should_insert {
+                resolved_service_strategies.insert(
+                    key,
+                    ResolvedDomainStrategy {
+                        method,
+                        root_cause: t.root_cause,
+                        desync_mode,
+                        tcp_mss,
+                        smart_dns_id: t.smart_dns_id.clone(),
+                        backup_smart_dns_id: t.backup_smart_dns_id.clone(),
+                        proxy_node_id: t.proxy_node_id.clone(),
+                        rtt_ms: t.tls_rtt_ms.or(t.tcp_rtt_ms),
+                        detail: t.detail.clone(),
+                    },
+                );
+            }
+        }
     }
 
     let (recommended_desync_mode, recommended_strategy_label) =
@@ -2232,7 +2799,9 @@ pub fn build_summary(
 
     let verdict_code = if !base_internet_ok {
         "network_offline"
-    } else if recommended_desync_mode.is_some() {
+    } else if recommended_desync_mode.is_some()
+        || !resolved_service_strategies.is_empty() && bypass_ok_count > 0
+    {
         "desync_recommended"
     } else if telegram_ip_blocked && blocked_count == 0 {
         "telegram_ip_blocked"
@@ -2256,22 +2825,42 @@ pub fn build_summary(
         bypass_ok_count,
         blocked_count,
         verdict_code,
+        resolved_service_strategies,
+        working_smart_dns,
     }
 }
 
-/// Runs fast, staged parallel availability and 2-wave DPI strategy selection (Quick <=12s, Full <=22s)
-/// with protected DoH-first resolution, real-time `DiagProgressEvent` streaming, and cancellation.
+/// Runs fast, staged parallel availability and root-cause strategy selection (Wave 0 + Wave 1 + Wave 2 + Proxy/Relay/Smart DNS)
+/// without external node secrets.
 pub async fn run_availability_diagnostics_with_progress(
     req: &AvailabilityDiagRequest,
     protector: SharedProtector,
     progress: Option<DiagProgressSink>,
     cancel: Arc<AtomicBool>,
 ) -> AvailabilityDiagReport {
+    run_availability_diagnostics_with_secrets(
+        req,
+        &SecretBundle::default(),
+        protector,
+        progress,
+        cancel,
+    )
+    .await
+}
+
+/// Full root-cause availability and strategy diagnostics with access to `SecretBundle` for WSS Relay / Proxy probing.
+pub async fn run_availability_diagnostics_with_secrets(
+    req: &AvailabilityDiagRequest,
+    secrets: &SecretBundle,
+    protector: SharedProtector,
+    progress: Option<DiagProgressSink>,
+    cancel: Arc<AtomicBool>,
+) -> AvailabilityDiagReport {
     let started = Instant::now();
     let hard_cap = Duration::from_secs(if req.mode == AvailabilityDiagMode::Quick {
-        14
+        16
     } else {
-        24
+        26
     });
     let hard_deadline = tokio::time::Instant::now() + hard_cap;
     let sem = Arc::new(Semaphore::new(MAX_PARALLEL_PROBES));
@@ -2342,17 +2931,35 @@ pub async fn run_availability_diagnostics_with_progress(
     );
     let base_internet_ok = yaru_ok || vk_ok || !working_doh.is_empty();
 
-    let mut specs: Vec<TargetSpec> = QUICK_TARGETS.to_vec();
-    if req.mode == AvailabilityDiagMode::Full {
-        specs.extend_from_slice(FULL_EXTRA_TARGETS);
-    }
+    let specs: Vec<DynTargetSpec> = if !req.domain_profiles.is_empty() {
+        let built = build_targets_from_domain_profiles(&req.domain_profiles, req.mode);
+        if built.is_empty() {
+            QUICK_TARGETS
+                .iter()
+                .copied()
+                .map(DynTargetSpec::from)
+                .collect()
+        } else {
+            built
+        }
+    } else {
+        let mut s: Vec<DynTargetSpec> = QUICK_TARGETS
+            .iter()
+            .copied()
+            .map(DynTargetSpec::from)
+            .collect();
+        if req.mode == AvailabilityDiagMode::Full {
+            s.extend(FULL_EXTRA_TARGETS.iter().copied().map(DynTargetSpec::from));
+        }
+        s
+    };
     let total_targets = specs.len().max(1);
 
-    emit_stage_progress(&progress, "direct", 18, started, None, None);
+    emit_stage_progress(&progress, "direct", 16, started, None, None);
 
-    // Stage 2: Direct reachability across all targets concurrently
+    // Stage 2: Layered Direct + L7 root-cause diagnosis across all targets concurrently
     let mut direct_set = JoinSet::new();
-    for (idx, spec) in specs.iter().copied().enumerate() {
+    for (idx, spec) in specs.iter().cloned().enumerate() {
         let doh_c = working_doh.clone();
         let compat_c = req.compat_profile.clone();
         let sem_c = Arc::clone(&sem);
@@ -2360,7 +2967,7 @@ pub async fn run_availability_diagnostics_with_progress(
         let mode = req.mode;
         direct_set.spawn(async move {
             let outcome = probe_target_direct_stage(
-                spec,
+                spec.clone(),
                 mode,
                 base_internet_ok,
                 doh_c,
@@ -2373,13 +2980,13 @@ pub async fn run_availability_diagnostics_with_progress(
         });
     }
 
-    let mut outcomes: Vec<Option<(TargetSpec, DirectStageOutcome)>> =
+    let mut outcomes: Vec<Option<(DynTargetSpec, DirectStageOutcome)>> =
         std::iter::repeat_with(|| None).take(specs.len()).collect();
     let mut direct_done = 0usize;
     while let Some(res) = direct_set.join_next().await {
         if let Ok((idx, spec, outcome)) = res {
             direct_done += 1;
-            let pct = 18 + ((direct_done * 20) / total_targets) as u8;
+            let pct = 16 + ((direct_done * 18) / total_targets) as u8;
             let st_label = if outcome.report.status == ServiceCheckStatus::OkDirect {
                 "ok_direct"
             } else if outcome.needs_desync {
@@ -2392,7 +2999,7 @@ pub async fn run_availability_diagnostics_with_progress(
                 "direct",
                 pct,
                 started,
-                spec,
+                &spec,
                 st_label,
                 &outcome.report,
             );
@@ -2405,16 +3012,12 @@ pub async fn run_availability_diagnostics_with_progress(
     }
 
     let tls_timeout = Duration::from_millis(if req.mode == AvailabilityDiagMode::Quick {
-        1800
+        1700
     } else {
-        2100
+        2000
     });
 
-    // Stage 3: Wave 1 core strategies concurrently for targets needing desync
-    let wave1_rem = hard_deadline
-        .saturating_duration_since(tokio::time::Instant::now())
-        .min(Duration::from_millis(4500));
-    let mut pending_indices: Vec<usize> = outcomes
+    let mut pending_dpi_indices: Vec<usize> = outcomes
         .iter()
         .enumerate()
         .filter_map(|(idx, slot)| {
@@ -2423,13 +3026,120 @@ pub async fn run_availability_diagnostics_with_progress(
         })
         .collect();
 
-    if !pending_indices.is_empty() && !cancel.load(Ordering::Relaxed) && !wave1_rem.is_zero() {
-        emit_stage_progress(&progress, "wave1", 40, started, None, None);
+    let mut hot_winner: Option<DesyncStrategy> = req
+        .cached_desync_hint
+        .filter(|m| *m != TcpDesyncMode::Auto)
+        .map(|m| resolve_strategy(m, None));
+
+    // Stage 2b: Wave 0 (Hot Winner) — single-probe fast sweep using cached strategy hint
+    if let Some(hint_strat) = hot_winner {
+        let wave0_rem = hard_deadline
+            .saturating_duration_since(tokio::time::Instant::now())
+            .min(Duration::from_millis(2200));
+        if !pending_dpi_indices.is_empty()
+            && !cancel.load(Ordering::Relaxed)
+            && !wave0_rem.is_zero()
+        {
+            emit_stage_progress(
+                &progress,
+                "wave0",
+                36,
+                started,
+                Some(strategy_name(hint_strat)),
+                Some("Testing hot winner strategy"),
+            );
+            let mut wave0_set = JoinSet::new();
+            let wave_slice = [hint_strat];
+            for &idx in &pending_dpi_indices {
+                if let Some((spec, out)) = outcomes[idx].as_ref() {
+                    let spec_c = spec.clone();
+                    let primary_ip = out.resolved_ip;
+                    let ws_eps = out.ws_endpoints.clone();
+                    let port_ov = out.port_override;
+                    let ws_path_c = out.ws_request_path.clone();
+                    let ws_hdr_c = out.ws_target_hdr.clone();
+                    let compat_c = req.compat_profile.clone();
+                    let sem_c = Arc::clone(&sem);
+                    let prot_c = Arc::clone(&protector);
+                    let cancel_c = Arc::clone(&cancel);
+                    wave0_set.spawn(async move {
+                        let wres = run_target_strategy_wave(
+                            spec_c,
+                            primary_ip,
+                            ws_eps,
+                            port_ov,
+                            ws_path_c,
+                            ws_hdr_c,
+                            &wave_slice,
+                            1,
+                            wave0_rem,
+                            tls_timeout,
+                            compat_c,
+                            sem_c,
+                            prot_c,
+                            cancel_c,
+                        )
+                        .await;
+                        (idx, wres)
+                    });
+                }
+            }
+            let mut remaining = Vec::new();
+            while let Some(res) = wave0_set.join_next().await {
+                if let Ok((idx, wres)) = res {
+                    if let Some((spec, out)) = outcomes[idx].as_mut() {
+                        out.report.strategies.extend(wres.results);
+                        if let Some((strat, rc, detail)) = wres.combo_geo_desync {
+                            out.needs_desync = false;
+                            out.needs_geo_ip_bypass = true;
+                            out.combo_desync = Some(strat);
+                            out.report.status = ServiceCheckStatus::BothPathAndGeoBlocked;
+                            out.report.root_cause = BlockRootCause::BothPathAndService;
+                            out.report.best_desync = Some(strategy_name(strat).to_string());
+                            out.report.detail = Some(format!(
+                                "DPI unlocked ({}) -> {detail} ({rc:?})",
+                                strategy_name(strat)
+                            ));
+                        } else if let Some(b) = pick_best_from_results(&out.report.strategies) {
+                            out.report.status = ServiceCheckStatus::OkWithDesync;
+                            out.report.best_desync = Some(b.clone());
+                            out.report.winning_method = Some(DomainStrategyMethod::DpiDesync);
+                            out.report.detail = Some(format!("Bypassed with {b} (Wave 0)"));
+                            out.needs_desync = false;
+                            if let Some((wip, whost)) = wres.winning_ep {
+                                out.report.resolved_ip = Some(wip.to_string());
+                                out.report.host = whost;
+                            }
+                            emit_target_progress(
+                                &progress,
+                                "wave0",
+                                40,
+                                started,
+                                spec,
+                                "ok_desync",
+                                &out.report,
+                            );
+                        } else {
+                            remaining.push(idx);
+                        }
+                    }
+                }
+            }
+            pending_dpi_indices = remaining;
+        }
+    }
+
+    // Stage 3: Wave 1 core strategies for remaining DPI targets
+    let wave1_rem = hard_deadline
+        .saturating_duration_since(tokio::time::Instant::now())
+        .min(Duration::from_millis(4500));
+    if !pending_dpi_indices.is_empty() && !cancel.load(Ordering::Relaxed) && !wave1_rem.is_zero() {
+        emit_stage_progress(&progress, "wave1", 42, started, None, None);
 
         let mut wave1_set = JoinSet::new();
-        for &idx in &pending_indices {
+        for &idx in &pending_dpi_indices {
             if let Some((spec, out)) = outcomes[idx].as_ref() {
-                let spec_c = *spec;
+                let spec_c = spec.clone();
                 let primary_ip = out.resolved_ip;
                 let ws_eps = out.ws_endpoints.clone();
                 let port_ov = out.port_override;
@@ -2440,7 +3150,7 @@ pub async fn run_availability_diagnostics_with_progress(
                 let prot_c = Arc::clone(&protector);
                 let cancel_c = Arc::clone(&cancel);
                 wave1_set.spawn(async move {
-                    let (results, win_ep) = run_target_strategy_wave(
+                    let wres = run_target_strategy_wave(
                         spec_c,
                         primary_ip,
                         ws_eps,
@@ -2457,38 +3167,64 @@ pub async fn run_availability_diagnostics_with_progress(
                         cancel_c,
                     )
                     .await;
-                    (idx, results, win_ep)
+                    (idx, wres)
                 });
             }
         }
 
         let mut still_blocked = Vec::new();
-        let w1_total = pending_indices.len().max(1);
+        let w1_total = pending_dpi_indices.len().max(1);
         let mut w1_done = 0usize;
         while let Some(res) = wave1_set.join_next().await {
-            if let Ok((idx, results, win_ep)) = res {
+            if let Ok((idx, wres)) = res {
                 w1_done += 1;
                 if let Some((spec, out)) = outcomes[idx].as_mut() {
-                    out.report.strategies.extend(results);
+                    out.report.strategies.extend(wres.results);
                     out.report
                         .strategies
                         .sort_by_key(|r| strategy_order_rank(&r.strategy));
-                    let best = pick_best_from_results(&out.report.strategies);
-                    if let Some(ref b) = best {
+                    if let Some((strat, _rc, detail)) = wres.combo_geo_desync {
+                        out.needs_desync = false;
+                        out.needs_geo_ip_bypass = true;
+                        out.combo_desync = Some(strat);
+                        if hot_winner.is_none() {
+                            hot_winner = Some(strat);
+                        }
+                        out.report.status = ServiceCheckStatus::BothPathAndGeoBlocked;
+                        out.report.root_cause = BlockRootCause::BothPathAndService;
+                        out.report.best_desync = Some(strategy_name(strat).to_string());
+                        out.report.detail = Some(format!(
+                            "DPI unlocked ({}) -> {detail}",
+                            strategy_name(strat)
+                        ));
+                        emit_target_progress(
+                            &progress,
+                            "wave1",
+                            42 + ((w1_done * 20) / w1_total) as u8,
+                            started,
+                            spec,
+                            "probing",
+                            &out.report,
+                        );
+                    } else if let Some(ref b) = pick_best_from_results(&out.report.strategies) {
                         out.report.status = ServiceCheckStatus::OkWithDesync;
                         out.report.best_desync = Some(b.clone());
+                        out.report.winning_method = Some(DomainStrategyMethod::DpiDesync);
                         out.report.detail = Some(format!("Bypassed with {b}"));
                         out.needs_desync = false;
-                        if let Some((wip, whost)) = win_ep {
+                        if hot_winner.is_none() {
+                            hot_winner = parse_desync_strategy_name(b);
+                        }
+                        if let Some((wip, whost)) = wres.winning_ep {
                             out.report.resolved_ip = Some(wip.to_string());
                             out.report.host = whost;
                         }
                         emit_target_progress(
                             &progress,
                             "wave1",
-                            40 + ((w1_done * 28) / w1_total) as u8,
+                            42 + ((w1_done * 20) / w1_total) as u8,
                             started,
-                            *spec,
+                            spec,
                             "ok_desync",
                             &out.report,
                         );
@@ -2497,9 +3233,9 @@ pub async fn run_availability_diagnostics_with_progress(
                         emit_target_progress(
                             &progress,
                             "wave1",
-                            40 + ((w1_done * 28) / w1_total) as u8,
+                            42 + ((w1_done * 20) / w1_total) as u8,
                             started,
-                            *spec,
+                            spec,
                             "probing",
                             &out.report,
                         );
@@ -2507,41 +3243,40 @@ pub async fn run_availability_diagnostics_with_progress(
                 }
             }
         }
-        pending_indices = still_blocked;
+        pending_dpi_indices = still_blocked;
     }
 
     // Skip redundant secondary targets for categories that already have a working strategy
-    // so Wave 2 focuses all time/sockets on still-blocked categories (e.g., Discord on mobile).
-    let passing_categories: HashSet<&'static str> = outcomes
+    let passing_categories: HashSet<String> = outcomes
         .iter()
         .flatten()
-        .filter_map(|(spec, out)| {
+        .filter(|(_, out)| {
             matches!(
                 out.report.status,
                 ServiceCheckStatus::OkDirect | ServiceCheckStatus::OkWithDesync
             )
-            .then_some(spec.category)
         })
+        .map(|(spec, _)| spec.category.clone())
         .collect();
-    pending_indices.retain(|&idx| {
+    pending_dpi_indices.retain(|&idx| {
         outcomes[idx].as_ref().is_some_and(|(spec, _)| {
-            spec.category == "reference" || !passing_categories.contains(spec.category)
+            spec.category == "reference" || !passing_categories.contains(&spec.category)
         })
     });
 
-    // Stage 4: Wave 2 deep custom, hybrid & fake-TTL strategies ONLY for still-blocked categories
+    // Stage 4: Wave 2 deep custom, hybrid & fake-TTL strategies ONLY for still-blocked DPI categories
     let wave2_rem = hard_deadline.saturating_duration_since(tokio::time::Instant::now());
-    if !pending_indices.is_empty()
+    if !pending_dpi_indices.is_empty()
         && !cancel.load(Ordering::Relaxed)
         && wave2_rem >= Duration::from_millis(600)
     {
-        emit_stage_progress(&progress, "wave2", 70, started, None, None);
+        emit_stage_progress(&progress, "wave2", 64, started, None, None);
 
-        let wave2_budget = wave2_rem.min(Duration::from_millis(8500));
+        let wave2_budget = wave2_rem.min(Duration::from_millis(7500));
         let mut wave2_set = JoinSet::new();
-        for &idx in &pending_indices {
+        for &idx in &pending_dpi_indices {
             if let Some((spec, out)) = outcomes[idx].as_ref() {
-                let spec_c = *spec;
+                let spec_c = spec.clone();
                 let primary_ip = out.resolved_ip;
                 let ws_eps = out.ws_endpoints.clone();
                 let port_ov = out.port_override;
@@ -2552,7 +3287,7 @@ pub async fn run_availability_diagnostics_with_progress(
                 let prot_c = Arc::clone(&protector);
                 let cancel_c = Arc::clone(&cancel);
                 wave2_set.spawn(async move {
-                    let (results, win_ep) = run_target_strategy_wave(
+                    let wres = run_target_strategy_wave(
                         spec_c,
                         primary_ip,
                         ws_eps,
@@ -2569,50 +3304,87 @@ pub async fn run_availability_diagnostics_with_progress(
                         cancel_c,
                     )
                     .await;
-                    (idx, results, win_ep)
+                    (idx, wres)
                 });
             }
         }
 
-        let w2_total = pending_indices.len().max(1);
+        let w2_total = pending_dpi_indices.len().max(1);
         let mut w2_done = 0usize;
         while let Some(res) = wave2_set.join_next().await {
-            if let Ok((idx, results, win_ep)) = res {
+            if let Ok((idx, wres)) = res {
                 w2_done += 1;
                 if let Some((spec, out)) = outcomes[idx].as_mut() {
-                    out.report.strategies.extend(results);
+                    out.report.strategies.extend(wres.results);
                     out.report
                         .strategies
                         .sort_by_key(|r| strategy_order_rank(&r.strategy));
-                    let best = pick_best_from_results(&out.report.strategies);
-                    if let Some(ref b) = best {
+                    if let Some((strat, _rc, detail)) = wres.combo_geo_desync {
+                        out.needs_desync = false;
+                        out.needs_geo_ip_bypass = true;
+                        out.combo_desync = Some(strat);
+                        if hot_winner.is_none() {
+                            hot_winner = Some(strat);
+                        }
+                        out.report.status = ServiceCheckStatus::BothPathAndGeoBlocked;
+                        out.report.root_cause = BlockRootCause::BothPathAndService;
+                        out.report.best_desync = Some(strategy_name(strat).to_string());
+                        out.report.detail = Some(format!(
+                            "DPI unlocked ({}) -> {detail}",
+                            strategy_name(strat)
+                        ));
+                        emit_target_progress(
+                            &progress,
+                            "wave2",
+                            64 + ((w2_done * 16) / w2_total) as u8,
+                            started,
+                            spec,
+                            "probing",
+                            &out.report,
+                        );
+                    } else if let Some(ref b) = pick_best_from_results(&out.report.strategies) {
                         out.report.status = ServiceCheckStatus::OkWithDesync;
                         out.report.best_desync = Some(b.clone());
+                        out.report.winning_method = Some(DomainStrategyMethod::DpiDesync);
                         out.report.detail = Some(format!("Bypassed with {b}"));
-                        if let Some((wip, whost)) = win_ep {
+                        out.needs_desync = false;
+                        if hot_winner.is_none() {
+                            hot_winner = parse_desync_strategy_name(b);
+                        }
+                        if let Some((wip, whost)) = wres.winning_ep {
                             out.report.resolved_ip = Some(wip.to_string());
                             out.report.host = whost;
                         }
+                        emit_target_progress(
+                            &progress,
+                            "wave2",
+                            64 + ((w2_done * 16) / w2_total) as u8,
+                            started,
+                            spec,
+                            "ok_desync",
+                            &out.report,
+                        );
+                    } else {
+                        // Also allow Stage 3 Smart DNS / Proxy / Relay fallback if path blocked even after Wave 2
+                        if !spec.strategy_chain.is_empty() && base_internet_ok {
+                            out.needs_geo_ip_bypass = true;
+                        }
+                        emit_target_progress(
+                            &progress,
+                            "wave2",
+                            64 + ((w2_done * 16) / w2_total) as u8,
+                            started,
+                            spec,
+                            "blocked",
+                            &out.report,
+                        );
                     }
-                    emit_target_progress(
-                        &progress,
-                        "wave2",
-                        70 + ((w2_done * 26) / w2_total) as u8,
-                        started,
-                        *spec,
-                        if best.is_some() {
-                            "ok_desync"
-                        } else {
-                            "blocked"
-                        },
-                        &out.report,
-                    );
                 }
             }
         }
     }
 
-    // Final Telegram WS Relay fallback when direct gateways failed even after Wave 1 + Wave 2
+    // Telegram WS Relay + CF Proxy fallbacks when direct gateways failed even after Wave 1 + Wave 2
     if let Some(ref relay_url) = req.compat_profile.telegram_ws_relay_url {
         if base_internet_ok && !cancel.load(Ordering::Relaxed) {
             for slot in &mut outcomes {
@@ -2629,7 +3401,7 @@ pub async fn run_availability_diagnostics_with_progress(
                     continue;
                 }
                 if let Some(mut relay_out) = probe_telegram_ws_relay_direct(
-                    *spec,
+                    spec,
                     relay_url,
                     &working_doh,
                     &req.compat_profile,
@@ -2641,8 +3413,8 @@ pub async fn run_availability_diagnostics_with_progress(
                 .await
                 {
                     if relay_out.needs_desync && !relay_out.ws_endpoints.is_empty() {
-                        let (results, win_ep) = run_target_strategy_wave(
-                            *spec,
+                        let wres = run_target_strategy_wave(
+                            spec.clone(),
                             relay_out.resolved_ip,
                             relay_out.ws_endpoints.clone(),
                             relay_out.port_override,
@@ -2658,13 +3430,15 @@ pub async fn run_availability_diagnostics_with_progress(
                             Arc::clone(&cancel),
                         )
                         .await;
-                        relay_out.report.strategies.extend(results);
+                        relay_out.report.strategies.extend(wres.results);
                         if let Some(b) = pick_best_from_results(&relay_out.report.strategies) {
                             relay_out.report.status = ServiceCheckStatus::OkWithDesync;
                             relay_out.report.best_desync = Some(b.clone());
+                            relay_out.report.winning_method =
+                                Some(DomainStrategyMethod::TelegramWs);
                             relay_out.report.detail = Some(format!("WS Relay bypassed with {b}"));
                             relay_out.needs_desync = false;
-                            if let Some((wip, whost)) = win_ep {
+                            if let Some((wip, whost)) = wres.winning_ep {
                                 relay_out.report.resolved_ip = Some(wip.to_string());
                                 relay_out.report.host = whost;
                             }
@@ -2676,7 +3450,6 @@ pub async fn run_availability_diagnostics_with_progress(
         }
     }
 
-    // Final built-in/manual Cloudflare Proxy pool fallback when direct Telegram WS failed Wave 1 + Wave 2
     if req.compat_profile.telegram_cf_proxy_enabled
         && base_internet_ok
         && !cancel.load(Ordering::Relaxed)
@@ -2694,7 +3467,7 @@ pub async fn run_availability_diagnostics_with_progress(
                 continue;
             }
             if let Some(cf_out) = probe_telegram_cf_proxy_direct(
-                *spec,
+                spec,
                 &req.compat_profile,
                 tls_timeout,
                 protector.as_ref(),
@@ -2704,13 +3477,279 @@ pub async fn run_availability_diagnostics_with_progress(
                 emit_target_progress(
                     &progress,
                     "cf_proxy",
-                    96,
+                    82,
                     started,
-                    *spec,
+                    spec,
                     "ok_desync",
                     &cf_out.report,
                 );
                 *out = cf_out;
+            }
+        }
+    }
+
+    // Stage 5: Geo-Block / WAF / IP-Block / Combo bypass (User Proxy -> WSS Relay -> Smart DNS)
+    let mut working_smart_dns_labels = Vec::new();
+    let geo_indices: Vec<usize> = outcomes
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, slot)| {
+            slot.as_ref().and_then(|(spec, out)| {
+                let is_passing = matches!(
+                    out.report.status,
+                    ServiceCheckStatus::OkDirect
+                        | ServiceCheckStatus::OkWithDesync
+                        | ServiceCheckStatus::OkViaSmartDns
+                        | ServiceCheckStatus::OkViaProxy
+                        | ServiceCheckStatus::OkViaRelay
+                );
+                (!is_passing && out.needs_geo_ip_bypass && spec.is_tls).then_some(idx)
+            })
+        })
+        .collect();
+
+    let stage5_rem = hard_deadline.saturating_duration_since(tokio::time::Instant::now());
+    if !geo_indices.is_empty()
+        && base_internet_ok
+        && !cancel.load(Ordering::Relaxed)
+        && stage5_rem >= Duration::from_millis(600)
+    {
+        emit_stage_progress(
+            &progress,
+            "smart_dns",
+            84,
+            started,
+            None,
+            Some("Testing external proxies, relays & Smart DNS"),
+        );
+
+        let doh_tuples: Vec<(SocketAddr, &str, &str)> = working_doh
+            .iter()
+            .map(|d| (d.addr, d.host, d.path))
+            .collect();
+
+        // 5a. Probe User Proxy / WSS Relay first where profile chain allows them
+        let mut ext_nodes = req.external_nodes.clone();
+        ext_nodes.sort_by_key(|n| n.priority);
+
+        let mut remaining_for_smart_dns = Vec::new();
+        for &idx in &geo_indices {
+            let Some((spec, out)) = outcomes[idx].as_mut() else {
+                continue;
+            };
+            let allows_proxy = spec
+                .strategy_chain
+                .contains(&DomainStrategyMethod::UserProxy);
+            let allows_relay = spec
+                .strategy_chain
+                .contains(&DomainStrategyMethod::WssRelay);
+            let mut solved_ext = false;
+            if (allows_proxy || allows_relay) && !ext_nodes.is_empty() {
+                let l7 = spec.l7_spec.clone().unwrap_or_else(|| L7ProbeSpec {
+                    http_path: "/".to_string(),
+                    ok_http_statuses: Vec::new(),
+                    geo_block_markers: Vec::new(),
+                    check_geo_block: false,
+                    check_body_20kb: spec.check_body_probe,
+                });
+                for node in &ext_nodes {
+                    if !node.enabled {
+                        continue;
+                    }
+                    let is_relay = matches!(node.kind, NodeKind::WssRelay(_));
+                    let is_proxy = matches!(
+                        node.kind,
+                        NodeKind::Socks5(_) | NodeKind::HttpProxy(_) | NodeKind::HttpsProxy(_)
+                    );
+                    if (is_relay && !allows_relay)
+                        || (is_proxy && !allows_proxy)
+                        || (!is_relay && !is_proxy)
+                    {
+                        continue;
+                    }
+                    if let Ok((rtt_ms, used_relay)) = probe_target_via_external_node(
+                        node,
+                        secrets,
+                        &doh_tuples,
+                        &spec.host,
+                        spec.port,
+                        &l7,
+                        Duration::from_millis(2400),
+                        protector.as_ref(),
+                    )
+                    .await
+                    {
+                        out.report.status = if used_relay {
+                            ServiceCheckStatus::OkViaRelay
+                        } else {
+                            ServiceCheckStatus::OkViaProxy
+                        };
+                        out.report.winning_method = Some(if used_relay {
+                            DomainStrategyMethod::WssRelay
+                        } else {
+                            DomainStrategyMethod::UserProxy
+                        });
+                        out.report.proxy_node_id = Some(node.id.clone());
+                        out.report.tls_rtt_ms = Some(rtt_ms);
+                        out.report.best_desync = Some(node.name.clone());
+                        out.report.detail = Some(format!(
+                            "{} via {} ({} ms)",
+                            if used_relay { "WSS Relay" } else { "Proxy" },
+                            node.name,
+                            rtt_ms
+                        ));
+                        emit_target_progress(
+                            &progress,
+                            "smart_dns",
+                            88,
+                            started,
+                            spec,
+                            "ok_desync",
+                            &out.report,
+                        );
+                        solved_ext = true;
+                        break;
+                    }
+                }
+            }
+            if !solved_ext {
+                remaining_for_smart_dns.push(idx);
+            }
+        }
+
+        // 5b. Smart DNS 2-Phase Tournament for remaining targets
+        let smart_dns_rem = hard_deadline.saturating_duration_since(tokio::time::Instant::now());
+        if !remaining_for_smart_dns.is_empty()
+            && req.allow_smart_dns
+            && !req.smart_dns_catalog.is_empty()
+            && smart_dns_rem >= Duration::from_millis(700)
+            && !cancel.load(Ordering::Relaxed)
+        {
+            let canary_host = outcomes[remaining_for_smart_dns[0]]
+                .as_ref()
+                .map(|(s, _)| s.host.clone())
+                .unwrap_or_else(|| "chatgpt.com".to_string());
+            let active_smart_dns = filter_working_smart_dns(
+                &req.smart_dns_catalog,
+                &doh_tuples,
+                &canary_host,
+                Duration::from_millis(1400),
+                Arc::clone(&protector),
+            )
+            .await;
+
+            working_smart_dns_labels = active_smart_dns
+                .iter()
+                .take(8)
+                .map(|s| format!("{} ({} ms)", s.provider.host, s.rtt_ms))
+                .collect();
+
+            if !active_smart_dns.is_empty() {
+                let mut sd_set = JoinSet::new();
+                for &idx in &remaining_for_smart_dns {
+                    let Some((spec, out)) = outcomes[idx].as_ref() else {
+                        continue;
+                    };
+                    if !spec
+                        .strategy_chain
+                        .contains(&DomainStrategyMethod::SmartDns)
+                        && !spec
+                            .strategy_chain
+                            .contains(&DomainStrategyMethod::SmartDnsWithDesync)
+                    {
+                        continue;
+                    }
+                    let candidates_c = active_smart_dns.clone();
+                    let doh_owned: Vec<(SocketAddr, String, String)> = working_doh
+                        .iter()
+                        .map(|d| (d.addr, d.host.to_string(), d.path.to_string()))
+                        .collect();
+                    let host_c = spec.host.clone();
+                    let port_c = spec.port;
+                    let l7_c = spec.l7_spec.clone().unwrap_or_else(|| L7ProbeSpec {
+                        http_path: "/".to_string(),
+                        ok_http_statuses: Vec::new(),
+                        geo_block_markers: Vec::new(),
+                        check_geo_block: false,
+                        check_body_20kb: spec.check_body_probe,
+                    });
+                    let hint = out.combo_desync.or(hot_winner);
+                    let compat_c = req.compat_profile.clone();
+                    let prot_c = Arc::clone(&protector);
+                    sd_set.spawn(async move {
+                        let doh_refs: Vec<(SocketAddr, &str, &str)> = doh_owned
+                            .iter()
+                            .map(|(sa, h, p)| (*sa, h.as_str(), p.as_str()))
+                            .collect();
+                        let wins = probe_target_via_smart_dns(
+                            &candidates_c,
+                            &doh_refs,
+                            &host_c,
+                            port_c,
+                            &l7_c,
+                            hint,
+                            &compat_c,
+                            Duration::from_millis(2100),
+                            prot_c,
+                        )
+                        .await;
+                        (idx, wins)
+                    });
+                }
+
+                let sd_deadline = tokio::time::Instant::now()
+                    + hard_deadline
+                        .saturating_duration_since(tokio::time::Instant::now())
+                        .min(Duration::from_millis(4500));
+                while !cancel.load(Ordering::Relaxed) {
+                    let rem = sd_deadline.saturating_duration_since(tokio::time::Instant::now());
+                    if rem.is_zero() {
+                        break;
+                    }
+                    match tokio::time::timeout(rem, sd_set.join_next()).await {
+                        Ok(Some(Ok((idx, wins)))) => {
+                            if let Some((spec, out)) = outcomes[idx].as_mut() {
+                                if let Some(primary) = wins.first() {
+                                    out.report.status = ServiceCheckStatus::OkViaSmartDns;
+                                    out.report.smart_dns_id = Some(primary.provider_id.clone());
+                                    out.report.backup_smart_dns_id =
+                                        wins.get(1).map(|w| w.provider_id.clone());
+                                    out.report.tls_rtt_ms = Some(primary.rtt_ms);
+                                    if let Some(ds) = primary.used_desync {
+                                        let sname = strategy_name(ds).to_string();
+                                        out.report.winning_method =
+                                            Some(DomainStrategyMethod::SmartDnsWithDesync);
+                                        out.report.best_desync = Some(sname.clone());
+                                        out.report.detail = Some(format!(
+                                            "Smart DNS ({}) + {} ({} ms)",
+                                            primary.provider_id, sname, primary.rtt_ms
+                                        ));
+                                    } else {
+                                        out.report.winning_method =
+                                            Some(DomainStrategyMethod::SmartDns);
+                                        out.report.best_desync = Some(primary.provider_id.clone());
+                                        out.report.detail = Some(format!(
+                                            "Smart DNS ({}, {} ms)",
+                                            primary.provider_id, primary.rtt_ms
+                                        ));
+                                    }
+                                    emit_target_progress(
+                                        &progress,
+                                        "smart_dns",
+                                        95,
+                                        started,
+                                        spec,
+                                        "ok_desync",
+                                        &out.report,
+                                    );
+                                }
+                            }
+                        }
+                        Ok(Some(Err(_))) => continue,
+                        Ok(None) | Err(_) => break,
+                    }
+                }
+                sd_set.abort_all();
             }
         }
     }
@@ -2732,7 +3771,13 @@ pub async fn run_availability_diagnostics_with_progress(
     }
     let quic_blocked = !quic_any_ok && quic_any_fail;
 
-    let summary = build_summary(base_internet_ok, working_doh_labels, quic_blocked, &targets);
+    let summary = build_summary_with_smart_dns(
+        base_internet_ok,
+        working_doh_labels,
+        quic_blocked,
+        &targets,
+        working_smart_dns_labels,
+    );
     let was_cancelled = cancel.load(Ordering::Relaxed);
     emit_stage_progress(
         &progress,
@@ -2848,6 +3893,13 @@ mod tests {
                     },
                 ],
                 detail: None,
+                profile_id: None,
+                service_id: None,
+                root_cause: BlockRootCause::None,
+                winning_method: None,
+                smart_dns_id: None,
+                backup_smart_dns_id: None,
+                proxy_node_id: None,
             },
             ServiceTargetReport {
                 id: "tg_ip".to_string(),
@@ -2871,6 +3923,13 @@ mod tests {
                 best_desync: None,
                 strategies: Vec::new(),
                 detail: None,
+                profile_id: None,
+                service_id: None,
+                root_cause: BlockRootCause::PathIpBlocked,
+                winning_method: None,
+                smart_dns_id: None,
+                backup_smart_dns_id: None,
+                proxy_node_id: None,
             },
         ];
 
@@ -2921,7 +3980,7 @@ mod tests {
         };
         let sem = Arc::new(Semaphore::new(4));
         let out = probe_target_direct_stage(
-            spec,
+            DynTargetSpec::from(spec),
             AvailabilityDiagMode::Quick,
             true,
             Vec::new(),
@@ -3013,6 +4072,13 @@ mod tests {
                     error: None,
                 }],
                 detail: None,
+                profile_id: None,
+                service_id: None,
+                root_cause: BlockRootCause::None,
+                winning_method: None,
+                smart_dns_id: None,
+                backup_smart_dns_id: None,
+                proxy_node_id: None,
             },
             ServiceTargetReport {
                 id: "dc".to_string(),
@@ -3042,6 +4108,13 @@ mod tests {
                     error: None,
                 }],
                 detail: None,
+                profile_id: None,
+                service_id: None,
+                root_cause: BlockRootCause::None,
+                winning_method: None,
+                smart_dns_id: None,
+                backup_smart_dns_id: None,
+                proxy_node_id: None,
             },
         ];
 
@@ -3096,6 +4169,13 @@ mod tests {
                 error: None,
             }],
             detail: None,
+            profile_id: None,
+            service_id: None,
+            root_cause: BlockRootCause::None,
+            winning_method: None,
+            smart_dns_id: None,
+            backup_smart_dns_id: None,
+            proxy_node_id: None,
         };
         let summary = build_summary(true, vec![], false, &[ws_target]);
         assert_eq!(
@@ -3196,6 +4276,13 @@ mod tests {
                 best_desync: None,
                 strategies: Vec::new(),
                 detail: None,
+                profile_id: None,
+                service_id: None,
+                root_cause: BlockRootCause::PathIpBlocked,
+                winning_method: None,
+                smart_dns_id: None,
+                backup_smart_dns_id: None,
+                proxy_node_id: None,
             },
             ServiceTargetReport {
                 id: "telegram_ws2".to_string(),
@@ -3219,6 +4306,13 @@ mod tests {
                 best_desync: Some("cf_ws80".to_string()),
                 strategies: Vec::new(),
                 detail: Some("CF Proxy WS/80 101 OK (pclead.co.uk @ 162.159.136.232)".to_string()),
+                profile_id: None,
+                service_id: None,
+                root_cause: BlockRootCause::None,
+                winning_method: Some(DomainStrategyMethod::TelegramWs),
+                smart_dns_id: None,
+                backup_smart_dns_id: None,
+                proxy_node_id: None,
             },
         ];
 
@@ -3226,5 +4320,156 @@ mod tests {
         assert!(!summary.telegram_ip_blocked);
         assert!(summary.recommended_telegram_dc_ips.is_empty());
         assert_eq!(summary.bypass_ok_count, 1);
+    }
+
+    #[test]
+    fn domain_profiles_build_targets_respects_enabled_order_and_deduplicates_services() {
+        use bootfi_model::config::{
+            DomainDnsPolicy, DomainProbeSpec, DomainProfileConfig, DomainRouteAction,
+            DomainServiceRule,
+        };
+        let p1 = DomainProfileConfig {
+            id: "pack_ai".to_string(),
+            name: "ИИ".to_string(),
+            description: String::new(),
+            enabled: true,
+            builtin: true,
+            strategy_chain: Vec::new(),
+            rules: vec![DomainServiceRule {
+                id: "chatgpt".to_string(),
+                label: "ChatGPT".to_string(),
+                enabled: true,
+                domains: vec!["chatgpt.com".to_string(), "api.openai.com".to_string()],
+                cidrs: vec![],
+                action: DomainRouteAction::Auto,
+                dns_policy: DomainDnsPolicy::SmartDns { provider_id: None },
+                block_quic_443: false,
+                udp_voice_compat: false,
+                telegram_ws_bridge: false,
+                probes: vec![DomainProbeSpec {
+                    host: "chatgpt.com".to_string(),
+                    port: 443,
+                    http_path: "/".to_string(),
+                    ok_http_statuses: vec![200, 302, 403],
+                    geo_block_markers: vec![],
+                    check_geo_block: true,
+                    check_body_20kb: false,
+                    check_quic: false,
+                    check_ws_upgrade: false,
+                    is_tls: true,
+                }],
+                resolved_binding: None,
+            }],
+        };
+        let mut p_disabled = p1.clone();
+        p_disabled.id = "pack_disabled".to_string();
+        p_disabled.enabled = false;
+
+        let targets =
+            build_targets_from_domain_profiles(&[p_disabled, p1], AvailabilityDiagMode::Quick);
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].id, "pack_ai_chatgpt");
+        assert_eq!(targets[0].host, "chatgpt.com");
+        assert_eq!(targets[0].profile_id.as_deref(), Some("pack_ai"));
+        assert_eq!(targets[0].service_id.as_deref(), Some("chatgpt"));
+        assert_eq!(
+            targets[0].l7_spec.as_ref().map(|s| s.http_path.as_str()),
+            Some("/")
+        );
+    }
+
+    #[test]
+    fn summary_collects_smart_dns_proxy_and_relay_resolved_strategies() {
+        let targets = vec![
+            ServiceTargetReport {
+                id: "chatgpt".to_string(),
+                category: "chatgpt".to_string(),
+                label: "ChatGPT".to_string(),
+                host: "chatgpt.com".to_string(),
+                port: 443,
+                status: ServiceCheckStatus::OkViaSmartDns,
+                resolved_ip: Some("185.1.1.1".to_string()),
+                dns_ms: Some(35),
+                dns_hijacked: false,
+                tcp_ok: true,
+                tcp_rtt_ms: Some(45),
+                tls_ok: Some(true),
+                tls_rtt_ms: Some(90),
+                http_status: Some(200),
+                http_dpi_redirect: false,
+                body_probe_kb: None,
+                quic_ok: None,
+                quic_rtt_ms: None,
+                best_desync: Some("raw_split".to_string()),
+                strategies: Vec::new(),
+                detail: None,
+                profile_id: Some("pack_ai".to_string()),
+                service_id: Some("chatgpt".to_string()),
+                root_cause: BlockRootCause::BothPathAndService,
+                winning_method: Some(DomainStrategyMethod::SmartDnsWithDesync),
+                smart_dns_id: Some("dns_ai".to_string()),
+                backup_smart_dns_id: Some("dns_dagami".to_string()),
+                proxy_node_id: None,
+            },
+            ServiceTargetReport {
+                id: "claude".to_string(),
+                category: "claude".to_string(),
+                label: "Claude".to_string(),
+                host: "claude.ai".to_string(),
+                port: 443,
+                status: ServiceCheckStatus::OkViaRelay,
+                resolved_ip: None,
+                dns_ms: None,
+                dns_hijacked: false,
+                tcp_ok: true,
+                tcp_rtt_ms: Some(110),
+                tls_ok: Some(true),
+                tls_rtt_ms: Some(110),
+                http_status: Some(200),
+                http_dpi_redirect: false,
+                body_probe_kb: None,
+                quic_ok: None,
+                quic_rtt_ms: None,
+                best_desync: None,
+                strategies: Vec::new(),
+                detail: None,
+                profile_id: Some("pack_ai".to_string()),
+                service_id: Some("claude".to_string()),
+                root_cause: BlockRootCause::ServiceGeoBlocked,
+                winning_method: Some(DomainStrategyMethod::WssRelay),
+                smart_dns_id: None,
+                backup_smart_dns_id: None,
+                proxy_node_id: Some("relay-1".to_string()),
+            },
+        ];
+
+        let summary = build_summary_with_smart_dns(
+            true,
+            vec!["1.1.1.1 (20 ms)".to_string()],
+            false,
+            &targets,
+            vec!["dns_ai".to_string(), "dns_dagami".to_string()],
+        );
+        assert_eq!(summary.bypass_ok_count, 2);
+        assert_eq!(summary.working_smart_dns, vec!["dns_ai", "dns_dagami"]);
+        assert_eq!(summary.resolved_service_strategies.len(), 2);
+        let chatgpt = summary.resolved_service_strategies.get("pack_ai:chatgpt");
+        assert_eq!(
+            chatgpt.map(|s| s.method),
+            Some(DomainStrategyMethod::SmartDnsWithDesync)
+        );
+        assert_eq!(
+            chatgpt.and_then(|s| s.smart_dns_id.as_deref()),
+            Some("dns_ai")
+        );
+        let claude = summary.resolved_service_strategies.get("pack_ai:claude");
+        assert_eq!(
+            claude.map(|s| s.method),
+            Some(DomainStrategyMethod::WssRelay)
+        );
+        assert_eq!(
+            claude.and_then(|s| s.proxy_node_id.as_deref()),
+            Some("relay-1")
+        );
     }
 }

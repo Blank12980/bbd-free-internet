@@ -1,8 +1,11 @@
-use crate::{evaluate_policy, FlowContext, PolicyDecision, RouteEngine, RouteQuery};
+use crate::{
+    describe_domain_effective_dns, evaluate_policy, resolve_precedence_for_flow, FlowContext,
+    PolicyDecision, PrecedenceWinner, RouteEngine, RouteQuery,
+};
 use bootfi_model::{
-    AppOwner, DecisionAction, DecisionReason, FlowKey, IpFamily, NetworkState, NodeHealthState,
-    PolicyVersion, PreviewDestinationKind, PreviewOwnerKind, PreviewRouteRequest,
-    PreviewRouteResponse, PreviewScopeStatus, ProfileConfig, ScopeConfig,
+    AppOwner, DecisionAction, DecisionReason, DnsConfig, DomainRouteAction, FlowKey, IpFamily,
+    NetworkState, NodeHealthState, PolicyVersion, PreviewDestinationKind, PreviewOwnerKind,
+    PreviewRouteRequest, PreviewRouteResponse, PreviewScopeStatus, ProfileConfig, ScopeConfig,
     SUPPORTED_PREVIEW_SCHEMA_VERSION,
 };
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -158,6 +161,10 @@ pub fn preview_route_with_engine(
             network_generation: network.generation,
             profile_revision: profile.revision,
             limitations: vec!["unsupported_preview_schema".to_string()],
+            matched_profile_id: None,
+            matched_rule_id: None,
+            effective_dns: None,
+            precedence_winner: None,
         };
     }
 
@@ -198,6 +205,10 @@ pub fn preview_route_with_engine(
             network_generation: network.generation,
             profile_revision: profile.revision,
             limitations,
+            matched_profile_id: None,
+            matched_rule_id: None,
+            effective_dns: None,
+            precedence_winner: None,
         };
     }
 
@@ -216,7 +227,168 @@ pub fn preview_route_with_engine(
         PreviewOwnerKind::UnknownUid => AppOwner::Unknown,
     };
     let (flow, ctx, fam) = synthetic_flow_and_ctx(req);
-    let pol = evaluate_policy(profile, &flow, &owner, network, ctx, req.now_ms);
+
+    if let Some(ref domain) = req.domain {
+        let winner = resolve_precedence_for_flow(profile, &owner, Some(domain), flow.dst_ip);
+        match winner {
+            PrecedenceWinner::DomainProfile(dm) => {
+                let eff_dns = describe_domain_effective_dns(dm.rule);
+                let (decision_str, selected, reason_str) = match &dm.rule.action {
+                    DomainRouteAction::Block => {
+                        ("block".to_string(), None, "domain_rule_blocked".to_string())
+                    }
+                    DomainRouteAction::Node { node_id } => (
+                        "allow".to_string(),
+                        Some(node_id.clone()),
+                        "domain_node_selected".to_string(),
+                    ),
+                    DomainRouteAction::Direct => (
+                        "allow".to_string(),
+                        Some("direct".to_string()),
+                        "domain_direct".to_string(),
+                    ),
+                    DomainRouteAction::DpiDesync { .. } => (
+                        "allow".to_string(),
+                        Some("local_compat".to_string()),
+                        "domain_dpi_desync".to_string(),
+                    ),
+                    DomainRouteAction::SmartDns { .. } => (
+                        "allow".to_string(),
+                        Some("smart_dns".to_string()),
+                        "domain_smart_dns".to_string(),
+                    ),
+                    DomainRouteAction::Auto => {
+                        let sel = dm
+                            .rule
+                            .resolved_binding
+                            .as_ref()
+                            .and_then(|rb| {
+                                rb.proxy_node_id.clone().or_else(|| {
+                                    rb.smart_dns_id.as_ref().map(|id| format!("smart_dns:{id}"))
+                                })
+                            })
+                            .unwrap_or_else(|| "auto_domain".to_string());
+                        (
+                            "allow".to_string(),
+                            Some(sel),
+                            "domain_auto_profile".to_string(),
+                        )
+                    }
+                };
+                return PreviewRouteResponse {
+                    preview_schema_version: SUPPORTED_PREVIEW_SCHEMA_VERSION,
+                    ok: true,
+                    error: None,
+                    scope_status,
+                    policy_decision: decision_str,
+                    eligible_node_ids: selected.clone().into_iter().collect(),
+                    selected_node_id: selected,
+                    reason_code: reason_str,
+                    evidence: if from_live_session {
+                        "session_domain_policy".to_string()
+                    } else {
+                        "domain_policy_only".to_string()
+                    },
+                    policy_version,
+                    network_generation: network.generation,
+                    profile_revision: profile.revision,
+                    limitations,
+                    matched_profile_id: Some(dm.profile_id.to_string()),
+                    matched_rule_id: Some(dm.rule.id.clone()),
+                    effective_dns: Some(eff_dns),
+                    precedence_winner: Some("domain_profile".to_string()),
+                };
+            }
+            PrecedenceWinner::AppRule { rule, .. } => {
+                let dns_label =
+                    format_dns_label(rule.dns_override.as_ref().unwrap_or(&profile.dns));
+                let mut base = preview_from_policy(
+                    profile,
+                    &owner,
+                    &flow,
+                    ctx,
+                    fam,
+                    scope_status,
+                    route_engine,
+                    policy_version,
+                    network,
+                    from_live_session,
+                    req.now_ms,
+                    limitations,
+                );
+                base.effective_dns = Some(dns_label);
+                base.precedence_winner = Some("app_rule".to_string());
+                return base;
+            }
+            PrecedenceWinner::SafetyBlock(reason) => {
+                return PreviewRouteResponse {
+                    preview_schema_version: SUPPORTED_PREVIEW_SCHEMA_VERSION,
+                    ok: true,
+                    error: None,
+                    scope_status,
+                    policy_decision: "block".to_string(),
+                    eligible_node_ids: Vec::new(),
+                    selected_node_id: None,
+                    reason_code: reason_code(reason).to_string(),
+                    evidence: "safety_block".to_string(),
+                    policy_version,
+                    network_generation: network.generation,
+                    profile_revision: profile.revision,
+                    limitations,
+                    matched_profile_id: None,
+                    matched_rule_id: None,
+                    effective_dns: None,
+                    precedence_winner: Some("safety_block".to_string()),
+                };
+            }
+            PrecedenceWinner::DefaultRule(_) => {}
+        }
+    }
+
+    let mut resp = preview_from_policy(
+        profile,
+        &owner,
+        &flow,
+        ctx,
+        fam,
+        scope_status,
+        route_engine,
+        policy_version,
+        network,
+        from_live_session,
+        req.now_ms,
+        limitations,
+    );
+    resp.effective_dns = Some(format_dns_label(&profile.dns));
+    resp.precedence_winner = Some("default_rule".to_string());
+    resp
+}
+
+fn format_dns_label(dns: &DnsConfig) -> String {
+    match dns {
+        DnsConfig::SystemTunnel => "system_tunnel".to_string(),
+        DnsConfig::DoH { url, .. } => format!("doh:{url}"),
+        DnsConfig::DoT { host, port, .. } => format!("dot:{host}:{port}"),
+        DnsConfig::PlainUdp { servers } => format!("udp:{}", servers.join(",")),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn preview_from_policy(
+    profile: &ProfileConfig,
+    owner: &AppOwner,
+    flow: &FlowKey,
+    ctx: FlowContext,
+    fam: IpFamily,
+    scope_status: PreviewScopeStatus,
+    route_engine: &RouteEngine,
+    policy_version: PolicyVersion,
+    network: &NetworkState,
+    from_live_session: bool,
+    now_ms: u64,
+    mut limitations: Vec<String>,
+) -> PreviewRouteResponse {
+    let pol = evaluate_policy(profile, flow, owner, network, ctx, now_ms);
 
     match pol {
         PolicyDecision::Block { reason } => PreviewRouteResponse {
@@ -237,6 +409,10 @@ pub fn preview_route_with_engine(
             network_generation: network.generation,
             profile_revision: profile.revision,
             limitations,
+            matched_profile_id: None,
+            matched_rule_id: None,
+            effective_dns: None,
+            precedence_winner: None,
         },
         PolicyDecision::AllowCandidates {
             candidates,
@@ -249,12 +425,12 @@ pub fn preview_route_with_engine(
             }
             let sel = route_engine.select_route_readonly(&RouteQuery {
                 candidates: &candidates,
-                proto: req.proto,
+                proto: flow.proto,
                 requested_family: fam,
                 quality,
                 auto_routing: profile.auto_routing,
                 allow_v6_to_v4_fallback: true,
-                now_ms: req.now_ms,
+                now_ms,
             });
             match sel.action {
                 DecisionAction::Allow { node_id } => {
@@ -282,6 +458,10 @@ pub fn preview_route_with_engine(
                         network_generation: network.generation,
                         profile_revision: profile.revision,
                         limitations,
+                        matched_profile_id: None,
+                        matched_rule_id: None,
+                        effective_dns: None,
+                        precedence_winner: None,
                     }
                 }
                 DecisionAction::Block => PreviewRouteResponse {
@@ -302,6 +482,10 @@ pub fn preview_route_with_engine(
                     network_generation: network.generation,
                     profile_revision: profile.revision,
                     limitations,
+                    matched_profile_id: None,
+                    matched_rule_id: None,
+                    effective_dns: None,
+                    precedence_winner: None,
                 },
             }
         }

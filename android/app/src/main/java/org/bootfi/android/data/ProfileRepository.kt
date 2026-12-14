@@ -19,6 +19,7 @@ import org.bootfi.android.model.ProfileContainerV2
 import org.bootfi.android.model.ProfileLoadResult
 import org.bootfi.android.model.ProfilePresetOrigin
 import org.bootfi.android.model.RecoveryReason
+import org.bootfi.android.model.ResolvedDomainStrategy
 import org.bootfi.android.model.SUPPORTED_PROFILE_SCHEMA_VERSION
 import org.bootfi.android.model.ScopeConfig
 import org.bootfi.android.model.StoredProfileRecord
@@ -52,25 +53,36 @@ object ProfileSanitizer {
     }
 
     /**
-     * Masks external CF proxy relay usage unless local consent explicitly allows it (`B07`).
+     * Masks external CF proxy relay and Smart DNS usage unless local consent explicitly allows them (`B07`).
      * Does not mutate stored profiles or imported drafts on disk.
      */
     fun applyConsentMask(profile: ProfileConfig, consents: PrivacyConsentState): ProfileConfig {
-        if (consents.allowExternalCfProxyRelay) return profile
-        val needsMask = profile.nodes.any {
-            (it.kind as? NodeKind.LocalCompat)?.telegramCfProxyEnabled == true
+        var next = profile
+        if (!consents.allowExternalCfProxyRelay) {
+            val needsCfMask = next.nodes.any {
+                (it.kind as? NodeKind.LocalCompat)?.telegramCfProxyEnabled == true
+            }
+            if (needsCfMask) {
+                next = next.copy(
+                    nodes = next.nodes.map { node ->
+                        val compat = node.kind as? NodeKind.LocalCompat ?: return@map node
+                        if (!compat.telegramCfProxyEnabled) {
+                            node
+                        } else {
+                            node.copy(kind = compat.copy(telegramCfProxyEnabled = false))
+                        }
+                    },
+                )
+            }
         }
-        if (!needsMask) return profile
-        return profile.copy(
-            nodes = profile.nodes.map { node ->
-                val compat = node.kind as? NodeKind.LocalCompat ?: return@map node
-                if (!compat.telegramCfProxyEnabled) {
-                    node
-                } else {
-                    node.copy(kind = compat.copy(telegramCfProxyEnabled = false))
-                }
-            },
-        )
+        if (!consents.allowSmartDnsRelay && next.smartDnsCatalog.any { it.enabled }) {
+            next = next.copy(
+                smartDnsCatalog = next.smartDnsCatalog.map { provider ->
+                    if (provider.enabled) provider.copy(enabled = false) else provider
+                },
+            )
+        }
+        return next
     }
 
     fun collectSecretRefs(profile: ProfileConfig): Set<String> {
@@ -84,6 +96,7 @@ object ProfileSanitizer {
                 is NodeKind.Socks5 -> k.passwordRef?.let { refs += it }
                 is NodeKind.HttpProxy -> k.passwordRef?.let { refs += it }
                 is NodeKind.HttpsProxy -> k.passwordRef?.let { refs += it }
+                is NodeKind.WssRelay -> k.authTokenRef?.let { refs += it }
                 NodeKind.Direct, is NodeKind.LocalCompat -> {}
             }
         }
@@ -103,6 +116,8 @@ data class LearnedNetworkStrategy(
     @SerialName("bypass_ok_count") val bypassOkCount: Int = 0,
     @SerialName("blocked_count") val blockedCount: Int = 0,
     @SerialName("service_statuses") val serviceStatuses: Map<String, String> = emptyMap(),
+    @SerialName("resolved_service_strategies") val resolvedServiceStrategies: Map<String, ResolvedDomainStrategy> = emptyMap(),
+    @SerialName("working_smart_dns") val workingSmartDns: List<String> = emptyList(),
 )
 
 /**
@@ -240,6 +255,8 @@ class ProfileRepository(
         ),
         context.packageName,
     )
+
+    fun exposeStorage(): ProfileStorage = storage
 
     private var cachedUpgradeProposal: PresetUpgradeProposal? = null
 

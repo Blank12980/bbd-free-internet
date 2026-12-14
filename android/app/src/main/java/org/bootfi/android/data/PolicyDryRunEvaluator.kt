@@ -64,6 +64,7 @@ object RoutePreviewEvaluator {
         protocol: String,
         destination: PreviewDestinationKindDto,
         nowMs: Long = System.currentTimeMillis(),
+        domain: String? = null,
     ): RoutePreviewState {
         if (source == PreviewSourceDto.ACTIVE_SESSION && (sessionId == null || sessionId <= 0L)) {
             return RoutePreviewState.Unavailable("no_active_session")
@@ -80,9 +81,14 @@ object RoutePreviewEvaluator {
             owner = owner,
             proto = protocol.lowercase(),
             destination = destination,
+            dstPort = when (destination) {
+                PreviewDestinationKindDto.VIRTUAL_DNS -> 53
+                else -> 443
+            },
             nowMs = nowMs,
             profile = if (source == PreviewSourceDto.DRAFT_PROFILE) profile else null,
             network = normalizedNet,
+            domain = domain?.takeIf { it.isNotBlank() },
         )
         val rawJson = BootfiJson.encodeToString(PreviewRouteRequestDto.serializer(), request)
         val rawResp = bridge.preview(sessionId ?: 0L, rawJson)

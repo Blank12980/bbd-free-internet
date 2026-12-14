@@ -12,9 +12,11 @@
 
 ## Основные возможности
 
-- **Политики по приложениям и Kill Switch (`Strict`, `Selective`, `AutoDirectAllowed`):** обязательные правила туннелирования никогда не откатываются «втихую» на прямой выход. Неизвестные UID блокируются по принципу fail-closed (`UnknownOwnerFailClosed`).
-- **Нативное Rust-ядро + Android `VpnService`:** userspace-стек TCP/IP (`smoltcp` с немедленным TUN ACK), IP-туннель WireGuard с NAT и проверкой `AllowedIPs` (`boringtun` без пересборки TCP) с опциональной обфускацией **AmneziaWG (`Jc/Jmin/Jmax/S1/S2/H1–H4`)**, SOCKS5 (`CONNECT` + `UDP ASSOCIATE`), HTTP/HTTPS `CONNECT`, а также встроенные локальные конфигурации по умолчанию **без прокси** для **YouTube, Telegram, Discord и WhatsApp** (реассемблирование PQ TLS ClientHello и SNI `tlsrec`, подавление QUIC `:443`, голосовой UDP STUN/Discord, HTTP `Host`-фрагментация, DoH с резервными bootstrap IP, а также автоматический Cloudflare Proxy пул `WS/80` и split-SNI `WSS/443` для Telegram при мобильной IP-блокировке).
-- **Изоляция DNS и системные ограничения Android:** перехват UDP/TCP DNS (`:53`), маршрутизация DoH/DoT/UDP/TCP DNS через разрешённый узел (включая проброс DoH/DoT поверх прокси), кэш DNS с раздельными ключами по узлам и защитой от DNS-rebinding, обнаружение конфликта системного Private DNS и Captive Portal (с контролируемым временным входом).
+- **Работа «из коробки» через слоёные доменные профили и Smart DNS:** по умолчанию активны 3 встроенных доменных профиля (**Base Pack** для YouTube/Telegram/Discord/WhatsApp, **Соцсети** для Instagram/Facebook/Threads/X/Signal/Viber и **ИИ-сервисы** для ChatGPT/Claude/Google AI/Meta AI/Grok/Perplexity/Copilot) с изменением приоритета `▲`/`▼` и пользовательскими профилями. Встроенный каталог **Smart DNS** (`18` DoH/DoT-резолверов + свои адреса) обходит геоблокировки и подмену DNS, а диагностика первопричин разделяет сбой пути (`PATH_DPI_TLS` / `PATH_DPI_16K_THROTTLE` / `PATH_IP_BLOCKED`), отказ самого сайта (`SERVICE_GEO_BLOCKED` / `SERVICE_WAF_CHALLENGE`), подмену DNS (`DNS_POISONED`) и комбинированный блок (`BOTH_PATH_AND_SERVICE`).
+- **Политики по приложениям и Kill Switch (`Strict`, `Selective`, `AutoDirectAllowed`):** правила по приложениям работают **строго вручную** (исключены из автоподбора, с опциональным per-app DNS override) и по умолчанию приоритетнее доменных профилей (`APP_RULES_FIRST`, переключаемо на `DOMAIN_PROFILES_FIRST`). Обязательные правила туннелирования никогда не откатываются «втихую» на прямой выход; неизвестные UID блокируются по принципу fail-closed (`UnknownOwnerFailClosed`).
+- **Нативное Rust-ядро + Android `VpnService` + Serverless WSS Relay:** userspace-стек TCP/IP (`smoltcp` с немедленным TUN ACK), IP-туннель WireGuard (`boringtun`) с опциональной обфускацией **AmneziaWG (`Jc/Jmin/Jmax/S1/S2/H1–H4`)**, SOCKS5 (`CONNECT` + `UDP ASSOCIATE`), HTTP/HTTPS `CONNECT` и **`NodeKind::WssRelay`** для персональных serverless-релеев на Google Cloud Run / Cloudflare Workers ([инструкция](docs/serverless-relay.md)), а также локальные DPI-стратегии и живая калибровка **Домашний Wi-Fi → Мобильная сеть** при первом запуске и в разделе **Профили**.
+- **Изоляция DNS и системные ограничения Android:** перехват UDP/TCP DNS (`:53`), маршрутизация DoH/DoT/UDP/TCP DNS через разрешённый узел (включая проброс DoH/DoT поверх прокси и управляемые режимы резервного DNS `Strict` / `Balanced` / `MaxAvailability`), кэш DNS с раздельными ключами по узлам и защитой от DNS-rebinding, обнаружение конфликта системного Private DNS и Captive Portal (с контролируемым временным входом).
+- **Прозрачное распределение трафика, временные оверлеи AutoTune и Центр приватности:** главный экран раздельно показывает трафик через **Прямой выход**, **Туннель/Прокси**, **Блокировано** и **Сбои DNS** без домыслов о конкретном узле в заголовке; фоновый автоподбор работает как неразрушающий временный оверлей (с откатом «Вернуть мой» или явным сохранением в профиль), локальная история качества ограничена заданным сроком хранения (`Только в сессии` по умолчанию), а добровольные согласия управляются независимо в **Приватность и данные**.
 - **Секреты в Android Keystore и безопасная диагностика:** ключи WireGuard и пароли прокси шифруются `AES/GCM/NoPadding` в `AndroidKeyStore` и полностью отсутствуют в экспортируемых профилях и диагностических отчётах.
 - **Поддержка 16 KB страниц памяти и импорт конфигов:** `minSdk 29`, `targetSdk 35`, `foregroundServiceType="systemExempted"`, 16 KB ELF-выравненные `.so` для `arm64-v8a`, `x86_64`, `armeabi-v7a`, импорт WireGuard / AmneziaWG `.conf` и URI `socks5://`/`http://`/`https://`, несколько именованных профилей и проверка обновлений через GitHub Releases с верификацией SHA-256.
 
@@ -23,7 +25,7 @@
 1. Откройте [GitHub Releases](https://github.com/Blank12980/bbd-free-internet/releases) и скачайте подписанный `bootfi-vX.Y.Z-universal-release.apk` вместе с `SHA256SUMS.txt`.
 2. Проверьте контрольную сумму:
    ```powershell
-   certutil -hashfile bootfi-v0.3.0-universal-release.apk SHA256
+   certutil -hashfile bootfi-v1.0.1-universal-release.apk SHA256
    ```
 3. Внутри уже установленного приложения проверка обновлений привязана к этому же репозиторию (`Система → Обновления (GitHub Releases)`): BootFI загружает релиз, сверяет SHA-256 с `SHA256SUMS.txt` и запускает системный установщик Android.
 
@@ -63,6 +65,7 @@ python scripts\check-repo-hygiene.py
 - [DEPLOY.md](DEPLOY.md) — подпись релизов, 16 KB ELF/ZIP-аудит, GitHub Releases и откат конфигураций.
 - [CHANGELOG.md](CHANGELOG.md) — история версий и заметных изменений.
 - [docs/telegram-cf-worker.md](docs/telegram-cf-worker.md) — настройка персонального Telegram WS Relay (Cloudflare Worker) при IP-блоке на мобильной сети.
+- [docs/serverless-relay.md](docs/serverless-relay.md) — настройка персонального WSS Relay (Cloudflare Workers и Google Cloud Run).
 - [CONTRIBUTING.md](CONTRIBUTING.md) и [SECURITY.md](SECURITY.md) — правила контрибуции и раскрытия уязвимостей.
 
 ## Лицензия

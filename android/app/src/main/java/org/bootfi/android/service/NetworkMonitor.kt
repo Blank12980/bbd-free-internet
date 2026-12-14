@@ -14,6 +14,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import org.bootfi.android.model.NetworkConfidence
 import org.bootfi.android.model.NetworkStateDto
 import java.net.Inet4Address
 import java.net.Inet6Address
@@ -60,6 +61,81 @@ object PrivateDnsDetector {
 }
 
 /**
+ * Pure JVM-testable network identity and continuity classifier (`B10`, `T10`).
+ * Normalizes DNS ordering, ignores secondary-network churn when primary link holds,
+ * and avoids recording SSID/BSSID/location or raw IP addresses.
+ */
+data class PhysicalLinkObservation(
+    val primaryHandle: Long,
+    val transport: String,
+    val hasIpv4: Boolean,
+    val hasIpv6: Boolean,
+    val hasNat64: Boolean,
+    val isMetered: Boolean,
+    val captivePortal: Boolean,
+    val privateDnsMode: String,
+    val privateDnsServer: String?,
+    val dnsServers: List<String>,
+)
+
+data class ClassifiedNetworkTransition(
+    val changed: Boolean,
+    val generation: Long,
+    val signature: String,
+    val normalizedDns: List<String>,
+    val dto: NetworkStateDto,
+    val confidence: NetworkConfidence,
+)
+
+object NetworkIdentityClassifier {
+    fun normalizeDns(dnsServers: List<String>): List<String> =
+        dnsServers.map { it.trim().lowercase() }.filter { it.isNotEmpty() }.distinct().sorted()
+
+    fun classify(
+        obs: PhysicalLinkObservation,
+        prevSignature: String?,
+        prevPrimaryHandle: Long?,
+        prevTransport: String?,
+        currentGeneration: Long,
+    ): ClassifiedNetworkTransition {
+        val normalizedDns = normalizeDns(obs.dnsServers)
+        val dnsSig = normalizedDns.joinToString(",")
+        val identity = PrivateDnsDetector.hashIdentity(obs.transport, obs.primaryHandle, dnsSig)
+        val sig = "$identity|${obs.hasIpv4}|${obs.hasIpv6}|${obs.hasNat64}|${obs.isMetered}|" +
+            "${obs.captivePortal}|${obs.privateDnsMode}|$dnsSig"
+        val changed = sig != prevSignature
+        val nextGen = if (changed) currentGeneration + 1L else currentGeneration
+        val confidence = when {
+            obs.transport == "none" || (!obs.hasIpv4 && !obs.hasIpv6) -> NetworkConfidence.UNVERIFIED
+            prevPrimaryHandle != null && prevPrimaryHandle == obs.primaryHandle && prevTransport == obs.transport ->
+                NetworkConfidence.CONTINUOUS_LINK
+            else -> NetworkConfidence.SIMILAR_HYPOTHESIS
+        }
+        val dto = NetworkStateDto(
+            generation = nextGen,
+            identity = identity,
+            transport = obs.transport,
+            hasIpv4 = obs.hasIpv4,
+            hasIpv6 = obs.hasIpv6,
+            hasNat64 = obs.hasNat64,
+            isMetered = obs.isMetered,
+            captivePortal = obs.captivePortal,
+            privateDnsMode = obs.privateDnsMode,
+            privateDnsServer = obs.privateDnsServer,
+            dnsServers = normalizedDns,
+        )
+        return ClassifiedNetworkTransition(
+            changed = changed,
+            generation = nextGen,
+            signature = sig,
+            normalizedDns = normalizedDns,
+            dto = dto,
+            confidence = confidence,
+        )
+    }
+}
+
+/**
  * Tracks underlying physical networks independently of Compose UI with 1000ms debounce,
  * excluding VPN interfaces themselves.
  */
@@ -72,6 +148,8 @@ class NetworkMonitor(
     private val generation = AtomicLong(1L)
     private var debounceJob: Job? = null
     private var lastSignature: String? = null
+    private var lastPrimaryHandle: Long? = null
+    private var lastTransport: String? = null
 
     private val _state = MutableStateFlow(NetworkStateDto())
     val state: StateFlow<NetworkStateDto> = _state.asStateFlow()
@@ -155,16 +233,9 @@ class NetworkMonitor(
         _hasOtherActiveVpn.value = anyVpnTransport
 
         val netHandle = physicalNetwork?.networkHandle ?: 0L
-        val dnsSig = dnsServers.joinToString(",")
-        val identity = PrivateDnsDetector.hashIdentity(transport, netHandle, dnsSig)
-        val sig = "$identity|$hasIpv4|$hasIpv6|$hasNat64|$isMetered|$captivePortal|$pdnsMode|$dnsSig"
-
-        if (sig != lastSignature) {
-            lastSignature = sig
-            val nextGen = generation.incrementAndGet()
-            val dto = NetworkStateDto(
-                generation = nextGen,
-                identity = identity,
+        val res = NetworkIdentityClassifier.classify(
+            obs = PhysicalLinkObservation(
+                primaryHandle = netHandle,
                 transport = transport,
                 hasIpv4 = hasIpv4,
                 hasIpv6 = hasIpv6,
@@ -174,10 +245,21 @@ class NetworkMonitor(
                 privateDnsMode = pdnsMode,
                 privateDnsServer = pdnsServer,
                 dnsServers = dnsServers,
-            )
-            _state.value = dto
+            ),
+            prevSignature = lastSignature,
+            prevPrimaryHandle = lastPrimaryHandle,
+            prevTransport = lastTransport,
+            currentGeneration = generation.get(),
+        )
+
+        if (res.changed) {
+            lastSignature = res.signature
+            lastPrimaryHandle = netHandle
+            lastTransport = transport
+            generation.set(res.generation)
+            _state.value = res.dto
             val underlying = physicalNetwork?.let { arrayOf(it) }
-            onNetworkChanged(dto, underlying)
+            onNetworkChanged(res.dto, underlying)
         }
     }
 

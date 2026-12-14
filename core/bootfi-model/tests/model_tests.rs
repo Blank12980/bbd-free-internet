@@ -352,3 +352,176 @@ fn validate_rejects_unsupported_schema_version() {
             .any(|e| e.code == ValidationCode::UnsupportedSchemaVersion));
     }
 }
+
+#[test]
+fn smart_dns_catalog_contains_all_18_providers_and_roundtrips() -> Result<(), serde_json::Error> {
+    let catalog = default_smart_dns_catalog();
+    assert_eq!(catalog.len(), 18);
+    let hosts: BTreeSet<&str> = catalog.iter().map(|p| p.host.as_str()).collect();
+    for expected in [
+        "dns.dns-ai.ru",
+        "dns.dagami.ru",
+        "dns.magicdns.ru",
+        "dns.zapret.moe",
+        "dns.bezmezhau.com",
+        "eu.geohide.ru",
+        "dns.geohide.ru",
+        "dns.malw.link",
+        "5u35p8m9i7.cloudflare-gateway.com",
+        "dns.astracat.ru",
+        "dot.dns.astracat.ru",
+        "dns.astracat.network",
+        "dns.mafioznik.xyz",
+        "dns2.mafioznik.xyz",
+        "d.webshiftvpn.ru",
+        "dns.wlrus.cfd",
+        "free.shecan.ir",
+        "pro.shecan.ir",
+    ] {
+        assert!(
+            hosts.contains(expected),
+            "missing Smart DNS host {expected}"
+        );
+    }
+    let dot_entry = catalog.iter().find(|p| p.host == "dot.dns.astracat.ru");
+    assert!(dot_entry.is_some_and(|p| p.protocol == SmartDnsProtocol::Dot && p.port == 853));
+
+    let prof = ProfileConfig {
+        rule_precedence: RulePrecedenceMode::DomainProfilesFirst,
+        smart_dns_catalog: catalog,
+        domain_profiles: vec![DomainProfileConfig {
+            id: "pack_ai".to_string(),
+            name: "AI Services".to_string(),
+            description: "AI".to_string(),
+            enabled: true,
+            builtin: true,
+            strategy_chain: vec![DomainStrategyMethod::Direct, DomainStrategyMethod::SmartDns],
+            rules: vec![DomainServiceRule {
+                id: "chatgpt".to_string(),
+                label: "ChatGPT".to_string(),
+                enabled: true,
+                domains: vec!["chatgpt.com".to_string(), "openai.com".to_string()],
+                cidrs: Vec::new(),
+                action: DomainRouteAction::Auto,
+                dns_policy: DomainDnsPolicy::Auto,
+                block_quic_443: false,
+                udp_voice_compat: false,
+                telegram_ws_bridge: false,
+                probes: vec![DomainProbeSpec {
+                    host: "api.openai.com".to_string(),
+                    port: 443,
+                    http_path: "/v1/models".to_string(),
+                    ok_http_statuses: vec![401],
+                    geo_block_markers: vec!["unsupported_country".to_string()],
+                    check_geo_block: true,
+                    check_body_20kb: false,
+                    check_quic: false,
+                    check_ws_upgrade: false,
+                    is_tls: true,
+                }],
+                resolved_binding: None,
+            }],
+        }],
+        ..Default::default()
+    };
+
+    assert!(validate_profile(&prof, "org.bootfi.android").valid);
+    let json = serde_json::to_string(&prof)?;
+    let decoded: ProfileConfig = serde_json::from_str(&json)?;
+    assert_eq!(decoded, prof);
+    Ok(())
+}
+
+#[test]
+fn validate_wss_relay_and_domain_rule_references() {
+    let mut prof = ProfileConfig::default();
+    prof.nodes.push(NodeConfig {
+        id: "cloud_run".to_string(),
+        name: "Cloud Run Relay".to_string(),
+        enabled: true,
+        priority: 15,
+        kind: NodeKind::WssRelay(WssRelayConfig {
+            url: "wss://relay-xyz.a.run.app/tunnel".to_string(),
+            sni_override: None,
+            auth_token_ref: Some("relay_tok".to_string()),
+            desync_mode: TcpDesyncMode::Auto,
+            allow_ipv6: false,
+        }),
+    });
+    assert!(validate_profile(&prof, "org.bootfi.android").valid);
+
+    if let NodeKind::WssRelay(ref mut wr) = prof.nodes[1].kind {
+        wr.url = "http://insecure.example.com".to_string();
+    }
+    let bad_url = validate_profile(&prof, "org.bootfi.android");
+    assert!(!bad_url.valid);
+    assert!(bad_url
+        .errors
+        .iter()
+        .any(|e| e.code == ValidationCode::InvalidAddress));
+
+    if let NodeKind::WssRelay(ref mut wr) = prof.nodes[1].kind {
+        wr.url = "https://relay-xyz.a.run.app/tunnel".to_string();
+    }
+    prof.domain_profiles.push(DomainProfileConfig {
+        id: "custom_1".to_string(),
+        name: "Custom".to_string(),
+        description: String::new(),
+        enabled: true,
+        builtin: false,
+        strategy_chain: Vec::new(),
+        rules: vec![DomainServiceRule {
+            id: "r1".to_string(),
+            label: "R1".to_string(),
+            enabled: true,
+            domains: vec!["example.com".to_string()],
+            cidrs: vec!["not-a-cidr".to_string()],
+            action: DomainRouteAction::Node {
+                node_id: "missing_node".to_string(),
+            },
+            dns_policy: DomainDnsPolicy::Auto,
+            block_quic_443: false,
+            udp_voice_compat: false,
+            telegram_ws_bridge: false,
+            probes: Vec::new(),
+            resolved_binding: None,
+        }],
+    });
+    let bad_dp = validate_profile(&prof, "org.bootfi.android");
+    assert!(!bad_dp.valid);
+    assert!(bad_dp
+        .errors
+        .iter()
+        .any(|e| e.code == ValidationCode::InvalidAddress));
+    assert!(bad_dp
+        .errors
+        .iter()
+        .any(|e| e.code == ValidationCode::MissingNodeReference));
+}
+
+#[test]
+fn legacy_v1_profile_json_still_decodes_cleanly() -> Result<(), serde_json::Error> {
+    let legacy_json = r#"{
+        "schema_version": 1,
+        "profile_id": "legacy",
+        "name": "Legacy",
+        "revision": 3,
+        "kill_switch": "selective",
+        "scope": {"mode": "all_apps"},
+        "default_rule": {"kind": "auto", "quality": "default", "allow_direct": true, "allowed_nodes": []},
+        "app_rules": {},
+        "nodes": [{"id": "direct", "name": "Direct", "enabled": true, "priority": 100, "kind": {"type": "direct"}}],
+        "dns": {"mode": "system_tunnel"},
+        "lan_policy": "block",
+        "captive_portal_policy": {"mode": "block_until_user_action"},
+        "mtu": {"tun_mtu": 1420, "wireguard_mtu": 1280},
+        "auto_routing": true,
+        "allow_ipv6": true
+    }"#;
+    let parsed: ProfileConfig = serde_json::from_str(legacy_json)?;
+    assert_eq!(parsed.rule_precedence, RulePrecedenceMode::AppRulesFirst);
+    assert!(parsed.domain_profiles.is_empty());
+    assert!(parsed.smart_dns_catalog.is_empty());
+    assert!(parsed.default_rule.dns_override.is_none());
+    Ok(())
+}

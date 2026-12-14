@@ -22,10 +22,13 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Check
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
@@ -52,6 +55,7 @@ import org.bootfi.android.ui.theme.BootfiAccentPresets
 import org.bootfi.android.ui.theme.BootfiContrastSolver
 import org.bootfi.android.ui.theme.BootfiMonoStyle
 import org.bootfi.android.ui.theme.BootfiThemeMode
+import org.bootfi.android.ui.theme.DEFAULT_ACCENT_HEX
 import org.bootfi.android.ui.theme.LocalBootfiColors
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
@@ -268,20 +272,92 @@ fun AppearanceModalSheet(
                 )
             }
 
+            val isHexValid = Regex("^#?[0-9a-fA-F]{6}$").matches(hexInput.trim())
             OutlinedTextField(
                 value = hexInput,
-                onValueChange = { raw ->
-                    hexInput = raw
-                    val clean = raw.trim()
-                    if (Regex("^#?[0-9a-fA-F]{6}$").matches(clean)) {
-                        onSelectAccent(BootfiContrastSolver.normalizeHex(clean))
-                    }
-                },
+                onValueChange = { raw -> hexInput = raw },
+                isError = hexInput.isNotEmpty() && !isHexValid,
                 label = { Text(stringResource(R.string.accent_hex_label)) },
+                supportingText = if (hexInput.isNotEmpty() && !isHexValid) {
+                    { Text(stringResource(R.string.appearance_hex_invalid), color = colors.errFg) }
+                } else {
+                    null
+                },
                 textStyle = BootfiMonoStyle,
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth(),
             )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Button(
+                    onClick = {
+                        val clean = hexInput.trim()
+                        if (Regex("^#?[0-9a-fA-F]{6}$").matches(clean)) {
+                            onSelectAccent(BootfiContrastSolver.normalizeHex(clean))
+                        }
+                    },
+                    enabled = isHexValid,
+                    shape = RoundedCornerShape(999.dp),
+                    colors = ButtonDefaults.buttonColors(containerColor = colors.accent, contentColor = colors.onAccent),
+                    modifier = Modifier.weight(1f).heightIn(min = 48.dp),
+                ) {
+                    Text(stringResource(R.string.appearance_hex_apply))
+                }
+                OutlinedButton(
+                    onClick = {
+                        hexInput = DEFAULT_ACCENT_HEX
+                        onSelectAccent(DEFAULT_ACCENT_HEX)
+                    },
+                    shape = RoundedCornerShape(999.dp),
+                    border = BorderStroke(colors.borderWidth, colors.borderStrong),
+                    modifier = Modifier.weight(1f).heightIn(min = 48.dp),
+                ) {
+                    Text(stringResource(R.string.appearance_hex_reset), color = colors.fg)
+                }
+            }
+
+            Surface(
+                shape = RoundedCornerShape(10.dp),
+                color = colors.surface,
+                border = BorderStroke(colors.borderWidth, colors.borderStrong),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(
+                    modifier = Modifier.padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        text = stringResource(R.string.appearance_preview_title),
+                        style = MaterialTheme.typography.titleMedium,
+                        color = colors.fg,
+                    )
+                    Text(
+                        text = stringResource(R.string.appearance_preview_body),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = colors.fgMuted,
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Button(
+                            onClick = {},
+                            shape = RoundedCornerShape(999.dp),
+                            colors = ButtonDefaults.buttonColors(containerColor = colors.accent, contentColor = colors.onAccent),
+                            modifier = Modifier.heightIn(min = 44.dp),
+                        ) {
+                            Text(stringResource(R.string.appearance_preview_btn))
+                        }
+                        InlineStatusTag(
+                            text = stringResource(R.string.appearance_preview_err),
+                            tone = SemanticTone.BLOCKED,
+                        )
+                    }
+                }
+            }
 
             Spacer(modifier = Modifier.height(14.dp))
         }

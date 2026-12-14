@@ -1,4 +1,7 @@
-use crate::{LocalCompatProfile, TcpDesyncMode};
+use crate::{
+    BlockRootCause, DomainProfileConfig, DomainStrategyMethod, LocalCompatProfile, NodeConfig,
+    ResolvedDomainStrategy, SmartDnsProvider, TcpDesyncMode,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -18,6 +21,16 @@ pub struct AvailabilityDiagRequest {
     pub mode: AvailabilityDiagMode,
     #[serde(default)]
     pub compat_profile: LocalCompatProfile,
+    #[serde(default)]
+    pub domain_profiles: Vec<DomainProfileConfig>,
+    #[serde(default)]
+    pub smart_dns_catalog: Vec<SmartDnsProvider>,
+    #[serde(default)]
+    pub external_nodes: Vec<NodeConfig>,
+    #[serde(default)]
+    pub allow_smart_dns: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cached_desync_hint: Option<TcpDesyncMode>,
 }
 
 /// High-level diagnostic verdict for an individual probed domain or IP target.
@@ -26,11 +39,17 @@ pub struct AvailabilityDiagRequest {
 pub enum ServiceCheckStatus {
     OkDirect,
     OkWithDesync,
+    OkViaSmartDns,
+    OkViaProxy,
+    OkViaRelay,
     DpiTlsBlock,
     DpiThrottle16k,
     IpTcpBlocked,
     DnsBlocked,
     CertMitm,
+    GeoBlocked,
+    WafBlocked,
+    BothPathAndGeoBlocked,
     NetworkOffline,
 }
 
@@ -86,6 +105,20 @@ pub struct ServiceTargetReport {
     pub strategies: Vec<StrategyProbeResult>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_id: Option<String>,
+    #[serde(default)]
+    pub root_cause: BlockRootCause,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub winning_method: Option<DomainStrategyMethod>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub smart_dns_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backup_smart_dns_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy_node_id: Option<String>,
 }
 
 /// Aggregated conclusions and actionable strategy recommendation for the tested network.
@@ -112,6 +145,10 @@ pub struct AvailabilityDiagSummary {
     pub bypass_ok_count: u32,
     pub blocked_count: u32,
     pub verdict_code: String,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub resolved_service_strategies: BTreeMap<String, ResolvedDomainStrategy>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub working_smart_dns: Vec<String>,
 }
 
 /// Real-time diagnostic progress event streamed via `onEngineEvent` during autonomous probing.
@@ -135,6 +172,10 @@ pub struct DiagProgressEvent {
     pub rtt_ms: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_cause: Option<String>,
 }
 
 /// Per-service reachability probe outcome returned for `LocalCompat` nodes on the Nodes tab.
@@ -190,6 +231,8 @@ mod tests {
                 bypass_ok_count: 3,
                 blocked_count: 2,
                 verdict_code: "desync_recommended".to_string(),
+                resolved_service_strategies: BTreeMap::new(),
+                working_smart_dns: Vec::new(),
             },
             targets: vec![ServiceTargetReport {
                 id: "youtube_web".to_string(),
@@ -219,6 +262,13 @@ mod tests {
                     error: None,
                 }],
                 detail: Some("split bypassed TLS DPI".to_string()),
+                profile_id: Some("pack_base".to_string()),
+                service_id: Some("youtube".to_string()),
+                root_cause: BlockRootCause::PathDpiTls,
+                winning_method: Some(DomainStrategyMethod::DpiDesync),
+                smart_dns_id: None,
+                backup_smart_dns_id: None,
+                proxy_node_id: None,
             }],
             error: None,
         };
@@ -239,6 +289,8 @@ mod tests {
             strategy: Some("hybrid_mss_oob".to_string()),
             rtt_ms: Some(134),
             detail: None,
+            profile_id: Some("pack_base".to_string()),
+            root_cause: Some("path_dpi_tls".to_string()),
         };
         let prog_json = serde_json::to_string(&prog)?;
         let parsed_prog: DiagProgressEvent = serde_json::from_str(&prog_json)?;

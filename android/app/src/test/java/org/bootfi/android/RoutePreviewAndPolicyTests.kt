@@ -3,6 +3,7 @@ package org.bootfi.android
 import kotlinx.serialization.encodeToString
 import org.bootfi.android.data.BootfiJson
 import org.bootfi.android.data.BootfiStrictJson
+import org.bootfi.android.data.DomainProfileDefaults
 import org.bootfi.android.data.DryRunDestination
 import org.bootfi.android.data.DryRunProtocol
 import org.bootfi.android.data.DryRunVerdictTone
@@ -29,6 +30,8 @@ import org.bootfi.android.model.PreviewScopeStatusDto
 import org.bootfi.android.model.PreviewSourceDto
 import org.bootfi.android.model.ProfileConfig
 import org.bootfi.android.model.RoutePreviewState
+import org.bootfi.android.model.RulePrecedenceMode
+import org.bootfi.android.model.TcpDesyncMode
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
@@ -242,5 +245,45 @@ class RoutePreviewAndPolicyTests {
             ),
         )
         assertTrue(PolicyStrictnessGuard.findRelaxations(relaxedBal, strictBaseline).any { it.fieldKey == "dns" })
+    }
+
+    @Test
+    fun t16_rulePrecedenceDefaultAndStrictJsonRoundTrip() {
+        val defaultProfile = ProfileConfig()
+        assertEquals(RulePrecedenceMode.APP_RULES_FIRST, defaultProfile.rulePrecedence)
+
+        val seeded = DomainProfileDefaults.seedDefaultsIfEmpty(defaultProfile).copy(
+            rulePrecedence = RulePrecedenceMode.DOMAIN_PROFILES_FIRST,
+            appRules = mapOf(
+                "com.example.app" to AppRule(
+                    kind = AppRuleKind.AUTO,
+                    dnsOverride = DnsConfig.DoH(url = "https://dns.quad9.net/dns-query"),
+                ),
+            ),
+            nodes = listOf(
+                NodeConfig(
+                    id = "wss_1",
+                    name = "Cloud Run Relay",
+                    kind = NodeKind.WssRelay(
+                        url = "wss://relay.example.com/tunnel",
+                        desyncMode = TcpDesyncMode.SPLIT,
+                    ),
+                ),
+                NodeConfig.directDefault(),
+            ),
+        )
+        val encoded = BootfiStrictJson.encodeToString(seeded)
+        val decoded = BootfiStrictJson.decodeFromString<ProfileConfig>(encoded)
+        assertEquals(RulePrecedenceMode.DOMAIN_PROFILES_FIRST, decoded.rulePrecedence)
+        assertEquals(3, decoded.domainProfiles.size)
+        assertEquals(18, decoded.smartDnsCatalog.size)
+        assertEquals(
+            "https://dns.quad9.net/dns-query",
+            (decoded.appRules["com.example.app"]?.dnsOverride as? DnsConfig.DoH)?.url,
+        )
+        assertEquals(
+            "wss://relay.example.com/tunnel",
+            (decoded.nodes.first { it.id == "wss_1" }.kind as? NodeKind.WssRelay)?.url,
+        )
     }
 }

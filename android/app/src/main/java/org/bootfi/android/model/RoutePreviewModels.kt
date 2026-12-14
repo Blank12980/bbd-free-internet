@@ -80,6 +80,7 @@ data class PreviewRouteRequestDto(
     @SerialName("now_ms") val nowMs: Long = 0L,
     val profile: ProfileConfig? = null,
     val network: NetworkStateDto = NetworkStateDto(),
+    val domain: String? = null,
 )
 
 @Serializable
@@ -96,6 +97,10 @@ data class PreviewRouteResponseDto(
     @SerialName("policy_version") val policyVersion: Long = 0L,
     @SerialName("network_generation") val networkGeneration: Long = 0L,
     @SerialName("profile_revision") val profileRevision: Long = 0L,
+    @SerialName("matched_profile_id") val matchedProfileId: String? = null,
+    @SerialName("matched_rule_id") val matchedRuleId: String? = null,
+    @SerialName("effective_dns") val effectiveDns: String? = null,
+    @SerialName("precedence_winner") val precedenceWinner: String? = null,
     val limitations: List<String> = emptyList(),
 )
 

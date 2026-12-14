@@ -11,6 +11,7 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
 
+@OptIn(ExperimentalSerializationApi::class)
 @Serializable
 data class ProfileConfig(
     @SerialName("schema_version") val schemaVersion: Int = 1,
@@ -29,6 +30,226 @@ data class ProfileConfig(
     val mtu: MtuConfig = MtuConfig(),
     @SerialName("auto_routing") val autoRouting: Boolean = true,
     @SerialName("allow_ipv6") val allowIpv6: Boolean = true,
+    @SerialName("rule_precedence") val rulePrecedence: RulePrecedenceMode = RulePrecedenceMode.APP_RULES_FIRST,
+    @SerialName("domain_profiles") val domainProfiles: List<DomainProfileConfig> = emptyList(),
+    @SerialName("smart_dns_catalog") val smartDnsCatalog: List<SmartDnsProvider> = emptyList(),
+)
+
+@Serializable
+enum class RulePrecedenceMode {
+    @SerialName("app_rules_first")
+    APP_RULES_FIRST,
+
+    @SerialName("domain_profiles_first")
+    DOMAIN_PROFILES_FIRST,
+}
+
+@Serializable
+enum class DomainStrategyMethod {
+    @SerialName("direct")
+    DIRECT,
+
+    @SerialName("dpi_desync")
+    DPI_DESYNC,
+
+    @SerialName("smart_dns")
+    SMART_DNS,
+
+    @SerialName("smart_dns_with_desync")
+    SMART_DNS_WITH_DESYNC,
+
+    @SerialName("user_proxy")
+    USER_PROXY,
+
+    @SerialName("wss_relay")
+    WSS_RELAY,
+
+    @SerialName("telegram_ws")
+    TELEGRAM_WS,
+}
+
+@Serializable
+enum class BlockRootCause {
+    @SerialName("none")
+    NONE,
+
+    @SerialName("dns_poisoned")
+    DNS_POISONED,
+
+    @SerialName("path_dpi_tls")
+    PATH_DPI_TLS,
+
+    @SerialName("path_dpi_16k_throttle")
+    PATH_DPI_16K_THROTTLE,
+
+    @SerialName("path_ip_blocked")
+    PATH_IP_BLOCKED,
+
+    @SerialName("path_cert_mitm")
+    PATH_CERT_MITM,
+
+    @SerialName("service_geo_blocked")
+    SERVICE_GEO_BLOCKED,
+
+    @SerialName("service_waf_challenge")
+    SERVICE_WAF_CHALLENGE,
+
+    @SerialName("both_path_and_service")
+    BOTH_PATH_AND_SERVICE,
+
+    @SerialName("network_offline")
+    NETWORK_OFFLINE,
+}
+
+@Serializable
+enum class SmartDnsProtocol {
+    @SerialName("doh")
+    DOH,
+
+    @SerialName("dot")
+    DOT,
+}
+
+@Serializable
+data class SmartDnsProvider(
+    val id: String,
+    val label: String,
+    val host: String,
+    val port: Int = 443,
+    val path: String = "/dns-query",
+    val protocol: SmartDnsProtocol = SmartDnsProtocol.DOH,
+    @SerialName("bootstrap_ips") val bootstrapIps: List<String> = emptyList(),
+    val enabled: Boolean = true,
+    @SerialName("prefer_ipv4") val preferIpv4: Boolean = true,
+    @SerialName("is_custom") val isCustom: Boolean = false,
+)
+
+@Serializable
+data class DomainProbeSpec(
+    val host: String,
+    val port: Int = 443,
+    @SerialName("http_path") val httpPath: String = "/",
+    @SerialName("ok_http_statuses") val okHttpStatuses: List<Int> = emptyList(),
+    @SerialName("geo_block_markers") val geoBlockMarkers: List<String> = emptyList(),
+    @SerialName("check_geo_block") val checkGeoBlock: Boolean = false,
+    @SerialName("check_body_20kb") val checkBody20kb: Boolean = false,
+    @SerialName("check_quic") val checkQuic: Boolean = false,
+    @SerialName("check_ws_upgrade") val checkWsUpgrade: Boolean = false,
+    @SerialName("is_tls") val isTls: Boolean = true,
+)
+
+@OptIn(ExperimentalSerializationApi::class)
+@Serializable
+@JsonClassDiscriminator("type")
+sealed class DomainRouteAction {
+    @Serializable
+    @SerialName("auto")
+    data object Auto : DomainRouteAction()
+
+    @Serializable
+    @SerialName("direct")
+    data object Direct : DomainRouteAction()
+
+    @Serializable
+    @SerialName("dpi_desync")
+    data class DpiDesync(
+        val mode: TcpDesyncMode = TcpDesyncMode.AUTO,
+    ) : DomainRouteAction()
+
+    @Serializable
+    @SerialName("smart_dns")
+    data class SmartDns(
+        @SerialName("provider_id") val providerId: String? = null,
+        @SerialName("desync_mode") val desyncMode: TcpDesyncMode? = null,
+    ) : DomainRouteAction()
+
+    @Serializable
+    @SerialName("node")
+    data class Node(
+        @SerialName("node_id") val nodeId: String,
+    ) : DomainRouteAction()
+
+    @Serializable
+    @SerialName("block")
+    data object Block : DomainRouteAction()
+}
+
+@OptIn(ExperimentalSerializationApi::class)
+@Serializable
+@JsonClassDiscriminator("mode")
+sealed class DomainDnsPolicy {
+    @Serializable
+    @SerialName("auto")
+    data object Auto : DomainDnsPolicy()
+
+    @Serializable
+    @SerialName("clean_doh")
+    data object CleanDoh : DomainDnsPolicy()
+
+    @Serializable
+    @SerialName("smart_dns")
+    data class SmartDns(
+        @SerialName("provider_id") val providerId: String? = null,
+    ) : DomainDnsPolicy()
+
+    @Serializable
+    @SerialName("custom_doh")
+    data class CustomDoh(
+        val url: String,
+        @SerialName("bootstrap_ips") val bootstrapIps: List<String> = emptyList(),
+    ) : DomainDnsPolicy()
+
+    @Serializable
+    @SerialName("custom_dot")
+    data class CustomDot(
+        val host: String,
+        val port: Int = 853,
+        @SerialName("bootstrap_ips") val bootstrapIps: List<String> = emptyList(),
+    ) : DomainDnsPolicy()
+
+    @Serializable
+    @SerialName("system_tunnel")
+    data object SystemTunnel : DomainDnsPolicy()
+}
+
+@Serializable
+data class ResolvedDomainStrategy(
+    val method: DomainStrategyMethod = DomainStrategyMethod.DIRECT,
+    @SerialName("root_cause") val rootCause: BlockRootCause = BlockRootCause.NONE,
+    @SerialName("desync_mode") val desyncMode: TcpDesyncMode? = null,
+    @SerialName("tcp_mss") val tcpMss: Int? = null,
+    @SerialName("smart_dns_id") val smartDnsId: String? = null,
+    @SerialName("backup_smart_dns_id") val backupSmartDnsId: String? = null,
+    @SerialName("proxy_node_id") val proxyNodeId: String? = null,
+    @SerialName("rtt_ms") val rttMs: Int? = null,
+    val detail: String? = null,
+)
+
+@Serializable
+data class DomainServiceRule(
+    val id: String,
+    val label: String,
+    val enabled: Boolean = true,
+    val domains: List<String> = emptyList(),
+    val cidrs: List<String> = emptyList(),
+    val action: DomainRouteAction = DomainRouteAction.Auto,
+    @SerialName("dns_policy") val dnsPolicy: DomainDnsPolicy = DomainDnsPolicy.Auto,
+    @SerialName("block_quic_443") val blockQuic443: Boolean = false,
+    @SerialName("udp_voice_compat") val udpVoiceCompat: Boolean = false,
+    @SerialName("telegram_ws_bridge") val telegramWsBridge: Boolean = false,
+    val probes: List<DomainProbeSpec> = emptyList(),
+    @SerialName("resolved_binding") val resolvedBinding: ResolvedDomainStrategy? = null,
+)
+
+@Serializable
+data class DomainProfileConfig(
+    val id: String,
+    val name: String,
+    val description: String = "",
+    val enabled: Boolean = true,
+    val builtin: Boolean = false,
+    @SerialName("strategy_chain") val strategyChain: List<DomainStrategyMethod> = emptyList(),
+    val rules: List<DomainServiceRule> = emptyList(),
 )
 
 @Serializable
@@ -66,6 +287,7 @@ data class AppRule(
     val quality: QualityProfile = QualityProfile.DEFAULT,
     @SerialName("allow_direct") val allowDirect: Boolean = true,
     @SerialName("allowed_nodes") val allowedNodes: List<String> = emptyList(),
+    @SerialName("dns_override") val dnsOverride: DnsConfig? = null,
 )
 
 @Serializable
@@ -349,6 +571,18 @@ sealed class NodeKind {
         @SerialName("allow_ipv6") val allowIpv6: Boolean = false,
         @SerialName("allow_classical_curves_fallback") val allowClassicalCurvesFallback: Boolean = true,
     ) : NodeKind()
+
+    @Serializable
+    @SerialName("wss_relay")
+    data class WssRelay(
+        val url: String,
+        @SerialName("sni_override") val sniOverride: String? = null,
+        @SerialName("auth_token_ref") val authTokenRef: String? = null,
+        @SerialName("desync_mode") val desyncMode: TcpDesyncMode = TcpDesyncMode.AUTO,
+        @SerialName("allow_ipv6") val allowIpv6: Boolean = false,
+    ) : NodeKind()
+
+    fun isExternalTunnel(): Boolean = this !is Direct && this !is LocalCompat
 }
 
 @Serializable
@@ -631,6 +865,16 @@ data class DiagnosticSnapshotDto(
     val nodes: Map<String, NodeStatusSnapshotDto> = emptyMap(),
     @SerialName("recent_events") val recentEvents: List<EngineEventDto> = emptyList(),
     @SerialName("dns_status") val dnsStatus: DnsRuntimeStatusDto? = null,
+    @SerialName("direct_up_bytes") val directUpBytes: Long = 0L,
+    @SerialName("direct_down_bytes") val directDownBytes: Long = 0L,
+    @SerialName("tunnel_up_bytes") val tunnelUpBytes: Long = 0L,
+    @SerialName("tunnel_down_bytes") val tunnelDownBytes: Long = 0L,
+    @SerialName("direct_established_flows") val directEstablishedFlows: Long = 0L,
+    @SerialName("tunnel_established_flows") val tunnelEstablishedFlows: Long = 0L,
+    @SerialName("cancelled_flows") val cancelledFlows: Long = 0L,
+    @SerialName("queue_drop_full") val queueDropFull: Long = 0L,
+    @SerialName("queue_drop_closed") val queueDropClosed: Long = 0L,
+    @SerialName("dns_failed_flows") val dnsFailedFlows: Long = 0L,
 )
 
 @Serializable
@@ -652,6 +896,11 @@ enum class AvailabilityDiagMode {
 data class AvailabilityDiagRequestDto(
     val mode: AvailabilityDiagMode = AvailabilityDiagMode.QUICK,
     @SerialName("compat_profile") val compatProfile: NodeKind.LocalCompat = NodeKind.LocalCompat(),
+    @SerialName("domain_profiles") val domainProfiles: List<DomainProfileConfig> = emptyList(),
+    @SerialName("smart_dns_catalog") val smartDnsCatalog: List<SmartDnsProvider> = emptyList(),
+    @SerialName("external_nodes") val externalNodes: List<NodeConfig> = emptyList(),
+    @SerialName("allow_smart_dns") val allowSmartDns: Boolean = false,
+    @SerialName("cached_desync_hint") val cachedDesyncHint: TcpDesyncMode? = null,
 )
 
 @Serializable
@@ -661,6 +910,15 @@ enum class ServiceCheckStatus {
 
     @SerialName("ok_with_desync")
     OK_WITH_DESYNC,
+
+    @SerialName("ok_via_smart_dns")
+    OK_VIA_SMART_DNS,
+
+    @SerialName("ok_via_proxy")
+    OK_VIA_PROXY,
+
+    @SerialName("ok_via_relay")
+    OK_VIA_RELAY,
 
     @SerialName("dpi_tls_block")
     DPI_TLS_BLOCK,
@@ -676,6 +934,15 @@ enum class ServiceCheckStatus {
 
     @SerialName("cert_mitm")
     CERT_MITM,
+
+    @SerialName("geo_blocked")
+    GEO_BLOCKED,
+
+    @SerialName("waf_blocked")
+    WAF_BLOCKED,
+
+    @SerialName("both_path_and_geo_blocked")
+    BOTH_PATH_AND_GEO_BLOCKED,
 
     @SerialName("network_offline")
     NETWORK_OFFLINE,
@@ -713,6 +980,13 @@ data class ServiceTargetReportDto(
     @SerialName("best_desync") val bestDesync: String? = null,
     val strategies: List<StrategyProbeResultDto> = emptyList(),
     val detail: String? = null,
+    @SerialName("profile_id") val profileId: String? = null,
+    @SerialName("service_id") val serviceId: String? = null,
+    @SerialName("root_cause") val rootCause: BlockRootCause = BlockRootCause.NONE,
+    @SerialName("winning_method") val winningMethod: DomainStrategyMethod? = null,
+    @SerialName("smart_dns_id") val smartDnsId: String? = null,
+    @SerialName("backup_smart_dns_id") val backupSmartDnsId: String? = null,
+    @SerialName("proxy_node_id") val proxyNodeId: String? = null,
 )
 
 @Serializable
@@ -729,6 +1003,8 @@ data class AvailabilityDiagSummaryDto(
     @SerialName("bypass_ok_count") val bypassOkCount: Int = 0,
     @SerialName("blocked_count") val blockedCount: Int = 0,
     @SerialName("verdict_code") val verdictCode: String = "",
+    @SerialName("resolved_service_strategies") val resolvedServiceStrategies: Map<String, ResolvedDomainStrategy> = emptyMap(),
+    @SerialName("working_smart_dns") val workingSmartDns: List<String> = emptyList(),
 )
 
 @Serializable
@@ -744,6 +1020,8 @@ data class DiagProgressEventDto(
     val strategy: String? = null,
     @SerialName("rtt_ms") val rttMs: Int? = null,
     val detail: String? = null,
+    @SerialName("profile_id") val profileId: String? = null,
+    @SerialName("root_cause") val rootCause: String? = null,
 )
 
 @Serializable
@@ -847,6 +1125,9 @@ data class AutoTuneServiceBadge(
     val isProbing: Boolean = false,
     val detail: String? = null,
     val gatewayIp: String? = null,
+    val profileId: String? = null,
+    val rootCause: BlockRootCause = BlockRootCause.NONE,
+    val smartDnsHost: String? = null,
 )
 
 data class AutoTuneSnapshot(
@@ -866,4 +1147,5 @@ data class AutoTuneSnapshot(
     val currentStage: String = "",
     val probingElapsedMs: Int = 0,
     val discoveredTelegramDcIps: Map<Int, String> = emptyMap(),
+    val workingSmartDns: List<String> = emptyList(),
 )

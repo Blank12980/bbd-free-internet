@@ -11,6 +11,7 @@ import org.bootfi.android.model.NodeConfig
 import org.bootfi.android.model.NodeKind
 import org.bootfi.android.model.ProfileConfig
 import org.bootfi.android.model.QualityProfile
+import org.bootfi.android.model.RulePrecedenceMode
 import org.bootfi.android.model.ScopeConfig
 import org.bootfi.android.model.TcpDesyncMode
 
@@ -213,6 +214,9 @@ object BootfiDefaultPresets {
         mtu = MtuConfig(tunMtu = 1420, wireguardMtu = 1280),
         autoRouting = true,
         allowIpv6 = true,
+        rulePrecedence = RulePrecedenceMode.APP_RULES_FIRST,
+        domainProfiles = DomainProfileDefaults.defaultDomainProfiles(),
+        smartDnsCatalog = DomainProfileDefaults.defaultSmartDnsCatalog(),
     )
 
     fun servicesAndBrowsersProfile(): ProfileConfig = ProfileConfig(
@@ -241,6 +245,9 @@ object BootfiDefaultPresets {
         mtu = MtuConfig(tunMtu = 1420, wireguardMtu = 1280),
         autoRouting = true,
         allowIpv6 = true,
+        rulePrecedence = RulePrecedenceMode.APP_RULES_FIRST,
+        domainProfiles = DomainProfileDefaults.defaultDomainProfiles(),
+        smartDnsCatalog = DomainProfileDefaults.defaultSmartDnsCatalog(),
     )
 
     fun allAppsQuicV2Profile(): ProfileConfig = ProfileConfig(
@@ -287,6 +294,9 @@ object BootfiDefaultPresets {
         mtu = MtuConfig(tunMtu = 1420, wireguardMtu = 1280),
         autoRouting = true,
         allowIpv6 = true,
+        rulePrecedence = RulePrecedenceMode.APP_RULES_FIRST,
+        domainProfiles = DomainProfileDefaults.defaultDomainProfiles(),
+        smartDnsCatalog = DomainProfileDefaults.defaultSmartDnsCatalog(),
     )
 
     fun allPresets(): List<BuiltinPresetSpec> = listOf(

@@ -11,4 +11,5 @@ workspace = true
 
 [dependencies]
 bootfi-model = { path = "../bootfi-model" }
+ipnet.workspace = true
 serde.workspace = true

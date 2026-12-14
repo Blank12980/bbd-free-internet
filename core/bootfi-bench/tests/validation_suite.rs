@@ -70,6 +70,7 @@ fn build_test_profile(servers: &BenchServers) -> (ProfileConfig, SecretBundle) {
             quality: QualityProfile::Default,
             allow_direct: true,
             allowed_nodes: Vec::new(),
+            dns_override: None,
         },
     );
     profile.app_rules.insert(
@@ -79,6 +80,7 @@ fn build_test_profile(servers: &BenchServers) -> (ProfileConfig, SecretBundle) {
             quality: QualityProfile::Default,
             allow_direct: false,
             allowed_nodes: vec!["wg1".to_string()],
+            dns_override: None,
         },
     );
     profile.app_rules.insert(
@@ -88,6 +90,7 @@ fn build_test_profile(servers: &BenchServers) -> (ProfileConfig, SecretBundle) {
             quality: QualityProfile::Default,
             allow_direct: false,
             allowed_nodes: vec!["socks1".to_string()],
+            dns_override: None,
         },
     );
     profile.app_rules.insert(
@@ -97,6 +100,7 @@ fn build_test_profile(servers: &BenchServers) -> (ProfileConfig, SecretBundle) {
             quality: QualityProfile::Default,
             allow_direct: false,
             allowed_nodes: vec!["http1".to_string()],
+            dns_override: None,
         },
     );
 
@@ -674,6 +678,7 @@ async fn amneziawg_mandatory_tunnel_session_e2e_zero_direct_leak() {
             quality: QualityProfile::Default,
             allow_direct: false,
             allowed_nodes: vec!["awg1".to_string()],
+            dns_override: None,
         },
     );
     let mut secrets = SecretBundle::default();
@@ -742,6 +747,7 @@ async fn local_compat_service_profile_reassembles_pq_clienthello_and_blocks_quic
             quality: QualityProfile::Default,
             allow_direct: true,
             allowed_nodes: Vec::new(),
+            dns_override: None,
         },
         nodes: vec![
             NodeConfig {
@@ -775,6 +781,7 @@ async fn local_compat_service_profile_reassembles_pq_clienthello_and_blocks_quic
             quality: QualityProfile::Video,
             allow_direct: true,
             allowed_nodes: vec!["compat_video".to_string()],
+            dns_override: None,
         },
     );
 
@@ -886,6 +893,7 @@ async fn direct_warmed_last_good_never_hijacks_local_compat_and_auto_desync_fail
             quality: QualityProfile::Default,
             allow_direct: true,
             allowed_nodes: Vec::new(),
+            dns_override: None,
         },
         nodes: vec![
             NodeConfig {
@@ -911,6 +919,7 @@ async fn direct_warmed_last_good_never_hijacks_local_compat_and_auto_desync_fail
             quality: QualityProfile::Video,
             allow_direct: true,
             allowed_nodes: Vec::new(),
+            dns_override: None,
         },
     );
     profile.app_rules.insert(
@@ -920,6 +929,7 @@ async fn direct_warmed_last_good_never_hijacks_local_compat_and_auto_desync_fail
             quality: QualityProfile::Video,
             allow_direct: false,
             allowed_nodes: vec!["compat_video".to_string()],
+            dns_override: None,
         },
     );
 

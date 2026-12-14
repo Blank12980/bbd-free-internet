@@ -8,6 +8,7 @@ import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -29,9 +30,9 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.outlined.Apps
 import androidx.compose.material.icons.outlined.Home
 import androidx.compose.material.icons.outlined.Hub
+import androidx.compose.material.icons.outlined.Layers
 import androidx.compose.material.icons.outlined.Palette
 import androidx.compose.material.icons.outlined.Shield
 import androidx.compose.material.icons.outlined.Terminal
@@ -57,6 +58,7 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -73,9 +75,13 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.viewmodel.compose.viewModel
 import org.bootfi.android.R
 import org.bootfi.android.model.StrategyControlMode
+import org.bootfi.android.service.BootfiVpnService
 import org.bootfi.android.service.VpnRunState
 import org.bootfi.android.ui.components.AppearanceModalSheet
 import org.bootfi.android.ui.components.BootfiLogo
@@ -89,6 +95,7 @@ import org.bootfi.android.ui.screens.AppsScreen
 import org.bootfi.android.ui.screens.ConnectionsScreen
 import org.bootfi.android.ui.screens.HomeScreen
 import org.bootfi.android.ui.screens.OnboardingScreen
+import org.bootfi.android.ui.screens.ProfilesScreen
 import org.bootfi.android.ui.screens.ProtectionScreen
 import org.bootfi.android.ui.screens.RecoveryScreen
 import org.bootfi.android.ui.screens.SystemDestination
@@ -99,7 +106,7 @@ import org.bootfi.android.ui.theme.LocalBootfiColors
 
 enum class BootfiTab(val labelRes: Int, val icon: ImageVector) {
     HOME(R.string.tab_home, Icons.Outlined.Home),
-    APPS(R.string.tab_apps, Icons.Outlined.Apps),
+    PROFILES(R.string.tab_profiles, Icons.Outlined.Layers),
     CONNECTIONS(R.string.tab_connections, Icons.Outlined.Hub),
     PROTECTION(R.string.tab_protection, Icons.Outlined.Shield),
     SYSTEM(R.string.tab_system, Icons.Outlined.Tune),
@@ -107,7 +114,7 @@ enum class BootfiTab(val labelRes: Int, val icon: ImageVector) {
 
 private val CompactTabs = listOf(
     BootfiTab.HOME,
-    BootfiTab.APPS,
+    BootfiTab.PROFILES,
     BootfiTab.CONNECTIONS,
     BootfiTab.PROTECTION,
 )
@@ -161,11 +168,33 @@ fun BootfiAppRoot(
     val colors = LocalBootfiColors.current
     val state by vm.uiState.collectAsState()
     val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     var currentTab by remember { mutableStateOf(BootfiTab.HOME) }
+    var showManualAppsScreen by remember { mutableStateOf(false) }
     var systemDest by remember { mutableStateOf(SystemDestination.HUB) }
     var showAppearanceSheet by remember { mutableStateOf(false) }
     var notifPromptedThisSession by remember { mutableStateOf(false) }
     var pendingVpnStartAfterNotif by remember { mutableStateOf(false) }
+
+    DisposableEffect(lifecycleOwner) {
+        var registered = false
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_START && !registered) {
+                BootfiVpnService.registerUiSubscriber()
+                registered = true
+            } else if (event == Lifecycle.Event.ON_STOP && registered) {
+                BootfiVpnService.unregisterUiSubscriber()
+                registered = false
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+            if (registered) {
+                BootfiVpnService.unregisterUiSubscriber()
+            }
+        }
+    }
 
     LaunchedEffect(lockdownStopRequested) {
         if (lockdownStopRequested) {
@@ -344,6 +373,14 @@ fun BootfiAppRoot(
                             currentTab = BootfiTab.CONNECTIONS
                         },
                         onSkip = vm::skipOnboarding,
+                        onRunCalibration = { mode, draftProfile, draftConsents, onDone ->
+                            vm.runNetworkCalibration(
+                                mode = mode,
+                                overrideProfile = draftProfile,
+                                overrideConsents = draftConsents,
+                                onFinished = onDone,
+                            )
+                        },
                         onCompleteDraft = { draftProfile, draftConsents, startVpn ->
                             vm.completeOnboardingDraft(
                                 draftProfile = draftProfile,
@@ -385,8 +422,11 @@ fun BootfiAppRoot(
                         }
                         CompactTabs.forEach { tab ->
                             NavigationRailItem(
-                                selected = currentTab == tab,
-                                onClick = { currentTab = tab },
+                                selected = currentTab == tab && !showManualAppsScreen,
+                                onClick = {
+                                    showManualAppsScreen = false
+                                    currentTab = tab
+                                },
                                 icon = { Icon(tab.icon, contentDescription = stringResource(tab.labelRes)) },
                                 label = { Text(stringResource(tab.labelRes)) },
                                 colors = NavigationRailItemDefaults.colors(
@@ -400,8 +440,9 @@ fun BootfiAppRoot(
                         }
                         Spacer(modifier = Modifier.weight(1f))
                         NavigationRailItem(
-                            selected = currentTab == BootfiTab.SYSTEM,
+                            selected = currentTab == BootfiTab.SYSTEM && !showManualAppsScreen,
                             onClick = {
+                                showManualAppsScreen = false
                                 if (currentTab == BootfiTab.SYSTEM) {
                                     systemDest = SystemDestination.HUB
                                 } else {
@@ -465,6 +506,7 @@ fun BootfiAppRoot(
                                     }
                                     IconButton(
                                         onClick = {
+                                            showManualAppsScreen = false
                                             if (currentTab == BootfiTab.SYSTEM) {
                                                 systemDest = SystemDestination.HUB
                                             } else {
@@ -499,8 +541,11 @@ fun BootfiAppRoot(
                                 NavigationBar(containerColor = colors.bg) {
                                     CompactTabs.forEach { tab ->
                                         NavigationBarItem(
-                                            selected = currentTab == tab,
-                                            onClick = { currentTab = tab },
+                                            selected = currentTab == tab && !showManualAppsScreen,
+                                            onClick = {
+                                                showManualAppsScreen = false
+                                                currentTab = tab
+                                            },
                                             icon = { Icon(tab.icon, contentDescription = stringResource(tab.labelRes)) },
                                             label = {
                                                 Text(
@@ -585,7 +630,38 @@ fun BootfiAppRoot(
                         }
 
                         Box(modifier = Modifier.weight(1f)) {
-                            when (currentTab) {
+                            BackHandler(enabled = showManualAppsScreen) {
+                                showManualAppsScreen = false
+                            }
+                            if (showManualAppsScreen) {
+                                Column(modifier = Modifier.fillMaxSize()) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        TextButton(onClick = { showManualAppsScreen = false }) {
+                                            Text("← " + stringResource(R.string.action_back), color = colors.accentFg)
+                                        }
+                                        Text(
+                                            text = stringResource(R.string.tab_apps),
+                                            style = MaterialTheme.typography.titleSmall,
+                                            color = colors.fgMuted,
+                                        )
+                                    }
+                                    HorizontalDivider(thickness = colors.borderWidth, color = colors.border)
+                                    AppsScreen(
+                                        state = state,
+                                        onSelectScope = vm::setScope,
+                                        onToggleScopePackage = vm::toggleScopePackage,
+                                        onIncludeSystemApps = vm::setIncludeSystemApps,
+                                        onSetAppRule = vm::setAppRule,
+                                        onSetAppDnsOverride = vm::setAppDnsOverride,
+                                        onPreviewRoute = vm::previewRoute,
+                                        onClearRoutePreview = vm::clearRoutePreview,
+                                    )
+                                }
+                            } else when (currentTab) {
                                 BootfiTab.HOME -> HomeScreen(
                                     state = state,
                                     hasVpnConsent = vm.hasVpnConsent(),
@@ -596,13 +672,10 @@ fun BootfiAppRoot(
                                     onRetuneStrategiesNow = vm::triggerAutoTuneNow,
                                     onCancelAutoTune = vm::cancelAutoTuneNow,
                                     onRestoreAutonomousMode = { vm.setStrategyControlMode(StrategyControlMode.AUTONOMOUS) },
-                                    onNavigateApps = { currentTab = BootfiTab.APPS },
+                                    onNavigateApps = { showManualAppsScreen = true },
                                     onNavigateConnections = { currentTab = BootfiTab.CONNECTIONS },
                                     onNavigateProtection = { currentTab = BootfiTab.PROTECTION },
-                                    onNavigateProfiles = {
-                                        currentTab = BootfiTab.SYSTEM
-                                        systemDest = SystemDestination.PROFILES
-                                    },
+                                    onNavigateProfiles = { currentTab = BootfiTab.PROFILES },
                                     onNavigateNetworkSettings = {
                                         currentTab = BootfiTab.SYSTEM
                                         systemDest = SystemDestination.NET
@@ -610,15 +683,26 @@ fun BootfiAppRoot(
                                     onApplyBuiltinPreset = vm::applyBuiltinPreset,
                                     onGrantCaptiveBypass = { vm.grantTemporaryCaptiveBypass(5) },
                                     onRestoreCaptiveBlock = vm::restoreCaptiveBlockPolicy,
+                                    onRevertAutoTuneOverride = vm::revertAutoTuneOverride,
+                                    onPromoteAutoTuneOverride = vm::promoteAutoTuneOverrideToProfile,
                                 )
-                                BootfiTab.APPS -> AppsScreen(
+                                BootfiTab.PROFILES -> ProfilesScreen(
                                     state = state,
-                                    onSelectScope = vm::setScope,
-                                    onToggleScopePackage = vm::toggleScopePackage,
-                                    onIncludeSystemApps = vm::setIncludeSystemApps,
-                                    onSetAppRule = vm::setAppRule,
-                                    onPreviewRoute = vm::previewRoute,
-                                    onClearRoutePreview = vm::clearRoutePreview,
+                                    onSetRulePrecedence = vm::setRulePrecedence,
+                                    onToggleProfile = vm::toggleDomainProfile,
+                                    onMoveProfile = vm::moveDomainProfile,
+                                    onUpsertProfile = vm::upsertDomainProfile,
+                                    onDeleteProfile = vm::deleteDomainProfile,
+                                    onToggleRule = vm::toggleDomainRule,
+                                    onMoveRule = vm::moveDomainRule,
+                                    onUpsertRule = vm::upsertDomainRule,
+                                    onDeleteRule = vm::deleteDomainRule,
+                                    onToggleSmartDns = vm::toggleSmartDnsProvider,
+                                    onAddCustomSmartDns = vm::addCustomSmartDnsProvider,
+                                    onDeleteCustomSmartDns = vm::deleteCustomSmartDnsProvider,
+                                    onRunCalibration = { mode -> vm.runNetworkCalibration(mode = mode) },
+                                    onPreviewDomainRoute = { domain -> vm.previewDomainRoute(domain) },
+                                    onOpenManualApps = { showManualAppsScreen = true },
                                 )
                                 BootfiTab.CONNECTIONS -> ConnectionsScreen(
                                     state = state,
@@ -628,6 +712,7 @@ fun BootfiAppRoot(
                                     onProbeNode = vm::probeNode,
                                     onProbeAllNodes = vm::probeAllNodes,
                                     onSaveNode = vm::addOrUpdateNode,
+                                    onSaveWssRelay = vm::saveWssRelayNode,
                                     onGetSecret = vm::getSecretValue,
                                     onGetSecretStatus = vm::getSecretReadResult,
                                     onImportNodeText = vm::importNodeFromText,
@@ -643,6 +728,7 @@ fun BootfiAppRoot(
                                     onSetStartOnBoot = vm::setStartOnBoot,
                                     onSetMandatoryTunnelDefault = vm::setMandatoryTunnelDefault,
                                     onNavigateConnections = { currentTab = BootfiTab.CONNECTIONS },
+                                    onOpenManualApps = { showManualAppsScreen = true },
                                     onOpenPrivacyCenter = {
                                         currentTab = BootfiTab.SYSTEM
                                         systemDest = SystemDestination.PRIVACY
@@ -716,10 +802,15 @@ fun BootfiAppRoot(
                                     onCancelUpdate = vm::cancelUpdateOperation,
                                     onSetBackgroundAutoTuneProbes = vm::setBackgroundAutoTuneProbesConsent,
                                     onSetAllowExternalCfProxyRelay = vm::setAllowExternalCfProxyRelay,
+                                    onSetAllowSmartDnsRelay = vm::setAllowSmartDnsRelay,
                                     onSetRememberNetworkStrategies = vm::setRememberNetworkStrategies,
                                     onSetHistoryRetentionPolicy = vm::setHistoryRetentionPolicy,
                                     onRevokeAllOptionalConsents = vm::revokeAllOptionalBackgroundConsents,
-                                    onNavigateApps = { currentTab = BootfiTab.APPS },
+                                    onClearQualityHistory = vm::clearQualityHistory,
+                                    onNavigateApps = {
+                                        currentTab = BootfiTab.HOME
+                                        showManualAppsScreen = true
+                                    },
                                     onNavigateConnections = { currentTab = BootfiTab.CONNECTIONS },
                                     onNavigateProtection = { currentTab = BootfiTab.PROTECTION },
                                 )

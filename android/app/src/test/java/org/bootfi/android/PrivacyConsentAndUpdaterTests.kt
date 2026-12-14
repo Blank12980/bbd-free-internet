@@ -3,6 +3,7 @@ package org.bootfi.android
 import org.bootfi.android.data.ApkArchiveIdentity
 import org.bootfi.android.data.ApkSignatureComparator
 import org.bootfi.android.data.BootfiDefaultPresets
+import org.bootfi.android.data.DomainProfileDefaults
 import org.bootfi.android.data.InMemoryProfileStorage
 import org.bootfi.android.data.InMemorySecretBackend
 import org.bootfi.android.data.LearnedNetworkStrategy
@@ -288,5 +289,24 @@ class PrivacyConsentAndUpdaterTests {
             installed.copy(versionCode = 4L, signingSha256Digests = emptySet()),
         ) as ApkSignatureComparator.CompatibilityResult.Incompatible
         assertEquals("missing_signature", missingSig.code)
+    }
+
+    @Test
+    fun t16_smartDnsConsentMasksCatalogInRuntimeProfile() {
+        val seeded = DomainProfileDefaults.seedDefaultsIfEmpty(BootfiDefaultPresets.defaultServicesProfile())
+        assertTrue(seeded.smartDnsCatalog.any { it.enabled })
+
+        val masked = ProfileSanitizer.applyConsentMask(
+            seeded,
+            PrivacyConsentState(allowSmartDnsRelay = false),
+        )
+        assertTrue(masked.smartDnsCatalog.none { it.enabled })
+        assertTrue(seeded.smartDnsCatalog.any { it.enabled })
+
+        val smartDnsEntry = OutboundEndpointRegistry.entries.first {
+            it.category == OutboundEndpointCategory.SMART_DNS_RELAY
+        }
+        assertFalse(smartDnsEntry.isEnabled(PrivacyConsentState(allowSmartDnsRelay = false)))
+        assertTrue(smartDnsEntry.isEnabled(PrivacyConsentState(allowSmartDnsRelay = true)))
     }
 }

@@ -47,11 +47,13 @@ import org.bootfi.android.R
 import org.bootfi.android.data.InstalledAppEntry
 import org.bootfi.android.model.AppRule
 import org.bootfi.android.model.AppRuleKind
+import org.bootfi.android.model.DnsConfig
 import org.bootfi.android.model.NodeConfig
 import org.bootfi.android.model.NodeKind
 import org.bootfi.android.model.PreviewDestinationKindDto
 import org.bootfi.android.model.QualityProfile
 import org.bootfi.android.model.RoutePreviewState
+import org.bootfi.android.model.RulePrecedenceMode
 import org.bootfi.android.model.ScopeConfig
 import org.bootfi.android.ui.MainUiState
 import org.bootfi.android.ui.components.AppsSkeleton
@@ -85,6 +87,7 @@ fun AppsScreen(
     onToggleScopePackage: (String, Boolean) -> Unit,
     onIncludeSystemApps: (Boolean) -> Unit,
     onSetAppRule: (String, AppRule?) -> Unit,
+    onSetAppDnsOverride: (String, org.bootfi.android.model.DnsConfig?) -> Unit = { _, _ -> },
     onPreviewRoute: (String?, String, PreviewDestinationKindDto, Boolean) -> Unit,
     onClearRoutePreview: () -> Unit,
 ) {
@@ -150,6 +153,16 @@ fun AppsScreen(
     ) {
         item {
             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                val precedenceLabel = when (state.profile.rulePrecedence) {
+                    RulePrecedenceMode.APP_RULES_FIRST -> stringResource(R.string.profiles_precedence_apps_first)
+                    RulePrecedenceMode.DOMAIN_PROFILES_FIRST -> stringResource(R.string.profiles_precedence_domains_first)
+                }
+                QuietAlertStrip(
+                    title = stringResource(R.string.apps_manual_only_title),
+                    body = stringResource(R.string.apps_manual_only_body_fmt, precedenceLabel),
+                    tone = SemanticTone.NEUTRAL,
+                )
+
                 QuietSegmentedRow(
                     items = listOf(
                         ScopeTab.ALL to stringResource(R.string.scope_all_short),
@@ -350,6 +363,7 @@ fun AppsScreen(
                 routePreview = state.routePreview,
                 onToggleScope = { checked -> onToggleScopePackage(activeApp.packageName, checked) },
                 onSetRule = { nextRule -> onSetAppRule(activeApp.packageName, nextRule) },
+                onSetDnsOverride = { dns -> onSetAppDnsOverride(activeApp.packageName, dns) },
                 onPreviewRoute = { dest, useActive ->
                     onPreviewRoute(activeApp.packageName, "tcp", dest, useActive)
                 },
@@ -375,6 +389,7 @@ private fun AppRuleSheetContent(
     routePreview: RoutePreviewState,
     onToggleScope: (Boolean) -> Unit,
     onSetRule: (AppRule?) -> Unit,
+    onSetDnsOverride: (DnsConfig?) -> Unit,
     onPreviewRoute: (PreviewDestinationKindDto, Boolean) -> Unit,
     onDone: () -> Unit,
 ) {
@@ -504,6 +519,66 @@ private fun AppRuleSheetContent(
                             onSetRule(base.copy(quality = qp))
                         },
                     )
+                }
+            }
+
+            QuietSectionHeader(title = stringResource(R.string.apps_dns_override_title), showTopDivider = true)
+            var customDoh by remember(rule?.dnsOverride) {
+                mutableStateOf((rule?.dnsOverride as? DnsConfig.DoH)?.url.orEmpty())
+            }
+            val currentDns = rule?.dnsOverride
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                QuietChip(
+                    label = stringResource(R.string.apps_dns_inherit),
+                    selected = currentDns == null,
+                    onClick = { onSetDnsOverride(null) },
+                )
+                QuietChip(
+                    label = stringResource(R.string.apps_dns_system),
+                    selected = currentDns is DnsConfig.SystemTunnel,
+                    onClick = { onSetDnsOverride(DnsConfig.SystemTunnel) },
+                )
+                QuietChip(
+                    label = "Quad9 DoH",
+                    selected = (currentDns as? DnsConfig.DoH)?.url == "https://dns.quad9.net/dns-query",
+                    onClick = {
+                        onSetDnsOverride(DnsConfig.DoH(url = "https://dns.quad9.net/dns-query"))
+                    },
+                )
+                QuietChip(
+                    label = "AdGuard DoH",
+                    selected = (currentDns as? DnsConfig.DoH)?.url == "https://dns.adguard-dns.com/dns-query",
+                    onClick = {
+                        onSetDnsOverride(DnsConfig.DoH(url = "https://dns.adguard-dns.com/dns-query"))
+                    },
+                )
+            }
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                OutlinedTextField(
+                    value = customDoh,
+                    onValueChange = { customDoh = it },
+                    label = { Text(stringResource(R.string.apps_dns_custom_doh)) },
+                    textStyle = BootfiMonoStyle,
+                    modifier = Modifier.weight(1f),
+                    singleLine = true,
+                )
+                OutlinedButton(
+                    onClick = {
+                        val trimmed = customDoh.trim()
+                        if (trimmed.startsWith("https://", ignoreCase = true)) {
+                            onSetDnsOverride(DnsConfig.DoH(url = trimmed))
+                        }
+                    },
+                    enabled = customDoh.trim().startsWith("https://", ignoreCase = true),
+                    modifier = Modifier.heightIn(min = 44.dp),
+                ) {
+                    Text(stringResource(R.string.action_save))
                 }
             }
         }
