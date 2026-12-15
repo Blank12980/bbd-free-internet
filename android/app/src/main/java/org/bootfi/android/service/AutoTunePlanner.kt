@@ -201,7 +201,7 @@ object AutonomousStrategyPlanner {
                     badge
                 }
             } else if (targetCat == badge.category) {
-                val isTgWsTarget = ev.targetId?.startsWith("telegram_ws") == true
+                val isTgWsTarget = isTelegramWsProgressEvent(ev)
                 val hasConcreteBypass = !isTgWsTarget &&
                     badge.strategy != null &&
                     badge.strategy != "direct" &&
@@ -316,7 +316,8 @@ object AutonomousStrategyPlanner {
                     }
                     "blocked" -> {
                         val keepPassing = if (targetCat == "telegram") {
-                            badge.status == "ws" ||
+                            badge.status == "ok" ||
+                                badge.status == "ws" ||
                                 badge.status == "proxy" ||
                                 badge.status == "wss_relay" ||
                                 (badge.strategy != null && badge.status == badge.strategy)
@@ -617,8 +618,19 @@ object AutonomousStrategyPlanner {
         }
     }
 
+    private fun isTelegramWsProgressEvent(ev: DiagProgressEventDto): Boolean =
+        ev.targetId?.startsWith("telegram_ws") == true ||
+            ev.targetLabel?.contains("kws", ignoreCase = true) == true ||
+            ev.targetLabel?.contains("ws", ignoreCase = true) == true ||
+            ev.detail?.contains("WS 101", ignoreCase = true) == true
+
+    private fun isTelegramWsReportTarget(target: ServiceTargetReportDto): Boolean =
+        target.id.startsWith("telegram_ws") ||
+            target.host.contains("web.telegram.org", ignoreCase = true) ||
+            target.detail?.contains("WS 101", ignoreCase = true) == true
+
     private fun statusTokenForTarget(target: ServiceTargetReportDto): String = when (target.status) {
-        ServiceCheckStatus.OK_DIRECT -> if (target.id.startsWith("telegram_ws")) "ws" else "ok"
+        ServiceCheckStatus.OK_DIRECT -> if (isTelegramWsReportTarget(target)) "ws" else "ok"
         ServiceCheckStatus.OK_WITH_DESYNC -> target.bestDesync ?: "bypass"
         ServiceCheckStatus.OK_VIA_SMART_DNS -> "smart_dns"
         ServiceCheckStatus.OK_VIA_PROXY -> "proxy"
@@ -640,7 +652,7 @@ object AutonomousStrategyPlanner {
         return when (norm) {
             "dns_poisoned" -> BlockRootCause.DNS_POISONED
             "path_dpi_tls" -> BlockRootCause.PATH_DPI_TLS
-            "path_dpi_16k_throttle" -> BlockRootCause.PATH_DPI_16K_THROTTLE
+            "path_dpi_16k_throttle", "path_dpi16k_throttle" -> BlockRootCause.PATH_DPI_16K_THROTTLE
             "path_ip_blocked" -> BlockRootCause.PATH_IP_BLOCKED
             "path_cert_mitm" -> BlockRootCause.PATH_CERT_MITM
             "service_geo_blocked" -> BlockRootCause.SERVICE_GEO_BLOCKED
@@ -678,7 +690,7 @@ object AutonomousStrategyPlanner {
     ): ServiceTargetReportDto? {
         if (targets.isEmpty()) return null
         if (category == "telegram") {
-            val wsTargets = targets.filter { it.id.startsWith("telegram_ws") }
+            val wsTargets = targets.filter { isTelegramWsReportTarget(it) }
             val wsPassing = wsTargets.firstOrNull { !isBlockedStatus(it.status) }
             if (wsPassing != null) return wsPassing
             if (wsTargets.isNotEmpty() && targets.all { isBlockedStatus(it.status) }) {

@@ -38,7 +38,7 @@ powershell -ExecutionPolicy Bypass -File scripts\build-native-android.ps1
 
 ## Автоматический выпуск релизов и обновления в приложении
 
-- Отправка тега формата `v*` (например, `git tag -a v0.1.0 -m "Release v0.1.0" && git push origin v0.1.0`) запускает [.github/workflows/release.yml](.github/workflows/release.yml), который собирает, подписывает, проверяет и публикует:
+- Отправка тега формата `v*` (например, `git tag -a v0.1.0 -m "Release v0.1.0" && git push origin v0.1.0`) запускает [.github/workflows/release.yml](.github/workflows/release.yml), который собирает, подписывает, проверяет, извлекает release notes для `v<X.Y.Z>` из `CHANGELOG.md` (`scripts/extract-release-notes.py`) и публикует:
   - `bootfi-<tag>-universal-release.apk`
   - `SHA256SUMS.txt`
 - Встроенный модуль [GitHubUpdater.kt](android/app/src/main/java/org/bootfi/android/data/GitHubUpdater.kt) обращается к GitHub Releases API репозитория `Blank12980/bbd-free-internet` строго по HTTPS с белым списком хостов GitHub (`<= 5` проверяемых редиректов, лимиты размера JSON/checksums/APK), поддерживает кооперативную отмену и явные состояния `UpdateStatus`, проверяет `SHA-256` по `SHA256SUMS.txt` и совместимость `packageName` / `versionCode >= installed` / SHA-256 подписи APK (`ApkSignatureComparator`) до передачи в системный установщик через `FileProvider`.

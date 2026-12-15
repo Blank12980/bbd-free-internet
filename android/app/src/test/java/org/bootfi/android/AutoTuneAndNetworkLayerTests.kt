@@ -937,4 +937,151 @@ class AutoTuneAndNetworkLayerTests {
         assertFalse(Ipv6LinkDetector.hasGlobalRoutableIpv6(listOf(InetAddress.getByName("fc12::1")), hasDefaultIpv6Route = true))
         assertTrue(Ipv6LinkDetector.hasGlobalRoutableIpv6(listOf(InetAddress.getByName("2001:db8::1")), hasDefaultIpv6Route = true))
     }
+
+    @Test
+    fun v105_serde16kParityBasePackMigrationAndTelegramBadgePreservation() {
+        // 1. BootfiJson decodes AvailabilityDiagReportDto containing 16k throttle variants cleanly.
+        val rawReportJson = """
+            {
+              "ok": true,
+              "mode": "full",
+              "elapsed_ms": 1820,
+              "summary": {
+                "base_internet_ok": true,
+                "working_doh_servers": ["9.9.9.9 (40 ms)"],
+                "quic_blocked": true,
+                "telegram_ip_blocked": false,
+                "recommended_desync_mode": "raw_split",
+                "direct_ok_count": 2,
+                "bypass_ok_count": 2,
+                "blocked_count": 1,
+                "verdict_code": "desync_recommended"
+              },
+              "targets": [
+                {
+                  "id": "pack_base_youtube",
+                  "category": "youtube",
+                  "label": "YouTube",
+                  "host": "www.youtube.com",
+                  "port": 443,
+                  "status": "dpi_throttle_16k",
+                  "tcp_ok": true,
+                  "root_cause": "path_dpi_16k_throttle",
+                  "profile_id": "pack_base",
+                  "service_id": "youtube"
+                }
+              ]
+            }
+        """.trimIndent()
+        val decoded = org.bootfi.android.data.BootfiJson.decodeFromString<AvailabilityDiagReportDto>(rawReportJson)
+        assertTrue(decoded.ok)
+        assertEquals(ServiceCheckStatus.DPI_THROTTLE_16K, decoded.targets.single().status)
+        assertEquals(BlockRootCause.PATH_DPI_16K_THROTTLE, decoded.targets.single().rootCause)
+
+        // 2. Legacy Base Pack migration updates Discord gateway probe (404 allowed) and YT API domains.
+        val legacyBase = DomainProfileDefaults.basePackProfile().let { bp ->
+            bp.copy(
+                rules = bp.rules.map { r ->
+                    when (r.id) {
+                        "youtube" -> r.copy(
+                            domains = r.domains.filterNot {
+                                it == "youtubeembeddedplayer.googleapis.com" || it == "play.googleapis.com"
+                            },
+                        )
+                        "discord" -> r.copy(
+                            probes = r.probes.map { p ->
+                                if (p.host == "gateway.discord.gg") {
+                                    p.copy(okHttpStatuses = listOf(200, 301, 302, 400, 426), checkWsUpgrade = false)
+                                } else {
+                                    p
+                                }
+                            },
+                        )
+                        else -> r
+                    }
+                },
+            )
+        }
+        val baseProfile = BootfiDefaultPresets.defaultServicesProfile()
+        val migrated = DomainProfileDefaults.seedDefaultsIfEmpty(
+            baseProfile.copy(domainProfiles = listOf(legacyBase)),
+        )
+        val migratedYt = migrated.domainProfiles.single().rules.first { it.id == "youtube" }
+        assertTrue("youtubeembeddedplayer.googleapis.com" in migratedYt.domains)
+        assertTrue("play.googleapis.com" in migratedYt.domains)
+        val migratedGwProbe = migrated.domainProfiles.single().rules.first { it.id == "discord" }
+            .probes.first { it.host == "gateway.discord.gg" }
+        assertTrue(404 in migratedGwProbe.okHttpStatuses)
+        assertFalse(migratedGwProbe.checkWsUpgrade)
+
+        // 3. Telegram WS passing badge on pack_base_telegram_2 (kws2.web.telegram.org) is never
+        // overwritten when raw DC IP pack_base_telegram (149.154.167.50) reports blocked.
+        val afterWsOk = AutonomousStrategyPlanner.applyProgressEvent(
+            AutoTuneSnapshot(phase = AutoTunePhase.PROBING),
+            DiagProgressEventDto(
+                stage = "direct",
+                progressPct = 30,
+                category = "telegram",
+                targetId = "pack_base_telegram_2",
+                targetLabel = "Telegram (kws2.web.telegram.org)",
+                status = "ok_direct",
+                rttMs = 180,
+                detail = "WS 101 Switching Protocols OK",
+                profileId = "pack_base",
+            ),
+        )
+        val tgAfterWs = afterWsOk.services.first { it.category == "telegram" }
+        assertEquals("ws", tgAfterWs.status)
+        val afterRawDcIpBlocked = AutonomousStrategyPlanner.applyProgressEvent(
+            afterWsOk,
+            DiagProgressEventDto(
+                stage = "done",
+                progressPct = 98,
+                category = "telegram",
+                targetId = "pack_base_telegram",
+                targetLabel = "Telegram",
+                status = "blocked",
+                detail = "TCP port 443 unreachable",
+                rootCause = "path_ip_blocked",
+                profileId = "pack_base",
+            ),
+        )
+        val tgFinal = afterRawDcIpBlocked.services.first { it.category == "telegram" }
+        assertEquals("ws", tgFinal.status)
+
+        val tgReport = AvailabilityDiagReportDto(
+            ok = true,
+            mode = AvailabilityDiagMode.FULL,
+            elapsedMs = 3000,
+            summary = AvailabilityDiagSummaryDto(baseInternetOk = true, directOkCount = 1),
+            targets = listOf(
+                ServiceTargetReportDto(
+                    id = "pack_base_telegram",
+                    category = "telegram",
+                    label = "Telegram",
+                    host = "149.154.167.50",
+                    port = 443,
+                    status = ServiceCheckStatus.IP_TCP_BLOCKED,
+                    rootCause = BlockRootCause.PATH_IP_BLOCKED,
+                    profileId = "pack_base",
+                    serviceId = "telegram",
+                ),
+                ServiceTargetReportDto(
+                    id = "pack_base_telegram_2",
+                    category = "telegram",
+                    label = "Telegram (kws2.web.telegram.org)",
+                    host = "kws2.web.telegram.org",
+                    port = 443,
+                    status = ServiceCheckStatus.OK_DIRECT,
+                    tlsRttMs = 190,
+                    detail = "WS 101 Switching Protocols OK",
+                    profileId = "pack_base",
+                    serviceId = "telegram",
+                ),
+            ),
+        )
+        val tgBadge = AutonomousStrategyPlanner.buildServiceBadges(tgReport, null, migrated)
+            .first { it.category == "telegram" }
+        assertEquals("ws", tgBadge.status)
+    }
 }

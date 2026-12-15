@@ -2253,19 +2253,29 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 override fun getPackageForUid(uid: Int): String = ""
                 override fun onEngineEvent(eventJson: String) {}
             }
+            var diagErr: String? = null
             val raw = runCatching {
                 NativeEngine.nativeRunDiagnosticsWithSecrets(
                     BootfiJson.encodeToString(req),
                     secretsJson,
                     callbacks,
                 )
-            }.getOrNull()
+            }.getOrElse { err ->
+                diagErr = err.message ?: err.javaClass.simpleName
+                android.util.Log.w("MainViewModel", "Native diagnostics call failed ($mode): $diagErr", err)
+                null
+            }
             val parsed = raw?.let { jsonStr ->
-                runCatching { BootfiJson.decodeFromString<AvailabilityDiagReportDto>(jsonStr) }.getOrNull()
+                runCatching { BootfiJson.decodeFromString<AvailabilityDiagReportDto>(jsonStr) }
+                    .getOrElse { err ->
+                        diagErr = "Decode error: ${err.message ?: err.javaClass.simpleName}"
+                        android.util.Log.w("MainViewModel", "Failed to decode diagnostics ($mode): $diagErr", err)
+                        null
+                    }
             } ?: AvailabilityDiagReportDto(
                 ok = false,
                 mode = mode,
-                error = appStr(R.string.avail_diag_failed),
+                error = diagErr ?: appStr(R.string.avail_diag_failed),
             )
             _availabilityDiagReport.value = parsed
             _availabilityDiagRunning.value = null
@@ -2484,22 +2494,91 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     }
                 }
             }
+            var diagErr: String? = null
             val raw = runCatching {
                 NativeEngine.nativeRunDiagnosticsWithSecrets(
                     BootfiJson.encodeToString(req),
                     secretsJson,
                     callbacks,
                 )
-            }.getOrNull()
+            }.getOrElse { err ->
+                diagErr = err.message ?: err.javaClass.simpleName
+                android.util.Log.w("MainViewModel", "Native auto-tune diagnostics call failed: $diagErr", err)
+                null
+            }
             val parsed = raw?.let { jsonStr ->
-                runCatching { BootfiJson.decodeFromString<AvailabilityDiagReportDto>(jsonStr) }.getOrNull()
+                runCatching { BootfiJson.decodeFromString<AvailabilityDiagReportDto>(jsonStr) }
+                    .getOrElse { err ->
+                        diagErr = "Decode error: ${err.message ?: err.javaClass.simpleName}"
+                        android.util.Log.w("MainViewModel", "Failed to decode auto-tune diagnostics: $diagErr", err)
+                        null
+                    }
             }
             _availabilityDiagRunning.value = null
-            if (parsed != null) {
+            if (parsed == null) {
+                _localAutoTuneOverride.value = _localAutoTuneOverride.value?.copy(
+                    phase = AutoTunePhase.IDLE,
+                    progressPct = 0,
+                    services = _localAutoTuneOverride.value?.services?.map { it.copy(isProbing = false) }.orEmpty(),
+                )
+                pushToast(
+                    title = appStr(R.string.avail_diag_title),
+                    detail = BootfiErrorTranslator.translateError(
+                        diagErr ?: appStr(R.string.avail_diag_failed),
+                        isRussianUi(),
+                    ),
+                    tone = ToastTone.ERR,
+                )
+            } else if (parsed.error == "cancelled") {
+                _localAutoTuneOverride.value = _localAutoTuneOverride.value?.copy(
+                    phase = AutoTunePhase.IDLE,
+                    lastReport = parsed,
+                    lastRunElapsedMs = parsed.elapsedMs,
+                    progressPct = 0,
+                    currentStage = "cancelled",
+                    services = _localAutoTuneOverride.value?.services?.map { it.copy(isProbing = false) }.orEmpty(),
+                )
+                pushToast(appStr(R.string.autotune_stage_cancelled), tone = ToastTone.NEUTRAL)
+            } else if (!parsed.ok) {
+                _localAutoTuneOverride.value = _localAutoTuneOverride.value?.copy(
+                    phase = AutoTunePhase.IDLE,
+                    lastReport = parsed,
+                    lastRunElapsedMs = parsed.elapsedMs,
+                    progressPct = 0,
+                    currentStage = "done",
+                    services = _localAutoTuneOverride.value?.services?.map { it.copy(isProbing = false) }.orEmpty(),
+                )
+                pushToast(
+                    title = appStr(R.string.avail_diag_title),
+                    detail = BootfiErrorTranslator.translateError(
+                        parsed.error ?: diagErr ?: appStr(R.string.avail_diag_failed),
+                        isRussianUi(),
+                    ),
+                    tone = ToastTone.ERR,
+                )
+            } else if (!parsed.summary.baseInternetOk) {
+                _availabilityDiagReport.value = parsed
+                _localAutoTuneOverride.value = _localAutoTuneOverride.value?.copy(
+                    phase = AutoTunePhase.OFFLINE,
+                    lastReport = parsed,
+                    lastRunElapsedMs = parsed.elapsedMs,
+                    progressPct = 100,
+                    currentStage = "done",
+                    services = AutonomousStrategyPlanner.buildServiceBadges(
+                        report = parsed,
+                        learned = null,
+                        profile = _profile.value,
+                    ),
+                )
+                pushToast(
+                    title = appStr(R.string.avail_diag_title),
+                    detail = appStr(R.string.avail_verdict_offline_fmt, parsed.elapsedMs),
+                    tone = ToastTone.WARN,
+                )
+            } else {
                 _availabilityDiagReport.value = parsed
                 val nowMs = System.currentTimeMillis()
-                if (parsed.ok && parsed.summary.baseInternetOk &&
-                    _strategyControlMode.value == StrategyControlMode.AUTONOMOUS &&
+                if (_strategyControlMode.value == StrategyControlMode.AUTONOMOUS &&
                     (AutonomousStrategyPlanner.hasManagedLocalCompat(_profile.value) ||
                         AutonomousStrategyPlanner.hasDomainProfilesToCalibrate(_profile.value))
                 ) {
@@ -2592,44 +2671,30 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             learned.desyncMode.name,
                         ),
                         detail = appStr(R.string.avail_diag_done_fmt, parsed.elapsedMs),
-                        tone = ToastTone.OK,
+                        tone = if (effBlocked == 0) ToastTone.OK else ToastTone.WARN,
                     )
                 } else {
+                    val effBlocked = AutonomousStrategyPlanner.effectiveBlockedCount(parsed)
                     _localAutoTuneOverride.value = _localAutoTuneOverride.value?.copy(
-                        phase = if (parsed.error == "cancelled") AutoTunePhase.IDLE else AutoTunePhase.PARTIAL,
+                        phase = if (effBlocked == 0) AutoTunePhase.APPLIED else AutoTunePhase.PARTIAL,
                         lastReport = parsed,
                         lastRunElapsedMs = parsed.elapsedMs,
-                        progressPct = if (parsed.error == "cancelled") 0 else 100,
-                        currentStage = if (parsed.error == "cancelled") "cancelled" else "done",
+                        progressPct = 100,
+                        currentStage = "done",
                         services = _localAutoTuneOverride.value?.services?.map { it.copy(isProbing = false) }.orEmpty(),
                     )
                     val s = parsed.summary
-                    if (parsed.error == "cancelled") {
-                        pushToast(appStr(R.string.autotune_stage_cancelled), tone = ToastTone.NEUTRAL)
-                    } else {
-                        pushToast(
-                            title = appStr(R.string.avail_diag_done_fmt, parsed.elapsedMs),
-                            detail = appStr(
-                                R.string.avail_diag_counts_fmt,
-                                s.directOkCount,
-                                s.bypassOkCount,
-                                s.blockedCount,
-                            ),
-                            tone = if (s.blockedCount == 0) ToastTone.OK else ToastTone.WARN,
-                        )
-                    }
+                    pushToast(
+                        title = appStr(R.string.avail_diag_done_fmt, parsed.elapsedMs),
+                        detail = appStr(
+                            R.string.avail_diag_counts_fmt,
+                            s.directOkCount,
+                            s.bypassOkCount,
+                            s.blockedCount,
+                        ),
+                        tone = if (s.blockedCount == 0) ToastTone.OK else ToastTone.WARN,
+                    )
                 }
-            } else {
-                _localAutoTuneOverride.value = _localAutoTuneOverride.value?.copy(
-                    phase = AutoTunePhase.IDLE,
-                    progressPct = 0,
-                    services = _localAutoTuneOverride.value?.services?.map { it.copy(isProbing = false) }.orEmpty(),
-                )
-                pushToast(
-                    title = appStr(R.string.avail_diag_title),
-                    detail = appStr(R.string.avail_diag_failed),
-                    tone = ToastTone.ERR,
-                )
             }
         }
     }

@@ -2,7 +2,18 @@
 
 Все заметные изменения проекта **BootFI** фиксируются в этом файле. Формат основан на [Keep a Changelog](https://keepachangelog.com/ru/1.1.0/), нумерация версий следует [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [1.0.5] - 2026-12-15
+
+### Изменено и исправлено
+- **Исправление YouTube App на Wi-Fi (Google GFE IP failover):**
+  - В `bootfi-transport` (`google_gfe.rs`), `bootfi-engine` (`BootfiSession`, `connect_tcp_with_fallbacks`), `diagnostics.rs` и `bootfi-jni` (`probe_compat_service`) добавлен кэшируемый по поколению сети (`GoogleGfeFallbackCache`) обход blackhole-подсетей Google VIP (`172.217.112.4`–`172.217.119.4` `/20`, `/48` IPv6) для `*.googleapis.com`, `*.youtube.com`, `youtu.be`, `*.ytimg.com`, `*.ggpht.com` (строго исключая медиакластеры `*.googlevideo.com`) через достижимые Google Front End IP (`googleapis.com` / `www.youtube.com`, без подмены сертификата и без обхода внешних узлов/WireGuard).
+  - В `DomainProfileDefaults` (`Base Pack` и миграция существующих профилей) добавлены домены `youtubeembeddedplayer.googleapis.com` и `play.googleapis.com`, а зонд `gateway.discord.gg` допускает штатный HTTP `404`.
+- **Исправление ложных ошибок автоподбора (`Ошибка запуска нативной диагностики` / ложный `Офлайн`):**
+  - Исправлен JSON-паритет Rust ↔ Kotlin (`bootfi-model`): добавлены явные `#[serde(rename = "path_dpi_16k_throttle")]` на `BlockRootCause::PathDpi16kThrottle` и `#[serde(rename = "dpi_throttle_16k")]` на `ServiceCheckStatus::DpiThrottle16k`, устраняя скрытый сбой декодирования `AvailabilityDiagReportDto` при сработке 16 KB-зонда (`check_body_20kb`).
+  - `build_summary_with_smart_dns` гарантирует `base_internet_ok = true`, если хотя бы одна цель прошла проверку (`direct_ok_count > 0 || bypass_ok_count > 0`), а `BootfiVpnService` / `MainViewModel` отделяют ошибки декодирования/нативного вызова от реального состояния `OFFLINE` и логируют точную причину вместо общей заглушки.
+  - В `AutoTunePlanner` распознавание Telegram WS-целей расширено на профильные ID (`pack_base_telegram_2` / `kws*.web.telegram.org` / `WS 101`), чтобы сбой прямого DC IP не затирал рабочий WS-шлюз на чипе Telegram.
+- **Автоматические release notes в CI:**
+  - В релизный конвейер (`.github/workflows/release.yml`, `scripts/extract-release-notes.py`) добавлено автоматическое извлечение описания релиза из `CHANGELOG.md` для публикации в GitHub Releases.
 
 ## [1.0.4] - 2026-12-15
 

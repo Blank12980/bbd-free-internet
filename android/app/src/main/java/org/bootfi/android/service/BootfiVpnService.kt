@@ -1641,6 +1641,60 @@ class BootfiVpnService : VpnService() {
                     if (verifyErr != null) {
                         diagDecodeError = verifyErr
                     }
+                    val isVerifyCancelled = verifyReport?.error == "cancelled"
+                    val isVerifyNativeOrDecodeErr = verifyReport == null || (!verifyReport.ok && !isVerifyCancelled)
+                    if (isVerifyNativeOrDecodeErr) {
+                        val finishMs = System.currentTimeMillis()
+                        val (_, effects) = synchronized(schedulerLock) {
+                            val pair = AutoTuneScheduler.reduce(
+                                state = schedulerState,
+                                event = SchedulerEvent.ProbeCompleted(
+                                    operationId = operationId,
+                                    context = capturedContext,
+                                    baseInternetOk = false,
+                                    effectiveBlockedCount = 0,
+                                    isCancelled = true,
+                                ),
+                                monotonicNowMs = SystemClock.elapsedRealtime(),
+                                budget = currentSchedulerBudget(),
+                                nextOperationId = autoTuneOpCounter.incrementAndGet(),
+                            )
+                            schedulerState = pair.first
+                            pair
+                        }
+                        if (effects.any { it is SchedulerEffect.DropStaleResult }) {
+                            if (!isOneShotManual && currentAutoOverlay == null && activeSessionId != null) {
+                                serviceScope.launch { scheduleAutonomousTune(forceProbe = false) }
+                            }
+                            return@launch
+                        }
+                        historyStore.record(
+                            category = QualityEventCategory.PROBES,
+                            outcome = "error",
+                            reasonCode = diagDecodeError ?: verifyReport?.error,
+                            retention = consents.historyRetention,
+                            nowMs = finishMs,
+                        )
+                        val retryDelayMs = effects.filterIsInstance<SchedulerEffect.ScheduleRetryTimer>()
+                            .firstOrNull()?.delayMs
+                        val uiPhase = if (currentAutoOverlay != null) AutoTunePhase.RESTORED_CACHE else AutoTunePhase.IDLE
+                        updateGlobalState { cur ->
+                            cur.copy(
+                                historySyncSeq = cur.historySyncSeq + 1L,
+                                autoTune = cur.autoTune.copy(
+                                    phase = uiPhase,
+                                    services = cur.autoTune.services.map { it.copy(isProbing = false) },
+                                    progressPct = 0,
+                                    currentStage = "done",
+                                    lastReport = verifyReport ?: cur.autoTune.lastReport,
+                                    lastUpdatedMs = finishMs,
+                                    nextRetryAtMs = retryDelayMs?.let { finishMs + it },
+                                ),
+                            )
+                        }
+                        executeSchedulerSideEffects(effects)
+                        return@launch
+                    }
                     when (AutonomousStrategyPlanner.evaluateVerifyReport(verifyReport)) {
                         AutonomousStrategyPlanner.VerifyOutcome.DEVICE_OFFLINE -> {
                             val finishMs = System.currentTimeMillis()
@@ -1832,6 +1886,8 @@ class BootfiVpnService : VpnService() {
                 val latestContext = buildAutoTuneContext(latestProfile, latestConsents, currentNet)
                 val isContextValid = currentNetKey == netKey && isSameProbeContextFence(latestContext, capturedContext)
                 val isCancelled = parsed?.error == "cancelled"
+                val isNativeOrDecodeErr = !isCancelled && (parsed == null || !parsed.ok)
+                val isNetworkOffline = parsed != null && parsed.ok && !parsed.summary.baseInternetOk
                 val baseOk = parsed != null && parsed.ok && parsed.summary.baseInternetOk
                 val effBlocked = if (parsed != null && baseOk) {
                     AutonomousStrategyPlanner.effectiveBlockedCount(parsed)
@@ -1845,7 +1901,7 @@ class BootfiVpnService : VpnService() {
                         context = if (isContextValid) capturedContext else latestContext,
                         baseInternetOk = baseOk,
                         effectiveBlockedCount = effBlocked,
-                        isCancelled = isCancelled,
+                        isCancelled = isCancelled || isNativeOrDecodeErr,
                     )
                     val pair = AutoTuneScheduler.reduce(
                         state = schedulerState,
@@ -1871,22 +1927,29 @@ class BootfiVpnService : VpnService() {
                         .firstOrNull()?.delayMs
                     historyStore.record(
                         category = QualityEventCategory.PROBES,
-                        outcome = if (isCancelled) "cancelled" else "offline",
+                        outcome = when {
+                            isCancelled -> "cancelled"
+                            isNativeOrDecodeErr -> "error"
+                            else -> "offline"
+                        },
                         reasonCode = diagDecodeError ?: parsed?.error,
                         retention = latestConsents.historyRetention,
                         nowMs = finishedAtMs,
                     )
+                    val fallbackPhase = when {
+                        isNetworkOffline || nextState.phase == AutoTunePhase.OFFLINE -> AutoTunePhase.OFFLINE
+                        isCancelled || isNativeOrDecodeErr -> {
+                            if (currentAutoOverlay != null) AutoTunePhase.RESTORED_CACHE else AutoTunePhase.IDLE
+                        }
+                        else -> AutoTunePhase.IDLE
+                    }
                     updateGlobalState { cur ->
                         cur.copy(
                             historySyncSeq = cur.historySyncSeq + 1L,
                             autoTune = cur.autoTune.copy(
-                                phase = if (parsed?.summary?.baseInternetOk == false || nextState.phase == AutoTunePhase.OFFLINE) {
-                                    AutoTunePhase.OFFLINE
-                                } else {
-                                    AutoTunePhase.IDLE
-                                },
+                                phase = fallbackPhase,
                                 services = cur.autoTune.services.map { it.copy(isProbing = false) },
-                                progressPct = if (isCancelled) 0 else 100,
+                                progressPct = if (isCancelled || isNativeOrDecodeErr) 0 else 100,
                                 currentStage = if (isCancelled) "cancelled" else "done",
                                 lastReport = parsed ?: cur.autoTune.lastReport,
                                 lastUpdatedMs = finishedAtMs,

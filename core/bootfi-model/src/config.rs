@@ -43,6 +43,7 @@ pub enum BlockRootCause {
     None,
     DnsPoisoned,
     PathDpiTls,
+    #[serde(rename = "path_dpi_16k_throttle", alias = "path_dpi16k_throttle")]
     PathDpi16kThrottle,
     PathIpBlocked,
     PathCertMitm,

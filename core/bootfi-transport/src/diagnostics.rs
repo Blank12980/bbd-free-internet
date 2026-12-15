@@ -3,6 +3,7 @@ use crate::diag_l7::{
 };
 use crate::dns::{build_dns_query, extract_dns_answers, resolve_dns_doh};
 use crate::error::TransportError;
+use crate::google_gfe::{discover_reachable_google_gfe_ip, is_google_gfe_eligible_host};
 use crate::local_compat::{
     resolve_strategy, strategy_name, strategy_tcp_mss, strategy_tcp_window_clamp,
     strategy_to_desync_mode, DesyncFirstWriteStream, DesyncStrategy, WAVE1_STRATEGIES,
@@ -1747,9 +1748,9 @@ async fn probe_target_direct_stage(
         1200
     });
     let tcp_timeout = Duration::from_millis(if mode == AvailabilityDiagMode::Quick {
-        1400
+        1800
     } else {
-        1600
+        2200
     });
     let tls_timeout = Duration::from_millis(if mode == AvailabilityDiagMode::Quick {
         1800
@@ -2116,6 +2117,64 @@ async fn probe_target_direct_stage(
         }
     }
 
+    if tcp_connected.is_none() && resolved_ips.len() == 1 && base_internet_ok {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let cand_ip = resolved_ips[0];
+        let permit = sem.acquire().await.ok();
+        let tcp_started = Instant::now();
+        let tcp_res = connect_tcp_protected(
+            SocketAddr::new(cand_ip, spec.port),
+            tcp_timeout,
+            protector.as_ref(),
+            true,
+        )
+        .await;
+        drop(permit);
+        match tcp_res {
+            Ok(s) => {
+                tcp_connected = Some((cand_ip, s, tcp_started.elapsed().as_millis() as u32));
+            }
+            Err(e) => {
+                last_tcp_err = Some(e);
+            }
+        }
+    }
+
+    let mut used_gfe_fallback = false;
+    if tcp_connected.is_none() && spec.port == 443 && is_google_gfe_eligible_host(&spec.host) {
+        let doh_tuples: Vec<(SocketAddr, &str, &str)> =
+            doh_list.iter().map(|d| (d.addr, d.host, d.path)).collect();
+        if let Some(gfe_ip) = discover_reachable_google_gfe_ip(
+            first_ip,
+            443,
+            &doh_tuples,
+            tcp_timeout,
+            Arc::clone(&protector),
+        )
+        .await
+        {
+            let permit = sem.acquire().await.ok();
+            let tcp_started = Instant::now();
+            let tcp_res = connect_tcp_protected(
+                SocketAddr::new(gfe_ip, 443),
+                tcp_timeout,
+                protector.as_ref(),
+                true,
+            )
+            .await;
+            drop(permit);
+            match tcp_res {
+                Ok(s) => {
+                    used_gfe_fallback = true;
+                    tcp_connected = Some((gfe_ip, s, tcp_started.elapsed().as_millis() as u32));
+                }
+                Err(e) => {
+                    last_tcp_err = Some(e);
+                }
+            }
+        }
+    }
+
     let (ip, ip_str, tcp_stream, tcp_rtt_ms) = match tcp_connected {
         Some((cand_ip, s, rtt)) => (cand_ip, cand_ip.to_string(), s, Some(rtt)),
         None => {
@@ -2319,7 +2378,11 @@ async fn probe_target_direct_stage(
                 quic_rtt_ms,
                 best_desync: None,
                 strategies: Vec::new(),
-                detail: Some("Direct TLS + L7 OK".to_string()),
+                detail: Some(if used_gfe_fallback {
+                    format!("GFE IP fallback OK ({ip})")
+                } else {
+                    "Direct TLS + L7 OK".to_string()
+                }),
                 profile_id: spec.profile_id.clone(),
                 service_id: spec.service_id.clone(),
                 root_cause: BlockRootCause::None,
@@ -2986,7 +3049,9 @@ fn build_summary_with_smart_dns(
         telegram_ip_blocked = false;
     }
 
-    let verdict_code = if !base_internet_ok {
+    let effective_base_internet_ok = base_internet_ok || direct_ok_count > 0 || bypass_ok_count > 0;
+
+    let verdict_code = if !effective_base_internet_ok {
         "network_offline"
     } else if recommended_desync_mode.is_some()
         || !resolved_service_strategies.is_empty() && bypass_ok_count > 0
@@ -3002,7 +3067,7 @@ fn build_summary_with_smart_dns(
     .to_string();
 
     AvailabilityDiagSummary {
-        base_internet_ok,
+        base_internet_ok: effective_base_internet_ok,
         working_doh_servers,
         quic_blocked,
         telegram_ip_blocked,
@@ -5174,5 +5239,29 @@ mod tests {
             s2.recommended_category_modes.get("youtubei.googleapis.com"),
             Some(&TcpDesyncMode::FakeTtlTlsRec)
         );
+
+        let offline_hint_but_passing = vec![make_target(
+            "pack_base_whatsapp",
+            "web.whatsapp.com",
+            ServiceCheckStatus::OkWithDesync,
+            BlockRootCause::PathDpiTls,
+            Some("raw_oob"),
+            vec![StrategyProbeResult {
+                strategy: "raw_oob".to_string(),
+                ok: true,
+                tls_rtt_ms: Some(120),
+                body_ok: None,
+                error: None,
+            }],
+        )];
+        let s3 = build_summary_with_smart_dns(
+            false,
+            Vec::new(),
+            false,
+            &offline_hint_but_passing,
+            Vec::new(),
+        );
+        assert!(s3.base_internet_ok);
+        assert_ne!(s3.verdict_code, "network_offline");
     }
 }

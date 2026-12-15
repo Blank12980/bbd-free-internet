@@ -23,17 +23,18 @@ use bootfi_transport::{
     bind_udp_protected, build_dns_error_response, build_dns_nodata_response, classify_sni_category,
     connect_tcp_protected, connect_tcp_protected_with_opts, connect_wss_tcp_relay,
     dns_response_rcode, extract_dns_answers, extract_dns_min_ttl, extract_tls_sni_host,
-    has_dns_rebinding_answer, http_connect, https_connect, is_quic_443_datagram, is_telegram_dc_ip,
-    parse_and_patch_mtproto_init, parse_dns_question, resolve_dns_doh, resolve_dns_doh_desync,
-    resolve_dns_doh_over_stream, resolve_dns_dot, resolve_dns_dot_over_stream,
-    resolve_dns_tcp_over_stream, resolve_dns_udp, resolve_sni_override_mode, resolve_strategy,
-    restore_tcp_window_clamp, send_udp_with_compat, socks5_connect, socks5_udp_associate,
-    strategy_tcp_mss, strategy_tcp_window_clamp, telegram_dc_mtproto_fallback_addrs,
-    telegram_ip_to_dc, tls_client_hello_expected_len, write_tcp_initial_with_compat,
-    write_tcp_initial_with_strategy, DesyncStrategy, DesyncStrategyCache, DnsCacheKey,
-    IsolatedDnsCache, MtprotoAbridgedSplitter, ProxyAuth, ProxyTarget, SharedProtector,
-    TelegramWsEvent, TelegramWsFailCache, TelegramWsStream, TlsClientProfile, TransportError,
-    WireGuardTunnel, AUTO_CHAIN, WIN_CLAMP_RESTORE_BYTES,
+    has_dns_rebinding_answer, http_connect, https_connect, is_google_gfe_eligible_host,
+    is_quic_443_datagram, is_telegram_dc_ip, parse_and_patch_mtproto_init, parse_dns_question,
+    resolve_dns_doh, resolve_dns_doh_desync, resolve_dns_doh_over_stream, resolve_dns_dot,
+    resolve_dns_dot_over_stream, resolve_dns_tcp_over_stream, resolve_dns_udp,
+    resolve_sni_override_mode, resolve_strategy, restore_tcp_window_clamp, send_udp_with_compat,
+    socks5_connect, socks5_udp_associate, strategy_tcp_mss, strategy_tcp_window_clamp,
+    telegram_dc_mtproto_fallback_addrs, telegram_ip_to_dc, tls_client_hello_expected_len,
+    write_tcp_initial_with_compat, write_tcp_initial_with_strategy, DesyncStrategy,
+    DesyncStrategyCache, DnsCacheKey, GoogleGfeFallbackCache, IsolatedDnsCache,
+    MtprotoAbridgedSplitter, ProxyAuth, ProxyTarget, SharedProtector, TelegramWsEvent,
+    TelegramWsFailCache, TelegramWsStream, TlsClientProfile, TransportError, WireGuardTunnel,
+    AUTO_CHAIN, WIN_CLAMP_RESTORE_BYTES,
 };
 use parking_lot::Mutex;
 use std::collections::{HashMap, HashSet};
@@ -447,6 +448,7 @@ struct SessionState {
     dns_status: Arc<Mutex<Option<DnsRuntimeStatus>>>,
     desync_cache: Arc<DesyncStrategyCache>,
     tg_ws_cache: Arc<TelegramWsFailCache>,
+    gfe_cache: Arc<GoogleGfeFallbackCache>,
     storm_sampler: IngressStormSampler<DecisionReason>,
     events: EventRingBuffer,
     blocked_flows: u64,
@@ -1748,6 +1750,7 @@ impl SessionState {
         let netstack_wake = Arc::clone(&self.netstack_wake);
         let desync_cache = Arc::clone(&self.desync_cache);
         let tg_ws_cache = Arc::clone(&self.tg_ws_cache);
+        let gfe_cache = Arc::clone(&self.gfe_cache);
         let sid = self.session_id;
         let ngen = self.network.generation;
         let pver = self.policy_version;
@@ -1772,6 +1775,7 @@ impl SessionState {
                         protector,
                         desync_cache,
                         tg_ws_cache,
+                        gfe_cache,
                         to_upstream_rx,
                         from_upstream_tx,
                         netstack_wake,
@@ -2103,6 +2107,7 @@ impl SessionState {
         let wake = Arc::clone(&self.netstack_wake);
         let desync_cache = Arc::clone(&self.desync_cache);
         let tg_ws_cache = Arc::clone(&self.tg_ws_cache);
+        let gfe_cache = Arc::clone(&self.gfe_cache);
         let domain_ip_cache = Arc::clone(&self.domain_ip_cache);
         let sid = self.session_id;
         let ngen = self.network.generation;
@@ -2191,7 +2196,10 @@ impl SessionState {
                         &secrets,
                         &extra_roots,
                         attempt_timeout,
-                        protector.as_ref(),
+                        &protector,
+                        cached_domain.as_deref(),
+                        &gfe_cache,
+                        ngen,
                     )
                     .await
                     {
@@ -2321,7 +2329,9 @@ impl SessionState {
                             &secrets,
                             &extra_roots,
                             attempt_timeout,
-                            protector.as_ref(),
+                            &protector,
+                            extracted_domain.as_deref(),
+                            &gfe_cache,
                             &mut to_upstream_rx,
                             &from_upstream_tx,
                             &wake,
@@ -2415,7 +2425,9 @@ impl SessionState {
                             &secrets,
                             &extra_roots,
                             attempt_timeout,
-                            protector.as_ref(),
+                            &protector,
+                            extracted_domain.as_deref(),
+                            &gfe_cache,
                             &mut to_upstream_rx,
                             &from_upstream_tx,
                             &wake,
@@ -2447,6 +2459,7 @@ impl SessionState {
                         protector,
                         desync_cache,
                         tg_ws_cache,
+                        gfe_cache,
                         to_upstream_rx,
                         from_upstream_tx,
                         wake,
@@ -2477,6 +2490,7 @@ impl SessionState {
                     protector,
                     desync_cache,
                     tg_ws_cache,
+                    gfe_cache,
                     to_upstream_rx,
                     from_upstream_tx,
                     wake,
@@ -2520,7 +2534,9 @@ impl SessionState {
                     &secrets,
                     &extra_roots,
                     attempt_timeout,
-                    protector.as_ref(),
+                    &protector,
+                    extracted_domain.as_deref(),
+                    &gfe_cache,
                     &mut to_upstream_rx,
                     &from_upstream_tx,
                     &wake,
@@ -2564,6 +2580,7 @@ impl SessionState {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn connect_external_or_direct(
     node: &NodeConfig,
     target: &ProxyTarget,
@@ -2571,12 +2588,26 @@ async fn connect_external_or_direct(
     secrets: &SecretBundle,
     extra_roots: &[Vec<u8>],
     attempt_timeout: Duration,
-    protector: &dyn bootfi_transport::SocketProtector,
+    protector: &SharedProtector,
+    gfe_domain_hint: Option<&str>,
+    gfe_cache: &GoogleGfeFallbackCache,
+    ngen: NetworkGeneration,
 ) -> Result<Box<dyn AsyncReadWriteUnpin>, TransportError> {
     match &node.kind {
         NodeKind::Direct | NodeKind::LocalCompat(_) => match target {
             ProxyTarget::SocketAddr(sa) => {
-                let s = connect_tcp_protected(*sa, attempt_timeout, protector, true).await?;
+                let s = connect_tcp_with_fallbacks(
+                    *sa,
+                    attempt_timeout,
+                    protector,
+                    None,
+                    None,
+                    is_telegram_dc_ip(sa.ip()),
+                    gfe_domain_hint,
+                    gfe_cache,
+                    ngen,
+                )
+                .await?;
                 Ok(Box::new(s))
             }
             ProxyTarget::Domain { host, port } => {
@@ -2589,7 +2620,18 @@ async fn connect_external_or_direct(
                 )
                 .await
                 .ok_or_else(TransportError::node_unavailable_stub)?;
-                let s = connect_tcp_protected(sa, attempt_timeout, protector, true).await?;
+                let s = connect_tcp_with_fallbacks(
+                    sa,
+                    attempt_timeout,
+                    protector,
+                    None,
+                    None,
+                    is_telegram_dc_ip(sa.ip()),
+                    Some(host.as_str()),
+                    gfe_cache,
+                    ngen,
+                )
+                .await?;
                 Ok(Box::new(s))
             }
         },
@@ -2613,7 +2655,8 @@ async fn connect_external_or_direct(
                     .unwrap_or(""),
                 allow_plaintext_auth: s5.allow_insecure_plaintext_auth,
             });
-            let s = socks5_connect(proxy_sa, target, auth, attempt_timeout, protector).await?;
+            let s =
+                socks5_connect(proxy_sa, target, auth, attempt_timeout, protector.as_ref()).await?;
             Ok(Box::new(s))
         }
         NodeKind::HttpProxy(hp) => {
@@ -2636,7 +2679,8 @@ async fn connect_external_or_direct(
                     .unwrap_or(""),
                 allow_plaintext_auth: hp.allow_insecure_plaintext_auth,
             });
-            let s = http_connect(proxy_sa, target, auth, attempt_timeout, protector).await?;
+            let s =
+                http_connect(proxy_sa, target, auth, attempt_timeout, protector.as_ref()).await?;
             Ok(Box::new(s))
         }
         NodeKind::HttpsProxy(hsp) => {
@@ -2671,7 +2715,7 @@ async fn connect_external_or_direct(
                 auth_pair,
                 &tls,
                 attempt_timeout,
-                protector,
+                protector.as_ref(),
             )
             .await
             {
@@ -2692,7 +2736,7 @@ async fn connect_external_or_direct(
                         auth_pair,
                         &fallback_tls,
                         attempt_timeout,
-                        protector,
+                        protector.as_ref(),
                     )
                     .await?;
                     Ok(Box::new(s))
@@ -2727,7 +2771,7 @@ async fn connect_external_or_direct(
                 &tls,
                 &compat,
                 attempt_timeout,
-                protector,
+                protector.as_ref(),
             )
             .await?;
             Ok(Box::new(s))
@@ -2748,7 +2792,9 @@ async fn send_initial_and_pump_node(
     secrets: &SecretBundle,
     extra_roots: &[Vec<u8>],
     attempt_timeout: Duration,
-    protector: &dyn bootfi_transport::SocketProtector,
+    protector: &SharedProtector,
+    gfe_domain_hint: Option<&str>,
+    gfe_cache: &GoogleGfeFallbackCache,
     to_upstream_rx: &mut mpsc::Receiver<Vec<u8>>,
     from_upstream_tx: &mpsc::Sender<Vec<u8>>,
     wake: &Notify,
@@ -2766,6 +2812,9 @@ async fn send_initial_and_pump_node(
         extra_roots,
         attempt_timeout,
         protector,
+        gfe_domain_hint,
+        gfe_cache,
+        ngen,
     )
     .await
     .map_err(|e| e.failure_class())?;
@@ -4286,18 +4335,76 @@ async fn collect_tls_client_hello_tail(
     }
 }
 
-async fn connect_tcp_or_tg_alt_port(
+#[allow(clippy::too_many_arguments)]
+async fn connect_tcp_with_fallbacks(
     dst_sa: SocketAddr,
     attempt_timeout: Duration,
-    protector: &dyn bootfi_transport::SocketProtector,
+    protector: &SharedProtector,
     tcp_mss: Option<u16>,
     tcp_window_clamp: Option<u32>,
     is_tg_dc: bool,
+    sni_host: Option<&str>,
+    gfe_cache: &GoogleGfeFallbackCache,
+    ngen: NetworkGeneration,
 ) -> Result<tokio::net::TcpStream, bootfi_transport::TransportError> {
-    match connect_tcp_protected_with_opts(
+    connect_tcp_with_fallbacks_inner(
         dst_sa,
         attempt_timeout,
         protector,
+        tcp_mss,
+        tcp_window_clamp,
+        is_tg_dc,
+        sni_host,
+        gfe_cache,
+        ngen,
+        443,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn connect_tcp_with_fallbacks_inner(
+    dst_sa: SocketAddr,
+    attempt_timeout: Duration,
+    protector: &SharedProtector,
+    tcp_mss: Option<u16>,
+    tcp_window_clamp: Option<u32>,
+    is_tg_dc: bool,
+    sni_host: Option<&str>,
+    gfe_cache: &GoogleGfeFallbackCache,
+    ngen: NetworkGeneration,
+    gfe_trigger_port: u16,
+) -> Result<tokio::net::TcpStream, bootfi_transport::TransportError> {
+    let gfe_eligible =
+        dst_sa.port() == gfe_trigger_port && sni_host.is_some_and(is_google_gfe_eligible_host);
+    if gfe_eligible {
+        if let Some(cached_ip) = gfe_cache.cached_ip(ngen, dst_sa.ip()) {
+            let cached_timeout = attempt_timeout.min(Duration::from_millis(1500));
+            match connect_tcp_protected_with_opts(
+                SocketAddr::new(cached_ip, gfe_trigger_port),
+                cached_timeout,
+                protector.as_ref(),
+                true,
+                tcp_mss,
+                tcp_window_clamp,
+            )
+            .await
+            {
+                Ok(s) => return Ok(s),
+                Err(_) => gfe_cache.invalidate_gfe_ip(ngen, cached_ip),
+            }
+        }
+    }
+
+    let first_timeout = if gfe_eligible {
+        attempt_timeout.min(Duration::from_millis(1200))
+    } else {
+        attempt_timeout
+    };
+    match connect_tcp_protected_with_opts(
+        dst_sa,
+        first_timeout,
+        protector.as_ref(),
         true,
         tcp_mss,
         tcp_window_clamp,
@@ -4306,6 +4413,22 @@ async fn connect_tcp_or_tg_alt_port(
     {
         Ok(s) => Ok(s),
         Err(first_err) => {
+            if gfe_eligible {
+                if let Ok((stream, _gfe_ip)) = gfe_cache
+                    .resolve_and_connect(
+                        ngen,
+                        dst_sa.ip(),
+                        gfe_trigger_port,
+                        attempt_timeout.min(Duration::from_millis(1800)),
+                        Arc::clone(protector),
+                        tcp_mss,
+                        tcp_window_clamp,
+                    )
+                    .await
+                {
+                    return Ok(stream);
+                }
+            }
             if is_tg_dc {
                 let dc_id = telegram_ip_to_dc(dst_sa.ip())
                     .map(|(dc, _)| dc)
@@ -4318,7 +4441,7 @@ async fn connect_tcp_or_tg_alt_port(
                     if let Ok(s) = connect_tcp_protected_with_opts(
                         alt_sa,
                         alt_timeout,
-                        protector,
+                        protector.as_ref(),
                         true,
                         tcp_mss,
                         tcp_window_clamp,
@@ -4346,6 +4469,7 @@ async fn run_local_compat_tcp_flow(
     protector: SharedProtector,
     desync_cache: Arc<DesyncStrategyCache>,
     tg_ws_cache: Arc<TelegramWsFailCache>,
+    gfe_cache: Arc<GoogleGfeFallbackCache>,
     mut to_upstream_rx: mpsc::Receiver<Vec<u8>>,
     from_upstream_tx: mpsc::Sender<Vec<u8>>,
     wake: Arc<Notify>,
@@ -4488,6 +4612,7 @@ async fn run_local_compat_tcp_flow(
         protector,
         desync_cache,
         tg_ws_cache,
+        gfe_cache,
         to_upstream_rx,
         from_upstream_tx,
         wake,
@@ -4515,6 +4640,7 @@ async fn continue_local_compat_tcp_with_initial(
     protector: SharedProtector,
     desync_cache: Arc<DesyncStrategyCache>,
     tg_ws_cache: Arc<TelegramWsFailCache>,
+    gfe_cache: Arc<GoogleGfeFallbackCache>,
     mut to_upstream_rx: mpsc::Receiver<Vec<u8>>,
     from_upstream_tx: mpsc::Sender<Vec<u8>>,
     wake: Arc<Notify>,
@@ -4652,13 +4778,16 @@ async fn continue_local_compat_tcp_with_initial(
             let mss = strat_opt.and_then(|s| strategy_tcp_mss(s, &compat));
             let win_clamp = strat_opt.and_then(strategy_tcp_window_clamp);
 
-            let mut s = match connect_tcp_or_tg_alt_port(
+            let mut s = match connect_tcp_with_fallbacks(
                 dst_sa,
                 attempt_timeout,
-                protector.as_ref(),
+                &protector,
                 mss,
                 win_clamp,
                 is_tg_dc,
+                sni_host.as_deref(),
+                &gfe_cache,
+                ngen,
             )
             .await
             {
@@ -4848,13 +4977,16 @@ async fn continue_local_compat_tcp_with_initial(
     if !is_tls_hello {
         let explicit_mss = strategy_tcp_mss(explicit_strat, &compat);
         let explicit_win_clamp = strategy_tcp_window_clamp(explicit_strat);
-        match connect_tcp_or_tg_alt_port(
+        match connect_tcp_with_fallbacks(
             dst_sa,
             attempt_timeout,
-            protector.as_ref(),
+            &protector,
             explicit_mss,
             explicit_win_clamp,
             is_tg_dc,
+            sni_host.as_deref(),
+            &gfe_cache,
+            ngen,
         )
         .await
         {
@@ -4981,13 +5113,16 @@ async fn continue_local_compat_tcp_with_initial(
         tried.push(cand);
         let mss = cand.and_then(|s| strategy_tcp_mss(s, &compat));
         let win_clamp = cand.and_then(strategy_tcp_window_clamp);
-        let mut s = match connect_tcp_or_tg_alt_port(
+        let mut s = match connect_tcp_with_fallbacks(
             dst_sa,
             attempt_timeout,
-            protector.as_ref(),
+            &protector,
             mss,
             win_clamp,
             is_tg_dc,
+            sni_host.as_deref(),
+            &gfe_cache,
+            ngen,
         )
         .await
         {
@@ -5551,6 +5686,7 @@ async fn run_session_loop(
         dns_status: Arc::new(Mutex::new(None)),
         desync_cache: Arc::new(DesyncStrategyCache::default()),
         tg_ws_cache: Arc::new(TelegramWsFailCache::default()),
+        gfe_cache: Arc::new(GoogleGfeFallbackCache::default()),
         storm_sampler: IngressStormSampler::new(),
         events: EventRingBuffer::new(128),
         blocked_flows: 0,
@@ -6576,6 +6712,7 @@ mod tests {
             dns_status: Arc::new(Mutex::new(None)),
             desync_cache: Arc::new(DesyncStrategyCache::default()),
             tg_ws_cache: Arc::new(TelegramWsFailCache::default()),
+            gfe_cache: Arc::new(GoogleGfeFallbackCache::default()),
             storm_sampler: IngressStormSampler::new(),
             events: EventRingBuffer::new(16),
             blocked_flows: 0,
@@ -7064,5 +7201,68 @@ mod tests {
         assert!(non_tls
             .iter()
             .all(|(idx_opt, strat)| idx_opt.is_some() && strat.is_some()));
+    }
+
+    #[tokio::test]
+    async fn gfe_fallback_connects_to_cached_ip_for_youtubei_and_skips_non_gfe_hosts(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let local_port = listener.local_addr()?.port();
+        let blocked_vip_ip = IpAddr::V4(Ipv4Addr::new(172, 217, 114, 4));
+        let public_gfe_ip = IpAddr::V4(Ipv4Addr::new(142, 250, 23, 147));
+        let gfe_cache = GoogleGfeFallbackCache::default();
+        let prot: SharedProtector = Arc::new(bootfi_transport::NoopProtector);
+
+        // Private loopback IPs must never be recorded as production GFE candidates; public GFE IP is cached per /20.
+        gfe_cache.record_working_ip(1, blocked_vip_ip, IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)));
+        assert_eq!(gfe_cache.cached_ip(1, blocked_vip_ip), None);
+        gfe_cache.record_working_ip(1, blocked_vip_ip, public_gfe_ip);
+        assert_eq!(gfe_cache.cached_ip(1, blocked_vip_ip), Some(public_gfe_ip));
+
+        assert!(!is_google_gfe_eligible_host(
+            "rr1---sn-test.googlevideo.com"
+        ));
+        assert!(!is_google_gfe_eligible_host("example.com"));
+        assert!(is_google_gfe_eligible_host("youtubei.googleapis.com"));
+
+        // Unreachable port + non-GFE hosts (`googlevideo.com` / `example.com`) fail without GFE lookup.
+        let closed_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let closed_port = closed_listener.local_addr()?.port();
+        drop(closed_listener);
+        let closed_sa = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), closed_port);
+        for host in ["rr1---sn-test.googlevideo.com", "example.com"] {
+            let res = connect_tcp_with_fallbacks_inner(
+                closed_sa,
+                Duration::from_millis(150),
+                &prot,
+                None,
+                None,
+                false,
+                Some(host),
+                &gfe_cache,
+                1,
+                closed_port,
+            )
+            .await;
+            assert!(res.is_err());
+        }
+
+        // Eligible host on reachable address connects normally without touching GFE fallback.
+        let accept_task = tokio::spawn(async move { listener.accept().await });
+        let _stream = connect_tcp_with_fallbacks_inner(
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), local_port),
+            Duration::from_millis(300),
+            &prot,
+            None,
+            None,
+            false,
+            Some("youtubei.googleapis.com"),
+            &gfe_cache,
+            1,
+            local_port,
+        )
+        .await?;
+        assert!(accept_task.await?.is_ok());
+        Ok(())
     }
 }

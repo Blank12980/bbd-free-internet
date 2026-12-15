@@ -17,15 +17,15 @@ use bootfi_model::{
 use bootfi_transport::{
     build_dns_query, build_ws_relay_request_path, candidate_gateway_ips_with_overrides,
     cloudflare_relay_edge_fallbacks, connect_tcp_protected, connect_tcp_protected_with_opts,
-    connect_tls_stream, extract_dns_answers, http_connect, https_connect,
-    parse_telegram_ws_relay_url, probe_cf_proxy_for_dc, probe_telegram_ws_upgrade,
-    probe_telegram_ws_upgrade_with_path, probe_tls_body_20kb, probe_wss_relay, resolve_dns_doh,
-    resolve_sni_override_mode, resolve_strategy, run_availability_diagnostics_with_progress,
-    run_availability_diagnostics_with_secrets, socks5_connect, socks5_udp_associate, strategy_name,
-    strategy_tcp_mss, strategy_tcp_window_clamp, DesyncFirstWriteStream, DesyncStrategy,
-    DiagProgressSink, MaybeDesyncStream, ProxyAuth, ProxyTarget, SharedProtector, SocketProtector,
-    TelegramWsStream, TlsClientProfile, TransportError, WireGuardTunnel, WAVE1_STRATEGIES,
-    WAVE2_STRATEGIES,
+    connect_tls_stream, discover_reachable_google_gfe_ip, extract_dns_answers, http_connect,
+    https_connect, is_google_gfe_eligible_host, parse_telegram_ws_relay_url, probe_cf_proxy_for_dc,
+    probe_telegram_ws_upgrade, probe_telegram_ws_upgrade_with_path, probe_tls_body_20kb,
+    probe_wss_relay, resolve_dns_doh, resolve_sni_override_mode, resolve_strategy,
+    run_availability_diagnostics_with_progress, run_availability_diagnostics_with_secrets,
+    socks5_connect, socks5_udp_associate, strategy_name, strategy_tcp_mss,
+    strategy_tcp_window_clamp, DesyncFirstWriteStream, DesyncStrategy, DiagProgressSink,
+    MaybeDesyncStream, ProxyAuth, ProxyTarget, SharedProtector, SocketProtector, TelegramWsStream,
+    TlsClientProfile, TransportError, WireGuardTunnel, WAVE1_STRATEGIES, WAVE2_STRATEGIES,
 };
 use jni::objects::{GlobalRef, JClass, JObject, JString, JValue};
 use jni::sys::{jboolean, jint, jlong, JNI_FALSE, JNI_TRUE};
@@ -1342,7 +1342,7 @@ async fn probe_compat_service(
     }
 
     let mut reachable_ip: Option<IpAddr> = None;
-    for &cand_ip in ips.iter().take(2) {
+    for &cand_ip in ips.iter().take(3) {
         if connect_tcp_protected(
             SocketAddr::new(cand_ip, 443),
             Duration::from_millis(1500),
@@ -1354,6 +1354,20 @@ async fn probe_compat_service(
         {
             reachable_ip = Some(cand_ip);
             break;
+        }
+    }
+    let mut used_gfe_fallback = false;
+    if reachable_ip.is_none() && is_google_gfe_eligible_host(host) {
+        reachable_ip = discover_reachable_google_gfe_ip(
+            ips[0],
+            443,
+            &[],
+            Duration::from_millis(1600),
+            Arc::clone(&protector),
+        )
+        .await;
+        if reachable_ip.is_some() {
+            used_gfe_fallback = true;
         }
     }
     let ip = reachable_ip.unwrap_or(ips[0]);
@@ -1379,8 +1393,16 @@ async fn probe_compat_service(
                 host: host.to_string(),
                 ok: true,
                 rtt_ms: Some(rtt),
-                strategy: Some("direct".to_string()),
-                detail: Some("Direct TLS OK".to_string()),
+                strategy: Some(if used_gfe_fallback {
+                    "gfe_fallback".to_string()
+                } else {
+                    "direct".to_string()
+                }),
+                detail: Some(if used_gfe_fallback {
+                    format!("GFE fallback OK ({ip})")
+                } else {
+                    "Direct TLS OK".to_string()
+                }),
             };
         }
 

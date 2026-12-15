@@ -44,6 +44,7 @@ pub enum ServiceCheckStatus {
     OkViaProxy,
     OkViaRelay,
     DpiTlsBlock,
+    #[serde(rename = "dpi_throttle_16k", alias = "dpi_throttle16k")]
     DpiThrottle16k,
     IpTcpBlocked,
     DnsBlocked,

@@ -540,17 +540,121 @@ fn desync_mode_and_diag_enum_serde_parity() -> Result<(), serde_json::Error> {
     );
 
     assert_eq!(
-        serde_json::to_string(&AvailabilityDiagMode::VerifyOnly)?,
-        "\"verify_only\""
+        serde_json::to_string(&BlockRootCause::PathDpi16kThrottle)?,
+        "\"path_dpi_16k_throttle\""
     );
     assert_eq!(
-        serde_json::to_string(&BlockRootCause::ServiceOutage)?,
-        "\"service_outage\""
+        serde_json::from_str::<BlockRootCause>("\"path_dpi_16k_throttle\"")?,
+        BlockRootCause::PathDpi16kThrottle
     );
     assert_eq!(
-        serde_json::to_string(&ServiceCheckStatus::ServiceUnavailable)?,
-        "\"service_unavailable\""
+        serde_json::from_str::<BlockRootCause>("\"path_dpi16k_throttle\"")?,
+        BlockRootCause::PathDpi16kThrottle
     );
+
+    assert_eq!(
+        serde_json::to_string(&ServiceCheckStatus::DpiThrottle16k)?,
+        "\"dpi_throttle_16k\""
+    );
+    assert_eq!(
+        serde_json::from_str::<ServiceCheckStatus>("\"dpi_throttle_16k\"")?,
+        ServiceCheckStatus::DpiThrottle16k
+    );
+    assert_eq!(
+        serde_json::from_str::<ServiceCheckStatus>("\"dpi_throttle16k\"")?,
+        ServiceCheckStatus::DpiThrottle16k
+    );
+
+    let root_causes = [
+        (BlockRootCause::None, "\"none\""),
+        (BlockRootCause::DnsPoisoned, "\"dns_poisoned\""),
+        (BlockRootCause::PathDpiTls, "\"path_dpi_tls\""),
+        (
+            BlockRootCause::PathDpi16kThrottle,
+            "\"path_dpi_16k_throttle\"",
+        ),
+        (BlockRootCause::PathIpBlocked, "\"path_ip_blocked\""),
+        (BlockRootCause::PathCertMitm, "\"path_cert_mitm\""),
+        (BlockRootCause::ServiceGeoBlocked, "\"service_geo_blocked\""),
+        (
+            BlockRootCause::ServiceWafChallenge,
+            "\"service_waf_challenge\"",
+        ),
+        (
+            BlockRootCause::BothPathAndService,
+            "\"both_path_and_service\"",
+        ),
+        (BlockRootCause::ServiceOutage, "\"service_outage\""),
+        (BlockRootCause::NetworkOffline, "\"network_offline\""),
+    ];
+    for (variant, expected) in root_causes {
+        assert_eq!(serde_json::to_string(&variant)?, expected);
+        assert_eq!(serde_json::from_str::<BlockRootCause>(expected)?, variant);
+    }
+
+    let check_statuses = [
+        (ServiceCheckStatus::OkDirect, "\"ok_direct\""),
+        (ServiceCheckStatus::OkWithDesync, "\"ok_with_desync\""),
+        (ServiceCheckStatus::OkViaSmartDns, "\"ok_via_smart_dns\""),
+        (ServiceCheckStatus::OkViaProxy, "\"ok_via_proxy\""),
+        (ServiceCheckStatus::OkViaRelay, "\"ok_via_relay\""),
+        (ServiceCheckStatus::DpiTlsBlock, "\"dpi_tls_block\""),
+        (ServiceCheckStatus::DpiThrottle16k, "\"dpi_throttle_16k\""),
+        (ServiceCheckStatus::IpTcpBlocked, "\"ip_tcp_blocked\""),
+        (ServiceCheckStatus::DnsBlocked, "\"dns_blocked\""),
+        (ServiceCheckStatus::CertMitm, "\"cert_mitm\""),
+        (ServiceCheckStatus::GeoBlocked, "\"geo_blocked\""),
+        (ServiceCheckStatus::WafBlocked, "\"waf_blocked\""),
+        (
+            ServiceCheckStatus::BothPathAndGeoBlocked,
+            "\"both_path_and_geo_blocked\"",
+        ),
+        (
+            ServiceCheckStatus::ServiceUnavailable,
+            "\"service_unavailable\"",
+        ),
+        (ServiceCheckStatus::NetworkOffline, "\"network_offline\""),
+    ];
+    for (variant, expected) in check_statuses {
+        assert_eq!(serde_json::to_string(&variant)?, expected);
+        assert_eq!(
+            serde_json::from_str::<ServiceCheckStatus>(expected)?,
+            variant
+        );
+    }
+
+    let strategy_methods = [
+        (DomainStrategyMethod::Direct, "\"direct\""),
+        (DomainStrategyMethod::DpiDesync, "\"dpi_desync\""),
+        (DomainStrategyMethod::SmartDns, "\"smart_dns\""),
+        (
+            DomainStrategyMethod::SmartDnsWithDesync,
+            "\"smart_dns_with_desync\"",
+        ),
+        (DomainStrategyMethod::UserProxy, "\"user_proxy\""),
+        (DomainStrategyMethod::WssRelay, "\"wss_relay\""),
+        (DomainStrategyMethod::TelegramWs, "\"telegram_ws\""),
+    ];
+    for (variant, expected) in strategy_methods {
+        assert_eq!(serde_json::to_string(&variant)?, expected);
+        assert_eq!(
+            serde_json::from_str::<DomainStrategyMethod>(expected)?,
+            variant
+        );
+    }
+
+    let diag_modes = [
+        (AvailabilityDiagMode::Quick, "\"quick\""),
+        (AvailabilityDiagMode::Full, "\"full\""),
+        (AvailabilityDiagMode::VerifyOnly, "\"verify_only\""),
+    ];
+    for (variant, expected) in diag_modes {
+        assert_eq!(serde_json::to_string(&variant)?, expected);
+        assert_eq!(
+            serde_json::from_str::<AvailabilityDiagMode>(expected)?,
+            variant
+        );
+    }
     Ok(())
 }
 

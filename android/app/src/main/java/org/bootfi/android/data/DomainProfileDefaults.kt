@@ -57,6 +57,8 @@ object DomainProfileDefaults {
                     "*.ggpht.com",
                     "youtubei.googleapis.com",
                     "jnn-pa.googleapis.com",
+                    "youtubeembeddedplayer.googleapis.com",
+                    "play.googleapis.com",
                 ),
                 dnsPolicy = DomainDnsPolicy.CleanDoh,
                 blockQuic443 = true,
@@ -158,7 +160,7 @@ object DomainProfileDefaults {
                     DomainProbeSpec(
                         host = "gateway.discord.gg",
                         httpPath = "/",
-                        okHttpStatuses = listOf(200, 301, 302, 400, 426),
+                        okHttpStatuses = listOf(200, 301, 302, 400, 404, 426),
                         checkWsUpgrade = false,
                     ),
                 ),
@@ -515,12 +517,16 @@ object DomainProfileDefaults {
                 }
                 if (dp.id == PACK_BASE_ID && dp.builtin && nextRule.id == "youtube") {
                     val hasInnerTubeProbe = nextRule.probes.any { it.host == "youtubei.googleapis.com" }
-                    val hasJnnDomain = nextRule.domains.any { it.equals("jnn-pa.googleapis.com", ignoreCase = true) }
-                    if (!hasInnerTubeProbe || !hasJnnDomain) {
-                        val updatedDomains = if (hasJnnDomain) {
+                    val missingYtDomains = listOf(
+                        "jnn-pa.googleapis.com",
+                        "youtubeembeddedplayer.googleapis.com",
+                        "play.googleapis.com",
+                    ).filter { d -> nextRule.domains.none { it.equals(d, ignoreCase = true) } }
+                    if (!hasInnerTubeProbe || missingYtDomains.isNotEmpty()) {
+                        val updatedDomains = if (missingYtDomains.isEmpty()) {
                             nextRule.domains
                         } else {
-                            nextRule.domains + "jnn-pa.googleapis.com"
+                            nextRule.domains + missingYtDomains
                         }
                         val updatedProbes = if (hasInnerTubeProbe) {
                             nextRule.probes
@@ -548,12 +554,14 @@ object DomainProfileDefaults {
                     }
                 }
                 if (dp.id == PACK_BASE_ID && dp.builtin && nextRule.id == "discord") {
-                    val hasBadGatewayProbe = nextRule.probes.any { it.host == "gateway.discord.gg" && it.checkWsUpgrade }
-                    if (hasBadGatewayProbe) {
+                    val hasLegacyGatewayProbe = nextRule.probes.any {
+                        it.host == "gateway.discord.gg" && (it.checkWsUpgrade || 404 !in it.okHttpStatuses)
+                    }
+                    if (hasLegacyGatewayProbe) {
                         nextRule = nextRule.copy(
                             probes = nextRule.probes.map { p ->
                                 if (p.host == "gateway.discord.gg") {
-                                    p.copy(okHttpStatuses = listOf(200, 301, 302, 400, 426), checkWsUpgrade = false)
+                                    p.copy(okHttpStatuses = listOf(200, 301, 302, 400, 404, 426), checkWsUpgrade = false)
                                 } else {
                                     p
                                 }
