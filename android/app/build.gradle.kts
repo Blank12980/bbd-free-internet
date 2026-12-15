@@ -13,8 +13,8 @@ android {
         applicationId = "org.bootfi.android"
         minSdk = 29
         targetSdk = 35
-        versionCode = 5
-        versionName = "1.0.2"
+        versionCode = 6
+        versionName = "1.0.4"
 
         buildConfigField("String", "GITHUB_REPO", "\"Blank12980/bbd-free-internet\"")
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"

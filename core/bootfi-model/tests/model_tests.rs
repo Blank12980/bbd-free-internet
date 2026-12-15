@@ -553,3 +553,32 @@ fn desync_mode_and_diag_enum_serde_parity() -> Result<(), serde_json::Error> {
     );
     Ok(())
 }
+
+#[test]
+fn is_private_or_lan_ip_blocks_zero_net_v4_mapped_and_nat64_lan_addresses() {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+    assert!(is_private_or_lan_ip(IpAddr::V4(Ipv4Addr::UNSPECIFIED)));
+    assert!(is_private_or_lan_ip(IpAddr::V4(Ipv4Addr::new(0, 1, 2, 3))));
+    assert!(is_private_or_lan_ip(IpAddr::V6(Ipv6Addr::UNSPECIFIED)));
+    assert!(is_private_or_lan_ip(IpAddr::V6(
+        Ipv4Addr::new(127, 0, 0, 1).to_ipv6_mapped()
+    )));
+    assert!(is_private_or_lan_ip(IpAddr::V6(
+        Ipv4Addr::new(10, 0, 0, 1).to_ipv6_mapped()
+    )));
+    assert!(is_private_or_lan_ip(IpAddr::V6(
+        Ipv4Addr::UNSPECIFIED.to_ipv6_mapped()
+    )));
+    let nat64_loopback = Ipv6Addr::new(0x0064, 0xff9b, 0, 0, 0, 0, 0x7f00, 0x0001);
+    let nat64_rfc1918 = Ipv6Addr::new(0x0064, 0xff9b, 0, 0, 0, 0, 0x0a00, 0x0001);
+    let nat64_local_use = Ipv6Addr::new(0x0064, 0xff9b, 0x0001, 0, 0, 0, 0, 0x0001);
+    let nat64_public = Ipv6Addr::new(0x0064, 0xff9b, 0, 0, 0, 0, 0x0808, 0x0808);
+    assert!(is_private_or_lan_ip(IpAddr::V6(nat64_loopback)));
+    assert!(is_private_or_lan_ip(IpAddr::V6(nat64_rfc1918)));
+    assert!(is_private_or_lan_ip(IpAddr::V6(nat64_local_use)));
+    assert!(!is_private_or_lan_ip(IpAddr::V6(nat64_public)));
+    assert!(!is_private_or_lan_ip(IpAddr::V6(
+        Ipv4Addr::new(8, 8, 8, 8).to_ipv6_mapped()
+    )));
+    assert!(!is_private_or_lan_ip(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))));
+}

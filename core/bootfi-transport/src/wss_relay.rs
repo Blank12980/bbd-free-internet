@@ -475,6 +475,7 @@ where
     let mut key_bytes = [0u8; 16];
     rand::thread_rng().fill_bytes(&mut key_bytes);
     let ws_key = base64::engine::general_purpose::STANDARD.encode(key_bytes);
+    let expected_accept = crate::telegram_ws::compute_ws_accept_key(&ws_key);
 
     let auth_hdr = auth_token
         .map(str::trim)
@@ -539,6 +540,12 @@ where
             "WSS relay unexpected HTTP status {status}"
         )));
     }
+    if !crate::telegram_ws::verify_ws_upgrade_headers(&head, &expected_accept) {
+        return Err(TransportError::Protocol(
+            "WSS relay 101 missing valid Upgrade/Connection/Sec-WebSocket-Accept headers"
+                .to_string(),
+        ));
+    }
 
     let leftover = raw[hdr_end + 4..].to_vec();
     Ok(WssTcpTunnelStream::new(stream, leftover))
@@ -600,7 +607,8 @@ async fn resolve_relay_addrs(
         .await
         .map_err(|_| TransportError::Timeout(format!("DNS lookup timed out for {host}")))??;
         for sa in sys {
-            if (allow_ipv6 || sa.is_ipv4()) && !out.contains(&sa) {
+            if !is_private_or_lan_ip(sa.ip()) && (allow_ipv6 || sa.is_ipv4()) && !out.contains(&sa)
+            {
                 out.push(sa);
             }
         }
@@ -833,11 +841,20 @@ mod tests {
                 }
                 assert!(req.contains("GET /tunnel?dst=api.openai.com&port=443 HTTP/1.1"));
                 assert!(req.contains("Authorization: Bearer secret-123"));
-                let _ = sock
-                    .write_all(
-                        b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n",
-                    )
-                    .await;
+                let ws_key = req
+                    .lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.trim()
+                            .eq_ignore_ascii_case("sec-websocket-key")
+                            .then(|| v.trim())
+                    })
+                    .unwrap_or("");
+                let accept = crate::telegram_ws::compute_ws_accept_key(ws_key);
+                let ok_resp = format!(
+                    "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+                );
+                let _ = sock.write_all(ok_resp.as_bytes()).await;
 
                 // Read masked client binary frame and verify mask bit is set.
                 let mut frame = vec![0u8; 256];
@@ -903,5 +920,57 @@ mod tests {
 
         let _ = server.await;
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn ws_tunnel_rejects_101_without_valid_sec_websocket_accept(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?.port();
+        let server = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut req_buf = [0u8; 1024];
+                let _ = sock.read(&mut req_buf).await;
+                let _ = sock
+                    .write_all(
+                        b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: FORGED_INVALID_ACCEPT\r\n\r\n",
+                    )
+                    .await;
+            }
+        });
+        let cfg = WssRelayConfig {
+            url: format!("ws://127.0.0.1:{port}/tunnel"),
+            sni_override: None,
+            auth_token_ref: None,
+            desync_mode: TcpDesyncMode::Auto,
+            allow_ipv6: false,
+        };
+        let err = connect_wss_tcp_relay(
+            &cfg,
+            "api.openai.com",
+            443,
+            None,
+            &TlsClientProfile::default(),
+            &LocalCompatProfile::default(),
+            Duration::from_secs(2),
+            &NoopProtector,
+        )
+        .await;
+        assert!(matches!(err, Err(TransportError::Protocol(_))));
+        let _ = server.await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn resolve_relay_addrs_rejects_private_ip_from_system_dns() {
+        let res = resolve_relay_addrs(
+            "localhost",
+            443,
+            true,
+            Duration::from_secs(1),
+            &NoopProtector,
+        )
+        .await;
+        assert!(matches!(res, Err(TransportError::InvalidConfig(_))));
     }
 }

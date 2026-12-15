@@ -227,4 +227,24 @@ class ApplyLifecycleAndSurfaceTests {
             QuickTilePolicy.decide(false, true, false, VpnRunState.RECONFIGURING),
         )
     }
+
+    @Test
+    fun bug019_ownedTunFdHandlesConcurrentCloseAndDupAtomicReset() {
+        val origCloses = java.util.concurrent.atomic.AtomicInteger(0)
+        val dupCloses = java.util.concurrent.atomic.AtomicInteger(0)
+        val fd = OwnedTunFd("pfd_concurrent", { origCloses.incrementAndGet() }, { dupCloses.incrementAndGet() })
+        fd.attachDupBeforeNative(77)
+
+        val threads = (0 until 8).map {
+            Thread {
+                fd.closeAllOwned()
+            }
+        }
+        threads.forEach { it.start() }
+        threads.forEach { it.join() }
+
+        assertEquals(1, origCloses.get())
+        assertEquals(1, dupCloses.get())
+        assertFalse(fd.hasOpenOriginal())
+    }
 }

@@ -258,6 +258,37 @@ fun BootfiAppRoot(
         )
     }
 
+    state.pendingPlaintextAuthImport?.let { pendingImport ->
+        AlertDialog(
+            onDismissRequest = vm::dismissPendingPlaintextAuthImport,
+            containerColor = colors.surface,
+            title = { Text(stringResource(R.string.plaintext_auth_dialog_title), color = colors.fg) },
+            text = {
+                Text(
+                    text = stringResource(R.string.plaintext_auth_dialog_body_fmt, pendingImport.node.name),
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = colors.fgMuted,
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = vm::confirmPendingPlaintextAuthImport,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = colors.warnFg,
+                        contentColor = colors.onAccent,
+                    ),
+                ) {
+                    Text(stringResource(R.string.plaintext_auth_dialog_confirm))
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = vm::dismissPendingPlaintextAuthImport) {
+                    Text(stringResource(R.string.action_cancel), color = colors.fgMuted)
+                }
+            },
+        )
+    }
+
     if (state.pendingProbeConsentMode != null) {
         AlertDialog(
             onDismissRequest = vm::dismissPendingProbeConsent,

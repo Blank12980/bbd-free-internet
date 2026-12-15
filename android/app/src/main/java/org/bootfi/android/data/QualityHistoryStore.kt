@@ -26,8 +26,17 @@ class QualityHistoryStore(
         retention: HistoryRetentionPolicy,
         nowMs: Long,
     ): QualityHistoryEntry {
+        val cutoffMs = nowMs - retentionDurationMs(retention)
+        val existingPersisted = if (retention == HistoryRetentionPolicy.SESSION_ONLY) {
+            emptyList()
+        } else {
+            loadPersistedLocked(cutoffMs, nowMs)
+        }
+        val maxPersistedId = existingPersisted.maxOfOrNull { it.id } ?: 0L
+        val nextId = seq.updateAndGet { cur -> maxOf(cur, maxPersistedId + 1L) }
+        seq.compareAndSet(nextId, nextId + 1L)
         val entry = QualityHistoryEntry(
-            id = seq.getAndIncrement(),
+            id = nextId,
             timestampMs = nowMs,
             category = category,
             outcome = sanitizeToken(outcome, 64),
@@ -43,10 +52,9 @@ class QualityHistoryStore(
             return entry
         }
 
-        val cutoffMs = nowMs - retentionDurationMs(retention)
         val combined = buildList {
             add(entry)
-            addAll(loadPersistedLocked(cutoffMs, nowMs))
+            addAll(existingPersisted)
         }.take(MAX_ENTRIES)
         savePersistedLocked(combined)
         sessionList.clear()

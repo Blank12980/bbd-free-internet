@@ -10,27 +10,35 @@ import org.bootfi.android.data.DocumentReadResult
 import org.bootfi.android.data.ImportApplyMode
 import org.bootfi.android.data.InMemoryProfileStorage
 import org.bootfi.android.data.InMemorySecretBackend
+import org.bootfi.android.data.NetworkKnowledgeStore
+import org.bootfi.android.data.PresetMigrationEngine
 import org.bootfi.android.data.ProfileCommandExecutor
 import org.bootfi.android.data.ProfileCommandResult
 import org.bootfi.android.data.ProfileDecodeResult
 import org.bootfi.android.data.ProfileRepository
 import org.bootfi.android.data.ProfileSanitizer
 import org.bootfi.android.data.ProfileSchemaCodec
+import org.bootfi.android.data.QualityHistoryStore
 import org.bootfi.android.data.SecretExportResult
 import org.bootfi.android.data.SecretReadResult
 import org.bootfi.android.data.SecretSlot
 import org.bootfi.android.data.SecretStore
 import org.bootfi.android.model.DnsConfig
+import org.bootfi.android.model.HistoryRetentionPolicy
 import org.bootfi.android.model.KillSwitchMode
 import org.bootfi.android.model.LanPolicy
+import org.bootfi.android.model.NetworkConfidence
+import org.bootfi.android.model.NetworkKnowledgeEntryV2
 import org.bootfi.android.model.NodeConfig
 import org.bootfi.android.model.NodeKind
 import org.bootfi.android.model.OperationJournalEntry
 import org.bootfi.android.model.OperationPhase
 import org.bootfi.android.model.ProfileConfig
 import org.bootfi.android.model.ProfileLoadResult
+import org.bootfi.android.model.QualityEventCategory
 import org.bootfi.android.model.RecoveryReason
 import org.bootfi.android.model.ScopeConfig
+import org.bootfi.android.model.SmartDnsProvider
 import org.bootfi.android.model.TcpDesyncMode
 import org.bootfi.android.model.ValidationErrorDto
 import org.bootfi.android.model.ValidationReportDto
@@ -411,5 +419,68 @@ class StorageMigrationAndSecretsTests {
         assertNotEquals(savedTokRef, importedRef)
         assertTrue(ProfileSchemaCodec.isUnboundImportRef(importedRef))
         assertTrue(parsed.node.id in imp.nodesRequiringKeys)
+    }
+
+    @Test
+    fun bug023_bug024_bug025_storeThreadSafetyMonotonicHistoryAndThreeWaySmartDns() {
+        // BUG-023 + BUG-024: Concurrent reads/writes on NetworkKnowledgeStore and monotonic QualityHistoryStore IDs
+        val storage = InMemoryProfileStorage()
+        val knowledge = NetworkKnowledgeStore(storage)
+        val now = 1_700_000_000_000L
+        val errors = java.util.Collections.synchronizedList(mutableListOf<Throwable>())
+        val workers = (0 until 4).map { t ->
+            Thread {
+                runCatching {
+                    for (i in 0 until 25) {
+                        knowledge.put(
+                            entry = NetworkKnowledgeEntryV2(
+                                networkKey = "wifi:k_${t}_$i",
+                                desyncMode = TcpDesyncMode.SPLIT,
+                                updatedAtMs = now + i,
+                                confidence = NetworkConfidence.CONTINUOUS_LINK,
+                            ),
+                            rememberPersistent = true,
+                            nowMs = now + 100L,
+                        )
+                        knowledge.count(true, now + 100L)
+                    }
+                }.onFailure { errors += it }
+            }
+        }
+        workers.forEach { it.start() }
+        workers.forEach { it.join() }
+        assertTrue("Expected zero concurrency exceptions: $errors", errors.isEmpty())
+
+        // Re-creating QualityHistoryStore across restarts continues strictly increasing IDs
+        val hist1 = QualityHistoryStore(storage)
+        val e1 = hist1.record(QualityEventCategory.PROBES, "passed", retention = HistoryRetentionPolicy.DAYS_7, nowMs = now)
+        val e2 = hist1.record(QualityEventCategory.PROBES, "passed", retention = HistoryRetentionPolicy.DAYS_7, nowMs = now + 10)
+        assertTrue(e2.id > e1.id)
+
+        val hist2 = QualityHistoryStore(storage)
+        val e3 = hist2.record(QualityEventCategory.PROBES, "passed", retention = HistoryRetentionPolicy.DAYS_7, nowMs = now + 20)
+        assertTrue("Restarted store ID ${e3.id} must exceed persisted max ${e2.id}", e3.id > e2.id)
+
+        // BUG-025: 3-way merge preserves user-customized smartDnsCatalog and updates untouched factory catalog
+        val base = BootfiDefaultPresets.defaultServicesProfile()
+        val oldDns = listOf(SmartDnsProvider(id = "old1", label = "Old DNS", host = "old.example"))
+        val newDns = listOf(SmartDnsProvider(id = "new1", label = "New DNS", host = "new.example"))
+        val customDns = listOf(SmartDnsProvider(id = "custom1", label = "Custom DNS", host = "dns.custom.example"))
+
+        val preservedOutcome = PresetMigrationEngine.threeWayMigrateBuiltinPreset(
+            current = base.copy(smartDnsCatalog = customDns),
+            oldBase = base.copy(smartDnsCatalog = oldDns),
+            newBase = base.copy(smartDnsCatalog = newDns),
+            existingOrigin = null,
+        )
+        assertEquals(customDns, preservedOutcome.profile.smartDnsCatalog)
+
+        val updatedOutcome = PresetMigrationEngine.threeWayMigrateBuiltinPreset(
+            current = base.copy(smartDnsCatalog = oldDns),
+            oldBase = base.copy(smartDnsCatalog = oldDns),
+            newBase = base.copy(smartDnsCatalog = newDns),
+            existingOrigin = null,
+        )
+        assertEquals(newDns, updatedOutcome.profile.smartDnsCatalog)
     }
 }

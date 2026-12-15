@@ -56,6 +56,7 @@ object DomainProfileDefaults {
                     "ggpht.com",
                     "*.ggpht.com",
                     "youtubei.googleapis.com",
+                    "jnn-pa.googleapis.com",
                 ),
                 dnsPolicy = DomainDnsPolicy.CleanDoh,
                 blockQuic443 = true,
@@ -66,6 +67,12 @@ object DomainProfileDefaults {
                         okHttpStatuses = listOf(200, 301, 302, 403),
                         checkBody20kb = true,
                         checkQuic = true,
+                    ),
+                    DomainProbeSpec(
+                        host = "youtubei.googleapis.com",
+                        httpPath = "/generate_204",
+                        okHttpStatuses = listOf(200, 204, 301, 302, 400, 403, 404),
+                        checkBody20kb = false,
                     ),
                     DomainProbeSpec(
                         host = "i.ytimg.com",
@@ -505,6 +512,33 @@ object DomainProfileDefaults {
                         nextRule.resolvedBinding.method == DomainStrategyMethod.SMART_DNS_WITH_DESYNC)
                 ) {
                     nextRule = nextRule.copy(resolvedBinding = null)
+                }
+                if (dp.id == PACK_BASE_ID && dp.builtin && nextRule.id == "youtube") {
+                    val hasInnerTubeProbe = nextRule.probes.any { it.host == "youtubei.googleapis.com" }
+                    val hasJnnDomain = nextRule.domains.any { it.equals("jnn-pa.googleapis.com", ignoreCase = true) }
+                    if (!hasInnerTubeProbe || !hasJnnDomain) {
+                        val updatedDomains = if (hasJnnDomain) {
+                            nextRule.domains
+                        } else {
+                            nextRule.domains + "jnn-pa.googleapis.com"
+                        }
+                        val updatedProbes = if (hasInnerTubeProbe) {
+                            nextRule.probes
+                        } else {
+                            val ytApiProbe = DomainProbeSpec(
+                                host = "youtubei.googleapis.com",
+                                httpPath = "/generate_204",
+                                okHttpStatuses = listOf(200, 204, 301, 302, 400, 403, 404),
+                                checkBody20kb = false,
+                            )
+                            if (nextRule.probes.isEmpty()) {
+                                canonicalBase.rules.first { it.id == "youtube" }.probes
+                            } else {
+                                listOf(nextRule.probes.first(), ytApiProbe) + nextRule.probes.drop(1)
+                            }
+                        }
+                        nextRule = nextRule.copy(domains = updatedDomains, probes = updatedProbes)
+                    }
                 }
                 if (dp.id == PACK_BASE_ID && dp.builtin && nextRule.id == "telegram") {
                     val hasWs2 = nextRule.probes.any { it.host == "kws2.web.telegram.org" && it.checkWsUpgrade }

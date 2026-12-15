@@ -110,7 +110,7 @@ pub mod unix_tun {
             let closed_clone = Arc::clone(&closed);
             let closed_tx = Arc::clone(&closed);
 
-            let reader_thread = std::thread::Builder::new()
+            let reader_thread = match std::thread::Builder::new()
                 .name("bootfi-tun-rx".to_string())
                 .spawn(move || {
                     let mut buf = vec![0u8; 65_536];
@@ -152,8 +152,12 @@ pub mod unix_tun {
                                 break;
                             }
                             let pkt = buf[..(n as usize)].to_vec();
-                            if tx.blocking_send(pkt).is_err() {
-                                break;
+                            match tx.try_send(pkt) {
+                                Ok(()) => {}
+                                Err(mpsc::error::TrySendError::Full(_)) => {
+                                    // Drop excess ingress packets so reader never blocks close()/Drop join().
+                                }
+                                Err(mpsc::error::TrySendError::Closed(_)) => break,
                             }
                         } else if (fds[0].revents
                             & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL))
@@ -164,9 +168,20 @@ pub mod unix_tun {
                     }
                     // SAFETY: wake_read_fd is owned exclusively by this reader thread.
                     unsafe { libc::close(wake_read_fd) };
-                })?;
+                }) {
+                Ok(h) => h,
+                Err(err) => {
+                    // SAFETY: neither thread spawned; clean up pipe FDs and TUN FD cleanly.
+                    unsafe {
+                        libc::close(wake_read_fd);
+                        libc::close(wake_write_fd);
+                        libc::close(owned_tun_fd);
+                    }
+                    return Err(err);
+                }
+            };
 
-            let writer_thread = std::thread::Builder::new()
+            let writer_thread = match std::thread::Builder::new()
                 .name("bootfi-tun-tx".to_string())
                 .spawn(move || {
                     while let Some(data) = writer_rx.blocking_recv() {
@@ -191,7 +206,24 @@ pub mod unix_tun {
                             }
                         }
                     }
-                })?;
+                }) {
+                Ok(h) => h,
+                Err(err) => {
+                    closed.store(true, Ordering::Release);
+                    drop(rx);
+                    let byte = [1u8; 1];
+                    // SAFETY: wake reader thread before joining it and closing owned_tun_fd.
+                    unsafe {
+                        let _ = libc::write(wake_write_fd, byte.as_ptr().cast::<libc::c_void>(), 1);
+                        libc::close(wake_write_fd);
+                    }
+                    let _ = reader_thread.join();
+                    unsafe {
+                        libc::close(owned_tun_fd);
+                    }
+                    return Err(err);
+                }
+            };
 
             Ok(Self {
                 tun_fd: owned_tun_fd,
@@ -228,6 +260,7 @@ pub mod unix_tun {
         fn shutdown_internal(&mut self) {
             if !self.closed.swap(true, Ordering::AcqRel) {
                 let _ = self.writer_tx.take();
+                self.rx.get_mut().close();
                 let byte = [1u8; 1];
                 // SAFETY: waking poll via pipe write end, then closing write end.
                 unsafe {

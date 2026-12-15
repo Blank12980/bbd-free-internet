@@ -401,6 +401,7 @@
     <string name="autotune_badge_offline">Offline</string>
     <string name="autotune_badge_retry">Retrying</string>
     <string name="autotune_phase_idle">Ready on tunnel start (%1$s)</string>
+    <string name="autotune_phase_idle_running">Auto-tune standby (%1$s)</string>
     <string name="autotune_phase_probing_fmt">Finding best strategy for %1$s…</string>
     <string name="autotune_phase_applied_fmt">Applied (%1$s · %2$s)</string>
     <string name="autotune_phase_cached_fmt">From network memory (%1$s · %2$s)</string>
@@ -468,6 +469,9 @@
     <string name="node_reach_partial_fmt">Partial %1$d/%2$d</string>
     <string name="node_reach_blocked">Unreachable</string>
     <string name="node_services_title">Service Reachability</string>
+    <string name="plaintext_auth_dialog_title">Confirm Plaintext Proxy Auth</string>
+    <string name="plaintext_auth_dialog_body_fmt">Proxy %1$s uses unencrypted credentials without TLS. Enable plaintext password authentication for this node?</string>
+    <string name="plaintext_auth_dialog_confirm">Allow &amp; Save</string>
     <string name="desync_wave1_title">Core strategies (Wave 1)</string>
     <string name="desync_wave2_title">Custom, Hybrid &amp; Author (Wave 2)</string>
     <string name="net_tg_relay_title">Telegram WS Relay (for mobile IP-block)</string>

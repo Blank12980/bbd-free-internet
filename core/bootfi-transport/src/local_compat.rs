@@ -194,6 +194,7 @@ pub struct DesyncStrategyCache {
     sni_winners: Mutex<HashMap<(u64, String), usize>>,
     winners: Mutex<HashMap<(u64, IpAddr), usize>>,
     net_winners: Mutex<HashMap<u64, usize>>,
+    explicit_fallbacks: Mutex<HashMap<(u64, String), Option<DesyncStrategy>>>,
 }
 
 impl DesyncStrategyCache {
@@ -280,10 +281,32 @@ impl DesyncStrategyCache {
         next
     }
 
+    pub fn explicit_fallback(&self, net_gen: u64, key: &str) -> Option<Option<DesyncStrategy>> {
+        if key.is_empty() {
+            return None;
+        }
+        self.explicit_fallbacks
+            .lock()
+            .get(&(net_gen, key.to_string()))
+            .copied()
+    }
+
+    pub fn record_explicit_fallback(&self, net_gen: u64, key: &str, strat: Option<DesyncStrategy>) {
+        if key.is_empty() {
+            return;
+        }
+        let mut guard = self.explicit_fallbacks.lock();
+        if guard.len() >= 1024 {
+            guard.clear();
+        }
+        guard.insert((net_gen, key.to_string()), strat);
+    }
+
     pub fn clear(&self) {
         self.sni_winners.lock().clear();
         self.winners.lock().clear();
         self.net_winners.lock().clear();
+        self.explicit_fallbacks.lock().clear();
     }
 }
 
@@ -318,6 +341,7 @@ pub fn classify_sni_category(sni: &str) -> &'static str {
         "googlevideo.com",
         "ggpht.com",
         "youtubei.googleapis.com",
+        "jnn-pa.googleapis.com",
     ];
     const DISCORD_DOMAINS: &[&str] = &[
         "discord.com",
@@ -593,9 +617,9 @@ pub fn split_http_host_request(data: &[u8], mix_case: bool) -> Option<(Vec<u8>, 
     None
 }
 
-/// Returns true if an outbound UDP datagram on port 443 resembles a QUIC handshake/Initial packet.
+/// Returns true if an outbound UDP datagram on port 443 resembles a QUIC handshake/Initial or Short Header packet.
 pub fn is_quic_443_datagram(dst_port: u16, payload: &[u8]) -> bool {
-    dst_port == 443 && payload.len() >= 20 && ((payload[0] & 0x80) != 0 || payload.len() >= 1200)
+    dst_port == 443 && payload.len() >= 20 && ((payload[0] & 0xc0) != 0 || payload.len() >= 1200)
 }
 
 /// Returns true when `payload` is a STUN Binding Request (WhatsApp/WebRTC/Discord ICE)
@@ -2062,11 +2086,20 @@ async fn send_fake_chunk_async(
                 return Ok(());
             }
             restore_tcp_ttl(stream, orig_ttl);
-            if state.sent_offset < real_data.len() {
-                stream.write_all(&real_data[state.sent_offset..]).await?;
-                return stream.flush().await;
+            match classify_fake_sendfile_failure(state.sent_offset) {
+                FakeSendFailureAction::FallbackFullWrite => {
+                    stream.write_all(real_data).await?;
+                    return stream.flush().await;
+                }
+                FakeSendFailureAction::AbortConnection => {
+                    state.swap_to_real();
+                    kept_memfds.push(state);
+                    return Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "partial fake-ttl sendfile aborted",
+                    ));
+                }
             }
-            return Ok(());
         }
     }
     let _ = (fake_ttl, fake_kind, pause_after, is_loopback, kept_memfds);
@@ -2168,6 +2201,22 @@ fn build_multi_split_sni_chunks(
         pieces.push(r2.to_vec());
     }
     pieces
+}
+
+#[cfg_attr(not(any(target_os = "linux", target_os = "android")), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FakeSendFailureAction {
+    FallbackFullWrite,
+    AbortConnection,
+}
+
+#[cfg_attr(not(any(target_os = "linux", target_os = "android")), allow(dead_code))]
+fn classify_fake_sendfile_failure(sent_offset: usize) -> FakeSendFailureAction {
+    if sent_offset == 0 {
+        FakeSendFailureAction::FallbackFullWrite
+    } else {
+        FakeSendFailureAction::AbortConnection
+    }
 }
 
 pub const WIN_CLAMP_RESTORE_BYTES: usize = 6144;
@@ -2341,20 +2390,30 @@ impl DesyncFirstWriteStream {
                                     }
                                     continue;
                                 }
-                                Poll::Ready(Err(_)) => {
+                                Poll::Ready(Err(err)) => {
                                     let Some(FakePollStage::Sending {
-                                        state,
+                                        mut state,
                                         orig_ttl: saved_ttl,
                                     }) = fake_stage.take()
                                     else {
                                         unreachable!();
                                     };
                                     restore_tcp_ttl(inner, saved_ttl);
-                                    *offset = state.sent_offset;
-                                    if let Some(front) = chunks.front_mut() {
-                                        front.use_fake_tls_ttl = None;
+                                    match classify_fake_sendfile_failure(state.sent_offset) {
+                                        FakeSendFailureAction::FallbackFullWrite => {
+                                            *offset = 0;
+                                            if let Some(front) = chunks.front_mut() {
+                                                front.use_fake_tls_ttl = None;
+                                            }
+                                            continue;
+                                        }
+                                        FakeSendFailureAction::AbortConnection => {
+                                            state.swap_to_real();
+                                            kept_memfds.push(state);
+                                            self.phase = FirstWritePhase::Done;
+                                            return Poll::Ready(Err(err));
+                                        }
                                     }
-                                    continue;
                                 }
                             }
                         }
@@ -3030,5 +3089,21 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    #[test]
+    fn fake_sendfile_partial_progress_aborts_instead_of_mixing_streams() {
+        assert_eq!(
+            classify_fake_sendfile_failure(0),
+            FakeSendFailureAction::FallbackFullWrite
+        );
+        assert_eq!(
+            classify_fake_sendfile_failure(1),
+            FakeSendFailureAction::AbortConnection
+        );
+        assert_eq!(
+            classify_fake_sendfile_failure(512),
+            FakeSendFailureAction::AbortConnection
+        );
     }
 }

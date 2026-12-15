@@ -24,8 +24,28 @@ import java.security.MessageDigest
 import java.util.concurrent.atomic.AtomicLong
 
 /**
+ * Pure helper classifying routable IPv4 availability without treating APIPA link-local `169.254.0.0/16`
+ * or loopback/unspecified addresses without a default route as working internet IPv4 (`BUG-027`).
+ */
+object Ipv4LinkDetector {
+    fun hasRoutableIpv4(
+        addresses: List<InetAddress>,
+        hasDefaultIpv4Route: Boolean,
+    ): Boolean {
+        val hasRoutableAddr = addresses.any { addr ->
+            addr is Inet4Address &&
+                !addr.isLinkLocalAddress &&
+                !addr.isLoopbackAddress &&
+                !addr.isAnyLocalAddress &&
+                !addr.isMulticastAddress
+        }
+        return hasRoutableAddr && hasDefaultIpv4Route
+    }
+}
+
+/**
  * Pure helper classifying global routable IPv6 availability without treating link-local `fe80::/64`
- * as functional internet IPv6.
+ * or unique local `fc00::/7` (ULA) as functional internet IPv6.
  */
 object Ipv6LinkDetector {
     fun hasGlobalRoutableIpv6(
@@ -38,7 +58,8 @@ object Ipv6LinkDetector {
                 !addr.isLoopbackAddress &&
                 !addr.isSiteLocalAddress &&
                 !addr.isAnyLocalAddress &&
-                !addr.isMulticastAddress
+                !addr.isMulticastAddress &&
+                ((addr.address[0].toInt() and 0xfe) != 0xfc)
         }
         return hasGlobalAddr && hasDefaultIpv6Route
     }
@@ -152,6 +173,46 @@ object OtherVpnDetector {
 }
 
 /**
+ * Pure JVM-testable physical network candidate selector when `activeNetwork` is a VPN interface.
+ * Prefers validated, non-suspended, unrestricted links in deterministic transport priority order.
+ */
+data class CandidateNetworkInfo(
+    val handle: Long,
+    val transport: String,
+    val isVpn: Boolean,
+    val hasInternet: Boolean,
+    val hasValidated: Boolean,
+    val isNotSuspended: Boolean,
+    val isNotRestricted: Boolean,
+    val isNotMetered: Boolean,
+)
+
+object PhysicalNetworkSelector {
+    private fun transportRank(transport: String): Int = when (transport.trim().lowercase()) {
+        "ethernet" -> 0
+        "wifi" -> 1
+        "cellular" -> 2
+        else -> 3
+    }
+
+    fun selectBest(candidates: List<CandidateNetworkInfo>): Long? = candidates
+        .asSequence()
+        .filter { !it.isVpn && it.hasInternet }
+        .sortedWith(
+            compareBy<CandidateNetworkInfo>(
+                { !it.hasValidated },
+                { !it.isNotSuspended },
+                { !it.isNotRestricted },
+                { transportRank(it.transport) },
+                { !it.isNotMetered },
+                { it.handle },
+            ),
+        )
+        .firstOrNull()
+        ?.handle
+}
+
+/**
  * Tracks underlying physical networks independently of Compose UI with 1000ms debounce,
  * excluding VPN interfaces themselves.
  */
@@ -164,6 +225,8 @@ class NetworkMonitor(
     private val appContext = context.applicationContext
     private val cm = appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
     private val generation = AtomicLong(1L)
+    private val debounceLock = Any()
+    private val refreshLock = Any()
     private var debounceJob: Job? = null
     private var lastSignature: String? = null
     private var lastPrimaryHandle: Long? = null
@@ -178,11 +241,19 @@ class NetworkMonitor(
     private val callback = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) = scheduleRefresh()
         override fun onLost(network: Network) = scheduleRefresh()
-        override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) =
+        override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
+            if (isOwnVpnActive() && caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) return
             scheduleRefresh()
+        }
 
-        override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) =
+        override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
+            if (isOwnVpnActive() &&
+                cm.getNetworkCapabilities(network)?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true
+            ) {
+                return
+            }
             scheduleRefresh()
+        }
     }
 
     fun start() {
@@ -195,7 +266,10 @@ class NetworkMonitor(
     }
 
     fun stop() {
-        debounceJob?.cancel()
+        synchronized(debounceLock) {
+            debounceJob?.cancel()
+            debounceJob = null
+        }
         runCatching { cm.unregisterNetworkCallback(callback) }
     }
 
@@ -203,10 +277,12 @@ class NetworkMonitor(
         findBestPhysicalNetwork()?.let { arrayOf(it) }
 
     private fun scheduleRefresh() {
-        debounceJob?.cancel()
-        debounceJob = scope.launch {
-            delay(1_000L)
-            refreshNow()
+        synchronized(debounceLock) {
+            debounceJob?.cancel()
+            debounceJob = scope.launch {
+                delay(1_000L)
+                refreshNow()
+            }
         }
     }
 
@@ -224,7 +300,10 @@ class NetworkMonitor(
         }
 
         val linkAddresses = linkProps?.linkAddresses?.map { it.address }.orEmpty()
-        val hasIpv4 = linkAddresses.any { it is Inet4Address }
+        val hasDefaultIpv4Route = linkProps?.routes?.any {
+            it.isDefaultRoute && it.destination.address is Inet4Address
+        } ?: false
+        val hasIpv4 = Ipv4LinkDetector.hasRoutableIpv4(linkAddresses, hasDefaultIpv4Route)
         val hasDefaultIpv6Route = linkProps?.routes?.any {
             it.isDefaultRoute && it.destination.address is Inet6Address
         } ?: false
@@ -247,33 +326,40 @@ class NetworkMonitor(
         _hasOtherActiveVpn.value = detectOtherActiveVpn(appContext, isOwnVpnActive())
 
         val netHandle = physicalNetwork?.networkHandle ?: 0L
-        val res = NetworkIdentityClassifier.classify(
-            obs = PhysicalLinkObservation(
-                primaryHandle = netHandle,
-                transport = transport,
-                hasIpv4 = hasIpv4,
-                hasIpv6 = hasIpv6,
-                hasNat64 = hasNat64,
-                isMetered = isMetered,
-                captivePortal = captivePortal,
-                privateDnsMode = pdnsMode,
-                privateDnsServer = pdnsServer,
-                dnsServers = dnsServers,
-            ),
-            prevSignature = lastSignature,
-            prevPrimaryHandle = lastPrimaryHandle,
-            prevTransport = lastTransport,
-            currentGeneration = generation.get(),
-        )
+        val transitionedDto = synchronized(refreshLock) {
+            val res = NetworkIdentityClassifier.classify(
+                obs = PhysicalLinkObservation(
+                    primaryHandle = netHandle,
+                    transport = transport,
+                    hasIpv4 = hasIpv4,
+                    hasIpv6 = hasIpv6,
+                    hasNat64 = hasNat64,
+                    isMetered = isMetered,
+                    captivePortal = captivePortal,
+                    privateDnsMode = pdnsMode,
+                    privateDnsServer = pdnsServer,
+                    dnsServers = dnsServers,
+                ),
+                prevSignature = lastSignature,
+                prevPrimaryHandle = lastPrimaryHandle,
+                prevTransport = lastTransport,
+                currentGeneration = generation.get(),
+            )
+            if (res.changed) {
+                lastSignature = res.signature
+                lastPrimaryHandle = netHandle
+                lastTransport = transport
+                generation.set(res.generation)
+                _state.value = res.dto
+                res.dto
+            } else {
+                null
+            }
+        }
 
-        if (res.changed) {
-            lastSignature = res.signature
-            lastPrimaryHandle = netHandle
-            lastTransport = transport
-            generation.set(res.generation)
-            _state.value = res.dto
+        if (transitionedDto != null) {
             val underlying = physicalNetwork?.let { arrayOf(it) }
-            onNetworkChanged(res.dto, underlying)
+            onNetworkChanged(transitionedDto, underlying)
         }
     }
 
@@ -286,12 +372,28 @@ class NetworkMonitor(
             }
         }
         @Suppress("DEPRECATION")
-        return cm.allNetworks.firstOrNull { net ->
-            val c = cm.getNetworkCapabilities(net)
-            c != null &&
-                !c.hasTransport(NetworkCapabilities.TRANSPORT_VPN) &&
-                c.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+        val all = cm.allNetworks.toList()
+        val candidates = all.mapNotNull { net ->
+            val c = cm.getNetworkCapabilities(net) ?: return@mapNotNull null
+            val transport = when {
+                c.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> "ethernet"
+                c.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> "wifi"
+                c.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> "cellular"
+                else -> "other"
+            }
+            CandidateNetworkInfo(
+                handle = net.networkHandle,
+                transport = transport,
+                isVpn = c.hasTransport(NetworkCapabilities.TRANSPORT_VPN),
+                hasInternet = c.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET),
+                hasValidated = c.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED),
+                isNotSuspended = c.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_SUSPENDED),
+                isNotRestricted = c.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_RESTRICTED),
+                isNotMetered = c.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED),
+            )
         }
+        val bestHandle = PhysicalNetworkSelector.selectBest(candidates) ?: return null
+        return all.firstOrNull { it.networkHandle == bestHandle }
     }
 
     companion object {

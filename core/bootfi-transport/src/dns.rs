@@ -551,15 +551,19 @@ pub fn decode_http_chunked_body(body: &[u8]) -> Result<Vec<u8>, TransportError> 
         if chunk_len == 0 {
             return Ok(out);
         }
-        if pos + chunk_len + 2 > body.len()
-            || &body[pos + chunk_len..pos + chunk_len + 2] != b"\r\n"
-        {
+        let chunk_end = pos
+            .checked_add(chunk_len)
+            .ok_or_else(|| TransportError::Protocol("HTTP chunk size overflow".to_string()))?;
+        let next_pos = chunk_end
+            .checked_add(2)
+            .ok_or_else(|| TransportError::Protocol("HTTP chunk size overflow".to_string()))?;
+        if next_pos > body.len() || &body[chunk_end..next_pos] != b"\r\n" {
             return Err(TransportError::Protocol(
                 "malformed HTTP chunked payload".to_string(),
             ));
         }
-        out.extend_from_slice(&body[pos..pos + chunk_len]);
-        pos += chunk_len + 2;
+        out.extend_from_slice(&body[pos..chunk_end]);
+        pos = next_pos;
     }
     Err(TransportError::Protocol(
         "missing terminating zero chunk in HTTP response".to_string(),

@@ -268,6 +268,19 @@ const QUICK_TARGETS: &[TargetSpec] = &[
         check_ws_upgrade: false,
     },
     TargetSpec {
+        id: "youtube_app_api",
+        category: "youtube",
+        label: "YouTube App API",
+        host: "youtubei.googleapis.com",
+        port: 443,
+        is_tls: true,
+        fixed_ip: None,
+        check_http80: false,
+        check_body_probe: false,
+        check_quic: false,
+        check_ws_upgrade: false,
+    },
+    TargetSpec {
         id: "youtube_cdn",
         category: "youtube",
         label: "YouTube Video CDN",
@@ -741,8 +754,58 @@ async fn resolve_via_doh_ips(
     (out, None)
 }
 
-/// Resolves a domain using protected DoH FIRST (never blocking on Android TUN bionic DNS),
-/// falling back to `tokio::net::lookup_host` only when `doh_list` is empty.
+/// Resolves a domain to up to 3 non-private IPs (IPv4 preferred) using protected DoH FIRST
+/// (never blocking on Android TUN bionic DNS), falling back to `tokio::net::lookup_host` only
+/// when `doh_list` is empty.
+async fn resolve_target_ips(
+    host: &str,
+    port: u16,
+    doh_list: &[WorkingDoh],
+    dns_timeout: Duration,
+    protector: &dyn SocketProtector,
+) -> (Vec<IpAddr>, Option<u32>, bool) {
+    let started = Instant::now();
+    if !doh_list.is_empty() {
+        let (ips, ms) = resolve_via_doh_ips(host, doh_list, dns_timeout, protector).await;
+        if !ips.is_empty() {
+            let mut ordered: Vec<IpAddr> = ips.iter().copied().filter(|ip| ip.is_ipv4()).collect();
+            for ip in ips {
+                if ip.is_ipv6() && !ordered.contains(&ip) {
+                    ordered.push(ip);
+                }
+            }
+            ordered.truncate(3);
+            return (ordered, ms, false);
+        }
+    }
+
+    let sys_res = tokio::time::timeout(dns_timeout, tokio::net::lookup_host((host, port))).await;
+    let mut hijacked = false;
+    if let Ok(Ok(addrs)) = sys_res {
+        let mut v4s = Vec::new();
+        let mut v6s = Vec::new();
+        for sa in addrs {
+            let ip = sa.ip();
+            if is_private_or_lan_ip(ip) {
+                hijacked = true;
+                continue;
+            }
+            if sa.is_ipv4() && !v4s.contains(&ip) {
+                v4s.push(ip);
+            } else if sa.is_ipv6() && !v6s.contains(&ip) {
+                v6s.push(ip);
+            }
+        }
+        v4s.extend(v6s);
+        v4s.truncate(3);
+        if !v4s.is_empty() {
+            return (v4s, Some(started.elapsed().as_millis() as u32), hijacked);
+        }
+    }
+
+    (Vec::new(), None, hijacked)
+}
+
 async fn resolve_target_ip(
     host: &str,
     port: u16,
@@ -750,45 +813,9 @@ async fn resolve_target_ip(
     dns_timeout: Duration,
     protector: &dyn SocketProtector,
 ) -> (Option<IpAddr>, Option<u32>, bool) {
-    let started = Instant::now();
-    if !doh_list.is_empty() {
-        let (ips, ms) = resolve_via_doh_ips(host, doh_list, dns_timeout, protector).await;
-        if let Some(ip) = ips
-            .iter()
-            .find(|i| i.is_ipv4())
-            .or_else(|| ips.first())
-            .copied()
-        {
-            return (Some(ip), ms, false);
-        }
-    }
-
-    let sys_res = tokio::time::timeout(dns_timeout, tokio::net::lookup_host((host, port))).await;
-    let mut hijacked = false;
-    if let Ok(Ok(addrs)) = sys_res {
-        let mut v4 = None;
-        let mut v6 = None;
-        for sa in addrs {
-            if is_private_or_lan_ip(sa.ip()) {
-                hijacked = true;
-                continue;
-            }
-            if sa.is_ipv4() && v4.is_none() {
-                v4 = Some(sa.ip());
-            } else if sa.is_ipv6() && v6.is_none() {
-                v6 = Some(sa.ip());
-            }
-        }
-        if let Some(ip) = v4.or(v6) {
-            return (
-                Some(ip),
-                Some(started.elapsed().as_millis() as u32),
-                hijacked,
-            );
-        }
-    }
-
-    (None, None, hijacked)
+    let (ips, ms, hijacked) =
+        resolve_target_ips(host, port, doh_list, dns_timeout, protector).await;
+    (ips.into_iter().next(), ms, hijacked)
 }
 
 async fn probe_base_host(
@@ -1992,10 +2019,10 @@ async fn probe_target_direct_stage(
         };
     }
 
-    let (resolved_ip, dns_ms, dns_hijacked) = if let Some(octets) = spec.fixed_ip {
-        (Some(IpAddr::V4(Ipv4Addr::from(octets))), None, false)
+    let (resolved_ips, dns_ms, dns_hijacked) = if let Some(octets) = spec.fixed_ip {
+        (vec![IpAddr::V4(Ipv4Addr::from(octets))], None, false)
     } else {
-        resolve_target_ip(
+        resolve_target_ips(
             &spec.host,
             spec.port,
             &doh_list,
@@ -2005,7 +2032,7 @@ async fn probe_target_direct_stage(
         .await
     };
 
-    let Some(ip) = resolved_ip else {
+    let Some(first_ip) = resolved_ips.first().copied() else {
         let status = if !base_internet_ok && doh_list.is_empty() {
             ServiceCheckStatus::NetworkOffline
         } else {
@@ -2062,23 +2089,36 @@ async fn probe_target_direct_stage(
         };
     };
 
-    let ip_str = ip.to_string();
+    let first_ip_str = first_ip.to_string();
     let is_full = mode == AvailabilityDiagMode::Full;
 
-    let permit = sem.acquire().await.ok();
-    let tcp_started = Instant::now();
-    let tcp_res = connect_tcp_protected(
-        SocketAddr::new(ip, spec.port),
-        tcp_timeout,
-        protector.as_ref(),
-        true,
-    )
-    .await;
-    drop(permit);
+    let mut tcp_connected: Option<(IpAddr, tokio::net::TcpStream, u32)> = None;
+    let mut last_tcp_err = None;
+    for &cand_ip in &resolved_ips {
+        let permit = sem.acquire().await.ok();
+        let tcp_started = Instant::now();
+        let tcp_res = connect_tcp_protected(
+            SocketAddr::new(cand_ip, spec.port),
+            tcp_timeout,
+            protector.as_ref(),
+            true,
+        )
+        .await;
+        drop(permit);
+        match tcp_res {
+            Ok(s) => {
+                tcp_connected = Some((cand_ip, s, tcp_started.elapsed().as_millis() as u32));
+                break;
+            }
+            Err(e) => {
+                last_tcp_err = Some(e);
+            }
+        }
+    }
 
-    let (tcp_stream, tcp_rtt_ms) = match tcp_res {
-        Ok(s) => (s, Some(tcp_started.elapsed().as_millis() as u32)),
-        Err(e) => {
+    let (ip, ip_str, tcp_stream, tcp_rtt_ms) = match tcp_connected {
+        Some((cand_ip, s, rtt)) => (cand_ip, cand_ip.to_string(), s, Some(rtt)),
+        None => {
             let status = if base_internet_ok {
                 ServiceCheckStatus::IpTcpBlocked
             } else {
@@ -2089,6 +2129,10 @@ async fn probe_target_direct_stage(
             } else {
                 BlockRootCause::NetworkOffline
             };
+            let detail = match last_tcp_err {
+                Some(e) => format!("TCP port {} unreachable ({e})", spec.port),
+                None => format!("TCP port {} unreachable", spec.port),
+            };
             return DirectStageOutcome {
                 report: ServiceTargetReport {
                     id: spec.id.clone(),
@@ -2097,7 +2141,7 @@ async fn probe_target_direct_stage(
                     host: spec.host.clone(),
                     port: spec.port,
                     status,
-                    resolved_ip: Some(ip_str),
+                    resolved_ip: Some(first_ip_str),
                     dns_ms,
                     dns_hijacked,
                     tcp_ok: false,
@@ -2111,7 +2155,7 @@ async fn probe_target_direct_stage(
                     quic_rtt_ms: None,
                     best_desync: None,
                     strategies: Vec::new(),
-                    detail: Some(format!("TCP port {} unreachable ({e})", spec.port)),
+                    detail: Some(detail),
                     profile_id: spec.profile_id.clone(),
                     service_id: spec.service_id.clone(),
                     root_cause: rc,
@@ -2852,9 +2896,27 @@ fn build_summary_with_smart_dns(
                 match resolved_service_strategies.get(&key) {
                     None => true,
                     Some(prev) => {
-                        let prev_ok = prev.method != DomainStrategyMethod::Direct
-                            || prev.root_cause == BlockRootCause::None;
-                        is_ok && !prev_ok
+                        let is_bypass_method = method != DomainStrategyMethod::Direct;
+                        let prev_is_bypass = prev.method != DomainStrategyMethod::Direct;
+                        if sid == "telegram" {
+                            let prev_ok = prev_is_bypass || prev.root_cause == BlockRootCause::None;
+                            let upgrade_direct_to_desync = !prev_is_bypass
+                                && is_ok
+                                && matches!(
+                                    method,
+                                    DomainStrategyMethod::DpiDesync
+                                        | DomainStrategyMethod::SmartDnsWithDesync
+                                );
+                            (is_ok && !prev_ok) || upgrade_direct_to_desync
+                        } else {
+                            let prev_healthy_direct =
+                                !prev_is_bypass && prev.root_cause == BlockRootCause::None;
+                            let overwrite_direct_with_block = prev_healthy_direct && !is_ok;
+                            let upgrade_with_bypass = is_ok && is_bypass_method && !prev_is_bypass;
+                            let replace_offline =
+                                is_ok && prev.root_cause == BlockRootCause::NetworkOffline;
+                            overwrite_direct_with_block || upgrade_with_bypass || replace_offline
+                        }
                     }
                 }
             };
@@ -2887,6 +2949,36 @@ fn build_summary_with_smart_dns(
     for (cat, wins) in cat_wins {
         if let Some((strat, _)) = rank_winning_strategy(wins) {
             recommended_category_modes.insert(cat, strategy_to_desync_mode(strat));
+        }
+    }
+    for t in targets {
+        if t.category.is_empty()
+            || t.category == "reference"
+            || t.host.trim().is_empty()
+            || t.status != ServiceCheckStatus::OkWithDesync
+        {
+            continue;
+        }
+        let Some(target_mode) = t
+            .best_desync
+            .as_deref()
+            .and_then(parse_desync_strategy_name)
+            .map(strategy_to_desync_mode)
+        else {
+            continue;
+        };
+        let cat_mode = recommended_category_modes.get(&t.category).copied();
+        if cat_mode != Some(target_mode) {
+            let cat_mode_passed_target = cat_mode.is_some_and(|cm| {
+                t.strategies.iter().any(|s| {
+                    s.ok && parse_desync_strategy_name(s.strategy.as_str())
+                        .map(strategy_to_desync_mode)
+                        == Some(cm)
+                })
+            });
+            if !cat_mode_passed_target {
+                recommended_category_modes.insert(t.host.trim().to_ascii_lowercase(), target_mode);
+            }
         }
     }
 
@@ -3666,23 +3758,23 @@ pub async fn run_availability_diagnostics_with_secrets(
         pending_dpi_indices = still_blocked;
     }
 
-    // Skip redundant secondary targets for categories that already have a working strategy
-    let passing_categories: HashSet<String> = outcomes
-        .iter()
-        .flatten()
-        .filter(|(_, out)| {
-            matches!(
+    // For Telegram, a passing WebSocket gateway legitimately bypasses raw DC IP blocks.
+    // For all other services (e.g., YouTube Web + YouTube App API), never skip Wave 2 for a
+    // still-blocked endpoint just because a sibling endpoint passed Wave 1.
+    let telegram_ws_passing = outcomes.iter().flatten().any(|(spec, out)| {
+        spec.category == "telegram"
+            && matches!(
                 out.report.status,
                 ServiceCheckStatus::OkDirect | ServiceCheckStatus::OkWithDesync
             )
-        })
-        .map(|(spec, _)| spec.category.clone())
-        .collect();
-    pending_dpi_indices.retain(|&idx| {
-        outcomes[idx].as_ref().is_some_and(|(spec, _)| {
-            spec.category == "reference" || !passing_categories.contains(&spec.category)
-        })
     });
+    if telegram_ws_passing {
+        pending_dpi_indices.retain(|&idx| {
+            outcomes[idx]
+                .as_ref()
+                .is_some_and(|(spec, _)| spec.category != "telegram")
+        });
+    }
 
     // Stage 4: Wave 2 deep custom, hybrid & fake-TTL strategies ONLY for still-blocked DPI categories
     let wave2_rem = hard_deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -4871,6 +4963,216 @@ mod tests {
         assert_eq!(
             claude.and_then(|s| s.proxy_node_id.as_deref()),
             Some("relay-1")
+        );
+    }
+
+    #[test]
+    fn summary_upgrades_direct_service_binding_when_sibling_target_needs_desync() {
+        let targets = vec![
+            ServiceTargetReport {
+                id: "pack_base_youtube".to_string(),
+                category: "youtube".to_string(),
+                label: "YouTube".to_string(),
+                host: "www.youtube.com".to_string(),
+                port: 443,
+                status: ServiceCheckStatus::OkDirect,
+                resolved_ip: Some("142.250.74.14".to_string()),
+                dns_ms: Some(18),
+                dns_hijacked: false,
+                tcp_ok: true,
+                tcp_rtt_ms: Some(20),
+                tls_ok: Some(true),
+                tls_rtt_ms: Some(45),
+                http_status: Some(200),
+                http_dpi_redirect: false,
+                body_probe_kb: Some(20),
+                quic_ok: Some(false),
+                quic_rtt_ms: None,
+                best_desync: None,
+                strategies: Vec::new(),
+                detail: Some("Direct TLS + L7 OK".to_string()),
+                profile_id: Some("pack_base".to_string()),
+                service_id: Some("youtube".to_string()),
+                root_cause: BlockRootCause::None,
+                winning_method: Some(DomainStrategyMethod::Direct),
+                smart_dns_id: None,
+                backup_smart_dns_id: None,
+                proxy_node_id: None,
+            },
+            ServiceTargetReport {
+                id: "pack_base_youtube_2".to_string(),
+                category: "youtube".to_string(),
+                label: "YouTube (youtubei.googleapis.com)".to_string(),
+                host: "youtubei.googleapis.com".to_string(),
+                port: 443,
+                status: ServiceCheckStatus::OkWithDesync,
+                resolved_ip: Some("142.250.74.10".to_string()),
+                dns_ms: Some(15),
+                dns_hijacked: false,
+                tcp_ok: true,
+                tcp_rtt_ms: Some(22),
+                tls_ok: Some(true),
+                tls_rtt_ms: Some(60),
+                http_status: Some(204),
+                http_dpi_redirect: false,
+                body_probe_kb: None,
+                quic_ok: None,
+                quic_rtt_ms: None,
+                best_desync: Some("raw_split".to_string()),
+                strategies: vec![StrategyProbeResult {
+                    strategy: "raw_split".to_string(),
+                    ok: true,
+                    tls_rtt_ms: Some(60),
+                    body_ok: None,
+                    error: None,
+                }],
+                detail: Some("Bypassed with raw_split".to_string()),
+                profile_id: Some("pack_base".to_string()),
+                service_id: Some("youtube".to_string()),
+                root_cause: BlockRootCause::PathDpiTls,
+                winning_method: Some(DomainStrategyMethod::DpiDesync),
+                smart_dns_id: None,
+                backup_smart_dns_id: None,
+                proxy_node_id: None,
+            },
+        ];
+
+        let summary = build_summary_with_smart_dns(
+            true,
+            vec!["9.9.9.9 (18 ms)".to_string()],
+            true,
+            &targets,
+            Vec::new(),
+        );
+        let yt = summary.resolved_service_strategies.get("pack_base:youtube");
+        assert_eq!(yt.map(|s| s.method), Some(DomainStrategyMethod::DpiDesync));
+        assert_eq!(
+            yt.and_then(|s| s.desync_mode),
+            Some(TcpDesyncMode::RawSplit)
+        );
+    }
+
+    #[test]
+    fn summary_preserves_blocked_youtube_sibling_and_promotes_per_host_wave2_mode() {
+        let make_target =
+            |id: &str,
+             host: &str,
+             status: ServiceCheckStatus,
+             root_cause: BlockRootCause,
+             best_desync: Option<&str>,
+             strats: Vec<StrategyProbeResult>| ServiceTargetReport {
+                id: id.to_string(),
+                category: "youtube".to_string(),
+                label: host.to_string(),
+                host: host.to_string(),
+                port: 443,
+                status,
+                resolved_ip: Some("142.250.74.14".to_string()),
+                dns_ms: Some(15),
+                dns_hijacked: false,
+                tcp_ok: true,
+                tcp_rtt_ms: Some(20),
+                tls_ok: Some(matches!(
+                    status,
+                    ServiceCheckStatus::OkDirect | ServiceCheckStatus::OkWithDesync
+                )),
+                tls_rtt_ms: matches!(
+                    status,
+                    ServiceCheckStatus::OkDirect | ServiceCheckStatus::OkWithDesync
+                )
+                .then_some(55),
+                http_status: None,
+                http_dpi_redirect: false,
+                body_probe_kb: None,
+                quic_ok: None,
+                quic_rtt_ms: None,
+                best_desync: best_desync.map(str::to_string),
+                strategies: strats,
+                detail: None,
+                profile_id: Some("pack_base".to_string()),
+                service_id: Some("youtube".to_string()),
+                root_cause,
+                winning_method: None,
+                smart_dns_id: None,
+                backup_smart_dns_id: None,
+                proxy_node_id: None,
+            };
+
+        // Case 1: www.youtube.com OK_DIRECT, youtubei.googleapis.com DpiTlsBlock, i.ytimg.com OK_DIRECT
+        let blocked_targets = vec![
+            make_target(
+                "pack_base_youtube",
+                "www.youtube.com",
+                ServiceCheckStatus::OkDirect,
+                BlockRootCause::None,
+                None,
+                Vec::new(),
+            ),
+            make_target(
+                "pack_base_youtube_2",
+                "youtubei.googleapis.com",
+                ServiceCheckStatus::DpiTlsBlock,
+                BlockRootCause::PathDpiTls,
+                None,
+                Vec::new(),
+            ),
+            make_target(
+                "pack_base_youtube_3",
+                "i.ytimg.com",
+                ServiceCheckStatus::OkDirect,
+                BlockRootCause::None,
+                None,
+                Vec::new(),
+            ),
+        ];
+        let s1 = build_summary_with_smart_dns(true, Vec::new(), true, &blocked_targets, Vec::new());
+        let yt1 = s1.resolved_service_strategies.get("pack_base:youtube");
+        assert_eq!(yt1.map(|r| r.root_cause), Some(BlockRootCause::PathDpiTls));
+
+        // Case 2: www.youtube.com wins with raw_split while youtubei requires fake_ttl_tlsrec
+        let split_targets = vec![
+            make_target(
+                "pack_base_youtube",
+                "www.youtube.com",
+                ServiceCheckStatus::OkWithDesync,
+                BlockRootCause::PathDpiTls,
+                Some("raw_split"),
+                vec![StrategyProbeResult {
+                    strategy: "raw_split".to_string(),
+                    ok: true,
+                    tls_rtt_ms: Some(40),
+                    body_ok: None,
+                    error: None,
+                }],
+            ),
+            make_target(
+                "pack_base_youtube_2",
+                "youtubei.googleapis.com",
+                ServiceCheckStatus::OkWithDesync,
+                BlockRootCause::PathDpiTls,
+                Some("fake_ttl_tlsrec"),
+                vec![
+                    StrategyProbeResult {
+                        strategy: "raw_split".to_string(),
+                        ok: false,
+                        tls_rtt_ms: None,
+                        body_ok: None,
+                        error: Some("reset".to_string()),
+                    },
+                    StrategyProbeResult {
+                        strategy: "fake_ttl_tlsrec".to_string(),
+                        ok: true,
+                        tls_rtt_ms: Some(60),
+                        body_ok: None,
+                        error: None,
+                    },
+                ],
+            ),
+        ];
+        let s2 = build_summary_with_smart_dns(true, Vec::new(), true, &split_targets, Vec::new());
+        assert_eq!(
+            s2.recommended_category_modes.get("youtubei.googleapis.com"),
+            Some(&TcpDesyncMode::FakeTtlTlsRec)
         );
     }
 }

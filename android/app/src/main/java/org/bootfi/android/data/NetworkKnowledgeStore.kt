@@ -15,6 +15,7 @@ class NetworkKnowledgeStore(
 ) {
     private val sessionEntries = linkedMapOf<String, NetworkKnowledgeEntryV2>()
 
+    @Synchronized
     fun put(
         entry: NetworkKnowledgeEntryV2,
         rememberPersistent: Boolean,
@@ -41,17 +42,16 @@ class NetworkKnowledgeStore(
         persisted.forEach { (k, v) -> pruned[k] = v }
         pruneMap(pruned, nowMs)
 
-        // Keep session mirror synced as well.
-        sessionEntries.clear()
-        sessionEntries.putAll(pruned)
-
         var encoded = BootfiJson.encodeToString(NetworkKnowledgeEnvelopeV2(entries = pruned))
         while (encoded.toByteArray(Charsets.UTF_8).size > MAX_BYTES && pruned.size > 1) {
             val oldestKey = pruned.keys.firstOrNull() ?: break
             pruned.remove(oldestKey)
             encoded = BootfiJson.encodeToString(NetworkKnowledgeEnvelopeV2(entries = pruned))
         }
+        // Mirror only entries that actually survive MAX_BYTES eviction so in-memory cache stays consistent.
+        sessionEntries.clear()
         if (encoded.toByteArray(Charsets.UTF_8).size <= MAX_BYTES) {
+            sessionEntries.putAll(pruned)
             storage.putString(KEY_NETWORK_KNOWLEDGE_V2, encoded)
         }
     }
@@ -59,6 +59,7 @@ class NetworkKnowledgeStore(
     /**
      * Reads without extending TTL (`updatedAtMs`). Downgrades future timestamps or expired records.
      */
+    @Synchronized
     fun get(
         networkKey: String,
         rememberPersistent: Boolean,
@@ -80,6 +81,7 @@ class NetworkKnowledgeStore(
         return rawEntry
     }
 
+    @Synchronized
     fun listAll(
         rememberPersistent: Boolean,
         nowMs: Long,
@@ -93,15 +95,18 @@ class NetworkKnowledgeStore(
             copy
         }
 
+    @Synchronized
     fun count(rememberPersistent: Boolean, nowMs: Long): Int =
         listAll(rememberPersistent, nowMs).size
 
+    @Synchronized
     fun setPersistenceEnabled(enabled: Boolean) {
         if (!enabled) {
             storage.remove(KEY_NETWORK_KNOWLEDGE_V2)
         }
     }
 
+    @Synchronized
     fun forgetNetwork(networkKey: String, rememberPersistent: Boolean, nowMs: Long) {
         sessionEntries.remove(networkKey)
         if (rememberPersistent) {
@@ -114,6 +119,7 @@ class NetworkKnowledgeStore(
         }
     }
 
+    @Synchronized
     fun clearAll() {
         sessionEntries.clear()
         storage.remove(KEY_NETWORK_KNOWLEDGE_V2)

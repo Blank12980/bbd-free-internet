@@ -71,6 +71,7 @@ sealed interface SchedulerEvent {
         val baseInternetOk: Boolean,
         val effectiveBlockedCount: Int,
         val isCancelled: Boolean,
+        val minSuccessCooldownMs: Long = AutoTuneScheduler.MIN_RETRY_AFTER_FINISH_MS,
     ) : SchedulerEvent
 
     data class Invalidate(
@@ -318,7 +319,7 @@ object AutoTuneScheduler {
                 val isPartial = event.effectiveBlockedCount > 0
                 val partialCooldown = if (isPartial) monotonicNowMs + PARTIAL_SUPPRESS_MS else 0L
                 val minCooldown = maxOf(
-                    monotonicNowMs + MIN_RETRY_AFTER_FINISH_MS,
+                    monotonicNowMs + event.minSuccessCooldownMs,
                     state.operationStartedMonoMs + MIN_RETRY_AFTER_START_MS,
                     partialCooldown,
                 )

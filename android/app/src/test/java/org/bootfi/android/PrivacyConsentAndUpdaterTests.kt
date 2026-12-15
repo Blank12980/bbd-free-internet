@@ -8,6 +8,7 @@ import org.bootfi.android.data.CachedApkMetadata
 import org.bootfi.android.data.CachedApkStore
 import org.bootfi.android.data.DomainProfileDefaults
 import org.bootfi.android.data.GitHubAssetDto
+import org.bootfi.android.data.GitHubUpdater
 import org.bootfi.android.data.InMemoryProfileStorage
 import org.bootfi.android.data.InMemorySecretBackend
 import org.bootfi.android.data.LearnedNetworkStrategy
@@ -475,5 +476,20 @@ class PrivacyConsentAndUpdaterTests {
             .first { it.host == "web.whatsapp.com" }
         assertEquals("/favicon.ico", migratedWaProbe.httpPath)
         assertEquals(listOf(200, 301, 302, 304, 400), migratedWaProbe.okHttpStatuses)
+    }
+
+    @Test
+    fun bug018_selectReleaseApkAssetPrefersReleaseApkOverDebugApk() {
+        val debugFirst = listOf(
+            GitHubAssetDto(name = "bootfi-v1.0.2-debug.apk", downloadUrl = "https://github.com/a/b/debug.apk"),
+            GitHubAssetDto(name = "bootfi-v1.0.2-release.apk", downloadUrl = "https://github.com/a/b/release.apk"),
+        )
+        assertEquals("bootfi-v1.0.2-release.apk", GitHubUpdater.selectReleaseApkAsset(debugFirst)?.name)
+
+        val fallbackSingle = listOf(
+            GitHubAssetDto(name = "SHA256SUMS.txt", downloadUrl = "https://github.com/a/b/SHA256SUMS.txt"),
+            GitHubAssetDto(name = "BootFI.apk", downloadUrl = "https://github.com/a/b/BootFI.apk"),
+        )
+        assertEquals("BootFI.apk", GitHubUpdater.selectReleaseApkAsset(fallbackSingle)?.name)
     }
 }

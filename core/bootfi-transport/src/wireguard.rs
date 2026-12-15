@@ -264,8 +264,11 @@ impl WireGuardTunnel {
         *self.peer_addr.lock()
     }
 
-    async fn send_wire_packet(&self, wg_pkt: &[u8]) -> Result<(), TransportError> {
-        let target = self.peer_addr();
+    async fn send_wire_packet_to(
+        &self,
+        wg_pkt: &[u8],
+        target: SocketAddr,
+    ) -> Result<(), TransportError> {
         if let Some(ref awg) = self.obfuscation {
             let pkts = build_outbound_wire_packets(wg_pkt, awg);
             for pkt in pkts {
@@ -275,6 +278,10 @@ impl WireGuardTunnel {
             self.udp.send_to(wg_pkt, target).await?;
         }
         Ok(())
+    }
+
+    async fn send_wire_packet(&self, wg_pkt: &[u8]) -> Result<(), TransportError> {
+        self.send_wire_packet_to(wg_pkt, self.peer_addr()).await
     }
 
     /// Initiates a Noise IK handshake packet if not yet established.
@@ -334,7 +341,7 @@ impl WireGuardTunnel {
 
         enum Action {
             Ip(Vec<u8>),
-            WriteThenDrain(Vec<u8>),
+            WriteThenDrain(Vec<u8>, SocketAddr),
             None,
         }
 
@@ -345,7 +352,7 @@ impl WireGuardTunnel {
                     "WireGuard UDP recv timed out".to_string(),
                 ));
             }
-            let (n, _from) = tokio::time::timeout(remaining, self.udp.recv_from(&mut rx_buf))
+            let (n, from) = tokio::time::timeout(remaining, self.udp.recv_from(&mut rx_buf))
                 .await
                 .map_err(|_| {
                     TransportError::Timeout("WireGuard UDP recv timed out".to_string())
@@ -364,34 +371,37 @@ impl WireGuardTunnel {
             };
 
             let mut tunn = self.tunn.lock();
-            match tunn.decapsulate(None, datagram, &mut out_buf) {
+            match tunn.decapsulate(Some(from.ip()), datagram, &mut out_buf) {
                 TunnResult::WriteToTunnelV4(slice, _) | TunnResult::WriteToTunnelV6(slice, _) => {
                     self.connected.store(true, Ordering::Release);
+                    self.set_peer_addr(from);
                     break Action::Ip(slice.to_vec());
                 }
                 TunnResult::WriteToNetwork(slice) => {
                     self.connected.store(true, Ordering::Release);
-                    break Action::WriteThenDrain(slice.to_vec());
+                    if read_le_u32(slice, 0) != Some(WG_TYPE_COOKIE) {
+                        self.set_peer_addr(from);
+                    }
+                    break Action::WriteThenDrain(slice.to_vec(), from);
                 }
                 TunnResult::Done => break Action::None,
-                TunnResult::Err(err) => {
-                    return Err(TransportError::Protocol(format!(
-                        "WireGuard decapsulate error: {err:?}"
-                    )));
+                TunnResult::Err(_) => {
+                    // Discard malformed/unauthenticated datagrams without tearing down the tunnel.
+                    continue;
                 }
             }
         };
 
         match action {
             Action::Ip(ip_pkt) => Ok(Some(ip_pkt)),
-            Action::WriteThenDrain(to_send) => {
-                self.send_wire_packet(&to_send).await?;
+            Action::WriteThenDrain(to_send, reply_target) => {
+                self.send_wire_packet_to(&to_send, reply_target).await?;
                 // Drain any queued packets pending handshake completion.
                 loop {
                     let mut drain_buf = vec![0u8; 4096];
                     let next = {
                         let mut tunn = self.tunn.lock();
-                        match tunn.decapsulate(None, &[], &mut drain_buf) {
+                        match tunn.decapsulate(Some(reply_target.ip()), &[], &mut drain_buf) {
                             TunnResult::WriteToNetwork(slice) => Some(slice.to_vec()),
                             _ => None,
                         }
@@ -399,7 +409,7 @@ impl WireGuardTunnel {
                     let Some(pkt) = next else {
                         break;
                     };
-                    self.send_wire_packet(&pkt).await?;
+                    self.send_wire_packet_to(&pkt, reply_target).await?;
                 }
                 Ok(None)
             }

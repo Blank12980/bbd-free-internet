@@ -11,6 +11,11 @@ use std::net::Ipv4Addr;
 use tokio::sync::mpsc;
 
 const PER_FLOW_BUF_BYTES: usize = 65_536;
+const FLOW_CHANNEL_CAPACITY: usize = 4;
+const FLOW_CHUNK_MAX_BYTES: usize = 16_384;
+const PER_FLOW_TOTAL_ALLOC_BYTES: usize = (PER_FLOW_BUF_BYTES * 2)
+    + (FLOW_CHANNEL_CAPACITY * FLOW_CHUNK_MAX_BYTES * 2)
+    + FLOW_CHUNK_MAX_BYTES;
 
 pub struct MemRxToken(Vec<u8>);
 
@@ -180,7 +185,7 @@ impl TcpUserspaceStack {
                 self.sockets.remove(entry.handle);
                 self.allocated_queue_bytes = self
                     .allocated_queue_bytes
-                    .saturating_sub(PER_FLOW_BUF_BYTES * 2);
+                    .saturating_sub(PER_FLOW_TOTAL_ALLOC_BYTES);
             }
             return true;
         }
@@ -191,10 +196,18 @@ impl TcpUserspaceStack {
         self.flows.len()
     }
 
+    pub fn allocated_queue_bytes(&self) -> usize {
+        self.allocated_queue_bytes
+    }
+
+    pub const fn per_flow_alloc_bytes() -> usize {
+        PER_FLOW_TOTAL_ALLOC_BYTES
+    }
+
     /// Registers a new TCP stream flow bounded by global flow and memory caps.
     /// Returns `(to_upstream_rx, from_upstream_tx)` for the upstream transport task.
     pub fn open_flow(&mut self, key: FlowKey, node_id: NodeId) -> Option<FlowStreamPair> {
-        let per_flow_alloc = PER_FLOW_BUF_BYTES * 2;
+        let per_flow_alloc = PER_FLOW_TOTAL_ALLOC_BYTES;
         if self.flows.len() >= self.max_flows
             || self.allocated_queue_bytes + per_flow_alloc > self.max_total_queue_bytes
         {
@@ -217,8 +230,8 @@ impl TcpUserspaceStack {
         }
 
         let handle = self.sockets.add(sock);
-        let (to_up_tx, to_up_rx) = mpsc::channel(64);
-        let (from_up_tx, from_up_rx) = mpsc::channel(64);
+        let (to_up_tx, to_up_rx) = mpsc::channel(FLOW_CHANNEL_CAPACITY);
+        let (from_up_tx, from_up_rx) = mpsc::channel(FLOW_CHANNEL_CAPACITY);
         self.allocated_queue_bytes += per_flow_alloc;
 
         self.flows.insert(
@@ -273,7 +286,7 @@ impl TcpUserspaceStack {
                 aborted_handles.push(entry.handle);
                 self.allocated_queue_bytes = self
                     .allocated_queue_bytes
-                    .saturating_sub(PER_FLOW_BUF_BYTES * 2);
+                    .saturating_sub(PER_FLOW_TOTAL_ALLOC_BYTES);
             }
         }
         // Poll smoltcp BEFORE removing handles so RST frames are transmitted into device.tx_queue.
@@ -290,7 +303,7 @@ impl TcpUserspaceStack {
 
     fn pump_sockets(&mut self) {
         let mut to_remove = Vec::new();
-        let mut scratch = [0u8; 16_384];
+        let mut scratch = [0u8; FLOW_CHUNK_MAX_BYTES];
 
         for (key, entry) in &mut self.flows {
             let sock = self.sockets.get_mut::<TcpSocket>(entry.handle);
@@ -311,9 +324,13 @@ impl TcpUserspaceStack {
                     TcpState::CloseWait | TcpState::LastAck | TcpState::Closed | TcpState::TimeWait
                 )
             {
-                // Empty byte chunk signals client EOF / half-close to upstream.
-                let _ = entry.to_upstream.try_send(Vec::new());
-                entry.client_fin_sent = true;
+                // Retry EOF notification on subsequent pumps if the bounded upstream queue is temporarily full.
+                match entry.to_upstream.try_send(Vec::new()) {
+                    Ok(()) | Err(mpsc::error::TrySendError::Closed(_)) => {
+                        entry.client_fin_sent = true;
+                    }
+                    Err(mpsc::error::TrySendError::Full(_)) => {}
+                }
             }
 
             // 2. Upstream -> Client (drain pending then pull channel with backpressure).
@@ -362,8 +379,182 @@ impl TcpUserspaceStack {
                 self.sockets.remove(entry.handle);
                 self.allocated_queue_bytes = self
                     .allocated_queue_bytes
-                    .saturating_sub(PER_FLOW_BUF_BYTES * 2);
+                    .saturating_sub(PER_FLOW_TOTAL_ALLOC_BYTES);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bootfi_model::TransportProto;
+    use smoltcp::wire::{Ipv4Packet, TcpPacket, TcpRepr};
+    use std::net::{IpAddr, SocketAddrV4};
+
+    fn build_tcp_v4_pkt(
+        src: SocketAddrV4,
+        dst: SocketAddrV4,
+        seq: u32,
+        ack_num: Option<u32>,
+        control: smoltcp::wire::TcpControl,
+        payload: &[u8],
+    ) -> Vec<u8> {
+        let repr = TcpRepr {
+            src_port: src.port(),
+            dst_port: dst.port(),
+            control,
+            seq_number: smoltcp::wire::TcpSeqNumber(seq as i32),
+            ack_number: ack_num.map(|a| smoltcp::wire::TcpSeqNumber(a as i32)),
+            window_len: 65_535,
+            window_scale: None,
+            max_seg_size: None,
+            sack_permitted: false,
+            sack_ranges: [None, None, None],
+            timestamp: None,
+            payload,
+        };
+        let tcp_len = repr.buffer_len();
+        let total = 20 + tcp_len;
+        let mut buf = vec![0u8; total];
+        {
+            let mut ip = Ipv4Packet::new_unchecked(&mut buf);
+            ip.set_version(4);
+            ip.set_header_len(20);
+            ip.set_total_len(total as u16);
+            ip.set_hop_limit(64);
+            ip.set_next_header(smoltcp::wire::IpProtocol::Tcp);
+            ip.set_src_addr(*src.ip());
+            ip.set_dst_addr(*dst.ip());
+            ip.fill_checksum();
+        }
+        {
+            let mut tcp = TcpPacket::new_unchecked(&mut buf[20..]);
+            repr.emit(
+                &mut tcp,
+                &IpAddress::Ipv4(*src.ip()),
+                &IpAddress::Ipv4(*dst.ip()),
+                &smoltcp::phy::ChecksumCapabilities::default(),
+            );
+            tcp.fill_checksum(&IpAddress::Ipv4(*src.ip()), &IpAddress::Ipv4(*dst.ip()));
+        }
+        buf
+    }
+
+    #[test]
+    fn memory_budget_accounts_for_channels_and_restores_on_abort() {
+        let per_flow = TcpUserspaceStack::per_flow_alloc_bytes();
+        assert!(per_flow > PER_FLOW_BUF_BYTES * 2);
+        let mut stack = TcpUserspaceStack::new(1420, 16, per_flow * 2 + 100, 0);
+        let k1 = FlowKey {
+            proto: TransportProto::Tcp,
+            src_ip: IpAddr::V4(Ipv4Addr::new(10, 88, 0, 1)),
+            src_port: 40001,
+            dst_ip: IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)),
+            dst_port: 443,
+        };
+        let k2 = FlowKey {
+            src_port: 40002,
+            ..k1.clone()
+        };
+        let k3 = FlowKey {
+            src_port: 40003,
+            ..k1.clone()
+        };
+        assert!(stack.open_flow(k1, "direct".into()).is_some());
+        assert!(stack.open_flow(k2, "direct".into()).is_some());
+        assert_eq!(stack.allocated_queue_bytes(), per_flow * 2);
+        assert!(stack.open_flow(k3, "direct".into()).is_none());
+
+        let _ = stack.abort_all(10);
+        assert_eq!(stack.allocated_queue_bytes(), 0);
+        assert_eq!(stack.active_flow_count(), 0);
+    }
+
+    #[test]
+    fn eof_retries_when_to_upstream_channel_is_full() {
+        let src = SocketAddrV4::new(Ipv4Addr::new(10, 88, 0, 1), 41000);
+        let dst = SocketAddrV4::new(Ipv4Addr::new(93, 184, 216, 34), 443);
+        let key = FlowKey {
+            proto: TransportProto::Tcp,
+            src_ip: IpAddr::V4(*src.ip()),
+            src_port: src.port(),
+            dst_ip: IpAddr::V4(*dst.ip()),
+            dst_port: dst.port(),
+        };
+        let mut stack =
+            TcpUserspaceStack::new(1420, 8, TcpUserspaceStack::per_flow_alloc_bytes(), 0);
+        let (mut to_up_rx, _from_up_tx) = match stack.open_flow(key, "direct".into()) {
+            Some(pair) => pair,
+            None => panic!("expected flow to open"),
+        };
+
+        // 1. Handshake SYN -> SYN/ACK -> ACK
+        let syn = build_tcp_v4_pkt(src, dst, 1000, None, smoltcp::wire::TcpControl::Syn, &[]);
+        let replies = stack.process_packet(Some(syn), 10);
+        let syn_ack = match replies.first() {
+            Some(p) => p,
+            None => panic!("expected SYN/ACK"),
+        };
+        let sa_seq = u32::from_be_bytes([syn_ack[24], syn_ack[25], syn_ack[26], syn_ack[27]]);
+        let ack = build_tcp_v4_pkt(
+            src,
+            dst,
+            1001,
+            Some(sa_seq.wrapping_add(1)),
+            smoltcp::wire::TcpControl::None,
+            &[],
+        );
+        let _ = stack.process_packet(Some(ack), 20);
+
+        // 2. Send 4 chunks to saturate FLOW_CHANNEL_CAPACITY = 4 (without draining receiver)
+        let mut seq = 1001u32;
+        for i in 0..FLOW_CHANNEL_CAPACITY {
+            let payload = [b'a' + i as u8; 8];
+            let p = build_tcp_v4_pkt(
+                src,
+                dst,
+                seq,
+                Some(sa_seq.wrapping_add(1)),
+                smoltcp::wire::TcpControl::None,
+                &payload,
+            );
+            seq = seq.wrapping_add(payload.len() as u32);
+            let _ = stack.process_packet(Some(p), 30 + i as u64);
+        }
+
+        // 3. Client sends FIN while to_upstream is full; pump_sockets must NOT drop EOF.
+        let fin = build_tcp_v4_pkt(
+            src,
+            dst,
+            seq,
+            Some(sa_seq.wrapping_add(1)),
+            smoltcp::wire::TcpControl::Fin,
+            &[],
+        );
+        let _ = stack.process_packet(Some(fin), 100);
+        assert!(stack
+            .flows
+            .values()
+            .next()
+            .is_some_and(|e| !e.client_fin_sent));
+
+        // 4. Drain 1 chunk from receiver and pump again -> EOF now succeeds cleanly!
+        let drained = to_up_rx.try_recv();
+        assert!(drained.is_ok_and(|b| !b.is_empty()));
+        let _ = stack.process_packet(None, 110);
+        assert!(stack
+            .flows
+            .values()
+            .next()
+            .is_some_and(|e| e.client_fin_sent));
+
+        let mut saw_eof = false;
+        while let Ok(chunk) = to_up_rx.try_recv() {
+            if chunk.is_empty() {
+                saw_eof = true;
+            }
+        }
+        assert!(saw_eof, "client EOF must arrive after queue drains");
     }
 }

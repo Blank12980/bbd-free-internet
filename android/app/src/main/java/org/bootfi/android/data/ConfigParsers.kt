@@ -169,7 +169,7 @@ object ConfigParsers {
         val id = "${scheme}_${UUID.randomUUID().toString().take(8)}"
         val pwRef = if (password != null) "${id}_pw" else null
         val secrets = if (password != null && pwRef != null) mapOf(pwRef to password) else emptyMap()
-        val allowPlaintext = queryParams["allow_plaintext"] == "true" || password != null
+        val allowPlaintext = queryParams["allow_plaintext"] == "true"
 
         val kind = when (scheme) {
             "socks5", "socks5h" -> NodeKind.Socks5(
@@ -278,4 +278,19 @@ object ConfigParsers {
     }
 
     private fun urlDecode(s: String): String = URLDecoder.decode(s, "UTF-8")
+
+    fun requiresPlaintextAuthConsent(parsed: ParsedNodeImport): Boolean = when (val k = parsed.node.kind) {
+        is NodeKind.Socks5 -> k.passwordRef != null && !k.allowInsecurePlaintextAuth
+        is NodeKind.HttpProxy -> k.passwordRef != null && !k.allowInsecurePlaintextAuth
+        else -> false
+    }
+
+    fun withPlaintextAuthApproved(parsed: ParsedNodeImport): ParsedNodeImport {
+        val updatedKind = when (val k = parsed.node.kind) {
+            is NodeKind.Socks5 -> k.copy(allowInsecurePlaintextAuth = true)
+            is NodeKind.HttpProxy -> k.copy(allowInsecurePlaintextAuth = true)
+            else -> k
+        }
+        return parsed.copy(node = parsed.node.copy(kind = updatedKind))
+    }
 }

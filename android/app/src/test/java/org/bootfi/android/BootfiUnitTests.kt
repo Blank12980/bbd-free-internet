@@ -253,8 +253,16 @@ class BootfiUnitTests {
         assertEquals(1080, s5.port)
         assertEquals("alice", s5.username)
         assertTrue(s5.remoteDns)
-        assertTrue(s5.allowInsecurePlaintextAuth)
+        assertFalse(s5.allowInsecurePlaintextAuth)
+        assertTrue(ConfigParsers.requiresPlaintextAuthConsent(parsedS5))
         assertEquals("s3cr3t", parsedS5.secrets[s5.passwordRef])
+
+        val approvedS5 = ConfigParsers.withPlaintextAuthApproved(parsedS5).node.kind as NodeKind.Socks5
+        assertTrue(approvedS5.allowInsecurePlaintextAuth)
+
+        val explicitS5 = ConfigParsers.parseProxyUri("socks5h://alice:s3cr3t@proxy.test:1080?allow_plaintext=true").getOrThrow()
+        assertFalse(ConfigParsers.requiresPlaintextAuthConsent(explicitS5))
+        assertTrue((explicitS5.node.kind as NodeKind.Socks5).allowInsecurePlaintextAuth)
 
         val parsedHttps = ConfigParsers.parseProxyUri("https://edge.proxy:8443?sni=cdn.example").getOrThrow()
         val hsp = parsedHttps.node.kind as NodeKind.HttpsProxy

@@ -401,6 +401,7 @@
     <string name="autotune_badge_offline">Офлайн</string>
     <string name="autotune_badge_retry">Повтор</string>
     <string name="autotune_phase_idle">Ожидание запуска туннеля (%1$s)</string>
+    <string name="autotune_phase_idle_running">Автоподбор в ожидании (%1$s)</string>
     <string name="autotune_phase_probing_fmt">Подбор оптимальной стратегии для %1$s…</string>
     <string name="autotune_phase_applied_fmt">Применено (%1$s · %2$s)</string>
     <string name="autotune_phase_cached_fmt">Из памяти сети (%1$s · %2$s)</string>
@@ -468,6 +469,9 @@
     <string name="node_reach_partial_fmt">Частично %1$d/%2$d</string>
     <string name="node_reach_blocked">Недоступен</string>
     <string name="node_services_title">Доступность сервисов</string>
+    <string name="plaintext_auth_dialog_title">Нешифрованная авторизация прокси</string>
+    <string name="plaintext_auth_dialog_body_fmt">Прокси %1$s передаёт логин и пароль без шифрования TLS. Разрешить открытую передачу пароля для этого узла?</string>
+    <string name="plaintext_auth_dialog_confirm">Разрешить и сохранить</string>
     <string name="desync_wave1_title">Базовые стратегии (Волна 1)</string>
     <string name="desync_wave2_title">Гибридные и авторские (Волна 2)</string>
     <string name="net_tg_relay_title">Telegram WS Relay (при IP-блоке на мобильной)</string>

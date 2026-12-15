@@ -629,7 +629,15 @@ private fun HomeAutoTuneSection(
         AutoTunePhase.DEGRADED_RETRY -> stringResource(R.string.autotune_phase_degraded_fmt, transportLabel)
         AutoTunePhase.OFFLINE -> stringResource(R.string.autotune_phase_offline)
         AutoTunePhase.EXTERNAL_PROXY -> stringResource(R.string.autotune_phase_external, transportLabel)
-        AutoTunePhase.IDLE -> stringResource(R.string.autotune_phase_idle, transportLabel)
+        AutoTunePhase.IDLE -> if (
+            state.service.runState == VpnRunState.RUNNING ||
+            state.service.runState == VpnRunState.DEGRADED_BLOCKING ||
+            state.service.runState == VpnRunState.RECONFIGURING
+        ) {
+            stringResource(R.string.autotune_phase_idle_running, transportLabel)
+        } else {
+            stringResource(R.string.autotune_phase_idle, transportLabel)
+        }
     }
 
     val services: List<AutoTuneServiceBadge> = if (auto.services.isNotEmpty()) {
@@ -728,6 +736,8 @@ private fun HomeAutoTuneSection(
                 "verify_only" -> stringResource(R.string.autotune_stage_verify)
                 "external_nodes", "proxy_relay" -> stringResource(R.string.autotune_stage_external_nodes)
                 "cf_proxy" -> stringResource(R.string.autotune_stage_cf_proxy)
+                "done" -> stringResource(R.string.autotune_stage_done)
+                "cancelled" -> stringResource(R.string.autotune_stage_cancelled)
                 else -> stringResource(R.string.autotune_stage_direct)
             }
             val pct = auto.progressPct.coerceIn(4, 100)

@@ -68,6 +68,12 @@ object AutonomousStrategyPlanner {
         else -> null
     }
 
+    fun dedicatedCategoryForNode(nodeId: String): String? = when {
+        nodeId.contains("video", ignoreCase = true) -> "youtube"
+        nodeId.contains("discord", ignoreCase = true) -> "discord"
+        else -> null
+    }
+
     fun hasManagedLocalCompat(profile: ProfileConfig): Boolean {
         val hasLocalCompat = profile.nodes.any { it.enabled && it.kind is NodeKind.LocalCompat }
         val hasExternal = profile.nodes.any {
@@ -195,34 +201,54 @@ object AutonomousStrategyPlanner {
                     badge
                 }
             } else if (targetCat == badge.category) {
-                val alreadyPassing = badge.status == "ok" || badge.status == "ws" ||
-                    badge.status == "proxy" || badge.status == "wss_relay" ||
-                    (badge.strategy != null && badge.status == badge.strategy)
+                val isTgWsTarget = ev.targetId?.startsWith("telegram_ws") == true
+                val hasConcreteBypass = !isTgWsTarget &&
+                    badge.strategy != null &&
+                    badge.strategy != "direct" &&
+                    badge.strategy != "ws_direct" &&
+                    !badge.status.contains("block") &&
+                    !badge.status.startsWith("dpi_") &&
+                    badge.status != "dns_block" &&
+                    badge.status != "mitm" &&
+                    badge.status != "offline"
+                val alreadyBlocked = badge.status.contains("block") ||
+                    badge.status.startsWith("dpi_") ||
+                    badge.status == "dns_block" ||
+                    badge.status == "mitm" ||
+                    badge.status == "offline"
                 val parsedRootCause = parseRootCause(ev.rootCause)
                 when (ev.status) {
                     "ok_direct" -> {
-                        val isTgWs = ev.targetId?.startsWith("telegram_ws") == true
-                        badge.copy(
-                            status = if (isTgWs) "ws" else "ok",
-                            strategy = if (isTgWs) "ws_direct" else "direct",
-                            rttMs = ev.rttMs ?: badge.rttMs,
-                            isProbing = false,
-                            detail = ev.detail ?: badge.detail,
-                            profileId = ev.profileId ?: badge.profileId,
-                            rootCause = BlockRootCause.NONE,
-                        )
+                        val isTgWs = isTgWsTarget
+                        if (targetCat != "telegram" && (alreadyBlocked || hasConcreteBypass)) {
+                            badge.copy(isProbing = false)
+                        } else {
+                            badge.copy(
+                                status = if (isTgWs) "ws" else "ok",
+                                strategy = if (isTgWs) "ws_direct" else "direct",
+                                rttMs = ev.rttMs ?: badge.rttMs,
+                                isProbing = false,
+                                detail = ev.detail ?: badge.detail,
+                                profileId = ev.profileId ?: badge.profileId,
+                                rootCause = BlockRootCause.NONE,
+                            )
+                        }
                     }
                     "ok_desync", "ok_with_desync" -> {
                         val strat = ev.strategy ?: "bypass"
-                        badge.copy(
-                            status = strat,
-                            strategy = strat,
-                            rttMs = ev.rttMs ?: badge.rttMs,
-                            isProbing = false,
-                            detail = ev.detail ?: badge.detail,
-                            profileId = ev.profileId ?: badge.profileId,
-                            rootCause = parsedRootCause,
-                        )
+                        if (targetCat != "telegram" && alreadyBlocked) {
+                            badge.copy(isProbing = false)
+                        } else {
+                            badge.copy(
+                                status = strat,
+                                strategy = strat,
+                                rttMs = ev.rttMs ?: badge.rttMs,
+                                isProbing = false,
+                                detail = ev.detail ?: badge.detail,
+                                profileId = ev.profileId ?: badge.profileId,
+                                rootCause = parsedRootCause,
+                            )
+                        }
                     }
                     "ok_via_smart_dns" -> {
                         badge.copy(
@@ -258,7 +284,10 @@ object AutonomousStrategyPlanner {
                         )
                     }
                     "probing" -> {
-                        if (alreadyPassing) {
+                        val hasSettledPassing = badge.status == "ok" || badge.status == "ws" ||
+                            badge.status == "proxy" || badge.status == "wss_relay" ||
+                            (badge.strategy != null && badge.status == badge.strategy)
+                        if (hasSettledPassing || alreadyBlocked) {
                             badge.copy(isProbing = false)
                         } else {
                             badge.copy(
@@ -270,7 +299,10 @@ object AutonomousStrategyPlanner {
                         }
                     }
                     "service_unavailable" -> {
-                        if (alreadyPassing) {
+                        val hasSettledPassing = badge.status == "ok" || badge.status == "ws" ||
+                            badge.status == "proxy" || badge.status == "wss_relay" ||
+                            (badge.strategy != null && badge.status == badge.strategy)
+                        if (hasSettledPassing || alreadyBlocked) {
                             badge.copy(isProbing = false)
                         } else {
                             badge.copy(
@@ -283,8 +315,17 @@ object AutonomousStrategyPlanner {
                         }
                     }
                     "blocked" -> {
-                        // Do not overwrite an already passing target (e.g., WS passed when raw DC IP blocked).
-                        if (alreadyPassing) {
+                        val keepPassing = if (targetCat == "telegram") {
+                            badge.status == "ws" ||
+                                badge.status == "proxy" ||
+                                badge.status == "wss_relay" ||
+                                (badge.strategy != null && badge.status == badge.strategy)
+                        } else {
+                            hasConcreteBypass ||
+                                badge.status == "proxy" ||
+                                badge.status == "wss_relay"
+                        }
+                        if (keepPassing) {
                             badge
                         } else if (parsedRootCause == BlockRootCause.SERVICE_OUTAGE) {
                             badge.copy(
@@ -325,23 +366,46 @@ object AutonomousStrategyPlanner {
         )
     }
 
+    private fun isCriticalAppApiTarget(target: ServiceTargetReportDto): Boolean =
+        target.host.equals("youtubei.googleapis.com", ignoreCase = true) ||
+            target.id.contains("app_api", ignoreCase = true)
+
+    private fun isBypassStatus(status: ServiceCheckStatus): Boolean = status == ServiceCheckStatus.OK_WITH_DESYNC ||
+        status == ServiceCheckStatus.OK_VIA_PROXY ||
+        status == ServiceCheckStatus.OK_VIA_RELAY ||
+        status == ServiceCheckStatus.OK_VIA_SMART_DNS
+
+    private fun isGroupBlocked(
+        category: String,
+        targets: List<ServiceTargetReportDto>,
+    ): Boolean {
+        if (targets.isEmpty()) return false
+        if (category == "telegram") {
+            return targets.all { isBlockedStatus(it.status) }
+        }
+        if (targets.all { isBlockedStatus(it.status) }) return true
+        if (targets.any { isCriticalAppApiTarget(it) && isBlockedStatus(it.status) }) return true
+        val hasAnyBlocked = targets.any { isBlockedStatus(it.status) }
+        val hasAnyBypass = targets.any { isBypassStatus(it.status) }
+        return hasAnyBlocked && !hasAnyBypass
+    }
+
     /**
      * Counts blocked service groups (`youtube`, `telegram`, or active domain rule IDs),
-     * so skipped secondary targets or reference domains never trigger false `PARTIAL` status.
+     * ensuring broken non-Telegram critical API endpoints (e.g., `youtubei.googleapis.com`) and
+     * direct-only partial failures always trigger recovery instead of false green state.
      */
     fun effectiveBlockedCount(report: AvailabilityDiagReportDto): Int {
         val grouped = report.targets
             .filter { it.category != "reference" }
             .groupBy { it.serviceId ?: it.category }
         if (grouped.isNotEmpty() && report.targets.any { it.profileId != null }) {
-            return grouped.values.count { targets -> targets.all { isBlockedStatus(it.status) } }
+            return grouped.entries.count { (cat, targets) -> isGroupBlocked(cat, targets) }
         }
         var blockedCategories = 0
         for ((cat, _) in CORE_CATEGORIES) {
             val catTargets = report.targets.filter { it.category == cat }
-            if (catTargets.isEmpty()) continue
-            val hasPassingTarget = catTargets.any { !isBlockedStatus(it.status) }
-            if (!hasPassingTarget) {
+            if (isGroupBlocked(cat, catTargets)) {
                 blockedCategories += 1
             }
         }
@@ -355,32 +419,33 @@ object AutonomousStrategyPlanner {
     ): Pair<List<NodeConfig>, LearnedNetworkStrategy> {
         val summary = report.summary
         val effBlocked = effectiveBlockedCount(report)
-        // On partial success (some services still blocked), keep AUTO failover for unsolved hosts
-        // while locking proven per-category winners into sniStrategyMap.
-        val nextGlobal = if (effBlocked > 0) {
-            TcpDesyncMode.AUTO
-        } else {
-            summary.recommendedDesyncMode ?: TcpDesyncMode.AUTO
-        }
+        val statuses = summarizeCategoryStatuses(report)
         val nextCats = summary.recommendedCategoryModes
+        val directOnlyCategories = statuses
+            .filter { (cat, st) -> (st == "ok" || st == "ws") && cat !in nextCats }
+            .keys
+        // On partial success or when some categories work Direct while only others needed desync,
+        // keep global fallback in AUTO so Direct-capable apps (e.g., YouTube on Wi-Fi) are not forced
+        // into another service's OOB/TTL strategy while locking proven winners in sniStrategyMap.
+        val nextGlobal = when {
+            effBlocked > 0 -> TcpDesyncMode.AUTO
+            directOnlyCategories.isNotEmpty() && nextCats.size < directOnlyCategories.size -> TcpDesyncMode.AUTO
+            else -> summary.recommendedDesyncMode ?: TcpDesyncMode.AUTO
+        }
         val nextMss = requiredTcpMssForMode(nextGlobal)
             ?: nextCats.values.firstNotNullOfOrNull(::requiredTcpMssForMode)
         val discoveredTgIps = summary.recommendedTelegramDcIps
-        val statuses = summarizeCategoryStatuses(report)
 
         val nextNodes = profile.nodes.map { node ->
             val compat = node.kind as? NodeKind.LocalCompat ?: return@map node
-            val isMessengerOrGlobal = node.id.contains("messengers") || node.id.contains("global")
+            val nodeCat = dedicatedCategoryForNode(node.id)
+            val keepNodeAutoForDirect = nodeCat != null && nodeCat in directOnlyCategories
             node.copy(
                 kind = compat.copy(
-                    desyncMode = nextGlobal,
-                    sniStrategyMap = nextCats,
-                    tcpMss = nextMss,
-                    telegramWsBridge = if (isMessengerOrGlobal) {
-                        true
-                    } else {
-                        compat.telegramWsBridge
-                    },
+                    desyncMode = if (keepNodeAutoForDirect) TcpDesyncMode.AUTO else nextGlobal,
+                    sniStrategyMap = nextCats.ifEmpty { compat.sniStrategyMap },
+                    tcpMss = if (keepNodeAutoForDirect) null else nextMss,
+                    telegramWsBridge = compat.telegramWsBridge,
                     telegramDcIps = if (discoveredTgIps.isNotEmpty()) {
                         compat.telegramDcIps + discoveredTgIps
                     } else {
@@ -619,6 +684,19 @@ object AutonomousStrategyPlanner {
             if (wsTargets.isNotEmpty() && targets.all { isBlockedStatus(it.status) }) {
                 return wsTargets.first()
             }
+            return targets.minByOrNull { targetPriority(it.status) }
+        }
+        val criticalBlocked = targets.filter { isCriticalAppApiTarget(it) && isBlockedStatus(it.status) }
+        if (criticalBlocked.isNotEmpty()) {
+            return criticalBlocked.minByOrNull { targetPriority(it.status) }
+        }
+        val bypassTargets = targets.filter { isBypassStatus(it.status) }
+        val blockedTargets = targets.filter { isBlockedStatus(it.status) }
+        if (blockedTargets.isNotEmpty() && bypassTargets.isEmpty()) {
+            return blockedTargets.minByOrNull { targetPriority(it.status) }
+        }
+        if (bypassTargets.isNotEmpty()) {
+            return bypassTargets.minByOrNull { targetPriority(it.status) }
         }
         return targets.minByOrNull { targetPriority(it.status) }
     }

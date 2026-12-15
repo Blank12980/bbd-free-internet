@@ -94,13 +94,19 @@ impl Socks5UdpSession {
     }
 
     pub async fn recv_from(&self, out: &mut [u8]) -> Result<(SocketAddr, usize), TransportError> {
-        let mut buf = vec![0u8; out.len() + 264];
+        let mut buf = vec![0u8; 65_535];
         let (n, _from) = self.udp_socket.recv_from(&mut buf).await?;
         let (addr, offset) = decode_socks5_udp_packet(&buf[..n])?;
         let payload = &buf[offset..n];
-        let copy_len = payload.len().min(out.len());
-        out[..copy_len].copy_from_slice(&payload[..copy_len]);
-        Ok((addr, copy_len))
+        if payload.len() > out.len() {
+            return Err(TransportError::Protocol(format!(
+                "SOCKS5 UDP datagram truncated: {} > {}",
+                payload.len(),
+                out.len()
+            )));
+        }
+        out[..payload.len()].copy_from_slice(payload);
+        Ok((addr, payload.len()))
     }
 
     pub fn relay_addr(&self) -> SocketAddr {

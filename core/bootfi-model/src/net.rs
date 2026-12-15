@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr};
 
 /// IP address family for a flow or endpoint.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -135,22 +135,45 @@ impl Default for NetworkState {
     }
 }
 
+fn is_private_or_lan_v4(v4: Ipv4Addr) -> bool {
+    let octets = v4.octets();
+    // 0.0.0.0/8 ("this network") reaches localhost on many stacks and must never bypass LAN blocking.
+    octets[0] == 0
+        || v4.is_private()
+        || v4.is_loopback()
+        || v4.is_link_local()
+        // RFC 6598 CGNAT 100.64.0.0/10
+        || (octets[0] == 100 && (octets[1] & 0b1100_0000) == 64)
+        || v4.is_multicast()
+        || v4.is_broadcast()
+}
+
 /// Returns true if an IP address belongs to private, loopback, link-local, or CGNAT LAN ranges.
 pub fn is_private_or_lan_ip(ip: IpAddr) -> bool {
     match ip {
-        IpAddr::V4(v4) => {
-            let octets = v4.octets();
-            v4.is_private()
-                || v4.is_loopback()
-                || v4.is_link_local()
-                // RFC 6598 CGNAT 100.64.0.0/10
-                || (octets[0] == 100 && (octets[1] & 0b1100_0000) == 64)
-                || v4.is_multicast()
-                || v4.is_broadcast()
-        }
+        IpAddr::V4(v4) => is_private_or_lan_v4(v4),
         IpAddr::V6(v6) => {
-            let seg0 = v6.segments()[0];
-            v6.is_loopback()
+            if let Some(mapped_v4) = v6.to_ipv4_mapped() {
+                return is_private_or_lan_v4(mapped_v4);
+            }
+            let segs = v6.segments();
+            // RFC 6052 well-known NAT64 prefix 64:ff9b::/96 wrapping embedded IPv4.
+            if segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2..6] == [0, 0, 0, 0] {
+                let embedded_v4 = Ipv4Addr::new(
+                    (segs[6] >> 8) as u8,
+                    (segs[6] & 0xff) as u8,
+                    (segs[7] >> 8) as u8,
+                    (segs[7] & 0xff) as u8,
+                );
+                return is_private_or_lan_v4(embedded_v4);
+            }
+            // RFC 8215 local-use NAT64 prefix 64:ff9b:1::/48.
+            if segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2] == 0x0001 {
+                return true;
+            }
+            let seg0 = segs[0];
+            v6.is_unspecified()
+                || v6.is_loopback()
                 || (seg0 & 0xffc0) == 0xfe80 // fe80::/10 link-local
                 || (seg0 & 0xfe00) == 0xfc00 // fc00::/7 unique local
                 || v6.is_multicast()

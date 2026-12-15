@@ -1365,3 +1365,73 @@ fn stacked_domain_profiles_respect_order_and_rule_precedence_toggle() {
         Some("domain_profile")
     );
 }
+
+#[test]
+fn update_policy_preserves_failure_window_escalation_and_in_flight_probe() {
+    let clock = MockClock::new(10_000);
+    let nodes = vec![wg_node("wg1", 10, false)];
+    let mut engine = RouteEngine::new(1, 1, 1, &nodes);
+
+    // 1. Trigger 3 failures in distinct 2s windows -> 30s cooldown with escalated_once = false.
+    for _ in 0..3 {
+        clock.advance_ms(3_000);
+        engine.record_outcome(&RouteOutcome {
+            node_id: "wg1",
+            session_id: 1,
+            net_gen: 1,
+            policy_ver: 1,
+            proto: TransportProto::Tcp,
+            family: IpFamily::V4,
+            quality: QualityProfile::Default,
+            sample: None,
+            failure: Some(FailureClass::Network),
+            now_ms: clock.now_ms(),
+        });
+    }
+    assert!(engine.try_reserve_probe("wg1", 1, 1));
+
+    // 2. Policy update preserves escalated_once, failure window, and singleflight probe reservation.
+    engine.update_policy(2, &nodes);
+    assert!(!engine.try_reserve_probe("wg1", 1, 1));
+
+    // Cooldown ends -> next single failure escalates immediately to 300s because escalated_once survived update_policy,
+    // and failures inside the preserved 2s window coalesce instead of starting a fresh window.
+    clock.advance_ms(31_000);
+    engine.record_outcome(&RouteOutcome {
+        node_id: "wg1",
+        session_id: 1,
+        net_gen: 1,
+        policy_ver: 2,
+        proto: TransportProto::Tcp,
+        family: IpFamily::V4,
+        quality: QualityProfile::Default,
+        sample: None,
+        failure: Some(FailureClass::Network),
+        now_ms: clock.now_ms(),
+    });
+    let snap = engine.snapshot();
+    match snap["wg1"].health {
+        NodeHealthState::Cooldown { until_ms, .. } => {
+            assert_eq!(until_ms - clock.now_ms(), 300_000);
+        }
+        other => panic!("expected escalated 300s cooldown, got {other:?}"),
+    }
+
+    // Update policy mid-window, then verify another failure within 2s still coalesces!
+    engine.update_policy(3, &nodes);
+    let prev_failures = engine.snapshot()["wg1"].consecutive_failures;
+    clock.advance_ms(200);
+    engine.record_outcome(&RouteOutcome {
+        node_id: "wg1",
+        session_id: 1,
+        net_gen: 1,
+        policy_ver: 3,
+        proto: TransportProto::Tcp,
+        family: IpFamily::V4,
+        quality: QualityProfile::Default,
+        sample: None,
+        failure: Some(FailureClass::Network),
+        now_ms: clock.now_ms(),
+    });
+    assert_eq!(engine.snapshot()["wg1"].consecutive_failures, prev_failures);
+}

@@ -419,10 +419,7 @@ object GitHubUpdater {
         val newer = !release.draft && !release.prerelease &&
             currentSem != null && latestSem != null && latestSem > currentSem
 
-        val apkAsset = release.assets.firstOrNull {
-            it.name.endsWith("-release.apk", ignoreCase = true) ||
-                it.name.endsWith(".apk", ignoreCase = true)
-        }
+        val apkAsset = selectReleaseApkAsset(release.assets)
         val checksumsAsset = release.assets.firstOrNull {
             it.name.equals("SHA256SUMS.txt", ignoreCase = true)
         }
@@ -800,6 +797,10 @@ object GitHubUpdater {
             conn.disconnect()
         }
     }
+
+    internal fun selectReleaseApkAsset(assets: List<GitHubAssetDto>): GitHubAssetDto? =
+        assets.firstOrNull { it.name.endsWith("-release.apk", ignoreCase = true) }
+            ?: assets.firstOrNull { it.name.endsWith(".apk", ignoreCase = true) }
 
     private fun httpGetText(
         urlStr: String,

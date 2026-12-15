@@ -257,6 +257,9 @@ impl RouteEngine {
                 runtime.capabilities.verified = prev.capabilities.verified.clone();
                 runtime.capabilities.verified_at_ms = prev.capabilities.verified_at_ms;
                 runtime.consecutive_failures = prev.consecutive_failures;
+                runtime.last_failure_window_start_ms = prev.last_failure_window_start_ms;
+                runtime.escalated_once = prev.escalated_once;
+                runtime.in_flight_probe = prev.in_flight_probe;
                 runtime.success_count = prev.success_count;
                 runtime.failure_count = prev.failure_count;
                 runtime.last_rtt_ms = prev.last_rtt_ms;

@@ -24,7 +24,8 @@ use bootfi_transport::{
     run_availability_diagnostics_with_secrets, socks5_connect, socks5_udp_associate, strategy_name,
     strategy_tcp_mss, strategy_tcp_window_clamp, DesyncFirstWriteStream, DesyncStrategy,
     DiagProgressSink, MaybeDesyncStream, ProxyAuth, ProxyTarget, SharedProtector, SocketProtector,
-    TelegramWsStream, TlsClientProfile, TransportError, WireGuardTunnel,
+    TelegramWsStream, TlsClientProfile, TransportError, WireGuardTunnel, WAVE1_STRATEGIES,
+    WAVE2_STRATEGIES,
 };
 use jni::objects::{GlobalRef, JClass, JObject, JString, JValue};
 use jni::sys::{jboolean, jint, jlong, JNI_FALSE, JNI_TRUE};
@@ -474,7 +475,7 @@ pub extern "system" fn Java_org_bootfi_android_nativebridge_NativeEngine_nativeS
             direct_dns_server: None,
             wg_dns_server: Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 53)),
             max_flows: 256,
-            max_total_queue_bytes: 16 * 1024 * 1024,
+            max_total_queue_bytes: 32 * 1024 * 1024,
             connect_timeout: Duration::from_secs(6),
             tls_extra_roots_pem: Vec::new(),
             connect_addr_map: HashMap::new(),
@@ -705,7 +706,7 @@ pub extern "system" fn Java_org_bootfi_android_nativebridge_NativeEngine_nativeP
         let Ok(callback_ref) = env.new_global_ref(callbacks) else {
             return ProbeNodeResponse::err(false, None, "Failed to retain callback ref");
         };
-        let bridge = JniCallbacksBridge { jvm, callback_ref };
+        let protector: SharedProtector = Arc::new(JniCallbacksBridge { jvm, callback_ref });
         let Ok(rt) = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -713,7 +714,7 @@ pub extern "system" fn Java_org_bootfi_android_nativebridge_NativeEngine_nativeP
             return ProbeNodeResponse::err(false, None, "Probe runtime init failed");
         };
 
-        rt.block_on(async move { probe_node_async(&node, &secrets, &bridge).await })
+        rt.block_on(async move { probe_node_async(&node, &secrets, protector).await })
     }));
 
     let resp = res.unwrap_or_else(|_| {
@@ -890,62 +891,88 @@ async fn resolve_probe_addr(host: &str, port: u16, allow_ipv6: bool) -> Result<S
         .ok_or_else(|| format!("No IP resolved for {host}"))
 }
 
-async fn resolve_host_protected_doh(
+async fn resolve_host_ips_protected_doh(
     host: &str,
     tls_profile: &TlsClientProfile,
     protector: &dyn SocketProtector,
-) -> Option<IpAddr> {
+) -> Vec<IpAddr> {
     if let Ok(ip) = host.parse::<IpAddr>() {
-        return Some(ip);
+        return vec![ip];
     }
     const DOH: [([u8; 4], &str); 2] = [
         ([9, 9, 9, 9], "dns.quad9.net"),
         ([1, 1, 1, 1], "one.one.one.one"),
     ];
     let timeout = Duration::from_millis(1200);
+    let mut out = Vec::with_capacity(3);
     for (octets, doh_host) in DOH {
         let sa = SocketAddr::new(IpAddr::V4(Ipv4Addr::from(octets)), 443);
-        if let Ok(q) = build_dns_query(0x3a19, host, 1) {
-            if let Ok(resp) = resolve_dns_doh(
-                sa,
-                doh_host,
-                "/dns-query",
-                &q,
-                tls_profile,
-                timeout,
-                protector,
-            )
-            .await
-            {
-                if let Some((ips, _)) = extract_dns_answers(&resp) {
-                    if let Some(ip) = ips.into_iter().find(|ip| !is_private_or_lan_ip(*ip)) {
-                        return Some(ip);
+        for qtype in [1u16, 28u16] {
+            if let Ok(q) = build_dns_query(0x3a19, host, qtype) {
+                if let Ok(resp) = resolve_dns_doh(
+                    sa,
+                    doh_host,
+                    "/dns-query",
+                    &q,
+                    tls_profile,
+                    timeout,
+                    protector,
+                )
+                .await
+                {
+                    if let Some((ips, _)) = extract_dns_answers(&resp) {
+                        for ip in ips {
+                            if !is_private_or_lan_ip(ip) && !out.contains(&ip) {
+                                out.push(ip);
+                            }
+                        }
                     }
                 }
             }
         }
+        if !out.is_empty() {
+            let mut ordered: Vec<IpAddr> = out.iter().copied().filter(|ip| ip.is_ipv4()).collect();
+            for ip in out {
+                if ip.is_ipv6() && !ordered.contains(&ip) {
+                    ordered.push(ip);
+                }
+            }
+            ordered.truncate(3);
+            return ordered;
+        }
     }
-    None
+    Vec::new()
 }
 
-struct CompatServiceProbeTarget<'a> {
+async fn resolve_host_protected_doh(
+    host: &str,
+    tls_profile: &TlsClientProfile,
+    protector: &dyn SocketProtector,
+) -> Option<IpAddr> {
+    resolve_host_ips_protected_doh(host, tls_profile, protector)
+        .await
+        .into_iter()
+        .next()
+}
+
+struct CompatServiceProbeTarget {
     ip: IpAddr,
     port: u16,
-    host: &'a str,
-    compat: &'a LocalCompatProfile,
+    host: String,
+    compat: LocalCompatProfile,
     strategy: Option<DesyncStrategy>,
     check_body: bool,
     check_ws: bool,
 }
 
 async fn test_single_compat_service_attempt(
-    req: CompatServiceProbeTarget<'_>,
+    req: CompatServiceProbeTarget,
     tls_profile: &TlsClientProfile,
     protector: &dyn SocketProtector,
 ) -> Result<u32, String> {
     let started = Instant::now();
     let timeout = Duration::from_millis(2200);
-    let mss = req.strategy.and_then(|s| strategy_tcp_mss(s, req.compat));
+    let mss = req.strategy.and_then(|s| strategy_tcp_mss(s, &req.compat));
     let win_clamp = req.strategy.and_then(strategy_tcp_window_clamp);
     let tcp = connect_tcp_protected_with_opts(
         SocketAddr::new(req.ip, req.port),
@@ -962,41 +989,76 @@ async fn test_single_compat_service_attempt(
         return Ok(started.elapsed().as_millis() as u32);
     }
 
-    let mut tls = match req.strategy {
-        Some(strat) => {
-            let wrapped = DesyncFirstWriteStream::with_strategy(tcp, req.compat.clone(), strat);
-            connect_tls_stream(wrapped, req.host, tls_profile, timeout)
-                .await
-                .map_err(|e| e.to_string())?
-        }
-        None => {
-            let stream = DesyncFirstWriteStream::with_strategy(
-                tcp,
-                LocalCompatProfile {
-                    tls_record_split: false,
-                    tcp_split_pos: None,
-                    ..LocalCompatProfile::default()
-                },
-                DesyncStrategy::RawSplitSni,
-            );
-            connect_tls_stream(stream, req.host, tls_profile, timeout)
-                .await
-                .map_err(|e| e.to_string())?
-        }
+    let maybe_stream = match req.strategy {
+        Some(strat) => MaybeDesyncStream::Desync(Box::new(DesyncFirstWriteStream::with_strategy(
+            tcp, req.compat, strat,
+        ))),
+        None => MaybeDesyncStream::Plain(tcp),
     };
+    let mut tls = connect_tls_stream(maybe_stream, &req.host, tls_profile, timeout)
+        .await
+        .map_err(|e| e.to_string())?;
 
     if req.check_body {
-        let (ok, kb) = probe_tls_body_20kb(&mut tls, req.host, Duration::from_millis(2200)).await;
+        let (ok, kb) = probe_tls_body_20kb(&mut tls, &req.host, Duration::from_millis(2200)).await;
         if !ok {
             return Err(format!("Body stalled at {kb} KB"));
         }
     }
     if req.check_ws {
-        probe_telegram_ws_upgrade(&mut tls, req.host, timeout)
+        probe_telegram_ws_upgrade(&mut tls, &req.host, timeout)
             .await
             .map_err(|e| format!("WS upgrade failed ({e})"))?;
     }
     Ok(started.elapsed().as_millis() as u32)
+}
+
+async fn run_compat_strategy_wave(
+    ip: IpAddr,
+    host: &str,
+    compat: &LocalCompatProfile,
+    check_body: bool,
+    wave: &[DesyncStrategy],
+    tls_profile: &TlsClientProfile,
+    protector: &SharedProtector,
+) -> Result<(DesyncStrategy, u32), String> {
+    let mut set = tokio::task::JoinSet::new();
+    for &strat in wave {
+        let host_c = host.to_string();
+        let compat_c = compat.clone();
+        let tls_c = tls_profile.clone();
+        let prot_c = Arc::clone(protector);
+        set.spawn(async move {
+            let res = test_single_compat_service_attempt(
+                CompatServiceProbeTarget {
+                    ip,
+                    port: 443,
+                    host: host_c,
+                    compat: compat_c,
+                    strategy: Some(strat),
+                    check_body,
+                    check_ws: false,
+                },
+                &tls_c,
+                prot_c.as_ref(),
+            )
+            .await;
+            (strat, res)
+        });
+    }
+    let mut last_err = "TLS blocked".to_string();
+    while let Some(joined) = set.join_next().await {
+        if let Ok((strat, res)) = joined {
+            match res {
+                Ok(rtt) => {
+                    set.abort_all();
+                    return Ok((strat, rtt));
+                }
+                Err(e) => last_err = e,
+            }
+        }
+    }
+    Err(last_err)
 }
 
 async fn probe_compat_service(
@@ -1005,7 +1067,7 @@ async fn probe_compat_service(
     check_body: bool,
     check_ws: bool,
     compat: &LocalCompatProfile,
-    protector: &dyn SocketProtector,
+    protector: SharedProtector,
 ) -> NodeServiceCheck {
     let tls_profile = TlsClientProfile {
         alpn_http11: true,
@@ -1026,18 +1088,7 @@ async fn probe_compat_service(
     let effective_mode = mode_override.unwrap_or(compat.desync_mode);
 
     let candidate_strategies: Vec<DesyncStrategy> = if effective_mode == TcpDesyncMode::Auto {
-        vec![
-            DesyncStrategy::RawOobSni,
-            DesyncStrategy::RawSplitSni,
-            DesyncStrategy::Split1OobSni,
-            DesyncStrategy::Split1DisorderSni,
-            DesyncStrategy::MultiSplitSniTlsRec,
-            DesyncStrategy::MssSplitSni,
-            DesyncStrategy::HostFakeSplit,
-            DesyncStrategy::FakeTtl3TlsRecOob,
-            DesyncStrategy::HybridMssOob,
-            DesyncStrategy::SniMicroLadder,
-        ]
+        WAVE1_STRATEGIES.to_vec()
     } else {
         vec![resolve_strategy(effective_mode, None)]
     };
@@ -1055,7 +1106,7 @@ async fn probe_compat_service(
             if connect_tcp_protected(
                 SocketAddr::new(ip, 443),
                 Duration::from_millis(1200),
-                protector,
+                protector.as_ref(),
                 true,
             )
             .await
@@ -1070,14 +1121,14 @@ async fn probe_compat_service(
                         CompatServiceProbeTarget {
                             ip,
                             port: 443,
-                            host: dom,
-                            compat,
+                            host: dom.clone(),
+                            compat: compat.clone(),
                             strategy: Some(strat),
                             check_body: false,
                             check_ws: true,
                         },
                         &tls_profile,
-                        protector,
+                        protector.as_ref(),
                     )
                     .await
                     {
@@ -1102,7 +1153,8 @@ async fn probe_compat_service(
             .and_then(parse_telegram_ws_relay_url)
         {
             let mut relay_ips = Vec::new();
-            if let Some(ip) = resolve_host_protected_doh(&relay.host, &tls_profile, protector).await
+            if let Some(ip) =
+                resolve_host_protected_doh(&relay.host, &tls_profile, protector.as_ref()).await
             {
                 relay_ips.push(ip);
             }
@@ -1123,7 +1175,7 @@ async fn probe_compat_service(
                     let Ok(tcp) = connect_tcp_protected_with_opts(
                         SocketAddr::new(ip, relay.port),
                         timeout,
-                        protector,
+                        protector.as_ref(),
                         true,
                         mss,
                         win_clamp,
@@ -1197,7 +1249,7 @@ async fn probe_compat_service(
                 compat,
                 &tls_profile,
                 Duration::from_millis(2200),
-                protector,
+                protector.as_ref(),
             )
             .await
             {
@@ -1236,7 +1288,8 @@ async fn probe_compat_service(
         };
     }
 
-    let Some(ip) = resolve_host_protected_doh(host, &tls_profile, protector).await else {
+    let ips = resolve_host_ips_protected_doh(host, &tls_profile, protector.as_ref()).await;
+    if ips.is_empty() {
         return NodeServiceCheck {
             service: service.to_string(),
             host: host.to_string(),
@@ -1245,61 +1298,125 @@ async fn probe_compat_service(
             strategy: None,
             detail: Some("DNS lookup failed".to_string()),
         };
-    };
+    }
 
     if host == "e1.whatsapp.net" {
-        return match test_single_compat_service_attempt(
-            CompatServiceProbeTarget {
-                ip,
-                port: 443,
-                host,
-                compat,
-                strategy: None,
-                check_body: false,
-                check_ws: false,
-            },
-            &tls_profile,
-            protector,
-        )
-        .await
-        {
-            Ok(rtt) => NodeServiceCheck {
-                service: service.to_string(),
-                host: host.to_string(),
-                ok: true,
-                rtt_ms: Some(rtt),
-                strategy: Some("tcp".to_string()),
-                detail: Some("TCP 443 OK".to_string()),
-            },
-            Err(e) => NodeServiceCheck {
-                service: service.to_string(),
-                host: host.to_string(),
-                ok: false,
-                rtt_ms: None,
-                strategy: None,
-                detail: Some(e),
-            },
+        let mut last_err = "TCP 443 unreachable".to_string();
+        for ip in ips.into_iter().take(2) {
+            match test_single_compat_service_attempt(
+                CompatServiceProbeTarget {
+                    ip,
+                    port: 443,
+                    host: host.to_string(),
+                    compat: compat.clone(),
+                    strategy: None,
+                    check_body: false,
+                    check_ws: false,
+                },
+                &tls_profile,
+                protector.as_ref(),
+            )
+            .await
+            {
+                Ok(rtt) => {
+                    return NodeServiceCheck {
+                        service: service.to_string(),
+                        host: host.to_string(),
+                        ok: true,
+                        rtt_ms: Some(rtt),
+                        strategy: Some("tcp".to_string()),
+                        detail: Some("TCP 443 OK".to_string()),
+                    };
+                }
+                Err(e) => last_err = e,
+            }
+        }
+        return NodeServiceCheck {
+            service: service.to_string(),
+            host: host.to_string(),
+            ok: false,
+            rtt_ms: None,
+            strategy: None,
+            detail: Some(last_err),
         };
     }
 
-    let mut last_err = "TLS blocked".to_string();
-    for strat in candidate_strategies {
-        match test_single_compat_service_attempt(
+    let mut reachable_ip: Option<IpAddr> = None;
+    for &cand_ip in ips.iter().take(2) {
+        if connect_tcp_protected(
+            SocketAddr::new(cand_ip, 443),
+            Duration::from_millis(1500),
+            protector.as_ref(),
+            true,
+        )
+        .await
+        .is_ok()
+        {
+            reachable_ip = Some(cand_ip);
+            break;
+        }
+    }
+    let ip = reachable_ip.unwrap_or(ips[0]);
+
+    let last_err = if effective_mode == TcpDesyncMode::Auto {
+        if let Ok(rtt) = test_single_compat_service_attempt(
             CompatServiceProbeTarget {
                 ip,
                 port: 443,
-                host,
-                compat,
-                strategy: Some(strat),
+                host: host.to_string(),
+                compat: compat.clone(),
+                strategy: None,
                 check_body,
                 check_ws: false,
             },
             &tls_profile,
-            protector,
+            protector.as_ref(),
         )
         .await
         {
-            Ok(rtt) => {
+            return NodeServiceCheck {
+                service: service.to_string(),
+                host: host.to_string(),
+                ok: true,
+                rtt_ms: Some(rtt),
+                strategy: Some("direct".to_string()),
+                detail: Some("Direct TLS OK".to_string()),
+            };
+        }
+
+        if let Ok((strat, rtt)) = run_compat_strategy_wave(
+            ip,
+            host,
+            compat,
+            check_body,
+            &WAVE1_STRATEGIES,
+            &tls_profile,
+            &protector,
+        )
+        .await
+        {
+            return NodeServiceCheck {
+                service: service.to_string(),
+                host: host.to_string(),
+                ok: true,
+                rtt_ms: Some(rtt),
+                strategy: Some(strategy_name(strat).to_string()),
+                detail: Some(format!("Bypassed with {}", strategy_name(strat))),
+            };
+        }
+
+        match run_compat_strategy_wave(
+            ip,
+            host,
+            compat,
+            check_body,
+            &WAVE2_STRATEGIES,
+            &tls_profile,
+            &protector,
+        )
+        .await
+        {
+            Ok((strat, rtt)) => {
                 return NodeServiceCheck {
                     service: service.to_string(),
                     host: host.to_string(),
@@ -1309,9 +1426,63 @@ async fn probe_compat_service(
                     detail: Some(format!("Bypassed with {}", strategy_name(strat))),
                 };
             }
-            Err(e) => last_err = e,
+            Err(e) => e,
         }
-    }
+    } else {
+        let explicit_strat = resolve_strategy(effective_mode, None);
+        let explicit_err = match test_single_compat_service_attempt(
+            CompatServiceProbeTarget {
+                ip,
+                port: 443,
+                host: host.to_string(),
+                compat: compat.clone(),
+                strategy: Some(explicit_strat),
+                check_body,
+                check_ws: false,
+            },
+            &tls_profile,
+            protector.as_ref(),
+        )
+        .await
+        {
+            Ok(rtt) => {
+                return NodeServiceCheck {
+                    service: service.to_string(),
+                    host: host.to_string(),
+                    ok: true,
+                    rtt_ms: Some(rtt),
+                    strategy: Some(strategy_name(explicit_strat).to_string()),
+                    detail: Some(format!("Bypassed with {}", strategy_name(explicit_strat))),
+                };
+            }
+            Err(e) => e,
+        };
+        if let Ok(rtt) = test_single_compat_service_attempt(
+            CompatServiceProbeTarget {
+                ip,
+                port: 443,
+                host: host.to_string(),
+                compat: compat.clone(),
+                strategy: None,
+                check_body,
+                check_ws: false,
+            },
+            &tls_profile,
+            protector.as_ref(),
+        )
+        .await
+        {
+            return NodeServiceCheck {
+                service: service.to_string(),
+                host: host.to_string(),
+                ok: true,
+                rtt_ms: Some(rtt),
+                strategy: Some("direct".to_string()),
+                detail: Some("Direct TLS fallback OK".to_string()),
+            };
+        }
+        explicit_err
+    };
 
     NodeServiceCheck {
         service: service.to_string(),
@@ -1326,7 +1497,7 @@ async fn probe_compat_service(
 async fn probe_node_async(
     node: &NodeConfig,
     secrets: &SecretBundle,
-    protector: &dyn SocketProtector,
+    protector: SharedProtector,
 ) -> ProbeNodeResponse {
     let timeout = Duration::from_secs(4);
     let started = Instant::now();
@@ -1334,7 +1505,7 @@ async fn probe_node_async(
 
     match &node.kind {
         NodeKind::Direct => {
-            match connect_tcp_protected(probe_target_v4, timeout, protector, true).await {
+            match connect_tcp_protected(probe_target_v4, timeout, protector.as_ref(), true).await {
                 Ok(_) => ProbeNodeResponse {
                     ok: true,
                     rtt_ms: Some(started.elapsed().as_millis() as u32),
@@ -1356,6 +1527,7 @@ async fn probe_node_async(
                 if node.id.contains("video") {
                     vec![
                         ("YouTube", "www.youtube.com", true, false),
+                        ("YouTube App API", "youtubei.googleapis.com", false, false),
                         ("YouTube CDN", "redirector.googlevideo.com", false, false),
                     ]
                 } else if node.id.contains("messengers") {
@@ -1376,11 +1548,25 @@ async fn probe_node_async(
                     ]
                 };
 
-            let mut service_checks = Vec::with_capacity(targets.len());
-            for (svc, host, body, ws) in targets {
-                service_checks
-                    .push(probe_compat_service(svc, host, body, ws, compat, protector).await);
+            let target_count = targets.len();
+            let mut set = tokio::task::JoinSet::new();
+            for (idx, (svc, host, body, ws)) in targets.into_iter().enumerate() {
+                let compat_c = compat.clone();
+                let prot_c = Arc::clone(&protector);
+                set.spawn(async move {
+                    let check = probe_compat_service(svc, host, body, ws, &compat_c, prot_c).await;
+                    (idx, check)
+                });
             }
+            let mut ordered: Vec<Option<NodeServiceCheck>> = vec![None; target_count];
+            while let Some(joined) = set.join_next().await {
+                if let Ok((idx, check)) = joined {
+                    if idx < ordered.len() {
+                        ordered[idx] = Some(check);
+                    }
+                }
+            }
+            let service_checks: Vec<NodeServiceCheck> = ordered.into_iter().flatten().collect();
             let ok_count = service_checks.iter().filter(|c| c.ok).count();
             let total = service_checks.len();
             let avg_rtt = {
@@ -1426,7 +1612,7 @@ async fn probe_node_async(
                     return ProbeNodeResponse::err(true, Some(FailureClass::NodeUnavailable), msg)
                 }
             };
-            let tun = match WireGuardTunnel::new(wg, secrets, peer_sa, protector) {
+            let tun = match WireGuardTunnel::new(wg, secrets, peer_sa, protector.as_ref()) {
                 Ok(t) => t,
                 Err(e) => {
                     return ProbeNodeResponse::err(true, Some(e.failure_class()), e.to_string())
@@ -1493,10 +1679,10 @@ async fn probe_node_async(
             } else {
                 ProxyTarget::SocketAddr(probe_target_v4)
             };
-            match socks5_connect(sa, &target, auth.clone(), timeout, protector).await {
+            match socks5_connect(sa, &target, auth.clone(), timeout, protector.as_ref()).await {
                 Ok(_) => {
                     let udp_ok = if s5.udp_associate {
-                        match socks5_udp_associate(sa, auth, timeout, protector).await {
+                        match socks5_udp_associate(sa, auth, timeout, protector.as_ref()).await {
                             Ok(_) => true,
                             Err(TransportError::Auth(msg)) => {
                                 return ProbeNodeResponse::err(
@@ -1549,7 +1735,7 @@ async fn probe_node_async(
                 &ProxyTarget::SocketAddr(probe_target_v4),
                 auth,
                 timeout,
-                protector,
+                protector.as_ref(),
             )
             .await
             {
@@ -1588,7 +1774,8 @@ async fn probe_node_async(
             });
             let target = ProxyTarget::SocketAddr(probe_target_v4);
             let tls = TlsClientProfile::default();
-            let first = https_connect(sa, sni, &target, auth, &tls, timeout, protector).await;
+            let first =
+                https_connect(sa, sni, &target, auth, &tls, timeout, protector.as_ref()).await;
             let final_res = match first {
                 Ok(s) => Ok(s),
                 Err(err)
@@ -1600,7 +1787,16 @@ async fn probe_node_async(
                         extra_roots_pem: Vec::new(),
                         ..TlsClientProfile::default()
                     };
-                    https_connect(sa, sni, &target, auth, &fallback_tls, timeout, protector).await
+                    https_connect(
+                        sa,
+                        sni,
+                        &target,
+                        auth,
+                        &fallback_tls,
+                        timeout,
+                        protector.as_ref(),
+                    )
+                    .await
                 }
                 Err(err) => Err(err),
             };
@@ -1628,7 +1824,7 @@ async fn probe_node_async(
                 .and_then(|r| secrets.get(r))
                 .map(|v| v.expose());
             let tls = TlsClientProfile::default();
-            match probe_wss_relay(wr, token, &tls, timeout, protector).await {
+            match probe_wss_relay(wr, token, &tls, timeout, protector.as_ref()).await {
                 Ok(rtt_ms) => ProbeNodeResponse {
                     ok: true,
                     rtt_ms: Some(rtt_ms),

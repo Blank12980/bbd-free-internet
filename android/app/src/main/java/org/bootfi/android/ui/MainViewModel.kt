@@ -37,6 +37,7 @@ import org.bootfi.android.data.BootfiDefaultPresets
 import org.bootfi.android.data.BootfiErrorTranslator
 import org.bootfi.android.data.BootfiJson
 import org.bootfi.android.data.BootfiLocaleHelper
+import org.bootfi.android.data.BootfiSharedStores
 import org.bootfi.android.data.BoundedDocumentIo
 import org.bootfi.android.data.CfProxyDomainUpdater
 import org.bootfi.android.data.CfProxyRefreshDraft
@@ -56,6 +57,7 @@ import org.bootfi.android.data.LearnedNetworkStrategy
 import org.bootfi.android.data.NetworkKnowledgeStore
 import org.bootfi.android.data.NetworkStrategyKey
 import org.bootfi.android.data.NativeRoutePreviewBridge
+import org.bootfi.android.data.ParsedNodeImport
 import org.bootfi.android.data.PolicyStrictnessGuard
 import org.bootfi.android.data.PresetMigrationEngine
 import org.bootfi.android.data.ProfileCommandExecutor
@@ -241,6 +243,7 @@ data class MainUiState(
     val autoCheckUpdates: Boolean = true,
     val privacyConsents: PrivacyConsentState = PrivacyConsentState(),
     val pendingProbeConsentMode: AvailabilityDiagMode? = null,
+    val pendingPlaintextAuthImport: ParsedNodeImport? = null,
     val showLockdownStopDialog: Boolean = false,
     val pendingRollback: PendingRollbackConfirmation? = null,
     val validationBanner: String? = null,
@@ -314,9 +317,9 @@ data class MainUiState(
 }
 
 class MainViewModel(application: Application) : AndroidViewModel(application) {
-    private val profileRepo = ProfileRepository(application)
-    private val knowledgeStore = NetworkKnowledgeStore(profileRepo.exposeStorage())
-    private val qualityHistoryStore = QualityHistoryStore(profileRepo.exposeStorage())
+    private val profileRepo = BootfiSharedStores.profileRepository(application)
+    private val knowledgeStore = BootfiSharedStores.knowledgeStore(application)
+    private val qualityHistoryStore = BootfiSharedStores.qualityHistoryStore(application)
     private val secretStore = SecretStore(EncryptedSecretBackend(application))
     private val appsRepo = InstalledAppsRepository(application)
     private val controller = ServiceController(application)
@@ -355,6 +358,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _privacyConsents = MutableStateFlow(profileRepo.getPrivacyConsents())
     private val _autoCheckUpdates = MutableStateFlow(_privacyConsents.value.autoCheckUpdates)
     private val _pendingProbeConsent = MutableStateFlow<Pair<AvailabilityDiagMode, () -> Unit>?>(null)
+    private val _pendingPlaintextAuthImport = MutableStateFlow<ParsedNodeImport?>(null)
     private val _apps = MutableStateFlow<List<InstalledAppEntry>>(emptyList())
     private val _appsLoading = MutableStateFlow(true)
     private val _includeSystemApps = MutableStateFlow(false)
@@ -446,6 +450,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val autoUpdates: Boolean,
         val privacyConsents: PrivacyConsentState,
         val pendingProbeConsentMode: AvailabilityDiagMode?,
+        val pendingPlaintextAuthImport: ParsedNodeImport?,
         val showLockdown: Boolean,
         val pendingRollback: PendingRollbackConfirmation?,
         val banner: String?,
@@ -517,15 +522,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private val settingsExtraFlow = combine(
         combine(_startOnBoot, _autoCheckUpdates, _showLockdownDialog) { b, au, l -> Triple(b, au, l) },
-        combine(_privacyConsents, _pendingProbeConsent) { pc, ppc -> pc to ppc?.first },
+        combine(_privacyConsents, _pendingProbeConsent, _pendingPlaintextAuthImport) { pc, ppc, ppa ->
+            Triple(pc, ppc?.first, ppa)
+        },
         combine(_validationBanner, _infoBanner, _pendingRollback) { vb, ib, pr -> Triple(vb, ib, pr) },
         combine(_importPreview, _importValidation, _importBusy) { ip, iv, busy -> Triple(ip, iv, busy) },
-    ) { g1, pcPair, g2, g3 ->
+    ) { g1, pcTriple, g2, g3 ->
         SettingsExtra(
             startOnBoot = g1.first,
             autoUpdates = g1.second,
-            privacyConsents = pcPair.first,
-            pendingProbeConsentMode = pcPair.second,
+            privacyConsents = pcTriple.first,
+            pendingProbeConsentMode = pcTriple.second,
+            pendingPlaintextAuthImport = pcTriple.third,
             showLockdown = g1.third,
             pendingRollback = g2.third,
             banner = g2.first,
@@ -675,6 +683,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             autoCheckUpdates = settings.autoUpdates,
             privacyConsents = settings.privacyConsents,
             pendingProbeConsentMode = settings.pendingProbeConsentMode,
+            pendingPlaintextAuthImport = settings.pendingPlaintextAuthImport,
             showLockdownStopDialog = settings.showLockdown,
             pendingRollback = settings.pendingRollback,
             validationBanner = settings.banner,
@@ -914,6 +923,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _autoCheckUpdates.value = draftConsents.autoCheckUpdates
         if (!draftConsents.rememberNetworkStrategies) {
             profileRepo.clearLearnedNetworkStrategies()
+            knowledgeStore.setPersistenceEnabled(false)
+            knowledgeStore.clearAll()
             _learnedNetworksCount.value = 0
         }
         profileRepo.setOnboardingDone(true)
@@ -1348,6 +1359,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val parsed = ConfigParsers.parseImportText(rawText)
         return parsed.fold(
             onSuccess = { res ->
+                if (ConfigParsers.requiresPlaintextAuthConsent(res)) {
+                    _pendingPlaintextAuthImport.value = res
+                    return@fold true
+                }
                 val cmdRes = commandExecutor.importNode(res, expectedRevision = _profile.value.revision)
                 if (handleCommandResult(cmdRes)) {
                     pushToast(appStr(R.string.toast_node_saved), detail = res.node.name, tone = ToastTone.OK)
@@ -1363,6 +1378,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 false
             },
         )
+    }
+
+    fun confirmPendingPlaintextAuthImport() {
+        val pending = _pendingPlaintextAuthImport.value ?: return
+        _pendingPlaintextAuthImport.value = null
+        val approved = ConfigParsers.withPlaintextAuthApproved(pending)
+        val cmdRes = commandExecutor.importNode(approved, expectedRevision = _profile.value.revision)
+        if (handleCommandResult(cmdRes)) {
+            pushToast(appStr(R.string.toast_node_saved), detail = approved.node.name, tone = ToastTone.OK)
+        }
+    }
+
+    fun dismissPendingPlaintextAuthImport() {
+        _pendingPlaintextAuthImport.value = null
     }
 
     fun importNodeFromUri(uri: Uri, onComplete: (Boolean, String?) -> Unit) {
@@ -1413,6 +1442,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun runProbeBlocking(node: NodeConfig): ProbeNodeResponseDto {
+        val effectiveNode = BootfiVpnService.currentAppliedProfile()
+            ?.nodes
+            ?.firstOrNull { it.id == node.id }
+            ?: node
         val secretsDto = secretStore.exportForNative(ProfileSanitizer.collectSecretRefs(_profile.value))
         val callbacks = object : NativeCallbacks {
             override fun protectSocket(fd: Int): Boolean =
@@ -1432,7 +1465,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
         val raw = runCatching {
             NativeEngine.nativeProbeNode(
-                BootfiJson.encodeToString(node),
+                BootfiJson.encodeToString(effectiveNode),
                 BootfiJson.encodeToString(secretsDto),
                 callbacks,
             )
@@ -1451,11 +1484,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val parsed = runProbeBlocking(node)
             _probeResults.value = _probeResults.value + (node.id to parsed)
             _probingNodes.value = _probingNodes.value - node.id
-            if (parsed.ok) {
+            if (parsed.ok && parsed.error.isNullOrBlank()) {
                 pushToast(
                     title = "${node.name}: ${appStr(R.string.health_healthy)}",
                     detail = "${parsed.rttMs ?: 0} ms",
                     tone = ToastTone.OK,
+                )
+            } else if (parsed.ok && !parsed.error.isNullOrBlank()) {
+                pushToast(
+                    title = node.name,
+                    detail = BootfiErrorTranslator.translateError(parsed.error, isRussianUi()),
+                    tone = ToastTone.WARN,
                 )
             } else {
                 pushToast(
