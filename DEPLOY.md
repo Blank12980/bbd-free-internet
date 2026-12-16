@@ -14,7 +14,7 @@ BootFI распространяется **напрямую** через [GitHub 
 powershell -ExecutionPolicy Bypass -File scripts\build-native-android.ps1
 ```
 
-Профиль `[profile.release]` в [Cargo.toml](Cargo.toml) включает `opt-level = "z"`, `lto = true`, `codegen-units = 1` и `strip = "symbols"`, сохраняя раскрутку стека для `catch_unwind` в JNI. 64-битные цели линкуются с `-Wl,-z,max-page-size=16384`.
+Профиль `[profile.release]` в [Cargo.toml](Cargo.toml) включает `opt-level = "z"`, `lto = true`, `codegen-units = 1` и `strip = "symbols"`, сохраняя раскрутку стека для `catch_unwind` в JNI. Все 3 Android-цели в [.cargo/config.toml](.cargo/config.toml) используют `--gc-sections`, `--icf=safe` и `--pack-dyn-relocs=android` (64-битные цели также линкуются с `-Wl,-z,max-page-size=16384`), а [android/app/build.gradle.kts](android/app/build.gradle.kts) ограничивает локали `resourceConfigurations` списком `en`/`ru`.
 
 ### 2. Подпись релизных APK и секреты GitHub
 

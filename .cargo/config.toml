@@ -2,10 +2,23 @@
 rustflags = [
     "-C", "link-arg=-Wl,-z,max-page-size=16384",
     "-C", "link-arg=-Wl,-z,common-page-size=16384",
+    "-C", "link-arg=-Wl,--gc-sections",
+    "-C", "link-arg=-Wl,--icf=safe",
+    "-C", "link-arg=-Wl,--pack-dyn-relocs=android",
 ]
 
 [target.x86_64-linux-android]
 rustflags = [
     "-C", "link-arg=-Wl,-z,max-page-size=16384",
     "-C", "link-arg=-Wl,-z,common-page-size=16384",
+    "-C", "link-arg=-Wl,--gc-sections",
+    "-C", "link-arg=-Wl,--icf=safe",
+    "-C", "link-arg=-Wl,--pack-dyn-relocs=android",
+]
+
+[target.armv7-linux-androideabi]
+rustflags = [
+    "-C", "link-arg=-Wl,--gc-sections",
+    "-C", "link-arg=-Wl,--icf=safe",
+    "-C", "link-arg=-Wl,--pack-dyn-relocs=android",
 ]

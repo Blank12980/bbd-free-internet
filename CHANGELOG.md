@@ -2,7 +2,7 @@
 
 Все заметные изменения проекта **BootFI** фиксируются в этом файле. Формат основан на [Keep a Changelog](https://keepachangelog.com/ru/1.1.0/), нумерация версий следует [Semantic Versioning](https://semver.org/).
 
-## [1.0.6] - 2026-12-16
+## [1.0.7] - 2026-12-16
 
 ### Добавлено
 - **End-to-end проверка Telegram MTProto:** в `bootfi-transport` (`telegram_ws.rs`) реализован чистый obfuscated2 MTProto-зонд (`req_pq_multi#be7e8ef1` -> `resPQ#05162463`) поверх TCP и WebSocket (`verify_mtproto_over_tcp`, `verify_mtproto_over_ws`, `probe_telegram_ws_e2e_over_stream`), проверяющий реальную доставку ответов дата-центра вместо handshake-заглушки.
@@ -12,6 +12,7 @@
 - **UI-индикация деградации сервиса:** в `AutoTuneServiceBadge` добавлено поле `runtimeDegraded` и предупреждающее отображение чипа (`сбой · подбор` / `failing · retrying`) на главном экране при активном runtime-сбое конкретного сервиса.
 
 ### Исправлено
+- **Оптимизация размера релизного APK под бюджет 15 МиБ:** в `.cargo/config.toml` для Android-целей добавлены `--gc-sections`, `--icf=safe` и `--pack-dyn-relocs=android` (с сохранением 16 КБ выравнивания и раскрутки стека), а в `android/app/build.gradle.kts` — ограничение локалей `resourceConfigurations` (`en`, `ru`) и исключение метаданных отладки из ресурсов APK.
 - **Выбор физической сети и базовой связности (Stage 1 / DoH):** `PhysicalNetworkSelector` и `MainViewModel.detectPhysicalNetworkNow` теперь фильтруют VPN-интерфейсы, `suspended` и link'и без маршрутизируемого IP (возвращая `"none"` в оффлайне); Stage 1 и DoH-диагностика проверяют несколько регионов и отклоняют ответы с приватными IP или captive-portal редиректом вместо принятия любого HTTP/TLS ответа.
 - **Ложные зелёные статусы Telegram и WhatsApp:** удалена некорректная TCP SYN-ACK проверка `e1.whatsapp.net` в JNI, прохождение Telegram WS и direct MTProto/CF-proxy проверяется E2E ответом `resPQ`, а падение `mmg.whatsapp.net` или `www.whatsapp.com` (20 КБ) больше не маскируется за `web.whatsapp.com/favicon.ico`.
 - **Консистентность consent на Cloudflare-релей:** `AutoTunePlanner.resolveEffectiveProbeCompat` и `MainViewModel.runProbeBlocking` строго применяют маску согласия на внешний CF-релей, а переключение тумблера сбрасывает кэш TG WS и пересинхронизирует AutoTune.
