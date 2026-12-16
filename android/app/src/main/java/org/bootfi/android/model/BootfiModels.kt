@@ -858,6 +858,17 @@ data class DnsRuntimeStatusDto(
 )
 
 @Serializable
+data class ServiceRuntimeHealthDto(
+    @SerialName("success_count") val successCount: Long = 0L,
+    @SerialName("failure_count") val failureCount: Long = 0L,
+    @SerialName("stall_count") val stallCount: Long = 0L,
+    @SerialName("fallback_count") val fallbackCount: Long = 0L,
+    @SerialName("consecutive_failures") val consecutiveFailures: Int = 0,
+    @SerialName("active_strategy") val activeStrategy: String? = null,
+    @SerialName("last_failed_strategy") val lastFailedStrategy: String? = null,
+)
+
+@Serializable
 data class DiagnosticSnapshotDto(
     @SerialName("session_id") val sessionId: Long = 0,
     val active: Boolean = false,
@@ -881,6 +892,7 @@ data class DiagnosticSnapshotDto(
     @SerialName("queue_drop_full") val queueDropFull: Long = 0L,
     @SerialName("queue_drop_closed") val queueDropClosed: Long = 0L,
     @SerialName("dns_failed_flows") val dnsFailedFlows: Long = 0L,
+    @SerialName("service_health") val serviceHealth: Map<String, ServiceRuntimeHealthDto> = emptyMap(),
 )
 
 @Serializable
@@ -910,6 +922,7 @@ data class AvailabilityDiagRequestDto(
     @SerialName("external_nodes") val externalNodes: List<NodeConfig> = emptyList(),
     @SerialName("allow_smart_dns") val allowSmartDns: Boolean = false,
     @SerialName("cached_desync_hint") val cachedDesyncHint: TcpDesyncMode? = null,
+    @SerialName("penalized_strategies") val penalizedStrategies: Map<String, List<String>> = emptyMap(),
 )
 
 @Serializable
@@ -1140,6 +1153,7 @@ data class AutoTuneServiceBadge(
     val profileId: String? = null,
     val rootCause: BlockRootCause = BlockRootCause.NONE,
     val smartDnsHost: String? = null,
+    val runtimeDegraded: Boolean = false,
 )
 
 data class AutoTuneSnapshot(

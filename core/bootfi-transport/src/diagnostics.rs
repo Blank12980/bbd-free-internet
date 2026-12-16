@@ -15,8 +15,8 @@ use crate::socket::{
 };
 use crate::telegram_ws::{
     build_ws_relay_request_path, cloudflare_relay_edge_fallbacks, is_telegram_dc_ip,
-    parse_telegram_ws_relay_url, probe_cf_proxy_for_dc, probe_telegram_ws_upgrade,
-    probe_telegram_ws_upgrade_with_path, TELEGRAM_WS_PRIMARY_GATEWAY_IP,
+    parse_telegram_ws_relay_url, probe_cf_proxy_for_dc_filtered, probe_telegram_ws_e2e_over_stream,
+    telegram_ip_to_dc, verify_mtproto_over_tcp, TELEGRAM_WS_PRIMARY_GATEWAY_IP,
 };
 use crate::tls::{connect_tls_stream, TlsClientProfile};
 use bootfi_model::{
@@ -703,7 +703,7 @@ async fn probe_doh_endpoint(
         .await
         .ok()?;
     let (ips, _) = extract_dns_answers(&resp)?;
-    if ips.is_empty() {
+    if !ips.iter().any(|ip| !is_private_or_lan_ip(*ip)) {
         return None;
     }
     Some(WorkingDoh {
@@ -819,8 +819,68 @@ async fn resolve_target_ip(
     (ips.into_iter().next(), ms, hijacked)
 }
 
-async fn probe_base_host(
+fn is_same_registrable_redirect(expected_host: &str, location: &str) -> bool {
+    let trimmed = location.trim();
+    if trimmed.starts_with('/') {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let expected_lower = expected_host.trim().to_ascii_lowercase();
+    let without_scheme = lower
+        .strip_prefix("https://")
+        .or_else(|| lower.strip_prefix("http://"));
+    let Some(rest) = without_scheme else {
+        return false;
+    };
+    let redir_host = rest
+        .split('/')
+        .next()
+        .unwrap_or("")
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .trim_end_matches('.');
+    if redir_host.is_empty() {
+        return false;
+    }
+    let expected_root = expected_lower
+        .strip_prefix("www.")
+        .unwrap_or(&expected_lower);
+    if redir_host == expected_root || redir_host.ends_with(&format!(".{expected_root}")) {
+        return true;
+    }
+    expected_root == "ya.ru" && (redir_host == "yandex.ru" || redir_host.ends_with(".yandex.ru"))
+}
+
+fn validate_base_http_head(raw: &str, host: &str, expected_statuses: &[u16]) -> bool {
+    let mut lines = raw.lines();
+    let Some(status) = lines
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|c| c.parse::<u16>().ok())
+    else {
+        return false;
+    };
+    if !expected_statuses.contains(&status) {
+        return false;
+    }
+    if (300..=399).contains(&status) {
+        for line in lines {
+            if let Some((k, v)) = line.split_once(':') {
+                if k.trim().eq_ignore_ascii_case("location") {
+                    return is_same_registrable_redirect(host, v);
+                }
+            }
+        }
+        return false;
+    }
+    true
+}
+
+async fn probe_base_host_with_path(
     host: &str,
+    path: &str,
+    expected_statuses: &[u16],
     doh_list: &[WorkingDoh],
     timeout: Duration,
     protector: &dyn SocketProtector,
@@ -833,9 +893,42 @@ async fn probe_base_host(
     else {
         return false;
     };
-    connect_tls_stream(tcp, host, &TlsClientProfile::default(), timeout)
+    let tls_profile = TlsClientProfile {
+        alpn_http11: true,
+        ..TlsClientProfile::default()
+    };
+    let Ok(mut tls) = connect_tls_stream(tcp, host, &tls_profile, timeout).await else {
+        return false;
+    };
+    let req = format!("HEAD {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
+    if tokio::time::timeout(timeout, tls.write_all(req.as_bytes()))
         .await
-        .is_ok()
+        .is_err()
+    {
+        return false;
+    }
+    if tokio::time::timeout(timeout, tls.flush()).await.is_err() {
+        return false;
+    }
+    let mut raw = Vec::with_capacity(512);
+    let mut buf = [0u8; 512];
+    while raw.len() < 2048 {
+        match tokio::time::timeout(timeout, tls.read(&mut buf)).await {
+            Ok(Ok(0)) => break,
+            Ok(Ok(n)) => {
+                raw.extend_from_slice(&buf[..n]);
+                if raw.windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            _ => return false,
+        }
+    }
+    if raw.is_empty() {
+        return false;
+    }
+    let head = String::from_utf8_lossy(&raw);
+    validate_base_http_head(&head, host, expected_statuses)
 }
 
 struct StrategyAttemptOutcome {
@@ -929,17 +1022,19 @@ async fn probe_single_strategy(
             let mut ws_ok = true;
             if do_ws_upgrade {
                 let path = ws_request_path.as_deref().unwrap_or("/apiws");
-                if let Err(e) = probe_telegram_ws_upgrade_with_path(
+                let dc_id = if host.contains('4') { 4u8 } else { 2u8 };
+                if let Err(e) = probe_telegram_ws_e2e_over_stream(
                     &mut tls,
                     &host,
                     path,
                     ws_target_hdr.as_deref(),
+                    dc_id,
                     timeout,
                 )
                 .await
                 {
                     ws_ok = false;
-                    err_msg = Some(format!("WS upgrade failed ({e})"));
+                    err_msg = Some(format!("WS+MTProto check failed ({e})"));
                 }
             }
             let full_ok = body_ok.unwrap_or(true) && l7_ok && ws_ok;
@@ -1003,17 +1098,74 @@ fn strategy_order_rank(name: &str) -> usize {
     }
 }
 
-fn pick_best_from_results(results: &[StrategyProbeResult]) -> Option<String> {
+pub(crate) fn is_oob_strategy(name: &str) -> bool {
+    matches!(
+        name,
+        "raw_oob"
+            | "oob_pos1"
+            | "oob"
+            | "disoob"
+            | "split1_oob_sni"
+            | "fake_ttl_oob"
+            | "fake_ttl3_tlsrec_oob"
+            | "hybrid_tlsrec_oob"
+            | "hybrid_mss_oob"
+            | "oob_multisplit"
+            | "ttl3_disorder_oob"
+            | "hybrid_winclamp_oob"
+    )
+}
+
+pub(crate) fn is_strategy_penalized(
+    penalized: &BTreeMap<String, Vec<String>>,
+    category: &str,
+    strat_name: &str,
+) -> bool {
+    let cand_mode = parse_desync_strategy_name(strat_name).map(strategy_to_desync_mode);
+    let matches_list = |list: &[String]| {
+        list.iter().any(|entry| {
+            if entry.eq_ignore_ascii_case(strat_name) {
+                return true;
+            }
+            if let Some(m) = cand_mode {
+                parse_desync_strategy_name(entry.as_str()).map(strategy_to_desync_mode) == Some(m)
+            } else {
+                false
+            }
+        })
+    };
+    penalized.get(category).is_some_and(|l| matches_list(l))
+        || penalized.get("*").is_some_and(|l| matches_list(l))
+}
+
+pub(crate) fn effective_rank_score_ms(name: &str, rtt_ms: u32, penalized: bool) -> u64 {
+    let oob_bias = if is_oob_strategy(name) { 120 } else { 0 };
+    let pen = if penalized { 5000 } else { 0 };
+    u64::from(rtt_ms) + oob_bias + pen
+}
+
+fn pick_best_from_results_with_penalty(
+    results: &[StrategyProbeResult],
+    penalized: &BTreeMap<String, Vec<String>>,
+    category: &str,
+) -> Option<String> {
     results
         .iter()
         .filter(|r| r.ok)
         .min_by_key(|r| {
+            let is_pen = is_strategy_penalized(penalized, category, &r.strategy);
             (
-                r.tls_rtt_ms.unwrap_or(u32::MAX),
+                is_pen,
+                effective_rank_score_ms(&r.strategy, r.tls_rtt_ms.unwrap_or(5000), is_pen),
                 strategy_order_rank(&r.strategy),
             )
         })
         .map(|r| r.strategy.clone())
+}
+
+#[cfg(test)]
+fn pick_best_from_results(results: &[StrategyProbeResult]) -> Option<String> {
+    pick_best_from_results_with_penalty(results, &BTreeMap::new(), "")
 }
 
 #[allow(dead_code)]
@@ -1219,20 +1371,28 @@ async fn probe_telegram_alt_ports(
         } else {
             &[5222, 80]
         };
+        let dc_id = telegram_ip_to_dc(ip).map(|(dc, _)| dc).unwrap_or(2);
         for &port in ports {
             let prot = Arc::clone(&protector);
             let sem_c = Arc::clone(sem);
             set.spawn(async move {
                 let _permit = sem_c.acquire().await.ok();
                 let started = Instant::now();
-                let ok = connect_tcp_protected(
+                let ok = match connect_tcp_protected(
                     SocketAddr::new(ip, port),
                     Duration::from_millis(1900),
                     prot.as_ref(),
                     true,
                 )
                 .await
-                .is_ok();
+                {
+                    Ok(mut tcp) => {
+                        verify_mtproto_over_tcp(&mut tcp, dc_id, Duration::from_millis(1800))
+                            .await
+                            .is_ok()
+                    }
+                    Err(_) => false,
+                };
                 (ip, port, ok, started.elapsed().as_millis() as u32)
             });
         }
@@ -1403,6 +1563,7 @@ async fn probe_telegram_ws_relay_direct(
     };
     let mut tcp_reachable_ips: Vec<(IpAddr, u32)> = Vec::new();
 
+    let dc_id: u8 = if spec.id.contains('4') { 4 } else { 2 };
     for &ip in relay_ips.iter().take(4) {
         let tcp_started = Instant::now();
         let Ok(tcp) = connect_tcp_protected(
@@ -1424,11 +1585,12 @@ async fn probe_telegram_ws_relay_direct(
                 connect_tls_stream(tcp, &relay.host, &tls_profile, tls_timeout).await
             {
                 let tls_ms = tls_started.elapsed().as_millis() as u32;
-                if probe_telegram_ws_upgrade_with_path(
+                if probe_telegram_ws_e2e_over_stream(
                     &mut tls,
                     &relay.host,
                     &relay_path,
                     Some(&spec.host),
+                    dc_id,
                     tls_timeout,
                 )
                 .await
@@ -1456,7 +1618,7 @@ async fn probe_telegram_ws_relay_direct(
                             quic_rtt_ms: None,
                             best_desync: Some("ws_relay".to_string()),
                             strategies: Vec::new(),
-                            detail: Some(format!("WS Relay 101 OK ({})", relay.host)),
+                            detail: Some(format!("WS Relay 101 + MTProto OK ({})", relay.host)),
                             profile_id: spec.profile_id.clone(),
                             service_id: spec.service_id.clone(),
                             root_cause: BlockRootCause::PathIpBlocked,
@@ -1481,11 +1643,12 @@ async fn probe_telegram_ws_relay_direct(
 
         // Plain ws:// relay (e.g. port 80) + HTTP Host split fallback
         let mut plain = tcp;
-        if probe_telegram_ws_upgrade_with_path(
+        if probe_telegram_ws_e2e_over_stream(
             &mut plain,
             &relay.host,
             &relay_path,
             Some(&spec.host),
+            dc_id,
             tls_timeout,
         )
         .await
@@ -1514,7 +1677,7 @@ async fn probe_telegram_ws_relay_direct(
                     best_desync: Some("ws_relay_http".to_string()),
                     strategies: Vec::new(),
                     detail: Some(format!(
-                        "Plain WS Relay 101 OK ({}:{})",
+                        "Plain WS Relay 101 + MTProto OK ({}:{})",
                         relay.host, relay.port
                     )),
                     profile_id: spec.profile_id.clone(),
@@ -1551,11 +1714,12 @@ async fn probe_telegram_ws_relay_direct(
                 relay_compat,
                 DesyncStrategy::RawSplitSni,
             );
-            if probe_telegram_ws_upgrade_with_path(
+            if probe_telegram_ws_e2e_over_stream(
                 &mut wrapped,
                 &relay.host,
                 &relay_path,
                 Some(&spec.host),
+                dc_id,
                 tls_timeout,
             )
             .await
@@ -1584,7 +1748,7 @@ async fn probe_telegram_ws_relay_direct(
                         best_desync: Some("ws_relay_http".to_string()),
                         strategies: Vec::new(),
                         detail: Some(format!(
-                            "Split HTTP WS Relay 101 OK ({}:{})",
+                            "Split HTTP WS Relay 101 + MTProto OK ({}:{})",
                             relay.host, relay.port
                         )),
                         profile_id: spec.profile_id.clone(),
@@ -1662,6 +1826,7 @@ async fn probe_telegram_ws_relay_direct(
 async fn probe_telegram_cf_proxy_direct(
     spec: &DynTargetSpec,
     compat: &LocalCompatProfile,
+    penalized: &BTreeMap<String, Vec<String>>,
     timeout: Duration,
     protector: &dyn SocketProtector,
 ) -> Option<DirectStageOutcome> {
@@ -1669,12 +1834,15 @@ async fn probe_telegram_cf_proxy_direct(
         return None;
     }
     let dc_id: u8 = if spec.id.contains('4') { 4 } else { 2 };
+    let skip_ws80 = is_strategy_penalized(penalized, "telegram", "cf_ws80");
     let tls_profile = TlsClientProfile {
         classical_curves_only: true,
         alpn_http11: true,
         ..TlsClientProfile::default()
     };
-    let hit = probe_cf_proxy_for_dc(dc_id, compat, &tls_profile, timeout, protector).await?;
+    let hit =
+        probe_cf_proxy_for_dc_filtered(dc_id, compat, &tls_profile, timeout, protector, skip_ws80)
+            .await?;
     let strat_label = if hit.use_tls {
         match hit.strategy {
             Some(s) => format!("cf_ws443+{}", strategy_name(s)),
@@ -1710,7 +1878,7 @@ async fn probe_telegram_cf_proxy_direct(
             best_desync: Some(strat_label),
             strategies: Vec::new(),
             detail: Some(format!(
-                "CF Proxy {} 101 OK ({} @ {})",
+                "CF Proxy {} 101 + MTProto OK ({} @ {})",
                 transport_tag, hit.domain, hit.edge_ip
             )),
             profile_id: spec.profile_id.clone(),
@@ -1739,6 +1907,7 @@ async fn probe_target_direct_stage(
     base_internet_ok: bool,
     doh_list: Vec<WorkingDoh>,
     compat: LocalCompatProfile,
+    penalized: BTreeMap<String, Vec<String>>,
     sem: Arc<Semaphore>,
     protector: SharedProtector,
 ) -> DirectStageOutcome {
@@ -1786,9 +1955,14 @@ async fn probe_target_direct_stage(
                         return relay_outcome;
                     }
                 }
-                if let Some(cf_outcome) =
-                    probe_telegram_cf_proxy_direct(&spec, &compat, tls_timeout, protector.as_ref())
-                        .await
+                if let Some(cf_outcome) = probe_telegram_cf_proxy_direct(
+                    &spec,
+                    &compat,
+                    &penalized,
+                    tls_timeout,
+                    protector.as_ref(),
+                )
+                .await
                 {
                     return cf_outcome;
                 }
@@ -1923,10 +2097,18 @@ async fn probe_target_direct_stage(
                 match connect_tls_stream(tcp, test_host, &ws_tls_profile, tls_timeout).await {
                     Ok(mut tls) => {
                         let tls_ms = tls_started.elapsed().as_millis() as u32;
-                        if let Err(e) =
-                            probe_telegram_ws_upgrade(&mut tls, test_host, tls_timeout).await
+                        let dc_id = if spec.id.contains('4') { 4u8 } else { 2u8 };
+                        if let Err(e) = probe_telegram_ws_e2e_over_stream(
+                            &mut tls,
+                            test_host,
+                            "/apiws",
+                            None,
+                            dc_id,
+                            tls_timeout,
+                        )
+                        .await
                         {
-                            direct_err = Some(format!("WS upgrade failed ({e})"));
+                            direct_err = Some(format!("WS+MTProto check failed ({e})"));
                         } else {
                             return DirectStageOutcome {
                                 report: ServiceTargetReport {
@@ -1950,7 +2132,7 @@ async fn probe_target_direct_stage(
                                     quic_rtt_ms: None,
                                     best_desync: None,
                                     strategies: Vec::new(),
-                                    detail: Some("WS 101 Switching Protocols OK".to_string()),
+                                    detail: Some("WS 101 + MTProto resPQ OK".to_string()),
                                     profile_id: spec.profile_id.clone(),
                                     service_id: spec.service_id.clone(),
                                     root_cause: BlockRootCause::None,
@@ -2175,7 +2357,7 @@ async fn probe_target_direct_stage(
         }
     }
 
-    let (ip, ip_str, tcp_stream, tcp_rtt_ms) = match tcp_connected {
+    let (ip, ip_str, mut tcp_stream, tcp_rtt_ms) = match tcp_connected {
         Some((cand_ip, s, rtt)) => (cand_ip, cand_ip.to_string(), s, Some(rtt)),
         None => {
             let status = if base_internet_ok {
@@ -2236,6 +2418,103 @@ async fn probe_target_direct_stage(
     };
 
     if !spec.is_tls {
+        if spec.category == "telegram" || is_telegram_dc_ip(ip) {
+            let dc_id = telegram_ip_to_dc(ip).map(|(dc, _)| dc).unwrap_or_else(|| {
+                if spec.id.contains('4') {
+                    4
+                } else {
+                    2
+                }
+            });
+            match verify_mtproto_over_tcp(&mut tcp_stream, dc_id, tls_timeout).await {
+                Ok(()) => {
+                    return DirectStageOutcome {
+                        report: ServiceTargetReport {
+                            id: spec.id.clone(),
+                            category: spec.category.clone(),
+                            label: spec.label.clone(),
+                            host: spec.host.clone(),
+                            port: spec.port,
+                            status: ServiceCheckStatus::OkDirect,
+                            resolved_ip: Some(ip_str),
+                            dns_ms,
+                            dns_hijacked,
+                            tcp_ok: true,
+                            tcp_rtt_ms,
+                            tls_ok: None,
+                            tls_rtt_ms: None,
+                            http_status: None,
+                            http_dpi_redirect: false,
+                            body_probe_kb: None,
+                            quic_ok: None,
+                            quic_rtt_ms: None,
+                            best_desync: None,
+                            strategies: Vec::new(),
+                            detail: Some("MTProto resPQ OK".to_string()),
+                            profile_id: spec.profile_id.clone(),
+                            service_id: spec.service_id.clone(),
+                            root_cause: BlockRootCause::None,
+                            winning_method: Some(DomainStrategyMethod::Direct),
+                            smart_dns_id: None,
+                            backup_smart_dns_id: None,
+                            proxy_node_id: None,
+                        },
+                        resolved_ip: Some(ip),
+                        ws_endpoints: Vec::new(),
+                        needs_desync: false,
+                        needs_geo_ip_bypass: false,
+                        combo_desync: None,
+                        port_override: None,
+                        ws_request_path: None,
+                        ws_target_hdr: None,
+                    };
+                }
+                Err(e) => {
+                    return DirectStageOutcome {
+                        report: ServiceTargetReport {
+                            id: spec.id.clone(),
+                            category: spec.category.clone(),
+                            label: spec.label.clone(),
+                            host: spec.host.clone(),
+                            port: spec.port,
+                            status: ServiceCheckStatus::DpiTlsBlock,
+                            resolved_ip: Some(ip_str),
+                            dns_ms,
+                            dns_hijacked,
+                            tcp_ok: true,
+                            tcp_rtt_ms,
+                            tls_ok: Some(false),
+                            tls_rtt_ms: None,
+                            http_status: None,
+                            http_dpi_redirect: false,
+                            body_probe_kb: None,
+                            quic_ok: None,
+                            quic_rtt_ms: None,
+                            best_desync: None,
+                            strategies: Vec::new(),
+                            detail: Some(format!(
+                                "TCP connected but MTProto handshake failed ({e})"
+                            )),
+                            profile_id: spec.profile_id.clone(),
+                            service_id: spec.service_id.clone(),
+                            root_cause: BlockRootCause::PathDpiTls,
+                            winning_method: None,
+                            smart_dns_id: None,
+                            backup_smart_dns_id: None,
+                            proxy_node_id: None,
+                        },
+                        resolved_ip: None,
+                        ws_endpoints: Vec::new(),
+                        needs_desync: false,
+                        needs_geo_ip_bypass: base_internet_ok,
+                        combo_desync: None,
+                        port_override: None,
+                        ws_request_path: None,
+                        ws_target_hdr: None,
+                    };
+                }
+            }
+        }
         return DirectStageOutcome {
             report: ServiceTargetReport {
                 id: spec.id.clone(),
@@ -2792,21 +3071,28 @@ fn canonical_strategy_info(name: &str) -> Option<(DesyncStrategy, &'static str, 
 
 fn rank_winning_strategy(
     wins: HashMap<&'static str, (u32, u64)>,
+    penalized: &BTreeMap<String, Vec<String>>,
+    category: &str,
 ) -> Option<(DesyncStrategy, &'static str)> {
     let (best_name, _) =
         wins.into_iter()
             .max_by(|(name_a, (cnt_a, rtt_a)), (name_b, (cnt_b, rtt_b))| {
-                let avg_a = rtt_a / u64::from((*cnt_a).max(1));
-                let avg_b = rtt_b / u64::from((*cnt_b).max(1));
+                let avg_a = (rtt_a / u64::from((*cnt_a).max(1))) as u32;
+                let avg_b = (rtt_b / u64::from((*cnt_b).max(1))) as u32;
+                let pen_a = is_strategy_penalized(penalized, category, name_a);
+                let pen_b = is_strategy_penalized(penalized, category, name_b);
+                let score_a = effective_rank_score_ms(name_a, avg_a, pen_a);
+                let score_b = effective_rank_score_ms(name_b, avg_b, pen_b);
                 let bias_a = canonical_strategy_info(name_a)
                     .map(|(_, _, b)| b)
                     .unwrap_or(0);
                 let bias_b = canonical_strategy_info(name_b)
                     .map(|(_, _, b)| b)
                     .unwrap_or(0);
-                cnt_a
-                    .cmp(cnt_b)
-                    .then_with(|| avg_b.cmp(&avg_a))
+                pen_b
+                    .cmp(&pen_a)
+                    .then_with(|| cnt_a.cmp(cnt_b))
+                    .then_with(|| score_b.cmp(&score_a))
                     .then_with(|| bias_a.cmp(&bias_b))
             })?;
     canonical_strategy_info(best_name).map(|(strat, canon, _)| (strat, canon))
@@ -2836,6 +3122,24 @@ fn build_summary_with_smart_dns(
     quic_blocked: bool,
     targets: &[ServiceTargetReport],
     working_smart_dns: Vec<String>,
+) -> AvailabilityDiagSummary {
+    build_summary_with_smart_dns_and_penalties(
+        base_internet_ok,
+        working_doh_servers,
+        quic_blocked,
+        targets,
+        working_smart_dns,
+        &BTreeMap::new(),
+    )
+}
+
+fn build_summary_with_smart_dns_and_penalties(
+    base_internet_ok: bool,
+    working_doh_servers: Vec<String>,
+    quic_blocked: bool,
+    targets: &[ServiceTargetReport],
+    working_smart_dns: Vec<String>,
+    penalized: &BTreeMap<String, Vec<String>>,
 ) -> AvailabilityDiagSummary {
     let mut direct_ok_count = 0u32;
     let mut bypass_ok_count = 0u32;
@@ -3003,14 +3307,14 @@ fn build_summary_with_smart_dns(
     }
 
     let (recommended_desync_mode, recommended_strategy_label) =
-        match rank_winning_strategy(strat_wins) {
+        match rank_winning_strategy(strat_wins, penalized, "*") {
             Some((strat, name)) => (Some(strategy_to_desync_mode(strat)), Some(name.to_string())),
             None => (None, None),
         };
 
     let mut recommended_category_modes = BTreeMap::new();
     for (cat, wins) in cat_wins {
-        if let Some((strat, _)) = rank_winning_strategy(wins) {
+        if let Some((strat, _)) = rank_winning_strategy(wins, penalized, &cat) {
             recommended_category_modes.insert(cat, strategy_to_desync_mode(strat));
         }
     }
@@ -3160,11 +3464,34 @@ pub async fn run_availability_diagnostics_with_secrets(
         };
     }
 
-    let (yaru_ok, vk_ok, cf_quic_ok) = tokio::join!(
-        probe_base_host("ya.ru", &working_doh, phase1_timeout, protector.as_ref()),
+    let (yaru_ok, cf_204_ok, gstatic_ok, cf_quic_ok) = tokio::join!(
+        probe_base_host_with_path(
+            "ya.ru",
+            "/",
+            &[200, 204, 301, 302, 303, 307, 308],
+            &working_doh,
+            phase1_timeout,
+            protector.as_ref(),
+        ),
+        probe_base_host_with_path(
+            "cp.cloudflare.com",
+            "/generate_204",
+            &[200, 204],
+            &working_doh,
+            phase1_timeout,
+            protector.as_ref(),
+        ),
         async {
             if req.mode == AvailabilityDiagMode::Full {
-                probe_base_host("vk.com", &working_doh, phase1_timeout, protector.as_ref()).await
+                probe_base_host_with_path(
+                    "connectivitycheck.gstatic.com",
+                    "/generate_204",
+                    &[200, 204],
+                    &working_doh,
+                    phase1_timeout,
+                    protector.as_ref(),
+                )
+                .await
             } else {
                 false
             }
@@ -3183,7 +3510,7 @@ pub async fn run_availability_diagnostics_with_secrets(
             }
         }
     );
-    let base_internet_ok = yaru_ok || vk_ok || !working_doh.is_empty();
+    let base_internet_ok = yaru_ok || cf_204_ok || gstatic_ok || !working_doh.is_empty();
 
     let specs: Vec<DynTargetSpec> = if !req.domain_profiles.is_empty() {
         let built = build_targets_from_domain_profiles(&req.domain_profiles, req.mode);
@@ -3216,6 +3543,7 @@ pub async fn run_availability_diagnostics_with_secrets(
     for (idx, spec) in specs.iter().cloned().enumerate() {
         let doh_c = working_doh.clone();
         let compat_c = req.compat_profile.clone();
+        let penalized_c = req.penalized_strategies.clone();
         let sem_c = Arc::clone(&sem);
         let prot_c = Arc::clone(&protector);
         let mode = req.mode;
@@ -3226,6 +3554,7 @@ pub async fn run_availability_diagnostics_with_secrets(
                 base_internet_ok,
                 doh_c,
                 compat_c,
+                penalized_c,
                 sem_c,
                 prot_c,
             )
@@ -3460,7 +3789,11 @@ pub async fn run_availability_diagnostics_with_secrets(
                     )
                     .await;
                     out.report.strategies.extend(wres.results);
-                    if let Some(best) = pick_best_from_results(&out.report.strategies) {
+                    if let Some(best) = pick_best_from_results_with_penalty(
+                        &out.report.strategies,
+                        &req.penalized_strategies,
+                        &spec.category,
+                    ) {
                         out.report.status = ServiceCheckStatus::OkWithDesync;
                         out.report.best_desync = Some(best.clone());
                         out.report.winning_method = Some(if spec.check_ws_upgrade {
@@ -3514,6 +3847,7 @@ pub async fn run_availability_diagnostics_with_secrets(
                         if let Some(cf_out) = probe_telegram_cf_proxy_direct(
                             spec,
                             &req.compat_profile,
+                            &req.penalized_strategies,
                             tls_timeout,
                             protector.as_ref(),
                         )
@@ -3564,12 +3898,13 @@ pub async fn run_availability_diagnostics_with_secrets(
             .flatten()
             .map(|(_, out)| out.report)
             .collect();
-        let summary = build_summary_with_smart_dns(
+        let summary = build_summary_with_smart_dns_and_penalties(
             base_internet_ok,
             working_doh_labels,
             false,
             &targets,
             Vec::new(),
+            &req.penalized_strategies,
         );
         let was_cancelled = cancel.load(Ordering::Relaxed);
         emit_stage_progress(
@@ -3626,9 +3961,15 @@ pub async fn run_availability_diagnostics_with_secrets(
                 Some("Testing hot winner strategy"),
             );
             let mut wave0_set = JoinSet::new();
+            let mut remaining = Vec::new();
             let wave_slice = [hint_strat];
+            let hint_name = strategy_name(hint_strat);
             for &idx in &pending_dpi_indices {
                 if let Some((spec, out)) = outcomes[idx].as_ref() {
+                    if is_strategy_penalized(&req.penalized_strategies, &spec.category, hint_name) {
+                        remaining.push(idx);
+                        continue;
+                    }
                     let spec_c = spec.clone();
                     let primary_ip = out.resolved_ip;
                     let ws_eps = out.ws_endpoints.clone();
@@ -3661,7 +4002,6 @@ pub async fn run_availability_diagnostics_with_secrets(
                     });
                 }
             }
-            let mut remaining = Vec::new();
             while let Some(res) = wave0_set.join_next().await {
                 if let Ok((idx, wres)) = res {
                     if let Some((spec, out)) = outcomes[idx].as_mut() {
@@ -3677,7 +4017,11 @@ pub async fn run_availability_diagnostics_with_secrets(
                                 "DPI unlocked ({}) -> {detail} ({rc:?})",
                                 strategy_name(strat)
                             ));
-                        } else if let Some(b) = pick_best_from_results(&out.report.strategies) {
+                        } else if let Some(b) = pick_best_from_results_with_penalty(
+                            &out.report.strategies,
+                            &req.penalized_strategies,
+                            &spec.category,
+                        ) {
                             out.report.status = ServiceCheckStatus::OkWithDesync;
                             out.report.best_desync = Some(b.clone());
                             out.report.winning_method = Some(DomainStrategyMethod::DpiDesync);
@@ -3716,6 +4060,20 @@ pub async fn run_availability_diagnostics_with_secrets(
         let mut wave1_set = JoinSet::new();
         for &idx in &pending_dpi_indices {
             if let Some((spec, out)) = outcomes[idx].as_ref() {
+                let wave1_filtered: Vec<DesyncStrategy> = WAVE1_STRATEGIES
+                    .iter()
+                    .copied()
+                    .filter(|s| {
+                        !is_strategy_penalized(
+                            &req.penalized_strategies,
+                            &spec.category,
+                            strategy_name(*s),
+                        )
+                    })
+                    .collect();
+                if wave1_filtered.is_empty() {
+                    continue;
+                }
                 let spec_c = spec.clone();
                 let primary_ip = out.resolved_ip;
                 let ws_eps = out.ws_endpoints.clone();
@@ -3734,7 +4092,7 @@ pub async fn run_availability_diagnostics_with_secrets(
                         port_ov,
                         ws_path_c,
                         ws_hdr_c,
-                        &WAVE1_STRATEGIES,
+                        &wave1_filtered,
                         2,
                         wave1_rem,
                         tls_timeout,
@@ -3750,6 +4108,20 @@ pub async fn run_availability_diagnostics_with_secrets(
         }
 
         let mut still_blocked = Vec::new();
+        for &idx in &pending_dpi_indices {
+            if let Some((spec, _)) = outcomes[idx].as_ref() {
+                let all_w1_penalized = WAVE1_STRATEGIES.iter().all(|s| {
+                    is_strategy_penalized(
+                        &req.penalized_strategies,
+                        &spec.category,
+                        strategy_name(*s),
+                    )
+                });
+                if all_w1_penalized {
+                    still_blocked.push(idx);
+                }
+            }
+        }
         let w1_total = pending_dpi_indices.len().max(1);
         let mut w1_done = 0usize;
         while let Some(res) = wave1_set.join_next().await {
@@ -3783,7 +4155,11 @@ pub async fn run_availability_diagnostics_with_secrets(
                             "probing",
                             &out.report,
                         );
-                    } else if let Some(ref b) = pick_best_from_results(&out.report.strategies) {
+                    } else if let Some(ref b) = pick_best_from_results_with_penalty(
+                        &out.report.strategies,
+                        &req.penalized_strategies,
+                        &spec.category,
+                    ) {
                         out.report.status = ServiceCheckStatus::OkWithDesync;
                         out.report.best_desync = Some(b.clone());
                         out.report.winning_method = Some(DomainStrategyMethod::DpiDesync);
@@ -3853,6 +4229,28 @@ pub async fn run_availability_diagnostics_with_secrets(
         let mut wave2_set = JoinSet::new();
         for &idx in &pending_dpi_indices {
             if let Some((spec, out)) = outcomes[idx].as_ref() {
+                let mut wave2_list: Vec<DesyncStrategy> = WAVE2_STRATEGIES
+                    .iter()
+                    .copied()
+                    .filter(|s| {
+                        !is_strategy_penalized(
+                            &req.penalized_strategies,
+                            &spec.category,
+                            strategy_name(*s),
+                        )
+                    })
+                    .collect();
+                // Append penalized strategies only as last resort after all clean strategies
+                for &s in WAVE1_STRATEGIES.iter().chain(WAVE2_STRATEGIES.iter()) {
+                    if is_strategy_penalized(
+                        &req.penalized_strategies,
+                        &spec.category,
+                        strategy_name(s),
+                    ) && !wave2_list.contains(&s)
+                    {
+                        wave2_list.push(s);
+                    }
+                }
                 let spec_c = spec.clone();
                 let primary_ip = out.resolved_ip;
                 let ws_eps = out.ws_endpoints.clone();
@@ -3871,7 +4269,7 @@ pub async fn run_availability_diagnostics_with_secrets(
                         port_ov,
                         ws_path_c,
                         ws_hdr_c,
-                        &WAVE2_STRATEGIES,
+                        &wave2_list,
                         1,
                         wave2_budget,
                         tls_timeout,
@@ -3919,7 +4317,11 @@ pub async fn run_availability_diagnostics_with_secrets(
                             "probing",
                             &out.report,
                         );
-                    } else if let Some(ref b) = pick_best_from_results(&out.report.strategies) {
+                    } else if let Some(ref b) = pick_best_from_results_with_penalty(
+                        &out.report.strategies,
+                        &req.penalized_strategies,
+                        &spec.category,
+                    ) {
                         out.report.status = ServiceCheckStatus::OkWithDesync;
                         out.report.best_desync = Some(b.clone());
                         out.report.winning_method = Some(DomainStrategyMethod::DpiDesync);
@@ -4009,7 +4411,11 @@ pub async fn run_availability_diagnostics_with_secrets(
                         )
                         .await;
                         relay_out.report.strategies.extend(wres.results);
-                        if let Some(b) = pick_best_from_results(&relay_out.report.strategies) {
+                        if let Some(b) = pick_best_from_results_with_penalty(
+                            &relay_out.report.strategies,
+                            &req.penalized_strategies,
+                            &spec.category,
+                        ) {
                             relay_out.report.status = ServiceCheckStatus::OkWithDesync;
                             relay_out.report.best_desync = Some(b.clone());
                             relay_out.report.winning_method =
@@ -4048,6 +4454,7 @@ pub async fn run_availability_diagnostics_with_secrets(
             if let Some(cf_out) = probe_telegram_cf_proxy_direct(
                 spec,
                 &req.compat_profile,
+                &req.penalized_strategies,
                 tls_timeout,
                 protector.as_ref(),
             )
@@ -4229,12 +4636,13 @@ pub async fn run_availability_diagnostics_with_secrets(
     }
     let quic_blocked = !quic_any_ok && quic_any_fail;
 
-    let summary = build_summary_with_smart_dns(
+    let summary = build_summary_with_smart_dns_and_penalties(
         base_internet_ok,
         working_doh_labels,
         quic_blocked,
         &targets,
         working_smart_dns_labels,
+        &req.penalized_strategies,
     );
     emit_stage_progress(
         &progress,
@@ -4442,6 +4850,7 @@ mod tests {
             true,
             Vec::new(),
             LocalCompatProfile::default(),
+            BTreeMap::new(),
             sem,
             protector,
         )
@@ -5263,5 +5672,104 @@ mod tests {
         );
         assert!(s3.base_internet_ok);
         assert_ne!(s3.verdict_code, "network_offline");
+    }
+
+    #[test]
+    fn penalty_and_oob_ranking_avoid_failing_oob_without_sacrificing_sole_oob_winner() {
+        let mut penalized = BTreeMap::new();
+        penalized.insert("whatsapp".to_string(), vec!["raw_oob".to_string()]);
+
+        let passing_both = vec![
+            StrategyProbeResult {
+                strategy: "raw_oob".to_string(),
+                ok: true,
+                tls_rtt_ms: Some(150),
+                body_ok: Some(true),
+                error: None,
+            },
+            StrategyProbeResult {
+                strategy: "split1_disorder_sni".to_string(),
+                ok: true,
+                tls_rtt_ms: Some(190),
+                body_ok: Some(true),
+                error: None,
+            },
+        ];
+
+        // 1. Even WITHOUT penalty, clean split1_disorder_sni within 120ms beats raw_oob (+120ms bias)
+        assert_eq!(
+            pick_best_from_results(&passing_both).as_deref(),
+            Some("split1_disorder_sni")
+        );
+
+        // 2. When raw_oob is explicitly penalized for whatsapp, split1_disorder_sni wins even if slower
+        let oob_much_faster = vec![
+            StrategyProbeResult {
+                strategy: "raw_oob".to_string(),
+                ok: true,
+                tls_rtt_ms: Some(90),
+                body_ok: Some(true),
+                error: None,
+            },
+            StrategyProbeResult {
+                strategy: "split1_disorder_sni".to_string(),
+                ok: true,
+                tls_rtt_ms: Some(450),
+                body_ok: Some(true),
+                error: None,
+            },
+        ];
+        assert_eq!(
+            pick_best_from_results_with_penalty(&oob_much_faster, &penalized, "whatsapp")
+                .as_deref(),
+            Some("split1_disorder_sni")
+        );
+
+        // 3. When raw_oob is the ONLY passing strategy, it still wins as fallback
+        let only_oob = vec![StrategyProbeResult {
+            strategy: "raw_oob".to_string(),
+            ok: true,
+            tls_rtt_ms: Some(180),
+            body_ok: Some(true),
+            error: None,
+        }];
+        assert_eq!(
+            pick_best_from_results_with_penalty(&only_oob, &penalized, "whatsapp").as_deref(),
+            Some("raw_oob")
+        );
+
+        // 4. Global summary ranking respects penalized strategies too
+        let mut wins = HashMap::new();
+        wins.insert("raw_oob", (2, 200));
+        wins.insert("raw_split", (2, 300));
+        assert_eq!(
+            rank_winning_strategy(wins, &penalized, "whatsapp").map(|(_, c)| c),
+            Some("raw_split")
+        );
+    }
+
+    #[test]
+    fn stage1_base_http_head_rejects_captive_portal_redirects() {
+        let valid_204 = "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n";
+        assert!(validate_base_http_head(
+            valid_204,
+            "cp.cloudflare.com",
+            &[200, 204]
+        ));
+
+        let same_site_ya = "HTTP/1.1 302 Found\r\nLocation: https://yandex.ru/\r\n\r\n";
+        assert!(validate_base_http_head(
+            same_site_ya,
+            "ya.ru",
+            &[200, 204, 301, 302, 303, 307, 308]
+        ));
+
+        let captive_portal =
+            "HTTP/1.1 302 Found\r\nLocation: http://login.wifi-portal.local/auth\r\n\r\n";
+        assert!(!validate_base_http_head(
+            captive_portal,
+            "ya.ru",
+            &[200, 204, 301, 302, 303, 307, 308]
+        ));
     }
 }

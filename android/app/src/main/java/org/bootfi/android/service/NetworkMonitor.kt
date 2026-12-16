@@ -185,6 +185,7 @@ data class CandidateNetworkInfo(
     val isNotSuspended: Boolean,
     val isNotRestricted: Boolean,
     val isNotMetered: Boolean,
+    val hasRoutableIp: Boolean = true,
 )
 
 object PhysicalNetworkSelector {
@@ -197,7 +198,7 @@ object PhysicalNetworkSelector {
 
     fun selectBest(candidates: List<CandidateNetworkInfo>): Long? = candidates
         .asSequence()
-        .filter { !it.isVpn && it.hasInternet }
+        .filter { !it.isVpn && it.hasInternet && it.isNotSuspended && it.hasRoutableIp }
         .sortedWith(
             compareBy<CandidateNetworkInfo>(
                 { !it.hasValidated },
@@ -291,41 +292,62 @@ class NetworkMonitor(
         val caps = physicalNetwork?.let { cm.getNetworkCapabilities(it) }
         val linkProps = physicalNetwork?.let { cm.getLinkProperties(it) }
 
+        val linkAddresses = linkProps?.linkAddresses?.map { it.address }.orEmpty()
+        val hasDefaultIpv4Route = linkProps?.routes?.any {
+            it.isDefaultRoute && it.destination.address is Inet4Address
+        } ?: false
+        val rawHasIpv4 = Ipv4LinkDetector.hasRoutableIpv4(linkAddresses, hasDefaultIpv4Route)
+        val hasDefaultIpv6Route = linkProps?.routes?.any {
+            it.isDefaultRoute && it.destination.address is Inet6Address
+        } ?: false
+        val rawHasIpv6 = Ipv6LinkDetector.hasGlobalRoutableIpv6(linkAddresses, hasDefaultIpv6Route)
+        val hasInternetCap = caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) == true
+        val isNotSuspended = caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_SUSPENDED) == true
+
         val transport = when {
-            caps == null -> "other"
+            physicalNetwork == null || caps == null -> "none"
+            !hasInternetCap || !isNotSuspended || (!rawHasIpv4 && !rawHasIpv6) -> "none"
             caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> "wifi"
             caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> "cellular"
             caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> "ethernet"
             else -> "other"
         }
 
-        val linkAddresses = linkProps?.linkAddresses?.map { it.address }.orEmpty()
-        val hasDefaultIpv4Route = linkProps?.routes?.any {
-            it.isDefaultRoute && it.destination.address is Inet4Address
-        } ?: false
-        val hasIpv4 = Ipv4LinkDetector.hasRoutableIpv4(linkAddresses, hasDefaultIpv4Route)
-        val hasDefaultIpv6Route = linkProps?.routes?.any {
-            it.isDefaultRoute && it.destination.address is Inet6Address
-        } ?: false
-        val hasIpv6 = Ipv6LinkDetector.hasGlobalRoutableIpv6(linkAddresses, hasDefaultIpv6Route)
-        val hasNat64 = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+        val isOffline = transport == "none"
+        val hasIpv4 = if (isOffline) false else rawHasIpv4
+        val hasIpv6 = if (isOffline) false else rawHasIpv6
+        val hasNat64 = if (isOffline) {
+            false
+        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             linkProps?.nat64Prefix != null
         } else {
             false
         }
         val isMetered = !(caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED) ?: true)
-        val captivePortal =
+        val captivePortal = if (isOffline) {
+            false
+        } else {
             caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_CAPTIVE_PORTAL) ?: false
-        val pdnsServer = linkProps?.privateDnsServerName
-        val pdnsMode = PrivateDnsDetector.detectMode(
-            linkProps?.isPrivateDnsActive ?: false,
-            pdnsServer,
-        )
-        val dnsServers = linkProps?.dnsServers?.mapNotNull { it.hostAddress }.orEmpty()
+        }
+        val pdnsServer = if (isOffline) null else linkProps?.privateDnsServerName
+        val pdnsMode = if (isOffline) {
+            "off"
+        } else {
+            PrivateDnsDetector.detectMode(
+                linkProps?.isPrivateDnsActive ?: false,
+                pdnsServer,
+            )
+        }
+        val dnsServers = if (isOffline) {
+            emptyList()
+        } else {
+            linkProps?.dnsServers?.mapNotNull { it.hostAddress }.orEmpty()
+        }
 
         _hasOtherActiveVpn.value = detectOtherActiveVpn(appContext, isOwnVpnActive())
 
-        val netHandle = physicalNetwork?.networkHandle ?: 0L
+        val netHandle = if (isOffline) 0L else (physicalNetwork?.networkHandle ?: 0L)
+        val effectiveUnderlying = if (isOffline) null else physicalNetwork
         val transitionedDto = synchronized(refreshLock) {
             val res = NetworkIdentityClassifier.classify(
                 obs = PhysicalLinkObservation(
@@ -358,45 +380,63 @@ class NetworkMonitor(
         }
 
         if (transitionedDto != null) {
-            val underlying = physicalNetwork?.let { arrayOf(it) }
+            val underlying = effectiveUnderlying?.let { arrayOf(it) }
             onNetworkChanged(transitionedDto, underlying)
         }
     }
 
-    private fun findBestPhysicalNetwork(): Network? {
-        val active = cm.activeNetwork
-        if (active != null) {
-            val activeCaps = cm.getNetworkCapabilities(active)
-            if (activeCaps != null && !activeCaps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
-                return active
-            }
-        }
-        @Suppress("DEPRECATION")
-        val all = cm.allNetworks.toList()
-        val candidates = all.mapNotNull { net ->
-            val c = cm.getNetworkCapabilities(net) ?: return@mapNotNull null
-            val transport = when {
-                c.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> "ethernet"
-                c.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> "wifi"
-                c.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> "cellular"
-                else -> "other"
-            }
-            CandidateNetworkInfo(
-                handle = net.networkHandle,
-                transport = transport,
-                isVpn = c.hasTransport(NetworkCapabilities.TRANSPORT_VPN),
-                hasInternet = c.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET),
-                hasValidated = c.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED),
-                isNotSuspended = c.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_SUSPENDED),
-                isNotRestricted = c.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_RESTRICTED),
-                isNotMetered = c.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED),
-            )
-        }
-        val bestHandle = PhysicalNetworkSelector.selectBest(candidates) ?: return null
-        return all.firstOrNull { it.networkHandle == bestHandle }
-    }
+    private fun findBestPhysicalNetwork(): Network? = selectPhysicalNetwork(cm)
 
     companion object {
+        private fun hasRoutableLinkIp(linkProps: LinkProperties?): Boolean {
+            if (linkProps == null) return false
+            val addrs = linkProps.linkAddresses.map { it.address }
+            val hasV4Route = linkProps.routes.any { it.isDefaultRoute && it.destination.address is Inet4Address }
+            val hasV6Route = linkProps.routes.any { it.isDefaultRoute && it.destination.address is Inet6Address }
+            return Ipv4LinkDetector.hasRoutableIpv4(addrs, hasV4Route) ||
+                Ipv6LinkDetector.hasGlobalRoutableIpv6(addrs, hasV6Route)
+        }
+
+        fun selectPhysicalNetwork(cm: ConnectivityManager): Network? {
+            val active = cm.activeNetwork
+            if (active != null) {
+                val activeCaps = cm.getNetworkCapabilities(active)
+                val activeLink = cm.getLinkProperties(active)
+                if (activeCaps != null &&
+                    !activeCaps.hasTransport(NetworkCapabilities.TRANSPORT_VPN) &&
+                    activeCaps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+                    activeCaps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_SUSPENDED) &&
+                    hasRoutableLinkIp(activeLink)
+                ) {
+                    return active
+                }
+            }
+            @Suppress("DEPRECATION")
+            val all = cm.allNetworks.toList()
+            val candidates = all.mapNotNull { net ->
+                val c = cm.getNetworkCapabilities(net) ?: return@mapNotNull null
+                val linkProps = cm.getLinkProperties(net)
+                val transport = when {
+                    c.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> "ethernet"
+                    c.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> "wifi"
+                    c.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> "cellular"
+                    else -> "other"
+                }
+                CandidateNetworkInfo(
+                    handle = net.networkHandle,
+                    transport = transport,
+                    isVpn = c.hasTransport(NetworkCapabilities.TRANSPORT_VPN),
+                    hasInternet = c.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET),
+                    hasValidated = c.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED),
+                    isNotSuspended = c.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_SUSPENDED),
+                    isNotRestricted = c.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_RESTRICTED),
+                    isNotMetered = c.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED),
+                    hasRoutableIp = hasRoutableLinkIp(linkProps),
+                )
+            }
+            val bestHandle = PhysicalNetworkSelector.selectBest(candidates) ?: return null
+            return all.firstOrNull { it.networkHandle == bestHandle }
+        }
         fun detectOtherActiveVpn(context: Context, ownVpnActive: Boolean): Boolean {
             if (ownVpnActive) return false
             val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager

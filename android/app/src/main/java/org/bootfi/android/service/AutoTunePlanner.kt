@@ -2,6 +2,7 @@ package org.bootfi.android.service
 
 import org.bootfi.android.data.DomainProfileDefaults
 import org.bootfi.android.data.LearnedNetworkStrategy
+import org.bootfi.android.data.ProfileSanitizer
 import org.bootfi.android.model.AutoTunePhase
 import org.bootfi.android.model.AutoTuneServiceBadge
 import org.bootfi.android.model.AutoTuneSnapshot
@@ -18,6 +19,7 @@ import org.bootfi.android.model.NodeKind
 import org.bootfi.android.model.PrivacyConsentState
 import org.bootfi.android.model.ProfileConfig
 import org.bootfi.android.model.ServiceCheckStatus
+import org.bootfi.android.model.ServiceRuntimeHealthDto
 import org.bootfi.android.model.ServiceTargetReportDto
 import org.bootfi.android.model.TcpDesyncMode
 
@@ -68,6 +70,100 @@ object AutonomousStrategyPlanner {
         else -> null
     }
 
+    data class ServiceHealthEvaluation(
+        val degradedCategories: Set<String> = emptySet(),
+        val recoveredCategories: Set<String> = emptySet(),
+        val newlyPenalized: Map<String, List<String>> = emptyMap(),
+        val schedulerFailures: Int = 0,
+        val schedulerSuccesses: Int = 0,
+    )
+
+    fun canonicalStrategyToken(mode: TcpDesyncMode): String = when (mode) {
+        TcpDesyncMode.AUTO -> "auto"
+        TcpDesyncMode.RAW_SPLIT -> "raw_split"
+        TcpDesyncMode.RAW_MULTI_SPLIT -> "raw_multisplit"
+        TcpDesyncMode.MSS_SPLIT -> "mss_split"
+        TcpDesyncMode.DISORDER -> "disorder"
+        TcpDesyncMode.SPLIT -> "split"
+        TcpDesyncMode.OOB -> "raw_oob"
+        TcpDesyncMode.DIS_OOB -> "disoob"
+        TcpDesyncMode.HYBRID_TLSREC_OOB -> "hybrid_tlsrec_oob"
+        TcpDesyncMode.HYBRID_MSS_OOB -> "hybrid_mss_oob"
+        TcpDesyncMode.HYBRID_DISORDER_TLSREC -> "hybrid_disorder_tlsrec"
+        TcpDesyncMode.OOB_MULTISPLIT -> "oob_multisplit"
+        TcpDesyncMode.TTL2_DISORDER_MSS -> "ttl2_disorder_mss"
+        TcpDesyncMode.TTL3_DISORDER_OOB -> "ttl3_disorder_oob"
+        TcpDesyncMode.TLSREC_VER_FUZZ -> "tlsrec_ver_fuzz"
+        TcpDesyncMode.SNI_MICRO_LADDER -> "sni_micro_ladder"
+        TcpDesyncMode.HYBRID_WINCLAMP_OOB -> "hybrid_winclamp_oob"
+        TcpDesyncMode.SPLIT1_OOB_SNI -> "split1_oob_sni"
+        TcpDesyncMode.OOB_POS1 -> "oob_pos1"
+        TcpDesyncMode.FAKE_TTL_TLSREC -> "fake_ttl_tlsrec"
+        TcpDesyncMode.FAKE_TTL_OOB -> "fake_ttl_oob"
+        TcpDesyncMode.SPLIT1_DISORDER_SNI -> "split1_disorder_sni"
+        TcpDesyncMode.DISORDER1_TLSREC_SNI -> "disorder1_tlsrec_sni"
+        TcpDesyncMode.HOST_FAKE_SPLIT -> "host_fake_split"
+        TcpDesyncMode.FAKE_TTL3_TLSREC_OOB -> "fake_ttl3_tlsrec_oob"
+        TcpDesyncMode.MULTI_DISORDER_SNI -> "multi_disorder_sni"
+        TcpDesyncMode.WINCLAMP_MSS_DISORDER -> "winclamp_mss_disorder"
+    }
+
+    fun isModePenalized(mode: TcpDesyncMode, penalizedStrategies: Map<String, List<String>>): Boolean {
+        if (mode == TcpDesyncMode.AUTO || penalizedStrategies.isEmpty()) return false
+        val tok = canonicalStrategyToken(mode)
+        val altTok = mode.name.lowercase()
+        return penalizedStrategies.values.any { list ->
+            list.any { it.equals(tok, ignoreCase = true) || it.equals(altTok, ignoreCase = true) }
+        }
+    }
+
+    fun evaluateServiceHealthDeltas(
+        prevHealth: Map<String, ServiceRuntimeHealthDto>,
+        curHealth: Map<String, ServiceRuntimeHealthDto>,
+    ): ServiceHealthEvaluation {
+        val degraded = linkedSetOf<String>()
+        val recovered = linkedSetOf<String>()
+        val penalized = linkedMapOf<String, MutableList<String>>()
+        var maxBadAmongDegraded = 0
+        var totalCleanSuccess = 0L
+
+        for ((cat, cur) in curHealth) {
+            val prev = prevHealth[cat]
+            val dFail = (cur.failureCount - (prev?.failureCount ?: 0L)).coerceAtLeast(0L)
+            val dStall = (cur.stallCount - (prev?.stallCount ?: 0L)).coerceAtLeast(0L)
+            val dFallback = (cur.fallbackCount - (prev?.fallbackCount ?: 0L)).coerceAtLeast(0L)
+            val dSucc = (cur.successCount - (prev?.successCount ?: 0L)).coerceAtLeast(0L)
+            val dBad = dFail + dStall + dFallback
+
+            val isDegraded = (dBad > 0L && (dSucc == 0L || dBad >= dSucc * 2L)) ||
+                cur.consecutiveFailures >= AutoTuneScheduler.DEGRADATION_FAILURE_THRESHOLD
+            if (isDegraded) {
+                degraded.add(cat)
+                val badTok = cur.lastFailedStrategy?.takeIf { it.isNotBlank() }
+                    ?: cur.activeStrategy?.takeIf { it.isNotBlank() }
+                if (badTok != null) {
+                    penalized.getOrPut(cat) { mutableListOf() }.add(badTok)
+                }
+                maxBadAmongDegraded = maxOf(
+                    maxBadAmongDegraded,
+                    dBad.toInt(),
+                    cur.consecutiveFailures,
+                )
+            } else if (dSucc > 0L && dBad == 0L && cur.consecutiveFailures == 0) {
+                recovered.add(cat)
+                totalCleanSuccess += dSucc
+            }
+        }
+
+        return ServiceHealthEvaluation(
+            degradedCategories = degraded,
+            recoveredCategories = recovered,
+            newlyPenalized = penalized,
+            schedulerFailures = if (degraded.isNotEmpty()) maxBadAmongDegraded else 0,
+            schedulerSuccesses = if (degraded.isNotEmpty()) 0 else totalCleanSuccess.toInt(),
+        )
+    }
+
     fun dedicatedCategoryForNode(nodeId: String): String? = when {
         nodeId.contains("video", ignoreCase = true) -> "youtube"
         nodeId.contains("discord", ignoreCase = true) -> "discord"
@@ -102,22 +198,57 @@ object AutonomousStrategyPlanner {
         }
     }
 
+    /**
+     * Builds the effective `LocalCompat` probe config by masking user consents and merging
+     * Telegram relay/WS settings from enabled messenger nodes (`#30 compat_messengers`) so
+     * AutoTune diagnostics match runtime VPN policy identically.
+     */
+    fun resolveEffectiveProbeCompat(
+        profile: ProfileConfig,
+        consents: PrivacyConsentState,
+    ): NodeKind.LocalCompat {
+        val maskedProfile = ProfileSanitizer.applyConsentMask(profile, consents)
+        val compatNodes = maskedProfile.nodes
+            .sortedBy { it.priority }
+            .mapNotNull { it.kind as? NodeKind.LocalCompat }
+        val base = compatNodes.firstOrNull()
+            ?: NodeKind.LocalCompat(
+                telegramCfProxyEnabled = consents.allowExternalCfProxyRelay,
+            )
+        val messengers = compatNodes.firstOrNull { it.telegramWsBridge } ?: base
+        return base.copy(
+            telegramWsBridge = base.telegramWsBridge || messengers.telegramWsBridge,
+            telegramDcIps = messengers.telegramDcIps + base.telegramDcIps,
+            telegramWsRelayUrl = base.telegramWsRelayUrl ?: messengers.telegramWsRelayUrl,
+            telegramCfProxyEnabled = (base.telegramCfProxyEnabled || messengers.telegramCfProxyEnabled) &&
+                consents.allowExternalCfProxyRelay,
+            telegramCfProxyWs80 = base.telegramCfProxyWs80 && messengers.telegramCfProxyWs80,
+            telegramCfProxyDomains = (messengers.telegramCfProxyDomains + base.telegramCfProxyDomains).distinct(),
+        )
+    }
+
     fun buildDiagnosticsRequest(
         profile: ProfileConfig,
-        @Suppress("UNUSED_PARAMETER") consents: PrivacyConsentState,
+        consents: PrivacyConsentState,
         compat: NodeKind.LocalCompat,
         mode: AvailabilityDiagMode,
         cachedHint: TcpDesyncMode? = null,
+        penalizedStrategies: Map<String, List<String>> = emptyMap(),
     ): AvailabilityDiagRequestDto {
-        val gatedProfile = DomainProfileDefaults.enforceExternalNodeGate(profile)
+        val consentMaskedProfile = ProfileSanitizer.applyConsentMask(profile, consents)
+        val gatedProfile = DomainProfileDefaults.enforceExternalNodeGate(consentMaskedProfile)
+        val maskedCompat = compat.copy(
+            telegramCfProxyEnabled = compat.telegramCfProxyEnabled && consents.allowExternalCfProxyRelay,
+        )
         return AvailabilityDiagRequestDto(
             mode = mode,
-            compatProfile = compat,
+            compatProfile = maskedCompat,
             domainProfiles = gatedProfile.domainProfiles.filter { it.enabled },
             smartDnsCatalog = emptyList(),
             externalNodes = gatedProfile.nodes.filter { it.enabled && it.kind.isExternalTunnel() },
             allowSmartDns = false,
             cachedDesyncHint = cachedHint,
+            penalizedStrategies = penalizedStrategies,
         )
     }
 
@@ -367,9 +498,19 @@ object AutonomousStrategyPlanner {
         )
     }
 
-    private fun isCriticalAppApiTarget(target: ServiceTargetReportDto): Boolean =
+    private fun isTelegramTransportTarget(target: ServiceTargetReportDto): Boolean =
+        isTelegramWsReportTarget(target) ||
+            target.host == "149.154.167.50" ||
+            target.id.contains("dc", ignoreCase = true) ||
+            target.id.contains("mtproto", ignoreCase = true)
+
+    private fun isCriticalServiceTarget(target: ServiceTargetReportDto): Boolean =
         target.host.equals("youtubei.googleapis.com", ignoreCase = true) ||
-            target.id.contains("app_api", ignoreCase = true)
+            target.id.contains("app_api", ignoreCase = true) ||
+            target.host.equals("mmg.whatsapp.net", ignoreCase = true) ||
+            target.host.equals("www.whatsapp.com", ignoreCase = true) ||
+            target.id.contains("media", ignoreCase = true) ||
+            (target.profileId != null && target.host.equals("gateway.discord.gg", ignoreCase = true))
 
     private fun isBypassStatus(status: ServiceCheckStatus): Boolean = status == ServiceCheckStatus.OK_WITH_DESYNC ||
         status == ServiceCheckStatus.OK_VIA_PROXY ||
@@ -382,10 +523,14 @@ object AutonomousStrategyPlanner {
     ): Boolean {
         if (targets.isEmpty()) return false
         if (category == "telegram") {
+            val transportTargets = targets.filter { isTelegramTransportTarget(it) }
+            if (transportTargets.isNotEmpty()) {
+                return transportTargets.all { isBlockedStatus(it.status) }
+            }
             return targets.all { isBlockedStatus(it.status) }
         }
         if (targets.all { isBlockedStatus(it.status) }) return true
-        if (targets.any { isCriticalAppApiTarget(it) && isBlockedStatus(it.status) }) return true
+        if (targets.any { isCriticalServiceTarget(it) && isBlockedStatus(it.status) }) return true
         val hasAnyBlocked = targets.any { isBlockedStatus(it.status) }
         val hasAnyBypass = targets.any { isBypassStatus(it.status) }
         return hasAnyBlocked && !hasAnyBypass
@@ -626,7 +771,9 @@ object AutonomousStrategyPlanner {
 
     private fun isTelegramWsReportTarget(target: ServiceTargetReportDto): Boolean =
         target.id.startsWith("telegram_ws") ||
-            target.host.contains("web.telegram.org", ignoreCase = true) ||
+            target.id.contains("_ws", ignoreCase = true) ||
+            (target.host.startsWith("kws", ignoreCase = true) &&
+                target.host.contains("web.telegram.org", ignoreCase = true)) ||
             target.detail?.contains("WS 101", ignoreCase = true) == true
 
     private fun statusTokenForTarget(target: ServiceTargetReportDto): String = when (target.status) {
@@ -693,12 +840,15 @@ object AutonomousStrategyPlanner {
             val wsTargets = targets.filter { isTelegramWsReportTarget(it) }
             val wsPassing = wsTargets.firstOrNull { !isBlockedStatus(it.status) }
             if (wsPassing != null) return wsPassing
-            if (wsTargets.isNotEmpty() && targets.all { isBlockedStatus(it.status) }) {
-                return wsTargets.first()
+            val transportTargets = targets.filter { isTelegramTransportTarget(it) }
+            val transportPassing = transportTargets.firstOrNull { !isBlockedStatus(it.status) }
+            if (transportPassing != null) return transportPassing
+            if (transportTargets.isNotEmpty() && transportTargets.all { isBlockedStatus(it.status) }) {
+                return wsTargets.firstOrNull() ?: transportTargets.first()
             }
             return targets.minByOrNull { targetPriority(it.status) }
         }
-        val criticalBlocked = targets.filter { isCriticalAppApiTarget(it) && isBlockedStatus(it.status) }
+        val criticalBlocked = targets.filter { isCriticalServiceTarget(it) && isBlockedStatus(it.status) }
         if (criticalBlocked.isNotEmpty()) {
             return criticalBlocked.minByOrNull { targetPriority(it.status) }
         }

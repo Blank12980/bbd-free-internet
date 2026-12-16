@@ -78,6 +78,7 @@ pub enum NetworkTransportKind {
     Ethernet,
     #[default]
     Other,
+    None,
 }
 
 /// Privacy-preserving network identity derived by SHA-256 truncation.

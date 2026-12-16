@@ -788,7 +788,8 @@ private fun HomeAutoTuneSection(
                         svc.status == "mitm" ||
                         svc.status == "offline"
                     )
-                val svcPassing = !svc.isProbing && !svcOutage && !svcBlocked && (
+                val svcRuntimeDegraded = !svc.isProbing && !svcOutage && !svcBlocked && svc.runtimeDegraded
+                val svcPassing = !svc.isProbing && !svcOutage && !svcBlocked && !svcRuntimeDegraded && (
                     svc.status == "ok" ||
                         svc.status == "ws" ||
                         svc.status == "proxy" ||
@@ -798,7 +799,7 @@ private fun HomeAutoTuneSection(
                     )
                 val svcTone = when {
                     svc.isProbing -> SemanticTone.DIRECT
-                    svcOutage -> SemanticTone.WARNING
+                    svcOutage || svcRuntimeDegraded -> SemanticTone.WARNING
                     svcBlocked -> SemanticTone.BLOCKED
                     svcPassing -> SemanticTone.PROTECTED
                     else -> SemanticTone.NEUTRAL
@@ -824,6 +825,7 @@ private fun HomeAutoTuneSection(
                     .orEmpty()
                 val chipText = when {
                     svc.isProbing -> "${svc.label}: ${stringResource(R.string.autotune_svc_probing)}"
+                    svcRuntimeDegraded -> "${svc.label} ⚠ ${stringResource(R.string.autotune_badge_runtime_degraded)}"
                     svcOutage -> "${svc.label} ! ${stringResource(R.string.avail_status_outage)}"
                     svc.rttMs != null && svcPassing -> "${svc.label} ✓ ${svc.status} · ${svc.rttMs}ms"
                     svcPassing && svc.status != "auto" && svc.status != "ws+auto" -> "${svc.label} ✓ ${svc.status}"
@@ -834,10 +836,20 @@ private fun HomeAutoTuneSection(
                     modifier = Modifier
                         .heightIn(min = 38.dp)
                         .clip(RoundedCornerShape(8.dp))
-                        .background(if (isSelected) colors.accentSoft else colors.surface)
+                        .background(
+                            when {
+                                isSelected -> colors.accentSoft
+                                svcRuntimeDegraded -> colors.warnBg
+                                else -> colors.surface
+                            },
+                        )
                         .border(
                             colors.borderWidth,
-                            if (isSelected) colors.accentBorder else colors.border,
+                            when {
+                                isSelected -> colors.accentBorder
+                                svcRuntimeDegraded -> colors.warnFg.copy(alpha = 0.45f)
+                                else -> colors.border
+                            },
                             RoundedCornerShape(8.dp),
                         )
                         .clickable {
@@ -855,7 +867,11 @@ private fun HomeAutoTuneSection(
                     Text(
                         text = chipText,
                         style = BootfiMonoStyle,
-                        color = if (isSelected) colors.accentFg else colors.fg,
+                        color = when {
+                            isSelected -> colors.accentFg
+                            svcRuntimeDegraded -> colors.warnFg
+                            else -> colors.fg
+                        },
                     )
                 }
             }

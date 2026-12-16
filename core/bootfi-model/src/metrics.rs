@@ -110,6 +110,25 @@ pub struct DnsRuntimeStatus {
     pub policy_version: PolicyVersion,
 }
 
+/// Observed runtime health for a single classified service category (`youtube`, `telegram`, `discord`, `whatsapp`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServiceRuntimeHealth {
+    #[serde(default)]
+    pub success_count: u64,
+    #[serde(default)]
+    pub failure_count: u64,
+    #[serde(default)]
+    pub stall_count: u64,
+    #[serde(default)]
+    pub fallback_count: u64,
+    #[serde(default)]
+    pub consecutive_failures: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_strategy: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_failed_strategy: Option<String>,
+}
+
 /// Aggregate sanitized diagnostic report safe to preview and export.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiagnosticSnapshot {
@@ -146,4 +165,6 @@ pub struct DiagnosticSnapshot {
     pub queue_drop_closed: u64,
     #[serde(default)]
     pub dns_failed_flows: u64,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub service_health: BTreeMap<String, ServiceRuntimeHealth>,
 }

@@ -2,6 +2,21 @@
 
 Все заметные изменения проекта **BootFI** фиксируются в этом файле. Формат основан на [Keep a Changelog](https://keepachangelog.com/ru/1.1.0/), нумерация версий следует [Semantic Versioning](https://semver.org/).
 
+## [1.0.6] - 2026-12-16
+
+### Добавлено
+- **End-to-end проверка Telegram MTProto:** в `bootfi-transport` (`telegram_ws.rs`) реализован чистый obfuscated2 MTProto-зонд (`req_pq_multi#be7e8ef1` -> `resPQ#05162463`) поверх TCP и WebSocket (`verify_mtproto_over_tcp`, `verify_mtproto_over_ws`, `probe_telegram_ws_e2e_over_stream`), проверяющий реальную доставку ответов дата-центра вместо handshake-заглушки.
+- **Per-service статистика раннего отвала и деградации:** в `bootfi-model` (`ServiceRuntimeHealth`, `DiagnosticSnapshot.service_health`, `AvailabilityDiagRequest.penalized_strategies`) и `bootfi-engine` (`classify_flow_service`, `TelemetryMsg::ServiceHealthUpdate`) добавлен раздельный учёт живых сбоев по сервисам (`youtube`, `telegram`, `discord`, `whatsapp`) с очисткой при смене сети или стратегии.
+- **Явный оффлайн-транспорт сети:** в `bootfi-model` добавлен `NetworkTransportKind::None` (для устранения ложных fallback-определений `"cellular"`/`"wifi"` при отсутствии активной физической сети с маршрутизируемым IP).
+- **Углублённые зонды WhatsApp Media и DPI 16KB-отсечки:** в `DomainProfileDefaults`, `DefaultPresets` и `bootfi-jni` добавлены зонды для медиа/API WhatsApp (`mmg.whatsapp.net`, 20 КБ тело `www.whatsapp.com`), включён `blockQuic443 = true` для мессенджеров и реализована детекция mid-stream 16 КБ / 0-байтных обрывов в `pump_tcp_stream_inner` и `pump_telegram_ws_stream`.
+- **UI-индикация деградации сервиса:** в `AutoTuneServiceBadge` добавлено поле `runtimeDegraded` и предупреждающее отображение чипа (`сбой · подбор` / `failing · retrying`) на главном экране при активном runtime-сбое конкретного сервиса.
+
+### Исправлено
+- **Выбор физической сети и базовой связности (Stage 1 / DoH):** `PhysicalNetworkSelector` и `MainViewModel.detectPhysicalNetworkNow` теперь фильтруют VPN-интерфейсы, `suspended` и link'и без маршрутизируемого IP (возвращая `"none"` в оффлайне); Stage 1 и DoH-диагностика проверяют несколько регионов и отклоняют ответы с приватными IP или captive-portal редиректом вместо принятия любого HTTP/TLS ответа.
+- **Ложные зелёные статусы Telegram и WhatsApp:** удалена некорректная TCP SYN-ACK проверка `e1.whatsapp.net` в JNI, прохождение Telegram WS и direct MTProto/CF-proxy проверяется E2E ответом `resPQ`, а падение `mmg.whatsapp.net` или `www.whatsapp.com` (20 КБ) больше не маскируется за `web.whatsapp.com/favicon.ico`.
+- **Консистентность consent на Cloudflare-релей:** `AutoTunePlanner.resolveEffectiveProbeCompat` и `MainViewModel.runProbeBlocking` строго применяют маску согласия на внешний CF-релей, а переключение тумблера сбрасывает кэш TG WS и пересинхронизирует AutoTune.
+- **Изоляция деградации и штраф нерабочих стратегий:** 1 успешное соединение больше не обнуляет сбои других сервисов; при деградации `BootfiVpnService` заносит отказавшую стратегию (в т.ч. `raw_oob`) в `penalized_strategies`, пропускает `VERIFY_ONLY` и повторный выбор нерабочего режима при `FULL`-поиске, а OOB-стратегии получают +120 мс штраф при равных задержках.
+
 ## [1.0.5] - 2026-12-15
 
 ### Изменено и исправлено

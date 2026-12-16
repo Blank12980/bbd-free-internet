@@ -15,7 +15,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
 use std::sync::OnceLock;
 use std::task::{Context, Poll};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
 
@@ -1196,6 +1196,500 @@ where
     }
 }
 
+/// End-to-end obfuscated2 MTProto `req_pq_multi#be7e8ef1` handshake probe payload.
+pub struct MtprotoProbePayload {
+    pub init: [u8; 64],
+    pub request: [u8; 41],
+    pub nonce: [u8; 16],
+    pub decrypt_cipher: Aes256Ctr,
+}
+
+fn is_forbidden_obfuscated2_prefix(init: &[u8; 64]) -> bool {
+    if init[0] == 0xef || init[4..8] == [0u8; 4] || (init[0] == 0x16 && init[1] == 0x03) {
+        return true;
+    }
+    let head4: [u8; 4] = [init[0], init[1], init[2], init[3]];
+    matches!(
+        &head4,
+        b"HEAD" | b"POST" | b"GET " | b"OPTI" | [0xee, 0xee, 0xee, 0xee] | [0xdd, 0xdd, 0xdd, 0xdd]
+    )
+}
+
+/// Builds a fresh 64-byte obfuscated2 abridged init header, 41-byte encrypted `req_pq_multi`,
+/// 16-byte nonce, and server->client AES-256-CTR decryptor cipher for DC routing verification.
+pub fn build_mtproto_req_pq_multi_probe(dc_id: u8) -> MtprotoProbePayload {
+    let mut rng = rand::thread_rng();
+    let mut init = [0u8; 64];
+    rng.fill_bytes(&mut init);
+    while is_forbidden_obfuscated2_prefix(&init) {
+        let mut head = [0u8; 8];
+        rng.fill_bytes(&mut head);
+        init[..8].copy_from_slice(&head);
+    }
+
+    init[56..60].copy_from_slice(&[0xef, 0xef, 0xef, 0xef]);
+    let effective_dc = if (1..=5).contains(&dc_id) {
+        i16::from(dc_id)
+    } else {
+        2
+    };
+    init[60..62].copy_from_slice(&effective_dc.to_le_bytes());
+
+    let mut key = [0u8; 32];
+    let mut iv = [0u8; 16];
+    key.copy_from_slice(&init[8..40]);
+    iv.copy_from_slice(&init[40..56]);
+    let mut enc = Aes256Ctr::new(&key, &iv);
+
+    let mut enc_init = init;
+    enc.apply_keystream(&mut enc_init);
+    init[56..64].copy_from_slice(&enc_init[56..64]);
+
+    let mut rev = [0u8; 48];
+    for i in 0..48 {
+        rev[i] = init[55 - i];
+    }
+    let mut dec_key = [0u8; 32];
+    let mut dec_iv = [0u8; 16];
+    dec_key.copy_from_slice(&rev[..32]);
+    dec_iv.copy_from_slice(&rev[32..48]);
+    let decrypt_cipher = Aes256Ctr::new(&dec_key, &dec_iv);
+
+    let mut nonce = [0u8; 16];
+    rng.fill_bytes(&mut nonce);
+
+    let unix_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(1_700_000_000);
+    let msg_id = (unix_secs << 32) & !3u64;
+
+    let mut request = [0u8; 41];
+    request[0] = 0x0a; // Abridged length: 10 words = 40 bytes
+    request[1..9].copy_from_slice(&0u64.to_le_bytes()); // auth_key_id = 0
+    request[9..17].copy_from_slice(&msg_id.to_le_bytes());
+    request[17..21].copy_from_slice(&20u32.to_le_bytes()); // message_data_length = 20
+    request[21..25].copy_from_slice(&0xbe7e_8ef1u32.to_le_bytes()); // req_pq_multi#be7e8ef1
+    request[25..41].copy_from_slice(&nonce);
+    enc.apply_keystream(&mut request);
+
+    MtprotoProbePayload {
+        init,
+        request,
+        nonce,
+        decrypt_cipher,
+    }
+}
+
+/// Validates a decrypted MTProto abridged frame for `resPQ#05162463` matching `expected_nonce`.
+/// Returns `Ok(false)` when additional bytes are still needed, `Ok(true)` on genuine `resPQ`,
+/// or `Err` on transport errors or mismatched/forged frames.
+pub fn parse_mtproto_abridged_res_pq(
+    plain: &[u8],
+    expected_nonce: &[u8; 16],
+) -> Result<bool, TransportError> {
+    if plain.is_empty() {
+        return Ok(false);
+    }
+    let first = plain[0];
+    let (hdr, len) = if first == 0x7f {
+        if plain.len() < 4 {
+            return Ok(false);
+        }
+        let words = (plain[1] as usize) | ((plain[2] as usize) << 8) | ((plain[3] as usize) << 16);
+        (4usize, words * 4)
+    } else {
+        let words = (first & 0x7f) as usize;
+        (1usize, words * 4)
+    };
+    if len == 0 || len > 65_536 {
+        return Err(TransportError::Protocol(format!(
+            "Invalid MTProto abridged frame length {len}"
+        )));
+    }
+    if plain.len() < hdr + len {
+        return Ok(false);
+    }
+
+    let msg = &plain[hdr..hdr + len];
+    if msg.len() == 4 {
+        let code = i32::from_le_bytes([msg[0], msg[1], msg[2], msg[3]]);
+        return Err(TransportError::Protocol(format!(
+            "MTProto transport error {code}"
+        )));
+    }
+    if msg.len() < 40 {
+        return Err(TransportError::Protocol(format!(
+            "Unexpected short MTProto frame ({} bytes)",
+            msg.len()
+        )));
+    }
+    if msg[0..8] != [0u8; 8] {
+        return Err(TransportError::Protocol(
+            "MTProto resPQ response had non-zero auth_key_id".to_string(),
+        ));
+    }
+    let msg_data_len = u32::from_le_bytes([msg[16], msg[17], msg[18], msg[19]]) as usize;
+    if msg_data_len < 20 || 20 + msg_data_len > msg.len() {
+        return Err(TransportError::Protocol(
+            "Invalid MTProto unencrypted message_data_length".to_string(),
+        ));
+    }
+    let constructor = u32::from_le_bytes([msg[20], msg[21], msg[22], msg[23]]);
+    if constructor != 0x0516_2463 {
+        return Err(TransportError::Protocol(format!(
+            "Unexpected MTProto constructor 0x{constructor:08x}"
+        )));
+    }
+    if &msg[24..40] != expected_nonce {
+        return Err(TransportError::Protocol(
+            "MTProto resPQ nonce mismatch".to_string(),
+        ));
+    }
+    Ok(true)
+}
+
+/// Performs an end-to-end obfuscated2 MTProto `req_pq_multi -> resPQ` probe over a raw TCP stream.
+pub async fn verify_mtproto_over_tcp<S>(
+    stream: &mut S,
+    dc_id: u8,
+    timeout: Duration,
+) -> Result<(), TransportError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let mut probe = build_mtproto_req_pq_multi_probe(dc_id);
+    let mut out = [0u8; 105];
+    out[..64].copy_from_slice(&probe.init);
+    out[64..].copy_from_slice(&probe.request);
+
+    let deadline = tokio::time::Instant::now() + timeout;
+    tokio::time::timeout(timeout, stream.write_all(&out))
+        .await
+        .map_err(|_| TransportError::Timeout("MTProto TCP write timed out".to_string()))??;
+    tokio::time::timeout(timeout, stream.flush())
+        .await
+        .map_err(|_| TransportError::Timeout("MTProto TCP flush timed out".to_string()))??;
+
+    let mut plain_buf = Vec::with_capacity(256);
+    let mut tmp = [0u8; 512];
+    loop {
+        let now = tokio::time::Instant::now();
+        let rem = deadline.saturating_duration_since(now);
+        if rem.is_zero() {
+            return Err(TransportError::Timeout(
+                "Timed out waiting for MTProto resPQ over TCP".to_string(),
+            ));
+        }
+        let n = tokio::time::timeout(rem, stream.read(&mut tmp))
+            .await
+            .map_err(|_| TransportError::Timeout("MTProto resPQ read timed out".to_string()))??;
+        if n == 0 {
+            return Err(TransportError::Protocol(
+                "EOF before MTProto resPQ over TCP".to_string(),
+            ));
+        }
+        probe.decrypt_cipher.apply_keystream(&mut tmp[..n]);
+        plain_buf.extend_from_slice(&tmp[..n]);
+        if parse_mtproto_abridged_res_pq(&plain_buf, &probe.nonce)? {
+            return Ok(());
+        }
+    }
+}
+
+/// Performs an end-to-end obfuscated2 MTProto `req_pq_multi -> resPQ` probe over an upgraded
+/// `TelegramWsStream` WebSocket connection.
+pub async fn verify_mtproto_over_ws(
+    ws: &mut TelegramWsStream,
+    dc_id: u8,
+    timeout: Duration,
+) -> Result<(), TransportError> {
+    let mut probe = build_mtproto_req_pq_multi_probe(dc_id);
+    let deadline = tokio::time::Instant::now() + timeout;
+    tokio::time::timeout(timeout, ws.send_binary(&probe.init))
+        .await
+        .map_err(|_| TransportError::Timeout("MTProto WS init send timed out".to_string()))??;
+    tokio::time::timeout(timeout, ws.send_binary(&probe.request))
+        .await
+        .map_err(|_| {
+            TransportError::Timeout("MTProto WS req_pq_multi send timed out".to_string())
+        })??;
+
+    let mut plain_buf = Vec::with_capacity(256);
+    loop {
+        let now = tokio::time::Instant::now();
+        let rem = deadline.saturating_duration_since(now);
+        if rem.is_zero() {
+            return Err(TransportError::Timeout(
+                "Timed out waiting for MTProto resPQ over WebSocket".to_string(),
+            ));
+        }
+        match tokio::time::timeout(rem, ws.recv_event()).await {
+            Ok(Ok(TelegramWsEvent::Binary(mut data))) => {
+                probe.decrypt_cipher.apply_keystream(&mut data);
+                plain_buf.extend_from_slice(&data);
+                if parse_mtproto_abridged_res_pq(&plain_buf, &probe.nonce)? {
+                    return Ok(());
+                }
+            }
+            Ok(Ok(TelegramWsEvent::Ping(p))) => {
+                let _ = ws.send_pong(&p).await;
+            }
+            Ok(Ok(TelegramWsEvent::Close(_))) | Ok(Ok(TelegramWsEvent::Eof)) => {
+                return Err(TransportError::Protocol(
+                    "Telegram WS closed before MTProto resPQ".to_string(),
+                ));
+            }
+            Ok(Err(e)) => return Err(TransportError::Io(e)),
+            Err(_) => {
+                return Err(TransportError::Timeout(
+                    "Timed out waiting for MTProto resPQ over WebSocket".to_string(),
+                ));
+            }
+        }
+    }
+}
+
+fn build_ws_frame(opcode: u8, data: &[u8]) -> Vec<u8> {
+    let len = data.len();
+    let mut frame = Vec::with_capacity(14 + len);
+    frame.push(0x80 | (opcode & 0x0f));
+
+    if len < 126 {
+        frame.push(0x80 | (len as u8));
+    } else if len <= 65_535 {
+        frame.push(0x80 | 126);
+        frame.extend_from_slice(&(len as u16).to_be_bytes());
+    } else {
+        frame.push(0x80 | 127);
+        frame.extend_from_slice(&(len as u64).to_be_bytes());
+    }
+
+    let mut mask = [0u8; 4];
+    rand::thread_rng().fill_bytes(&mut mask);
+    frame.extend_from_slice(&mask);
+
+    let payload_start = frame.len();
+    frame.extend_from_slice(data);
+    for (idx, byte) in frame[payload_start..].iter_mut().enumerate() {
+        *byte ^= mask[idx & 3];
+    }
+    frame
+}
+
+fn try_pop_ws_event(
+    read_buf: &mut Vec<u8>,
+    frag_buf: &mut Vec<u8>,
+    expecting_cont: &mut bool,
+) -> io::Result<Option<TelegramWsEvent>> {
+    loop {
+        if read_buf.len() < 2 {
+            return Ok(None);
+        }
+
+        let b0 = read_buf[0];
+        let b1 = read_buf[1];
+        let fin = (b0 & 0x80) != 0;
+        let opcode = b0 & 0x0f;
+        let masked = (b1 & 0x80) != 0;
+        let len_code = b1 & 0x7f;
+
+        let mut hdr_len = 2usize;
+        let payload_len = match len_code {
+            0..=125 => len_code as usize,
+            126 => {
+                if read_buf.len() < 4 {
+                    return Ok(None);
+                }
+                hdr_len = 4;
+                u16::from_be_bytes([read_buf[2], read_buf[3]]) as usize
+            }
+            _ => {
+                if read_buf.len() < 10 {
+                    return Ok(None);
+                }
+                hdr_len = 10;
+                u64::from_be_bytes([
+                    read_buf[2],
+                    read_buf[3],
+                    read_buf[4],
+                    read_buf[5],
+                    read_buf[6],
+                    read_buf[7],
+                    read_buf[8],
+                    read_buf[9],
+                ]) as usize
+            }
+        };
+        if payload_len > 8 * 1024 * 1024 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "WS frame exceeds 8 MiB bound",
+            ));
+        }
+
+        let mask_offset = hdr_len;
+        if masked {
+            hdr_len += 4;
+        }
+        if read_buf.len() < hdr_len + payload_len {
+            return Ok(None);
+        }
+
+        let mut payload = read_buf[hdr_len..hdr_len + payload_len].to_vec();
+        if masked {
+            let mut m = [0u8; 4];
+            m.copy_from_slice(&read_buf[mask_offset..mask_offset + 4]);
+            for (i, byte) in payload.iter_mut().enumerate() {
+                *byte ^= m[i & 3];
+            }
+        }
+        read_buf.drain(..hdr_len + payload_len);
+
+        match opcode {
+            0x08 => return Ok(Some(TelegramWsEvent::Close(payload))),
+            0x09 => return Ok(Some(TelegramWsEvent::Ping(payload))),
+            0x0a => continue,
+            0x01 | 0x02 => {
+                frag_buf.extend_from_slice(&payload);
+                if fin {
+                    *expecting_cont = false;
+                    return Ok(Some(TelegramWsEvent::Binary(std::mem::take(frag_buf))));
+                }
+                *expecting_cont = true;
+            }
+            0x00 if *expecting_cont => {
+                frag_buf.extend_from_slice(&payload);
+                if fin {
+                    *expecting_cont = false;
+                    return Ok(Some(TelegramWsEvent::Binary(std::mem::take(frag_buf))));
+                }
+            }
+            _ => continue,
+        }
+    }
+}
+
+async fn read_ws_event_from<S>(
+    stream: &mut S,
+    read_buf: &mut Vec<u8>,
+    frag_buf: &mut Vec<u8>,
+    expecting_cont: &mut bool,
+) -> io::Result<TelegramWsEvent>
+where
+    S: AsyncRead + Unpin,
+{
+    let mut tmp = [0u8; 4096];
+    loop {
+        if let Some(ev) = try_pop_ws_event(read_buf, frag_buf, expecting_cont)? {
+            return Ok(ev);
+        }
+        let n = stream.read(&mut tmp).await?;
+        if n == 0 {
+            if !frag_buf.is_empty() {
+                *expecting_cont = false;
+                return Ok(TelegramWsEvent::Binary(std::mem::take(frag_buf)));
+            }
+            return Ok(TelegramWsEvent::Eof);
+        }
+        read_buf.extend_from_slice(&tmp[..n]);
+    }
+}
+
+/// Probes a direct Telegram WS gateway or custom WS relay end-to-end: validates HTTP `101 Switching Protocols`
+/// AND completes an obfuscated2 MTProto `req_pq_multi -> resPQ` exchange over RFC 6455 binary frames.
+pub async fn probe_telegram_ws_e2e_over_stream<S>(
+    stream: &mut S,
+    host_header: &str,
+    request_path: &str,
+    target_domain_hdr: Option<&str>,
+    dc_id: u8,
+    timeout: Duration,
+) -> Result<(), TransportError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut read_buf = match send_ws_upgrade_handshake_with_path(
+        stream,
+        host_header,
+        request_path,
+        target_domain_hdr,
+        timeout,
+    )
+    .await?
+    {
+        WsUpgradeOutcome::Upgraded(leftover) => leftover,
+        WsUpgradeOutcome::RedirectHost(host) => {
+            return Err(TransportError::Protocol(format!(
+                "Telegram WS redirected to {host}"
+            )));
+        }
+    };
+
+    let mut probe = build_mtproto_req_pq_multi_probe(dc_id);
+    let f1 = build_ws_frame(0x02, &probe.init);
+    let f2 = build_ws_frame(0x02, &probe.request);
+    let rem_write = deadline.saturating_duration_since(tokio::time::Instant::now());
+    if rem_write.is_zero() {
+        return Err(TransportError::Timeout(
+            "Timed out before MTProto WS write".to_string(),
+        ));
+    }
+    tokio::time::timeout(rem_write, stream.write_all(&f1))
+        .await
+        .map_err(|_| TransportError::Timeout("MTProto WS init write timed out".to_string()))??;
+    tokio::time::timeout(rem_write, stream.write_all(&f2))
+        .await
+        .map_err(|_| TransportError::Timeout("MTProto WS req write timed out".to_string()))??;
+    tokio::time::timeout(rem_write, stream.flush())
+        .await
+        .map_err(|_| TransportError::Timeout("MTProto WS flush timed out".to_string()))??;
+
+    let mut frag_buf = Vec::new();
+    let mut expecting_cont = false;
+    let mut plain_buf = Vec::with_capacity(256);
+    loop {
+        let now = tokio::time::Instant::now();
+        let rem = deadline.saturating_duration_since(now);
+        if rem.is_zero() {
+            return Err(TransportError::Timeout(
+                "Timed out waiting for MTProto resPQ over WS".to_string(),
+            ));
+        }
+        match tokio::time::timeout(
+            rem,
+            read_ws_event_from(stream, &mut read_buf, &mut frag_buf, &mut expecting_cont),
+        )
+        .await
+        {
+            Ok(Ok(TelegramWsEvent::Binary(mut data))) => {
+                probe.decrypt_cipher.apply_keystream(&mut data);
+                plain_buf.extend_from_slice(&data);
+                if parse_mtproto_abridged_res_pq(&plain_buf, &probe.nonce)? {
+                    return Ok(());
+                }
+            }
+            Ok(Ok(TelegramWsEvent::Ping(p))) => {
+                let pong = build_ws_frame(0x0a, &p);
+                let _ = stream.write_all(&pong).await;
+                let _ = stream.flush().await;
+            }
+            Ok(Ok(TelegramWsEvent::Close(_))) | Ok(Ok(TelegramWsEvent::Eof)) => {
+                return Err(TransportError::Protocol(
+                    "Telegram WS closed before MTProto resPQ".to_string(),
+                ));
+            }
+            Ok(Err(e)) => return Err(TransportError::Io(e)),
+            Err(_) => {
+                return Err(TransportError::Timeout(
+                    "Timed out waiting for MTProto resPQ over WS".to_string(),
+                ));
+            }
+        }
+    }
+}
+
 /// Probes a custom relay/direct WebSocket handshake path (`HTTP/1.1 101 Switching Protocols`).
 pub async fn probe_telegram_ws_upgrade_with_path<S>(
     stream: &mut S,
@@ -1773,13 +2267,27 @@ async fn resolve_cf_proxy_edges(
 }
 
 /// Probes available Cloudflare Proxy domains (`WS/80` fast path first when enabled, followed by
-/// HTTP-split `WS/80` and split-SNI `WSS/443` with verified certificate matching against `base_domain`).
+/// HTTP-split `WS/80` and split-SNI `WSS/443`), verifying BOTH WebSocket 101 AND MTProto `resPQ`
+/// round-trip before declaring success.
 pub async fn probe_cf_proxy_for_dc(
     dc_id: u8,
     compat: &LocalCompatProfile,
     tls_profile: &TlsClientProfile,
     timeout: Duration,
     protector: &dyn SocketProtector,
+) -> Option<CfProxyProbeHit> {
+    probe_cf_proxy_for_dc_filtered(dc_id, compat, tls_profile, timeout, protector, false).await
+}
+
+/// Filtered variant of `probe_cf_proxy_for_dc` allowing callers (e.g. negative-feedback AutoTune)
+/// to skip `WS/80` when `cf_ws80` failed at runtime and force verified `WSS/443`.
+pub async fn probe_cf_proxy_for_dc_filtered(
+    dc_id: u8,
+    compat: &LocalCompatProfile,
+    tls_profile: &TlsClientProfile,
+    timeout: Duration,
+    protector: &dyn SocketProtector,
+    skip_ws80: bool,
 ) -> Option<CfProxyProbeHit> {
     if !compat.telegram_cf_proxy_enabled {
         return None;
@@ -1807,8 +2315,9 @@ pub async fn probe_cf_proxy_for_dc(
         return None;
     }
 
-    // Phase 1: Fast concurrent WS/80 probes (and optional HTTP Host split fallback) returning on first 101 win.
-    if compat.telegram_cf_proxy_ws80 {
+    // Phase 1: Fast concurrent WS/80 probes (and optional HTTP Host split fallback) returning only
+    // after both 101 Upgrade AND MTProto resPQ pass.
+    if compat.telegram_cf_proxy_ws80 && !skip_ws80 {
         for use_http_split in [false, true] {
             let strat = if use_http_split {
                 Some(DesyncStrategy::RawSplitSni)
@@ -1818,7 +2327,7 @@ pub async fn probe_cf_proxy_for_dc(
             let probe_one = |target: Option<(String, String, IpAddr)>| async move {
                 let (domain, host, edge_ip) = target?;
                 let started = Instant::now();
-                let res = TelegramWsStream::connect_cf_proxy_single(
+                let res = match TelegramWsStream::connect_cf_proxy_single(
                     edge_ip,
                     &domain,
                     &host,
@@ -1829,7 +2338,11 @@ pub async fn probe_cf_proxy_for_dc(
                     per_try,
                     protector,
                 )
-                .await;
+                .await
+                {
+                    Ok(mut ws) => verify_mtproto_over_ws(&mut ws, dc_id, per_try).await,
+                    Err(e) => Err(e),
+                };
                 Some((
                     domain,
                     host,
@@ -1862,7 +2375,7 @@ pub async fn probe_cf_proxy_for_dc(
         }
     }
 
-    // Phase 2: Split-SNI WSS/443 (SNI = base_domain, HTTP Host = kws{dc}.{base_domain}) with classical TLS + desync.
+    // Phase 2: Split-SNI WSS/443 (SNI = base_domain, HTTP Host = kws{dc}.{base_domain}) with classical TLS + desync + MTProto resPQ.
     for strat_opt in [
         None,
         Some(DesyncStrategy::Split1OobSni),
@@ -1884,17 +2397,23 @@ pub async fn probe_cf_proxy_for_dc(
             )
             .await
             {
-                Ok(_) => {
-                    let rtt_ms = started.elapsed().as_millis() as u32;
-                    pool.record_success(dc_id, domain, rtt_ms);
-                    return Some(CfProxyProbeHit {
-                        domain: domain.clone(),
-                        host: host.clone(),
-                        edge_ip: *edge_ip,
-                        use_tls: true,
-                        strategy: strat_opt,
-                        rtt_ms,
-                    });
+                Ok(mut ws) => {
+                    if verify_mtproto_over_ws(&mut ws, dc_id, per_try)
+                        .await
+                        .is_ok()
+                    {
+                        let rtt_ms = started.elapsed().as_millis() as u32;
+                        pool.record_success(dc_id, domain, rtt_ms);
+                        return Some(CfProxyProbeHit {
+                            domain: domain.clone(),
+                            host: host.clone(),
+                            edge_ip: *edge_ip,
+                            use_tls: true,
+                            strategy: strat_opt,
+                            rtt_ms,
+                        });
+                    }
+                    pool.record_failure(dc_id, domain, CfFailureKind::WebSocket);
                 }
                 Err(err) => {
                     if matches!(err, TransportError::TlsCert(_)) {
@@ -2902,144 +3421,20 @@ impl TelegramWsStream {
     }
 
     async fn send_frame(&mut self, opcode: u8, data: &[u8]) -> io::Result<()> {
-        let len = data.len();
-        let mut frame = Vec::with_capacity(14 + len);
-        frame.push(0x80 | (opcode & 0x0f)); // FIN + opcode
-
-        if len < 126 {
-            frame.push(0x80 | (len as u8));
-        } else if len <= 65_535 {
-            frame.push(0x80 | 126);
-            frame.extend_from_slice(&(len as u16).to_be_bytes());
-        } else {
-            frame.push(0x80 | 127);
-            frame.extend_from_slice(&(len as u64).to_be_bytes());
-        }
-
-        let mut mask = [0u8; 4];
-        rand::thread_rng().fill_bytes(&mut mask);
-        frame.extend_from_slice(&mask);
-
-        let payload_start = frame.len();
-        frame.extend_from_slice(data);
-        for (idx, byte) in frame[payload_start..].iter_mut().enumerate() {
-            *byte ^= mask[idx & 3];
-        }
-
+        let frame = build_ws_frame(opcode, data);
         self.transport.write_all(&frame).await?;
         self.transport.flush().await
     }
 
-    fn try_pop_buffered_event(&mut self) -> io::Result<Option<TelegramWsEvent>> {
-        loop {
-            if self.read_buf.len() < 2 {
-                return Ok(None);
-            }
-
-            let b0 = self.read_buf[0];
-            let b1 = self.read_buf[1];
-            let fin = (b0 & 0x80) != 0;
-            let opcode = b0 & 0x0f;
-            let masked = (b1 & 0x80) != 0;
-            let len_code = b1 & 0x7f;
-
-            let mut hdr_len = 2usize;
-            let payload_len = match len_code {
-                0..=125 => len_code as usize,
-                126 => {
-                    if self.read_buf.len() < 4 {
-                        return Ok(None);
-                    }
-                    hdr_len = 4;
-                    u16::from_be_bytes([self.read_buf[2], self.read_buf[3]]) as usize
-                }
-                _ => {
-                    if self.read_buf.len() < 10 {
-                        return Ok(None);
-                    }
-                    hdr_len = 10;
-                    u64::from_be_bytes([
-                        self.read_buf[2],
-                        self.read_buf[3],
-                        self.read_buf[4],
-                        self.read_buf[5],
-                        self.read_buf[6],
-                        self.read_buf[7],
-                        self.read_buf[8],
-                        self.read_buf[9],
-                    ]) as usize
-                }
-            };
-            if payload_len > 8 * 1024 * 1024 {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "WS frame exceeds 8 MiB bound",
-                ));
-            }
-
-            let mask_offset = hdr_len;
-            if masked {
-                hdr_len += 4;
-            }
-            if self.read_buf.len() < hdr_len + payload_len {
-                return Ok(None);
-            }
-
-            let mut payload = self.read_buf[hdr_len..hdr_len + payload_len].to_vec();
-            if masked {
-                let mut m = [0u8; 4];
-                m.copy_from_slice(&self.read_buf[mask_offset..mask_offset + 4]);
-                for (i, byte) in payload.iter_mut().enumerate() {
-                    *byte ^= m[i & 3];
-                }
-            }
-            self.read_buf.drain(..hdr_len + payload_len);
-
-            match opcode {
-                0x08 => return Ok(Some(TelegramWsEvent::Close(payload))),
-                0x09 => return Ok(Some(TelegramWsEvent::Ping(payload))),
-                0x0a => continue,
-                0x01 | 0x02 => {
-                    self.frag_buf.extend_from_slice(&payload);
-                    if fin {
-                        self.expecting_cont = false;
-                        return Ok(Some(TelegramWsEvent::Binary(std::mem::take(
-                            &mut self.frag_buf,
-                        ))));
-                    }
-                    self.expecting_cont = true;
-                }
-                0x00 if self.expecting_cont => {
-                    self.frag_buf.extend_from_slice(&payload);
-                    if fin {
-                        self.expecting_cont = false;
-                        return Ok(Some(TelegramWsEvent::Binary(std::mem::take(
-                            &mut self.frag_buf,
-                        ))));
-                    }
-                }
-                _ => continue,
-            }
-        }
-    }
-
     /// Reads the next WebSocket event cancel-safely (without writing Pong/Close frames).
     pub async fn recv_event(&mut self) -> io::Result<TelegramWsEvent> {
-        let mut tmp = [0u8; 4096];
-        loop {
-            if let Some(ev) = self.try_pop_buffered_event()? {
-                return Ok(ev);
-            }
-            let n = self.transport.read(&mut tmp).await?;
-            if n == 0 {
-                if !self.frag_buf.is_empty() {
-                    self.expecting_cont = false;
-                    return Ok(TelegramWsEvent::Binary(std::mem::take(&mut self.frag_buf)));
-                }
-                return Ok(TelegramWsEvent::Eof);
-            }
-            self.read_buf.extend_from_slice(&tmp[..n]);
-        }
+        read_ws_event_from(
+            &mut self.transport,
+            &mut self.read_buf,
+            &mut self.frag_buf,
+            &mut self.expecting_cont,
+        )
+        .await
     }
 
     /// Reads the next complete application binary payload (`None` on clean Close/EOF).
@@ -3560,5 +3955,219 @@ mod tests {
         assert!(fb
             .iter()
             .any(|sa| sa.ip() == IpAddr::V4(Ipv4Addr::new(149, 154, 167, 51))));
+    }
+
+    fn build_mock_res_pq_frame(nonce: &[u8; 16]) -> Vec<u8> {
+        let mut body = vec![0u8; 40];
+        // auth_key_id = 0 [0..8], msg_id [8..16], msg_data_len = 20 [16..20]
+        body[16..20].copy_from_slice(&20u32.to_le_bytes());
+        body[20..24].copy_from_slice(&0x0516_2463u32.to_le_bytes());
+        body[24..40].copy_from_slice(nonce);
+        let mut framed = Vec::with_capacity(41);
+        framed.push((body.len() / 4) as u8);
+        framed.extend_from_slice(&body);
+        framed
+    }
+
+    fn server_decrypt_init_and_req_pq(
+        init: &[u8; 64],
+        req: &[u8],
+    ) -> Result<([u8; 16], Aes256Ctr), &'static str> {
+        let mut dec_key = [0u8; 32];
+        let mut dec_iv = [0u8; 16];
+        dec_key.copy_from_slice(&init[8..40]);
+        dec_iv.copy_from_slice(&init[40..56]);
+        let mut c2s = Aes256Ctr::new(&dec_key, &dec_iv);
+        let mut skip = [0u8; 64];
+        c2s.apply_keystream(&mut skip);
+        let mut plain = req.to_vec();
+        c2s.apply_keystream(&mut plain);
+        if plain.len() != 41 || plain[0] != 0x0a {
+            return Err("invalid req_pq_multi length");
+        }
+        let ctor = u32::from_le_bytes([plain[21], plain[22], plain[23], plain[24]]);
+        if ctor != 0xbe7e_8ef1 {
+            return Err("invalid constructor");
+        }
+        let mut nonce = [0u8; 16];
+        nonce.copy_from_slice(&plain[25..41]);
+
+        let mut rev = [0u8; 48];
+        for i in 0..48 {
+            rev[i] = init[55 - i];
+        }
+        let mut s2c_key = [0u8; 32];
+        let mut s2c_iv = [0u8; 16];
+        s2c_key.copy_from_slice(&rev[..32]);
+        s2c_iv.copy_from_slice(&rev[32..48]);
+        Ok((nonce, Aes256Ctr::new(&s2c_key, &s2c_iv)))
+    }
+
+    #[tokio::test]
+    async fn mtproto_req_pq_multi_roundtrip_over_tcp_verifies_res_pq_and_rejects_bad_nonce_or_eof(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use tokio::net::{TcpListener, TcpStream};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+
+        #[derive(Clone, Copy)]
+        enum Mode {
+            Valid,
+            BadNonce,
+            EofZeroBytes,
+            Error404,
+        }
+
+        for mode in [
+            Mode::Valid,
+            Mode::BadNonce,
+            Mode::EofZeroBytes,
+            Mode::Error404,
+        ] {
+            let (client_res, accept_res) =
+                tokio::join!(TcpStream::connect(addr), listener.accept());
+            let mut client = client_res?;
+            let (mut sock, _) = accept_res?;
+            let srv = tokio::spawn(async move {
+                if matches!(mode, Mode::EofZeroBytes) {
+                    let _ = sock.shutdown().await;
+                    return;
+                }
+                let mut buf = [0u8; 105];
+                if sock.read_exact(&mut buf).await.is_err() {
+                    return;
+                }
+                let mut init = [0u8; 64];
+                init.copy_from_slice(&buf[..64]);
+                let Ok((mut nonce, mut s2c)) = server_decrypt_init_and_req_pq(&init, &buf[64..])
+                else {
+                    return;
+                };
+                let mut resp = match mode {
+                    Mode::Valid => build_mock_res_pq_frame(&nonce),
+                    Mode::BadNonce => {
+                        nonce[0] ^= 0xff;
+                        build_mock_res_pq_frame(&nonce)
+                    }
+                    Mode::Error404 => {
+                        let mut f = vec![1u8];
+                        f.extend_from_slice(&(-404i32).to_le_bytes());
+                        f
+                    }
+                    Mode::EofZeroBytes => Vec::new(),
+                };
+                s2c.apply_keystream(&mut resp);
+                let _ = sock.write_all(&resp).await;
+                let _ = sock.flush().await;
+            });
+            let res = verify_mtproto_over_tcp(&mut client, 2, Duration::from_millis(800)).await;
+            let _ = srv.await;
+            match mode {
+                Mode::Valid => assert!(res.is_ok(), "expected Ok on valid resPQ, got {res:?}"),
+                Mode::BadNonce | Mode::EofZeroBytes | Mode::Error404 => {
+                    assert!(res.is_err(), "expected Err on broken MTProto response");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn mtproto_ws_e2e_verifies_res_pq_and_rejects_101_without_mtproto(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use tokio::net::{TcpListener, TcpStream};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+
+        for send_mtproto in [false, true] {
+            let (client_res, accept_res) =
+                tokio::join!(TcpStream::connect(addr), listener.accept());
+            let mut client = client_res?;
+            let (mut sock, _) = accept_res?;
+            let srv = tokio::spawn(async move {
+                let mut raw = Vec::new();
+                let mut tmp = [0u8; 512];
+                while !raw.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let Ok(n) = sock.read(&mut tmp).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    raw.extend_from_slice(&tmp[..n]);
+                }
+                let req = String::from_utf8_lossy(&raw);
+                let ws_key = req
+                    .lines()
+                    .find_map(|l| {
+                        l.split_once(':')
+                            .filter(|(k, _)| k.eq_ignore_ascii_case("sec-websocket-key"))
+                            .map(|(_, v)| v.trim().to_string())
+                    })
+                    .unwrap_or_default();
+                let accept = compute_ws_accept_key(&ws_key);
+                let rsp = format!(
+                    "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+                );
+                if sock.write_all(rsp.as_bytes()).await.is_err() {
+                    return;
+                }
+                if !send_mtproto {
+                    let _ = sock.shutdown().await;
+                    return;
+                }
+                let mut read_buf = Vec::new();
+                let mut frag_buf = Vec::new();
+                let mut exp_cont = false;
+                let Ok(TelegramWsEvent::Binary(init_bytes)) =
+                    read_ws_event_from(&mut sock, &mut read_buf, &mut frag_buf, &mut exp_cont)
+                        .await
+                else {
+                    return;
+                };
+                let Ok(TelegramWsEvent::Binary(req_bytes)) =
+                    read_ws_event_from(&mut sock, &mut read_buf, &mut frag_buf, &mut exp_cont)
+                        .await
+                else {
+                    return;
+                };
+                if init_bytes.len() != 64 {
+                    return;
+                }
+                let mut init = [0u8; 64];
+                init.copy_from_slice(&init_bytes);
+                let Ok((nonce, mut s2c)) = server_decrypt_init_and_req_pq(&init, &req_bytes) else {
+                    return;
+                };
+                let mut resp = build_mock_res_pq_frame(&nonce);
+                s2c.apply_keystream(&mut resp);
+                // Unmasked server -> client RFC 6455 binary frame
+                let mut frame = vec![0x82u8, resp.len() as u8];
+                frame.extend_from_slice(&resp);
+                let _ = sock.write_all(&frame).await;
+                let _ = sock.flush().await;
+            });
+            let res = probe_telegram_ws_e2e_over_stream(
+                &mut client,
+                "kws2.web.telegram.org",
+                "/apiws",
+                None,
+                2,
+                Duration::from_millis(800),
+            )
+            .await;
+            let _ = srv.await;
+            if send_mtproto {
+                assert!(
+                    res.is_ok(),
+                    "expected Ok on valid WS+MTProto resPQ, got {res:?}"
+                );
+            } else {
+                assert!(res.is_err(), "HTTP 101 without MTProto must be rejected");
+            }
+        }
+        Ok(())
     }
 }

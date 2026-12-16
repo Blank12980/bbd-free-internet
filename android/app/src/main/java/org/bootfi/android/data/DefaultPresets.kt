@@ -132,7 +132,7 @@ object BootfiDefaultPresets {
             udplenPadding = 0,
             preferIpv4 = false,
             splitDelayMs = 1,
-            blockQuic443 = false,
+            blockQuic443 = true,
             udpVoiceCompat = true,
             httpHostMix = false,
             desyncMode = TcpDesyncMode.AUTO,

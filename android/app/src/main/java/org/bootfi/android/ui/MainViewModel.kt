@@ -122,6 +122,7 @@ import org.bootfi.android.nativebridge.NativeCallbacks
 import org.bootfi.android.nativebridge.NativeEngine
 import org.bootfi.android.service.AutonomousStrategyPlanner
 import org.bootfi.android.service.BootfiVpnService
+import org.bootfi.android.service.NetworkMonitor
 import org.bootfi.android.service.ServiceController
 import org.bootfi.android.service.ServiceSnapshot
 import org.bootfi.android.service.VpnRunState
@@ -1442,9 +1443,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun runProbeBlocking(node: NodeConfig): ProbeNodeResponseDto {
+        val maskedProfile = ProfileSanitizer.applyConsentMask(_profile.value, _privacyConsents.value)
         val effectiveNode = BootfiVpnService.currentAppliedProfile()
             ?.nodes
             ?.firstOrNull { it.id == node.id }
+            ?: maskedProfile.nodes.firstOrNull { it.id == node.id }
             ?: node
         val secretsDto = secretStore.exportForNative(ProfileSanitizer.collectSecretRefs(_profile.value))
         val callbacks = object : NativeCallbacks {
@@ -1668,7 +1671,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun setAllowExternalCfProxyRelay(enabled: Boolean) {
         val updated = profileRepo.updatePrivacyConsents { it.copy(allowExternalCfProxyRelay = enabled) }
         _privacyConsents.value = updated
+        profileRepo.clearLearnedNetworkStrategies()
+        knowledgeStore.clearAll()
+        _learnedNetworksCount.value = 0
         controller.reloadPolicy()
+        if (BootfiVpnService.globalState.value.sessionId != null &&
+            _strategyControlMode.value == StrategyControlMode.AUTONOMOUS
+        ) {
+            controller.syncStrategyControlMode()
+        }
     }
 
     fun setRememberNetworkStrategies(enabled: Boolean) {
@@ -2222,11 +2233,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             if (delayMs > 0L) delay(delayMs)
             val profileSnap = _profile.value
             val consentsSnap = _privacyConsents.value
-            val compat = profileSnap.nodes
-                .firstOrNull { it.enabled && it.kind is NodeKind.LocalCompat }
-                ?.kind as? NodeKind.LocalCompat
-                ?: (profileSnap.nodes.firstOrNull { it.kind is NodeKind.LocalCompat }?.kind as? NodeKind.LocalCompat)
-                ?: NodeKind.LocalCompat()
+            val compat = AutonomousStrategyPlanner.resolveEffectiveProbeCompat(profileSnap, consentsSnap)
             val req = AutonomousStrategyPlanner.buildDiagnosticsRequest(
                 profile = profileSnap,
                 consents = consentsSnap,
@@ -2451,11 +2458,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch(Dispatchers.IO) {
             val profileSnap = _profile.value
             val consentsSnap = _privacyConsents.value
-            val compat = profileSnap.nodes
-                .firstOrNull { it.enabled && it.kind is NodeKind.LocalCompat }
-                ?.kind as? NodeKind.LocalCompat
-                ?: (profileSnap.nodes.firstOrNull { it.kind is NodeKind.LocalCompat }?.kind as? NodeKind.LocalCompat)
-                ?: NodeKind.LocalCompat()
+            val compat = AutonomousStrategyPlanner.resolveEffectiveProbeCompat(profileSnap, consentsSnap)
             val req = AutonomousStrategyPlanner.buildDiagnosticsRequest(
                 profile = profileSnap,
                 consents = consentsSnap,
@@ -3107,15 +3110,40 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     // --- Stacked Domain Profiles, Smart DNS, Manual App DNS, WSS Relay & Live Calibration ---
 
     private fun detectPhysicalNetworkNow(): LivePhysicalNetwork {
+        val svcState = BootfiVpnService.globalState.value
+        if (svcState.sessionId != null && svcState.networkState.generation > 0L) {
+            val net = svcState.networkState
+            val kind = when (net.transport.lowercase()) {
+                "wifi" -> PhysicalNetworkKind.WIFI
+                "cellular" -> PhysicalNetworkKind.CELLULAR
+                "none" -> PhysicalNetworkKind.NONE
+                else -> PhysicalNetworkKind.OTHER
+            }
+            val dns = net.dnsServers
+            val key = if (kind == PhysicalNetworkKind.NONE) {
+                ""
+            } else {
+                NetworkStrategyKey.fromNetworkState(net.transport, dns)
+            }
+            return LivePhysicalNetwork(
+                kind = kind,
+                transport = net.transport,
+                networkKey = key,
+                dnsServers = dns,
+            )
+        }
         val cm = getApplication<Application>()
             .getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
-            ?: return LivePhysicalNetwork()
-        val active = cm.activeNetwork ?: return LivePhysicalNetwork()
-        val caps = cm.getNetworkCapabilities(active) ?: return LivePhysicalNetwork()
+            ?: return LivePhysicalNetwork(kind = PhysicalNetworkKind.NONE, transport = "none")
+        val physical = NetworkMonitor.selectPhysicalNetwork(cm)
+            ?: return LivePhysicalNetwork(kind = PhysicalNetworkKind.NONE, transport = "none")
+        val caps = cm.getNetworkCapabilities(physical)
+            ?: return LivePhysicalNetwork(kind = PhysicalNetworkKind.NONE, transport = "none")
         val kind = when {
             caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> PhysicalNetworkKind.WIFI
             caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> PhysicalNetworkKind.CELLULAR
-            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) -> PhysicalNetworkKind.OTHER
+            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+                caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_SUSPENDED) -> PhysicalNetworkKind.OTHER
             else -> PhysicalNetworkKind.NONE
         }
         val transportStr = when (kind) {
@@ -3124,10 +3152,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             PhysicalNetworkKind.OTHER -> "other"
             PhysicalNetworkKind.NONE -> "none"
         }
-        val dns = cm.getLinkProperties(active)?.dnsServers
-            ?.mapNotNull { it.hostAddress }
-            .orEmpty()
-        val key = NetworkStrategyKey.fromNetworkState(transportStr, dns)
+        val dns = if (kind == PhysicalNetworkKind.NONE) {
+            emptyList()
+        } else {
+            cm.getLinkProperties(physical)?.dnsServers
+                ?.mapNotNull { it.hostAddress }
+                .orEmpty()
+        }
+        val key = if (kind == PhysicalNetworkKind.NONE) {
+            ""
+        } else {
+            NetworkStrategyKey.fromNetworkState(transportStr, dns)
+        }
         return LivePhysicalNetwork(
             kind = kind,
             transport = transportStr,
@@ -3419,9 +3455,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         calibrationJob = viewModelScope.launch(Dispatchers.IO) {
             val profileSnap = DomainProfileDefaults.enforceExternalNodeGate(overrideProfile ?: _profile.value)
             val consentsSnap = overrideConsents ?: _privacyConsents.value
-            val compat = profileSnap.nodes
-                .firstOrNull { it.enabled && it.kind is NodeKind.LocalCompat }
-                ?.kind as? NodeKind.LocalCompat ?: NodeKind.LocalCompat()
+            val compat = AutonomousStrategyPlanner.resolveEffectiveProbeCompat(profileSnap, consentsSnap)
             val req = AutonomousStrategyPlanner.buildDiagnosticsRequest(
                 profile = profileSnap,
                 consents = consentsSnap,

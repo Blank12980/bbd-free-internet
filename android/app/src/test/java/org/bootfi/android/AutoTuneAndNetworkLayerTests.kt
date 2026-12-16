@@ -29,6 +29,7 @@ import org.bootfi.android.model.ProfileConfig
 import org.bootfi.android.model.ResolvedDomainStrategy
 import org.bootfi.android.model.ScopeConfig
 import org.bootfi.android.model.ServiceCheckStatus
+import org.bootfi.android.model.ServiceRuntimeHealthDto
 import org.bootfi.android.model.ServiceTargetReportDto
 import org.bootfi.android.model.StrategyControlMode
 import org.bootfi.android.model.TcpDesyncMode
@@ -1083,5 +1084,165 @@ class AutoTuneAndNetworkLayerTests {
         val tgBadge = AutonomousStrategyPlanner.buildServiceBadges(tgReport, null, migrated)
             .first { it.category == "telegram" }
         assertEquals("ws", tgBadge.status)
+    }
+
+    @Test
+    fun t22_whatsappMedia20kbTelegramWebOnlyFalsePositiveSelectorAndRuntimeHealthFeedback() {
+        val base = DomainProfileDefaults.basePackProfile()
+        val waRule = base.rules.first { it.id == "whatsapp" }
+        assertTrue(waRule.blockQuic443)
+        assertTrue(waRule.probes.any { it.host == "web.whatsapp.com" && it.httpPath == "/favicon.ico" })
+        assertTrue(waRule.probes.any { it.host == "mmg.whatsapp.net" && it.checkQuic })
+        assertTrue(waRule.probes.any { it.host == "www.whatsapp.com" && it.checkBody20kb })
+
+        val compatMessengers = BootfiDefaultPresets.defaultServicesProfile().nodes
+            .first { it.id == "compat_messengers" }.kind as NodeKind.LocalCompat
+        assertTrue(compatMessengers.blockQuic443)
+
+        // WhatsApp media CDN blocked while favicon passed with raw_oob -> NEVER false green!
+        val profile = BootfiDefaultPresets.defaultServicesProfile()
+        val waPartial = AvailabilityDiagReportDto(
+            ok = true,
+            mode = AvailabilityDiagMode.FULL,
+            elapsedMs = 3500,
+            summary = AvailabilityDiagSummaryDto(baseInternetOk = true, bypassOkCount = 1, blockedCount = 1),
+            targets = listOf(
+                ServiceTargetReportDto(
+                    id = "pack_base_whatsapp",
+                    category = "whatsapp",
+                    label = "WhatsApp",
+                    host = "web.whatsapp.com",
+                    port = 443,
+                    status = ServiceCheckStatus.OK_WITH_DESYNC,
+                    bestDesync = "raw_oob",
+                    profileId = "pack_base",
+                    serviceId = "whatsapp",
+                ),
+                ServiceTargetReportDto(
+                    id = "pack_base_whatsapp_2",
+                    category = "whatsapp",
+                    label = "WhatsApp Media",
+                    host = "mmg.whatsapp.net",
+                    port = 443,
+                    status = ServiceCheckStatus.DPI_TLS_BLOCK,
+                    rootCause = BlockRootCause.PATH_DPI_TLS,
+                    profileId = "pack_base",
+                    serviceId = "whatsapp",
+                ),
+            ),
+        )
+        assertEquals(1, AutonomousStrategyPlanner.effectiveBlockedCount(waPartial))
+        val waBadge = AutonomousStrategyPlanner.buildServiceBadges(waPartial, null, profile)
+            .first { it.category == "whatsapp" }
+        assertEquals("dpi_tls", waBadge.status)
+
+        // Telegram HTML web passing while DC IP and WS are blocked -> NEVER false green!
+        val tgWebOnly = AvailabilityDiagReportDto(
+            ok = true,
+            mode = AvailabilityDiagMode.FULL,
+            elapsedMs = 3000,
+            summary = AvailabilityDiagSummaryDto(baseInternetOk = true, directOkCount = 1, blockedCount = 2),
+            targets = listOf(
+                ServiceTargetReportDto(
+                    id = "pack_base_telegram",
+                    category = "telegram",
+                    label = "Telegram DC",
+                    host = "149.154.167.50",
+                    port = 443,
+                    status = ServiceCheckStatus.IP_TCP_BLOCKED,
+                    profileId = "pack_base",
+                    serviceId = "telegram",
+                ),
+                ServiceTargetReportDto(
+                    id = "pack_base_telegram_2",
+                    category = "telegram",
+                    label = "Telegram WS",
+                    host = "kws2.web.telegram.org",
+                    port = 443,
+                    status = ServiceCheckStatus.DPI_TLS_BLOCK,
+                    profileId = "pack_base",
+                    serviceId = "telegram",
+                ),
+                ServiceTargetReportDto(
+                    id = "pack_base_telegram_3",
+                    category = "telegram",
+                    label = "Telegram Web",
+                    host = "web.telegram.org",
+                    port = 443,
+                    status = ServiceCheckStatus.OK_DIRECT,
+                    profileId = "pack_base",
+                    serviceId = "telegram",
+                ),
+            ),
+        )
+        assertEquals(1, AutonomousStrategyPlanner.effectiveBlockedCount(tgWebOnly))
+        val tgBadge = AutonomousStrategyPlanner.buildServiceBadges(tgWebOnly, null, profile)
+            .first { it.category == "telegram" }
+        assertEquals("dpi_tls", tgBadge.status)
+
+        // PhysicalNetworkSelector rejects suspended, no-internet, and no-routable-IP candidates -> null ("none")
+        val deadCandidates = listOf(
+            CandidateNetworkInfo(
+                handle = 1L,
+                transport = "wifi",
+                isVpn = false,
+                hasInternet = true,
+                hasValidated = true,
+                isNotSuspended = false,
+                isNotRestricted = true,
+                isNotMetered = true,
+                hasRoutableIp = true,
+            ),
+            CandidateNetworkInfo(
+                handle = 2L,
+                transport = "cellular",
+                isVpn = false,
+                hasInternet = true,
+                hasValidated = true,
+                isNotSuspended = true,
+                isNotRestricted = true,
+                isNotMetered = false,
+                hasRoutableIp = false,
+            ),
+        )
+        assertNull(PhysicalNetworkSelector.selectBest(deadCandidates))
+
+        // Per-service runtime degradation isolation: 10 YouTube successes cannot wipe out 2 WhatsApp stalls
+        val prevHealth = mapOf(
+            "youtube" to ServiceRuntimeHealthDto(successCount = 5L),
+            "whatsapp" to ServiceRuntimeHealthDto(successCount = 1L),
+        )
+        val curHealth = mapOf(
+            "youtube" to ServiceRuntimeHealthDto(successCount = 15L, activeStrategy = "split1_disorder_sni"),
+            "whatsapp" to ServiceRuntimeHealthDto(
+                successCount = 1L,
+                failureCount = 2L,
+                stallCount = 2L,
+                consecutiveFailures = 2,
+                lastFailedStrategy = "raw_oob",
+            ),
+        )
+        val eval = AutonomousStrategyPlanner.evaluateServiceHealthDeltas(prevHealth, curHealth)
+        assertEquals(setOf("whatsapp"), eval.degradedCategories)
+        assertTrue(eval.newlyPenalized["whatsapp"]?.contains("raw_oob") == true)
+        assertTrue(eval.schedulerFailures >= 2)
+        assertEquals(0, eval.schedulerSuccesses)
+
+        // penalizedStrategies serializes cleanly into AvailabilityDiagRequestDto
+        val req = AutonomousStrategyPlanner.buildDiagnosticsRequest(
+            profile = profile,
+            consents = PrivacyConsentState(allowExternalCfProxyRelay = false),
+            compat = AutonomousStrategyPlanner.resolveEffectiveProbeCompat(
+                profile,
+                PrivacyConsentState(allowExternalCfProxyRelay = false),
+            ),
+            mode = AvailabilityDiagMode.FULL,
+            penalizedStrategies = eval.newlyPenalized,
+        )
+        val encoded = BootfiJson.encodeToString(org.bootfi.android.model.AvailabilityDiagRequestDto.serializer(), req)
+        assertTrue(encoded.contains("\"penalized_strategies\""))
+        assertTrue(encoded.contains("raw_oob"))
+        assertFalse(req.compatProfile.telegramCfProxyEnabled)
+        assertTrue(req.compatProfile.telegramWsBridge)
     }
 }

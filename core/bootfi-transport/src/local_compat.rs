@@ -302,6 +302,15 @@ impl DesyncStrategyCache {
         guard.insert((net_gen, key.to_string()), strat);
     }
 
+    pub fn clear_explicit_fallback(&self, net_gen: u64, key: &str) {
+        if key.is_empty() {
+            return;
+        }
+        self.explicit_fallbacks
+            .lock()
+            .remove(&(net_gen, key.to_string()));
+    }
+
     pub fn clear(&self) {
         self.sni_winners.lock().clear();
         self.winners.lock().clear();

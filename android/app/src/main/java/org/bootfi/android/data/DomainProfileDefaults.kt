@@ -177,12 +177,25 @@ object DomainProfileDefaults {
                     "wa.me",
                 ),
                 dnsPolicy = DomainDnsPolicy.CleanDoh,
+                blockQuic443 = true,
                 udpVoiceCompat = true,
                 probes = listOf(
                     DomainProbeSpec(
                         host = "web.whatsapp.com",
                         httpPath = "/favicon.ico",
                         okHttpStatuses = listOf(200, 301, 302, 304, 400),
+                    ),
+                    DomainProbeSpec(
+                        host = "mmg.whatsapp.net",
+                        httpPath = "/",
+                        okHttpStatuses = listOf(200, 400, 403, 404),
+                        checkQuic = true,
+                    ),
+                    DomainProbeSpec(
+                        host = "www.whatsapp.com",
+                        httpPath = "/",
+                        okHttpStatuses = listOf(200, 301, 302),
+                        checkBody20kb = true,
                     ),
                 ),
             ),
@@ -570,21 +583,27 @@ object DomainProfileDefaults {
                     }
                 }
                 if (dp.id == PACK_BASE_ID && dp.builtin && nextRule.id == "whatsapp") {
-                    val hasLegacyWhatsappProbe = nextRule.probes.any { p ->
-                        p.host == "web.whatsapp.com" && (p.httpPath == "/" || 400 !in p.okHttpStatuses)
+                    val canonicalWa = canonicalBase.rules.first { it.id == "whatsapp" }
+                    val updatedProbes = nextRule.probes.map { p ->
+                        if (p.host == "web.whatsapp.com" && (p.httpPath == "/" || 400 !in p.okHttpStatuses)) {
+                            p.copy(
+                                httpPath = "/favicon.ico",
+                                okHttpStatuses = listOf(200, 301, 302, 304, 400),
+                            )
+                        } else {
+                            p
+                        }
+                    }.toMutableList()
+                    if (updatedProbes.none { it.host.equals("mmg.whatsapp.net", ignoreCase = true) }) {
+                        canonicalWa.probes.firstOrNull { it.host == "mmg.whatsapp.net" }?.let { updatedProbes.add(it) }
                     }
-                    if (hasLegacyWhatsappProbe) {
+                    if (updatedProbes.none { it.host.equals("www.whatsapp.com", ignoreCase = true) }) {
+                        canonicalWa.probes.firstOrNull { it.host == "www.whatsapp.com" }?.let { updatedProbes.add(it) }
+                    }
+                    if (!nextRule.blockQuic443 || updatedProbes != nextRule.probes) {
                         nextRule = nextRule.copy(
-                            probes = nextRule.probes.map { p ->
-                                if (p.host == "web.whatsapp.com") {
-                                    p.copy(
-                                        httpPath = "/favicon.ico",
-                                        okHttpStatuses = listOf(200, 301, 302, 304, 400),
-                                    )
-                                } else {
-                                    p
-                                }
-                            },
+                            blockQuic443 = true,
+                            probes = updatedProbes,
                         )
                     }
                 }

@@ -686,3 +686,46 @@ fn is_private_or_lan_ip_blocks_zero_net_v4_mapped_and_nat64_lan_addresses() {
     )));
     assert!(!is_private_or_lan_ip(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))));
 }
+
+#[test]
+fn network_none_and_backward_compat_diag_schemas_deserialize() -> Result<(), serde_json::Error> {
+    let none_json = serde_json::to_string(&NetworkTransportKind::None)?;
+    assert_eq!(none_json, "\"none\"");
+    assert_eq!(
+        serde_json::from_str::<NetworkTransportKind>("\"none\"")?,
+        NetworkTransportKind::None
+    );
+
+    // Older AvailabilityDiagRequest JSON without penalized_strategies still parses cleanly.
+    let legacy_req: AvailabilityDiagRequest = serde_json::from_str(r#"{"mode":"quick"}"#)?;
+    assert!(legacy_req.penalized_strategies.is_empty());
+
+    // Newer penalized_strategies roundtrips cleanly.
+    let mut with_pen = AvailabilityDiagRequest::default();
+    with_pen
+        .penalized_strategies
+        .insert("whatsapp".to_string(), vec!["raw_oob".to_string()]);
+    let round: AvailabilityDiagRequest = serde_json::from_str(&serde_json::to_string(&with_pen)?)?;
+    assert_eq!(
+        round.penalized_strategies.get("whatsapp"),
+        Some(&vec!["raw_oob".to_string()])
+    );
+
+    // Older DiagnosticSnapshot JSON without service_health deserializes with empty map.
+    let legacy_snap_json = serde_json::json!({
+        "session_id": 1,
+        "active": true,
+        "network_generation": 2,
+        "policy_version": 3,
+        "network_identity": "abcd1234abcd1234",
+        "active_flows": 0,
+        "blocked_flows": 0,
+        "total_up_bytes": 0,
+        "total_down_bytes": 0,
+        "nodes": {},
+        "recent_events": []
+    });
+    let snap: DiagnosticSnapshot = serde_json::from_value(legacy_snap_json)?;
+    assert!(snap.service_health.is_empty());
+    Ok(())
+}

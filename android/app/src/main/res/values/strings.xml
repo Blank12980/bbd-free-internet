@@ -812,6 +812,7 @@
     <string name="autotune_stage_verify">Verifying active strategies…</string>
     <string name="autotune_stage_external_nodes">Testing external proxies &amp; relays…</string>
     <string name="autotune_stage_cf_proxy">Testing Telegram CF relay…</string>
+    <string name="autotune_badge_runtime_degraded">failing · retrying</string>
     <string name="svc_detail_root_cause_fmt">Root cause: %1$s</string>
     <string name="service_root_cause_outage">Origin returned HTTP 5xx (service-side outage). Active bypass strategy was kept intact.</string>
 

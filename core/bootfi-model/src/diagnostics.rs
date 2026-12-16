@@ -32,6 +32,8 @@ pub struct AvailabilityDiagRequest {
     pub allow_smart_dns: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cached_desync_hint: Option<TcpDesyncMode>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub penalized_strategies: BTreeMap<String, Vec<String>>,
 }
 
 /// High-level diagnostic verdict for an individual probed domain or IP target.

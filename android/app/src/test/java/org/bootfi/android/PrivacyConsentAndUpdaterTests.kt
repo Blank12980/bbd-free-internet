@@ -33,6 +33,7 @@ import org.bootfi.android.model.PrivacyConsentState
 import org.bootfi.android.model.ProfileLoadResult
 import org.bootfi.android.model.TcpDesyncMode
 import org.bootfi.android.model.ValidationReportDto
+import org.bootfi.android.service.AutonomousStrategyPlanner
 import org.bootfi.android.ui.UpdateNotificationPolicy
 import java.io.File
 import java.nio.file.Files
@@ -491,5 +492,29 @@ class PrivacyConsentAndUpdaterTests {
             GitHubAssetDto(name = "BootFI.apk", downloadUrl = "https://github.com/a/b/BootFI.apk"),
         )
         assertEquals("BootFI.apk", GitHubUpdater.selectReleaseApkAsset(fallbackSingle)?.name)
+    }
+
+    @Test
+    fun t22_diagnosticsRequestEnforcesCfProxyConsentParityWithRuntimeProfile() {
+        val rawProfile = BootfiDefaultPresets.defaultServicesProfile()
+        // Raw default messengers compat still defaults telegramCfProxyEnabled=true in model,
+        // so with allowExternalCfProxyRelay=false diagnostics MUST mask both compatProfile and nodes.
+        val deniedConsent = PrivacyConsentState(allowExternalCfProxyRelay = false)
+        val compatDenied = AutonomousStrategyPlanner.resolveEffectiveProbeCompat(rawProfile, deniedConsent)
+        assertFalse(compatDenied.telegramCfProxyEnabled)
+        assertTrue(compatDenied.telegramWsBridge)
+
+        val reqDenied = AutonomousStrategyPlanner.buildDiagnosticsRequest(
+            profile = rawProfile,
+            consents = deniedConsent,
+            compat = NodeKind.LocalCompat(telegramCfProxyEnabled = true, telegramWsBridge = true),
+            mode = org.bootfi.android.model.AvailabilityDiagMode.FULL,
+        )
+        assertFalse(reqDenied.compatProfile.telegramCfProxyEnabled)
+
+        val allowedConsent = PrivacyConsentState(allowExternalCfProxyRelay = true)
+        val compatAllowed = AutonomousStrategyPlanner.resolveEffectiveProbeCompat(rawProfile, allowedConsent)
+        assertTrue(compatAllowed.telegramCfProxyEnabled)
+        assertTrue(compatAllowed.telegramWsBridge)
     }
 }

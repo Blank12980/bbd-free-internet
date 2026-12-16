@@ -12,7 +12,7 @@ use bootfi_model::{
     FailureClass, FlowKey, IpFamily, LanPolicy, LocalCompatProfile, NetworkGeneration,
     NetworkState, NodeConfig, NodeHealthState, NodeId, NodeKind, PolicyVersion,
     PreviewRouteRequest, PreviewRouteResponse, ProfileConfig, QualityProfile, RulePrecedenceMode,
-    SecretBundle, SessionId, TcpDesyncMode, TransportProto,
+    SecretBundle, ServiceRuntimeHealth, SessionId, TcpDesyncMode, TransportProto,
 };
 use bootfi_policy::{
     evaluate_policy, normalize_domain, preview_route_with_engine, resolve_precedence_for_flow,
@@ -23,21 +23,22 @@ use bootfi_transport::{
     bind_udp_protected, build_dns_error_response, build_dns_nodata_response, classify_sni_category,
     connect_tcp_protected, connect_tcp_protected_with_opts, connect_wss_tcp_relay,
     dns_response_rcode, extract_dns_answers, extract_dns_min_ttl, extract_tls_sni_host,
-    has_dns_rebinding_answer, http_connect, https_connect, is_google_gfe_eligible_host,
-    is_quic_443_datagram, is_telegram_dc_ip, parse_and_patch_mtproto_init, parse_dns_question,
-    resolve_dns_doh, resolve_dns_doh_desync, resolve_dns_doh_over_stream, resolve_dns_dot,
-    resolve_dns_dot_over_stream, resolve_dns_tcp_over_stream, resolve_dns_udp,
-    resolve_sni_override_mode, resolve_strategy, restore_tcp_window_clamp, send_udp_with_compat,
-    socks5_connect, socks5_udp_associate, strategy_tcp_mss, strategy_tcp_window_clamp,
-    telegram_dc_mtproto_fallback_addrs, telegram_ip_to_dc, tls_client_hello_expected_len,
-    write_tcp_initial_with_compat, write_tcp_initial_with_strategy, DesyncStrategy,
-    DesyncStrategyCache, DnsCacheKey, GoogleGfeFallbackCache, IsolatedDnsCache,
-    MtprotoAbridgedSplitter, ProxyAuth, ProxyTarget, SharedProtector, TelegramWsEvent,
-    TelegramWsFailCache, TelegramWsStream, TlsClientProfile, TransportError, WireGuardTunnel,
-    AUTO_CHAIN, WIN_CLAMP_RESTORE_BYTES,
+    global_cf_proxy_pool, has_dns_rebinding_answer, http_connect, https_connect,
+    is_google_gfe_eligible_host, is_quic_443_datagram, is_telegram_dc_ip,
+    parse_and_patch_mtproto_init, parse_dns_question, resolve_dns_doh, resolve_dns_doh_desync,
+    resolve_dns_doh_over_stream, resolve_dns_dot, resolve_dns_dot_over_stream,
+    resolve_dns_tcp_over_stream, resolve_dns_udp, resolve_sni_override_mode, resolve_strategy,
+    restore_tcp_window_clamp, send_udp_with_compat, socks5_connect, socks5_udp_associate,
+    strategy_name, strategy_tcp_mss, strategy_tcp_window_clamp, telegram_dc_mtproto_fallback_addrs,
+    telegram_ip_to_dc, tls_client_hello_expected_len, write_tcp_initial_with_compat,
+    write_tcp_initial_with_strategy, CfFailureKind, DesyncStrategy, DesyncStrategyCache,
+    DnsCacheKey, GoogleGfeFallbackCache, IsolatedDnsCache, MtprotoAbridgedSplitter, ProxyAuth,
+    ProxyTarget, SharedProtector, TelegramWsEvent, TelegramWsFailCache, TelegramWsStream,
+    TlsClientProfile, TransportError, WireGuardTunnel, WsRouteWinner, AUTO_CHAIN,
+    WIN_CLAMP_RESTORE_BYTES,
 };
 use parking_lot::Mutex;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -143,6 +144,15 @@ enum TelemetryMsg {
         up_bytes: u64,
         down_bytes: u64,
         is_one_way: bool,
+        failure: Option<FailureClass>,
+    },
+    ServiceHealthUpdate {
+        service_category: &'static str,
+        strategy_name: Option<String>,
+        failed_explicit_strategy: Option<String>,
+        down_bytes: u64,
+        midstream_stall: bool,
+        used_fallback: bool,
         failure: Option<FailureClass>,
     },
     UdpNatClosed(FlowKey),
@@ -464,6 +474,7 @@ struct SessionState {
     queue_drop_full: u64,
     queue_drop_closed: u64,
     dns_failed_flows: Arc<AtomicU64>,
+    service_health: BTreeMap<String, ServiceRuntimeHealth>,
     protector: SharedProtector,
     owner_resolver: Arc<dyn OwnerResolver>,
     event_sink: Arc<dyn EventSink>,
@@ -632,6 +643,7 @@ impl SessionState {
             queue_drop_full: self.queue_drop_full,
             queue_drop_closed: self.queue_drop_closed,
             dns_failed_flows: self.dns_failed_flows.load(Ordering::Relaxed),
+            service_health: self.service_health.clone(),
         }
     }
 
@@ -1038,6 +1050,10 @@ impl SessionState {
                 AppOwner::Known { package_name, .. }
                     if self.profile.app_rules.contains_key(package_name)
             );
+        let owner_pkg = match &owner {
+            AppOwner::Known { package_name, .. } => Some(package_name.clone()),
+            _ => None,
+        };
         if has_enabled_domain_profiles && !explicit_app_rule_wins {
             self.spawn_domain_aware_tcp_flow(
                 flow_key,
@@ -1052,6 +1068,7 @@ impl SessionState {
         } else {
             self.spawn_tcp_upstream_bridge(
                 flow_key,
+                owner_pkg,
                 candidate_configs,
                 quality,
                 to_up_rx,
@@ -1737,6 +1754,7 @@ impl SessionState {
     fn spawn_tcp_upstream_bridge(
         &self,
         flow_key: FlowKey,
+        app_pkg: Option<String>,
         candidates: Vec<(NodeConfig, IpFamily)>,
         quality: QualityProfile,
         mut to_upstream_rx: mpsc::Receiver<Vec<u8>>,
@@ -1769,6 +1787,7 @@ impl SessionState {
                         compat,
                         eff_family,
                         dst_sa,
+                        app_pkg,
                         quality,
                         timeout,
                         &extra_roots,
@@ -2308,6 +2327,11 @@ impl SessionState {
 
                 let mut target_node_id: Option<&str> = None;
                 let mut compat_override: Option<LocalCompatProfile> = None;
+                let domain_rule_id = Some(dm.rule.id.clone());
+                let owner_pkg = match &owner {
+                    AppOwner::Known { package_name, .. } => Some(package_name.clone()),
+                    _ => None,
+                };
 
                 match &dm.rule.action {
                     DomainRouteAction::Direct => {
@@ -2449,6 +2473,8 @@ impl SessionState {
                         c,
                         default_family,
                         dst_sa,
+                        owner_pkg,
+                        domain_rule_id,
                         quality,
                         attempt_timeout,
                         started,
@@ -2475,11 +2501,17 @@ impl SessionState {
 
             // Default fallback to standard candidate chain with already-read `initial`.
             if let NodeKind::LocalCompat(compat) = default_node.kind.clone() {
+                let owner_pkg = match &owner {
+                    AppOwner::Known { package_name, .. } => Some(package_name.clone()),
+                    _ => None,
+                };
                 continue_local_compat_tcp_with_initial(
                     default_node,
                     compat,
                     default_family,
                     dst_sa,
+                    owner_pkg,
+                    None,
                     quality,
                     attempt_timeout,
                     started,
@@ -4457,12 +4489,129 @@ async fn connect_tcp_with_fallbacks_inner(
     }
 }
 
+fn classify_flow_service(
+    sni: Option<&str>,
+    dst_ip: IpAddr,
+    app_pkg: Option<&str>,
+    domain_rule_id: Option<&str>,
+) -> Option<&'static str> {
+    if let Some(rule_id) = domain_rule_id {
+        match rule_id {
+            "youtube" => return Some("youtube"),
+            "telegram" => return Some("telegram"),
+            "discord" => return Some("discord"),
+            "whatsapp" => return Some("whatsapp"),
+            _ => {}
+        }
+    }
+    if is_telegram_dc_ip(dst_ip) {
+        return Some("telegram");
+    }
+    if let Some(host) = sni {
+        if let cat @ ("youtube" | "telegram" | "discord" | "whatsapp") = classify_sni_category(host)
+        {
+            return Some(cat);
+        }
+    }
+    if let Some(pkg) = app_pkg {
+        let p = pkg.trim().to_ascii_lowercase();
+        if p.starts_with("com.google.android.youtube")
+            || (p.contains("revanced") && p.contains("youtube"))
+        {
+            return Some("youtube");
+        }
+        if p.starts_with("org.telegram")
+            || p.starts_with("org.thunderdog.challegram")
+            || p.starts_with("tw.nekomimi.nekogram")
+            || p.starts_with("xyz.nextalone.nagram")
+        {
+            return Some("telegram");
+        }
+        if p.starts_with("com.discord") {
+            return Some("discord");
+        }
+        if p.starts_with("com.whatsapp") {
+            return Some("whatsapp");
+        }
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_service_health_update(
+    map: &mut BTreeMap<String, ServiceRuntimeHealth>,
+    service_category: &'static str,
+    strategy_name: Option<String>,
+    failed_explicit_strategy: Option<String>,
+    down_bytes: u64,
+    midstream_stall: bool,
+    used_fallback: bool,
+    failure: Option<FailureClass>,
+) {
+    if matches!(
+        failure,
+        Some(FailureClass::ClientCancelled | FailureClass::PolicyDenied)
+    ) {
+        return;
+    }
+    let entry = map.entry(service_category.to_string()).or_default();
+    if used_fallback {
+        entry.fallback_count = entry.fallback_count.saturating_add(1);
+        if let Some(ref fs) = failed_explicit_strategy {
+            entry.last_failed_strategy = Some(fs.clone());
+        }
+    }
+    if failure.is_some() || midstream_stall {
+        entry.failure_count = entry.failure_count.saturating_add(1);
+        if midstream_stall {
+            entry.stall_count = entry.stall_count.saturating_add(1);
+        }
+        entry.consecutive_failures = entry.consecutive_failures.saturating_add(1);
+        if let Some(sn) = failed_explicit_strategy.or(strategy_name) {
+            entry.last_failed_strategy = Some(sn);
+        }
+    } else if down_bytes > 0 && !used_fallback {
+        entry.success_count = entry.success_count.saturating_add(1);
+        entry.consecutive_failures = 0;
+        if let Some(sn) = strategy_name {
+            entry.active_strategy = Some(sn);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn emit_service_health_update(
+    tel_tx: &mpsc::Sender<TelemetryMsg>,
+    service_category: Option<&'static str>,
+    strategy_name: Option<String>,
+    failed_explicit_strategy: Option<String>,
+    down_bytes: u64,
+    midstream_stall: bool,
+    used_fallback: bool,
+    failure: Option<FailureClass>,
+) {
+    if let Some(cat) = service_category {
+        let _ = tel_tx
+            .send(TelemetryMsg::ServiceHealthUpdate {
+                service_category: cat,
+                strategy_name,
+                failed_explicit_strategy,
+                down_bytes,
+                midstream_stall,
+                used_fallback,
+                failure,
+            })
+            .await;
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_local_compat_tcp_flow(
     node: NodeConfig,
     compat: LocalCompatProfile,
     eff_family: IpFamily,
     dst_sa: SocketAddr,
+    app_pkg: Option<String>,
     quality: QualityProfile,
     timeout: Duration,
     extra_roots: &[Vec<u8>],
@@ -4535,7 +4684,7 @@ async fn run_local_compat_tcp_flow(
             match connect_tcp_protected(dst_sa, attempt_timeout, protector.as_ref(), true).await {
                 Ok(mut s) => {
                     let rtt = started.elapsed().as_millis() as u32;
-                    let (up_b, down_b, failure) = pump_tcp_stream_inner(
+                    let (up_b, down_b, failure, _) = pump_tcp_stream_inner(
                         &mut s,
                         &mut to_upstream_rx,
                         &from_upstream_tx,
@@ -4602,6 +4751,8 @@ async fn run_local_compat_tcp_flow(
         compat,
         eff_family,
         dst_sa,
+        app_pkg,
+        None,
         quality,
         attempt_timeout,
         started,
@@ -4630,6 +4781,8 @@ async fn continue_local_compat_tcp_with_initial(
     compat: LocalCompatProfile,
     eff_family: IpFamily,
     dst_sa: SocketAddr,
+    app_pkg: Option<String>,
+    domain_rule_id: Option<String>,
     quality: QualityProfile,
     attempt_timeout: Duration,
     started: Instant,
@@ -4694,6 +4847,16 @@ async fn continue_local_compat_tcp_with_initial(
                     if direct_tcp_blocked {
                         tg_ws_cache.mark_direct_blocked(ngen, Duration::from_secs(120));
                     }
+                    let winner_cf_domain = match &winner {
+                        WsRouteWinner::CfProxy { domain, .. } => Some(domain.clone()),
+                        _ => None,
+                    };
+                    let winner_label = match &winner {
+                        WsRouteWinner::CfProxy { use_tls: false, .. } => "cf_ws80".to_string(),
+                        WsRouteWinner::CfProxy { use_tls: true, .. } => "cf_ws443".to_string(),
+                        WsRouteWinner::CustomRelay { .. } => "ws_relay".to_string(),
+                        WsRouteWinner::Direct { .. } => "ws_direct".to_string(),
+                    };
                     tg_ws_cache.record_success(ngen, mtproto.dc_id, mtproto.is_media);
                     tg_ws_cache.record_winner(ngen, mtproto.dc_id, winner);
                     let mut init_ok = ws.send_binary(&mtproto.patched_init[..64]).await.is_ok();
@@ -4721,6 +4884,32 @@ async fn continue_local_compat_tcp_with_initial(
                             pre_up_bytes,
                         )
                         .await;
+                        if ws_down == 0
+                            || matches!(
+                                ws_fail,
+                                Some(FailureClass::BlackholeZeroDownstream | FailureClass::Network)
+                            )
+                        {
+                            tg_ws_cache.clear_winner(ngen, mtproto.dc_id);
+                            if let Some(ref cf_dom) = winner_cf_domain {
+                                global_cf_proxy_pool().record_failure(
+                                    mtproto.dc_id,
+                                    cf_dom,
+                                    CfFailureKind::Timeout,
+                                );
+                            }
+                        }
+                        emit_service_health_update(
+                            &tel_tx,
+                            Some("telegram"),
+                            Some(winner_label),
+                            None,
+                            ws_down,
+                            ws_down == 0 && ws_fail.is_some(),
+                            false,
+                            ws_fail,
+                        )
+                        .await;
                         let _ = tel_tx
                             .send(TelemetryMsg::FlowOutcome {
                                 node_id: node.id,
@@ -4739,6 +4928,39 @@ async fn continue_local_compat_tcp_with_initial(
                             .await;
                         return;
                     }
+                    if let Some(ref cf_dom) = winner_cf_domain {
+                        global_cf_proxy_pool().record_failure(
+                            mtproto.dc_id,
+                            cf_dom,
+                            CfFailureKind::WebSocket,
+                        );
+                    }
+                    emit_service_health_update(
+                        &tel_tx,
+                        Some("telegram"),
+                        Some(winner_label),
+                        None,
+                        0,
+                        false,
+                        false,
+                        Some(FailureClass::Network),
+                    )
+                    .await;
+                } else {
+                    emit_service_health_update(
+                        &tel_tx,
+                        Some("telegram"),
+                        compat
+                            .sni_strategy_map
+                            .get("telegram")
+                            .map(|m| strategy_name(resolve_strategy(*m, None)).to_string()),
+                        None,
+                        0,
+                        false,
+                        false,
+                        Some(FailureClass::NodeUnavailable),
+                    )
+                    .await;
                 }
                 tg_ws_cache.clear_winner(ngen, mtproto.dc_id);
                 tg_ws_cache.record_failure(ngen, mtproto.dc_id, mtproto.is_media);
@@ -4749,6 +4971,12 @@ async fn continue_local_compat_tcp_with_initial(
     let sni_host = extract_tls_sni_host(&initial);
     let is_tls_hello = tls_client_hello_expected_len(&initial).is_some();
     let is_tg_dc = is_telegram_dc_ip(dst_sa.ip());
+    let svc_cat = classify_flow_service(
+        sni_host.as_deref(),
+        dst_sa.ip(),
+        app_pkg.as_deref(),
+        domain_rule_id.as_deref(),
+    );
     let sni_group = sni_host
         .as_deref()
         .map(classify_sni_category)
@@ -4895,7 +5123,7 @@ async fn continue_local_compat_tcp_with_initial(
                     }
 
                     let rtt = started.elapsed().as_millis() as u32;
-                    let (total_up, total_down, failure) = pump_tcp_stream_inner(
+                    let (total_up, total_down, failure, midstream_stall) = pump_tcp_stream_inner(
                         &mut s,
                         &mut to_upstream_rx,
                         &from_upstream_tx,
@@ -4907,11 +5135,24 @@ async fn continue_local_compat_tcp_with_initial(
                         pending_clamp,
                     )
                     .await;
-                    if matches!(failure, Some(FailureClass::BlackholeZeroDownstream)) {
+                    if midstream_stall
+                        || matches!(failure, Some(FailureClass::BlackholeZeroDownstream))
+                    {
                         if let Some(strat_idx) = strat_idx_opt {
                             desync_cache.advance_for_flow(ngen, dst_sa.ip(), cache_key, strat_idx);
                         }
                     }
+                    emit_service_health_update(
+                        &tel_tx,
+                        svc_cat,
+                        strat_opt.map(|st| strategy_name(st).to_string()),
+                        None,
+                        total_down,
+                        midstream_stall,
+                        false,
+                        failure,
+                    )
+                    .await;
                     let _ = tel_tx
                         .send(TelemetryMsg::FlowOutcome {
                             node_id: node.id,
@@ -4953,6 +5194,8 @@ async fn continue_local_compat_tcp_with_initial(
 
         let _ = from_upstream_tx.send(Vec::new()).await;
         wake.notify_one();
+        emit_service_health_update(&tel_tx, svc_cat, None, None, 0, false, false, last_failure)
+            .await;
         let _ = tel_tx
             .send(TelemetryMsg::FlowOutcome {
                 node_id: node.id,
@@ -4974,6 +5217,7 @@ async fn continue_local_compat_tcp_with_initial(
 
     // Explicit non-Auto LocalCompat mode (or per-SNI override): bounded TLS fallback if explicit mode fails.
     let explicit_strat = resolve_strategy(effective_mode, None);
+    let explicit_strat_name = strategy_name(explicit_strat).to_string();
     if !is_tls_hello {
         let explicit_mss = strategy_tcp_mss(explicit_strat, &compat);
         let explicit_win_clamp = strategy_tcp_window_clamp(explicit_strat);
@@ -4997,6 +5241,17 @@ async fn continue_local_compat_tcp_with_initial(
                 {
                     let _ = from_upstream_tx.send(Vec::new()).await;
                     wake.notify_one();
+                    emit_service_health_update(
+                        &tel_tx,
+                        svc_cat,
+                        Some(explicit_strat_name.clone()),
+                        Some(explicit_strat_name),
+                        0,
+                        false,
+                        false,
+                        Some(FailureClass::Network),
+                    )
+                    .await;
                     let _ = tel_tx
                         .send(TelemetryMsg::FlowOutcome {
                             node_id: node.id,
@@ -5040,7 +5295,7 @@ async fn continue_local_compat_tcp_with_initial(
                     }
                 }
                 let rtt = started.elapsed().as_millis() as u32;
-                let (total_up, total_down, failure) = pump_tcp_stream_inner(
+                let (total_up, total_down, failure, midstream_stall) = pump_tcp_stream_inner(
                     &mut s,
                     &mut to_upstream_rx,
                     &from_upstream_tx,
@@ -5050,6 +5305,21 @@ async fn continue_local_compat_tcp_with_initial(
                     pre_up_bytes,
                     initial_down_bytes,
                     pending_clamp,
+                )
+                .await;
+                emit_service_health_update(
+                    &tel_tx,
+                    svc_cat,
+                    Some(explicit_strat_name.clone()),
+                    if failure.is_some() || midstream_stall {
+                        Some(explicit_strat_name)
+                    } else {
+                        None
+                    },
+                    total_down,
+                    midstream_stall,
+                    false,
+                    failure,
                 )
                 .await;
                 let _ = tel_tx
@@ -5072,6 +5342,18 @@ async fn continue_local_compat_tcp_with_initial(
             Err(e) => {
                 let _ = from_upstream_tx.send(Vec::new()).await;
                 wake.notify_one();
+                let fc = e.failure_class();
+                emit_service_health_update(
+                    &tel_tx,
+                    svc_cat,
+                    Some(explicit_strat_name.clone()),
+                    Some(explicit_strat_name),
+                    0,
+                    false,
+                    false,
+                    Some(fc),
+                )
+                .await;
                 let _ = tel_tx
                     .send(TelemetryMsg::FlowOutcome {
                         node_id: node.id,
@@ -5085,7 +5367,7 @@ async fn continue_local_compat_tcp_with_initial(
                         up_bytes: pre_up_bytes,
                         down_bytes: 0,
                         is_one_way: false,
-                        failure: Some(e.failure_class()),
+                        failure: Some(fc),
                     })
                     .await;
             }
@@ -5206,16 +5488,41 @@ async fn continue_local_compat_tcp_with_initial(
                             return;
                         }
                         let rtt = started.elapsed().as_millis() as u32;
-                        let (total_up, total_down, failure) = pump_tcp_stream_inner(
-                            &mut s,
-                            &mut to_upstream_rx,
-                            &from_upstream_tx,
-                            &wake,
-                            None,
-                            false,
-                            pre_up_bytes,
-                            n as u64,
-                            pending_clamp,
+                        let (total_up, total_down, failure, midstream_stall) =
+                            pump_tcp_stream_inner(
+                                &mut s,
+                                &mut to_upstream_rx,
+                                &from_upstream_tx,
+                                &wake,
+                                None,
+                                false,
+                                pre_up_bytes,
+                                n as u64,
+                                pending_clamp,
+                            )
+                            .await;
+                        if (midstream_stall || failure.is_some())
+                            && (cached_fb.is_some() || cand != Some(explicit_strat))
+                        {
+                            desync_cache.clear_explicit_fallback(ngen, &flow_cache_key);
+                        }
+                        let used_fallback = cand != Some(explicit_strat);
+                        let cand_name = cand.map(|s| strategy_name(s).to_string());
+                        let failed_explicit =
+                            if used_fallback || failure.is_some() || midstream_stall {
+                                Some(explicit_strat_name.clone())
+                            } else {
+                                None
+                            };
+                        emit_service_health_update(
+                            &tel_tx,
+                            svc_cat,
+                            cand_name,
+                            failed_explicit,
+                            total_down,
+                            midstream_stall,
+                            used_fallback,
+                            failure,
                         )
                         .await;
                         let _ = tel_tx
@@ -5250,19 +5557,31 @@ async fn continue_local_compat_tcp_with_initial(
 
         if !expanded_fallbacks {
             expanded_fallbacks = true;
-            let extras: [Option<DesyncStrategy>; 4] = if saw_tls_fatal {
+            let extras: [Option<DesyncStrategy>; 10] = if saw_tls_fatal {
                 [
                     None,
-                    Some(DesyncStrategy::RawSplitSni),
-                    Some(DesyncStrategy::MultiSplitSniTlsRec),
+                    Some(DesyncStrategy::Split1DisorderSni),
+                    Some(DesyncStrategy::Disorder1TlsRecSni),
                     Some(DesyncStrategy::RawMultiSplitSni),
+                    Some(DesyncStrategy::MssSplitSni),
+                    Some(DesyncStrategy::MultiSplitSniTlsRec),
+                    Some(DesyncStrategy::RawSplitSni),
+                    Some(DesyncStrategy::Split1OobSni),
+                    Some(DesyncStrategy::RawOobSni),
+                    Some(DesyncStrategy::WinClampMssDisorder),
                 ]
             } else {
                 [
-                    Some(DesyncStrategy::RawSplitSni),
-                    None,
-                    Some(DesyncStrategy::MultiSplitSniTlsRec),
+                    Some(DesyncStrategy::Split1DisorderSni),
+                    Some(DesyncStrategy::Disorder1TlsRecSni),
                     Some(DesyncStrategy::RawMultiSplitSni),
+                    Some(DesyncStrategy::MssSplitSni),
+                    Some(DesyncStrategy::MultiSplitSniTlsRec),
+                    Some(DesyncStrategy::RawSplitSni),
+                    Some(DesyncStrategy::Split1OobSni),
+                    Some(DesyncStrategy::RawOobSni),
+                    Some(DesyncStrategy::WinClampMssDisorder),
+                    None,
                 ]
             };
             for extra in extras {
@@ -5273,8 +5592,20 @@ async fn continue_local_compat_tcp_with_initial(
         }
     }
 
+    desync_cache.clear_explicit_fallback(ngen, &flow_cache_key);
     let _ = from_upstream_tx.send(Vec::new()).await;
     wake.notify_one();
+    emit_service_health_update(
+        &tel_tx,
+        svc_cat,
+        Some(explicit_strat_name.clone()),
+        Some(explicit_strat_name),
+        0,
+        false,
+        tried.iter().any(|c| *c != Some(explicit_strat)),
+        last_failure,
+    )
+    .await;
     let _ = tel_tx
         .send(TelemetryMsg::FlowOutcome {
             node_id: node.id,
@@ -5357,12 +5688,22 @@ async fn pump_telegram_ws_stream(
                         let _ = ws.send_close(&payload).await;
                         let _ = from_upstream.send(Vec::new()).await;
                         wake.notify_one();
-                        return (up_bytes, down_bytes, None);
+                        let fail = if down_bytes == 0 {
+                            Some(FailureClass::BlackholeZeroDownstream)
+                        } else {
+                            None
+                        };
+                        return (up_bytes, down_bytes, fail);
                     }
                     Ok(TelegramWsEvent::Eof) => {
                         let _ = from_upstream.send(Vec::new()).await;
                         wake.notify_one();
-                        return (up_bytes, down_bytes, None);
+                        let fail = if down_bytes == 0 {
+                            Some(FailureClass::BlackholeZeroDownstream)
+                        } else {
+                            None
+                        };
+                        return (up_bytes, down_bytes, fail);
                     }
                     Err(_) => {
                         let _ = from_upstream.send(Vec::new()).await;
@@ -5380,7 +5721,12 @@ async fn pump_telegram_ws_stream(
                 if last_activity_at.elapsed() >= idle_limit {
                     let _ = from_upstream.send(Vec::new()).await;
                     wake.notify_one();
-                    return (up_bytes, down_bytes, None);
+                    let fail = if down_bytes == 0 {
+                        Some(FailureClass::BlackholeZeroDownstream)
+                    } else {
+                        None
+                    };
+                    return (up_bytes, down_bytes, fail);
                 }
             }
         }
@@ -5394,7 +5740,7 @@ async fn pump_tcp_stream(
     wake: &Notify,
     compat: Option<&bootfi_model::LocalCompatProfile>,
 ) -> (u64, u64, Option<FailureClass>) {
-    pump_tcp_stream_inner(
+    let (up, down, fail, _) = pump_tcp_stream_inner(
         stream,
         to_upstream,
         from_upstream,
@@ -5405,7 +5751,8 @@ async fn pump_tcp_stream(
         0,
         None,
     )
-    .await
+    .await;
+    (up, down, fail)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5419,13 +5766,14 @@ async fn pump_tcp_stream_inner(
     initial_up: u64,
     initial_down: u64,
     mut restore_clamp_at_bytes: Option<u64>,
-) -> (u64, u64, Option<FailureClass>) {
+) -> (u64, u64, Option<FailureClass>, bool) {
     let mut up_bytes = initial_up;
     let mut down_bytes = initial_down;
     let mut client_done = false;
     let mut rx_buf = vec![0u8; 32_768];
     let mut last_down_at = Instant::now();
     let mut last_activity_at = Instant::now();
+    let mut unanswered_up_since: Option<Instant> = None;
     let mut watchdog = tokio::time::interval(Duration::from_secs(2));
 
     loop {
@@ -5439,6 +5787,9 @@ async fn pump_tcp_stream_inner(
                     Some(data) => {
                         up_bytes = up_bytes.saturating_add(data.len() as u64);
                         last_activity_at = Instant::now();
+                        if unanswered_up_since.is_none() {
+                            unanswered_up_since = Some(Instant::now());
+                        }
                         let res = if first_write {
                             first_write = false;
                             if let Some(c) = compat {
@@ -5462,7 +5813,8 @@ async fn pump_tcp_stream_inner(
                         if res.is_err() {
                             let _ = from_upstream.send(Vec::new()).await;
                             wake.notify_one();
-                            return (up_bytes, down_bytes, Some(FailureClass::Network));
+                            let mid_stall = down_bytes > 0 && down_bytes <= 24_576;
+                            return (up_bytes, down_bytes, Some(FailureClass::Network), mid_stall);
                         }
                     }
                     None => {
@@ -5476,7 +5828,7 @@ async fn pump_tcp_stream_inner(
                     Ok(0) => {
                         let _ = from_upstream.send(Vec::new()).await;
                         wake.notify_one();
-                        return (up_bytes, down_bytes, None);
+                        return (up_bytes, down_bytes, None, false);
                     }
                     Ok(n) => {
                         down_bytes = down_bytes.saturating_add(n as u64);
@@ -5486,18 +5838,27 @@ async fn pump_tcp_stream_inner(
                                 restore_clamp_at_bytes = None;
                             }
                         }
+                        unanswered_up_since = None;
                         last_down_at = Instant::now();
                         last_activity_at = Instant::now();
                         let send_err = from_upstream.send(rx_buf[..n].to_vec()).await.is_err();
                         wake.notify_one();
                         if send_err {
-                            return (up_bytes, down_bytes, Some(FailureClass::ClientCancelled));
+                            return (up_bytes, down_bytes, Some(FailureClass::ClientCancelled), false);
                         }
                     }
                     Err(_) => {
                         let _ = from_upstream.send(Vec::new()).await;
                         wake.notify_one();
-                        return (up_bytes, down_bytes, Some(FailureClass::Network));
+                        let mid_stall = down_bytes > 0
+                            && down_bytes <= 24_576
+                            && unanswered_up_since.is_some();
+                        let fc = if mid_stall {
+                            FailureClass::BlackholeZeroDownstream
+                        } else {
+                            FailureClass::Network
+                        };
+                        return (up_bytes, down_bytes, Some(fc), mid_stall);
                     }
                 }
             }
@@ -5508,7 +5869,17 @@ async fn pump_tcp_stream_inner(
                 {
                     let _ = from_upstream.send(Vec::new()).await;
                     wake.notify_one();
-                    return (up_bytes, down_bytes, Some(FailureClass::BlackholeZeroDownstream));
+                    return (up_bytes, down_bytes, Some(FailureClass::BlackholeZeroDownstream), false);
+                }
+                if down_bytes > 0
+                    && down_bytes <= 24_576
+                    && !client_done
+                    && unanswered_up_since
+                        .is_some_and(|since| since.elapsed() >= Duration::from_secs(12))
+                {
+                    let _ = from_upstream.send(Vec::new()).await;
+                    wake.notify_one();
+                    return (up_bytes, down_bytes, Some(FailureClass::BlackholeZeroDownstream), true);
                 }
                 let idle_limit = if client_done {
                     TCP_HALF_CLOSE_TIMEOUT
@@ -5518,7 +5889,7 @@ async fn pump_tcp_stream_inner(
                 if last_activity_at.elapsed() >= idle_limit {
                     let _ = from_upstream.send(Vec::new()).await;
                     wake.notify_one();
-                    return (up_bytes, down_bytes, None);
+                    return (up_bytes, down_bytes, None, false);
                 }
             }
         }
@@ -5702,6 +6073,7 @@ async fn run_session_loop(
         queue_drop_full: 0,
         queue_drop_closed: 0,
         dns_failed_flows: Arc::new(AtomicU64::new(0)),
+        service_health: BTreeMap::new(),
         protector,
         owner_resolver,
         event_sink,
@@ -5808,6 +6180,9 @@ async fn run_session_loop(
                             || state.profile.rule_precedence != prev_profile.rule_precedence
                             || state.profile.domain_profiles != prev_profile.domain_profiles
                             || state.profile.smart_dns_catalog != prev_profile.smart_dns_catalog;
+                        if global_tightened || !changed_nodes.is_empty() {
+                            state.service_health.clear();
+                        }
 
                         let changed_apps: HashSet<String> = state
                             .profile
@@ -5877,8 +6252,8 @@ async fn run_session_loop(
                         state.doh_cache.clear();
                         state.domain_ip_cache.clear();
                         state.desync_cache.clear();
-                        state.desync_cache.clear();
                         state.tg_ws_cache.clear();
+                        state.service_health.clear();
                         // Tear down WireGuard sockets/flows so endpoints re-resolve & rebind to new link.
                         for (_, entry) in state.wg_tunnels.drain() {
                             entry.shutdown();
@@ -6027,6 +6402,26 @@ async fn run_session_loop(
                                 });
                             }
                         }
+                    }
+                    TelemetryMsg::ServiceHealthUpdate {
+                        service_category,
+                        strategy_name,
+                        failed_explicit_strategy,
+                        down_bytes,
+                        midstream_stall,
+                        used_fallback,
+                        failure,
+                    } => {
+                        apply_service_health_update(
+                            &mut state.service_health,
+                            service_category,
+                            strategy_name,
+                            failed_explicit_strategy,
+                            down_bytes,
+                            midstream_stall,
+                            used_fallback,
+                            failure,
+                        );
                     }
                     TelemetryMsg::UdpNatClosed(key) => {
                         state.udp_nat.remove(&key);
@@ -6728,6 +7123,7 @@ mod tests {
             queue_drop_full: 0,
             queue_drop_closed: 0,
             dns_failed_flows: Arc::new(AtomicU64::new(0)),
+            service_health: BTreeMap::new(),
             protector: Arc::new(bootfi_transport::NoopProtector),
             owner_resolver: Arc::new(TestOwner),
             event_sink: Arc::new(TestEventSink),
@@ -7264,5 +7660,113 @@ mod tests {
         .await?;
         assert!(accept_task.await?.is_ok());
         Ok(())
+    }
+
+    #[test]
+    fn classify_flow_service_maps_sni_dc_ip_and_packages() {
+        assert_eq!(
+            classify_flow_service(
+                Some("mmg.whatsapp.net"),
+                IpAddr::V4(Ipv4Addr::new(157, 240, 1, 54)),
+                None,
+                None,
+            ),
+            Some("whatsapp")
+        );
+        assert_eq!(
+            classify_flow_service(
+                None,
+                IpAddr::V4(Ipv4Addr::new(149, 154, 167, 50)),
+                None,
+                None,
+            ),
+            Some("telegram")
+        );
+        assert_eq!(
+            classify_flow_service(
+                None,
+                IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4)),
+                Some("com.whatsapp"),
+                None,
+            ),
+            Some("whatsapp")
+        );
+        assert_eq!(
+            classify_flow_service(
+                None,
+                IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4)),
+                Some("com.google.android.youtube"),
+                None,
+            ),
+            Some("youtube")
+        );
+        assert_eq!(
+            classify_flow_service(
+                Some("example.com"),
+                IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)),
+                Some("com.android.chrome"),
+                None,
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn service_runtime_health_tracks_stalls_and_fallbacks_without_wiping_failures() {
+        let mut health = BTreeMap::new();
+
+        // Explicit fallback succeeded after raw_oob failed: records fallback_count & last_failed_strategy
+        // WITHOUT incrementing success_count or wiping consecutive_failures.
+        apply_service_health_update(
+            &mut health,
+            "whatsapp",
+            Some("split1_disorder_sni".to_string()),
+            Some("raw_oob".to_string()),
+            20_000,
+            false,
+            true,
+            None,
+        );
+        let wa = health.get("whatsapp").cloned().unwrap_or_default();
+        assert_eq!(wa.fallback_count, 1);
+        assert_eq!(wa.success_count, 0);
+        assert_eq!(wa.last_failed_strategy.as_deref(), Some("raw_oob"));
+
+        // Mid-stream 16KB stall increments failure_count, stall_count, and consecutive_failures.
+        apply_service_health_update(
+            &mut health,
+            "whatsapp",
+            Some("raw_oob".to_string()),
+            Some("raw_oob".to_string()),
+            16_384,
+            true,
+            false,
+            Some(FailureClass::BlackholeZeroDownstream),
+        );
+        let wa2 = health.get("whatsapp").cloned().unwrap_or_default();
+        assert_eq!(wa2.failure_count, 1);
+        assert_eq!(wa2.stall_count, 1);
+        assert_eq!(wa2.consecutive_failures, 1);
+        assert_eq!(wa2.last_failed_strategy.as_deref(), Some("raw_oob"));
+
+        // Clean YouTube success does NOT touch WhatsApp and updates YouTube cleanly.
+        apply_service_health_update(
+            &mut health,
+            "youtube",
+            Some("raw_split".to_string()),
+            None,
+            64_000,
+            false,
+            false,
+            None,
+        );
+        let yt = health.get("youtube").cloned().unwrap_or_default();
+        assert_eq!(yt.success_count, 1);
+        assert_eq!(yt.consecutive_failures, 0);
+        assert_eq!(yt.active_strategy.as_deref(), Some("raw_split"));
+        assert_eq!(
+            health.get("whatsapp").map(|w| w.consecutive_failures),
+            Some(1)
+        );
     }
 }

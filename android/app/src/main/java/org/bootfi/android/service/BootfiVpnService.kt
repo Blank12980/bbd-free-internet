@@ -79,6 +79,7 @@ import org.bootfi.android.model.ProfileConfig
 import org.bootfi.android.model.ProfileLoadResult
 import org.bootfi.android.model.QualityEventCategory
 import org.bootfi.android.model.ScopeConfig
+import org.bootfi.android.model.ServiceRuntimeHealthDto
 import org.bootfi.android.model.StartSessionResponseDto
 import org.bootfi.android.model.StrategyControlMode
 import org.bootfi.android.model.TcpDesyncMode
@@ -179,6 +180,11 @@ class BootfiVpnService : VpnService() {
 
     @Volatile
     private var prevCompatSuccessCount = 0L
+
+    private val runtimeHealthLock = Any()
+    private var lastTrackedHealthNetGen = -1L
+    private val prevServiceHealth = mutableMapOf<String, ServiceRuntimeHealthDto>()
+    private val runtimePenalizedStrategies = mutableMapOf<String, LinkedHashSet<String>>()
 
     @Volatile
     private var lastMonitoredNetKey: String? = null
@@ -1595,8 +1601,12 @@ class BootfiVpnService : VpnService() {
             val learned = loadLearnedForNetwork(netKey, consents, nowMs)
             val learnedCount = knowledgeStore.count(consents.rememberNetworkStrategies, nowMs)
                 .coerceAtLeast(profileRepo.listLearnedNetworkStrategies().size)
-            val probeCompat = profile.nodes.sortedBy { it.priority }
-                .firstNotNullOfOrNull { it.kind as? NodeKind.LocalCompat } ?: NodeKind.LocalCompat()
+            val probeCompat = AutonomousStrategyPlanner.resolveEffectiveProbeCompat(profile, consents)
+            val penalizedSnapshot = synchronized(runtimeHealthLock) {
+                runtimePenalizedStrategies
+                    .mapValues { it.value.toList() }
+                    .filterValues { it.isNotEmpty() }
+            }
 
             updateGlobalState { cur ->
                 cur.copy(
@@ -1625,7 +1635,7 @@ class BootfiVpnService : VpnService() {
             try {
                 var parsed: AvailabilityDiagReportDto? = null
                 var diagDecodeError: String? = null
-                if (!forceProbe && learned != null) {
+                if (!forceProbe && verifyBeforeSearch && learned != null && penalizedSnapshot.isEmpty()) {
                     val (verifyReport, verifyErr) = autoTuneMutex.withLock {
                         if (!isActive || mySeq != autoTuneSeq.get()) return@withLock (null to null)
                         runSingleDiagnosticsPass(
@@ -1859,12 +1869,16 @@ class BootfiVpnService : VpnService() {
 
                 val fullPair: Pair<AvailabilityDiagReportDto?, String?> = autoTuneMutex.withLock {
                     if (!isActive || mySeq != autoTuneSeq.get()) return@withLock (null to null)
+                    val fullHint = learned?.desyncMode?.takeUnless {
+                        AutonomousStrategyPlanner.isModePenalized(it, penalizedSnapshot)
+                    }
                     runSingleDiagnosticsPass(
                         profile = profile,
                         consents = consents,
                         compat = probeCompat,
                         mode = AvailabilityDiagMode.FULL,
-                        cachedHint = learned?.desyncMode,
+                        cachedHint = fullHint,
+                        penalizedStrategies = penalizedSnapshot,
                         mySeq = mySeq,
                     )
                 }
@@ -2041,7 +2055,8 @@ class BootfiVpnService : VpnService() {
                             networkKey = netKey,
                             activeGlobalMode = compatFinal?.desyncMode ?: newLearned.desyncMode,
                             activeCategoryModes = compatFinal?.sniStrategyMap ?: newLearned.categoryModes,
-                            services = AutonomousStrategyPlanner.buildServiceBadges(parsed, newLearned, resolvedAfterProbe),
+                            services = AutonomousStrategyPlanner.buildServiceBadges(parsed, newLearned, resolvedAfterProbe)
+                                .map { it.copy(runtimeDegraded = false) },
                             lastRunElapsedMs = parsed.elapsedMs,
                             lastUpdatedMs = finishedAtMs,
                             lastReport = parsed,
@@ -2104,6 +2119,7 @@ class BootfiVpnService : VpnService() {
         compat: NodeKind.LocalCompat,
         mode: AvailabilityDiagMode,
         cachedHint: TcpDesyncMode?,
+        penalizedStrategies: Map<String, List<String>> = emptyMap(),
         mySeq: Long,
     ): Pair<AvailabilityDiagReportDto?, String?> {
         val req = AutonomousStrategyPlanner.buildDiagnosticsRequest(
@@ -2112,6 +2128,7 @@ class BootfiVpnService : VpnService() {
             compat = compat,
             mode = mode,
             cachedHint = cachedHint,
+            penalizedStrategies = penalizedStrategies,
         )
         val secretsJson = exportSecretsForProfileChecked(profile).getOrDefault("{}")
         val callbacks = object : NativeCallbacks {
@@ -2328,22 +2345,75 @@ class BootfiVpnService : VpnService() {
         val compatIds = profile.nodes.filter { it.enabled && it.kind is NodeKind.LocalCompat }.map { it.id }.toSet()
         if (compatIds.isEmpty()) return
 
-        var totalFail = 0L
-        var totalSuccess = 0L
-        var anyUnhealthy = false
-        for (id in compatIds) {
-            val nodeSnap = snap.nodes[id] ?: continue
-            totalFail += nodeSnap.failureCount
-            totalSuccess += nodeSnap.successCount
-            val h = nodeSnap.parsedHealth().first
-            if (h == NodeHealthBadge.COOLDOWN || h == NodeHealthBadge.NEEDS_FIX) {
-                anyUnhealthy = true
+        val svcEval = synchronized(runtimeHealthLock) {
+            if (snap.networkGeneration != lastTrackedHealthNetGen) {
+                lastTrackedHealthNetGen = snap.networkGeneration
+                prevServiceHealth.clear()
+                runtimePenalizedStrategies.clear()
+            }
+            if (snap.serviceHealth.isNotEmpty()) {
+                val ev = AutonomousStrategyPlanner.evaluateServiceHealthDeltas(
+                    prevHealth = prevServiceHealth,
+                    curHealth = snap.serviceHealth,
+                )
+                prevServiceHealth.clear()
+                prevServiceHealth.putAll(snap.serviceHealth)
+                for ((cat, badList) in ev.newlyPenalized) {
+                    val set = runtimePenalizedStrategies.getOrPut(cat) { LinkedHashSet() }
+                    for (bad in badList) {
+                        if (set.size >= 6) break
+                        set.add(bad)
+                    }
+                }
+                ev
+            } else {
+                null
             }
         }
-        val deltaFail = (totalFail - prevCompatFailCount).coerceAtLeast(0L)
-        val deltaSuccess = (totalSuccess - prevCompatSuccessCount).coerceAtLeast(0L)
-        prevCompatFailCount = totalFail
-        prevCompatSuccessCount = totalSuccess
+
+        if (svcEval != null && (svcEval.degradedCategories.isNotEmpty() || svcEval.recoveredCategories.isNotEmpty())) {
+            updateGlobalState { cur ->
+                val updatedBadges = cur.autoTune.services.map { badge ->
+                    when (badge.category) {
+                        in svcEval.degradedCategories -> badge.copy(runtimeDegraded = true)
+                        in svcEval.recoveredCategories -> badge.copy(runtimeDegraded = false)
+                        else -> badge
+                    }
+                }
+                cur.copy(autoTune = cur.autoTune.copy(services = updatedBadges))
+            }
+        }
+
+        var observedFailures = 0
+        var observedSuccesses = 0
+        var anyUnhealthy = false
+        if (svcEval != null) {
+            observedFailures = svcEval.schedulerFailures
+            observedSuccesses = svcEval.schedulerSuccesses
+            anyUnhealthy = svcEval.degradedCategories.isNotEmpty()
+        } else {
+            var totalFail = 0L
+            var totalSuccess = 0L
+            for (id in compatIds) {
+                val nodeSnap = snap.nodes[id] ?: continue
+                totalFail += nodeSnap.failureCount
+                totalSuccess += nodeSnap.successCount
+                val h = nodeSnap.parsedHealth().first
+                if (h == NodeHealthBadge.COOLDOWN || h == NodeHealthBadge.NEEDS_FIX) {
+                    anyUnhealthy = true
+                }
+            }
+            val deltaFail = (totalFail - prevCompatFailCount).coerceAtLeast(0L)
+            val deltaSuccess = (totalSuccess - prevCompatSuccessCount).coerceAtLeast(0L)
+            prevCompatFailCount = totalFail
+            prevCompatSuccessCount = totalSuccess
+            observedFailures = if (anyUnhealthy) {
+                maxOf(deltaFail.toInt(), AutoTuneScheduler.DEGRADATION_FAILURE_THRESHOLD)
+            } else {
+                deltaFail.toInt()
+            }
+            observedSuccesses = deltaSuccess.toInt()
+        }
 
         val nowMono = SystemClock.elapsedRealtime()
         if (currentAuto.phase == AutoTunePhase.PARTIAL && !anyUnhealthy) {
@@ -2353,12 +2423,7 @@ class BootfiVpnService : VpnService() {
             }
         }
 
-        val observedFailures = if (anyUnhealthy) {
-            maxOf(deltaFail.toInt(), AutoTuneScheduler.DEGRADATION_FAILURE_THRESHOLD)
-        } else {
-            deltaFail.toInt()
-        }
-        if (deltaSuccess == 0L && observedFailures == 0) {
+        if (observedSuccesses == 0 && observedFailures == 0) {
             return
         }
 
@@ -2374,7 +2439,7 @@ class BootfiVpnService : VpnService() {
                 state = alignedState,
                 event = SchedulerEvent.DegradedObserved(
                     independentFailures = observedFailures,
-                    successes = deltaSuccess.toInt(),
+                    successes = observedSuccesses,
                     isPolicyOrCancelOrOffline = false,
                     context = context,
                     backgroundPermitted = consents.backgroundAutoTuneProbes,
@@ -2400,7 +2465,7 @@ class BootfiVpnService : VpnService() {
                     )
                 }
             }
-            executeSchedulerSideEffects(effects, verifyBeforeSearch = true, forceProbe = false)
+            executeSchedulerSideEffects(effects, verifyBeforeSearch = false, forceProbe = false)
         }
     }
 

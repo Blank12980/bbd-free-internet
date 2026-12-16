@@ -19,13 +19,14 @@ use bootfi_transport::{
     cloudflare_relay_edge_fallbacks, connect_tcp_protected, connect_tcp_protected_with_opts,
     connect_tls_stream, discover_reachable_google_gfe_ip, extract_dns_answers, http_connect,
     https_connect, is_google_gfe_eligible_host, parse_telegram_ws_relay_url, probe_cf_proxy_for_dc,
-    probe_telegram_ws_upgrade, probe_telegram_ws_upgrade_with_path, probe_tls_body_20kb,
-    probe_wss_relay, resolve_dns_doh, resolve_sni_override_mode, resolve_strategy,
+    probe_telegram_ws_e2e_over_stream, probe_tls_body_20kb, probe_tls_http_l7, probe_wss_relay,
+    resolve_dns_doh, resolve_sni_override_mode, resolve_strategy,
     run_availability_diagnostics_with_progress, run_availability_diagnostics_with_secrets,
     socks5_connect, socks5_udp_associate, strategy_name, strategy_tcp_mss,
     strategy_tcp_window_clamp, DesyncFirstWriteStream, DesyncStrategy, DiagProgressSink,
-    MaybeDesyncStream, ProxyAuth, ProxyTarget, SharedProtector, SocketProtector, TelegramWsStream,
-    TlsClientProfile, TransportError, WireGuardTunnel, WAVE1_STRATEGIES, WAVE2_STRATEGIES,
+    L7ProbeSpec, MaybeDesyncStream, ProxyAuth, ProxyTarget, SharedProtector, SocketProtector,
+    TelegramWsStream, TlsClientProfile, TransportError, WireGuardTunnel, WAVE1_STRATEGIES,
+    WAVE2_STRATEGIES,
 };
 use jni::objects::{GlobalRef, JClass, JObject, JString, JValue};
 use jni::sys::{jboolean, jint, jlong, JNI_FALSE, JNI_TRUE};
@@ -985,10 +986,6 @@ async fn test_single_compat_service_attempt(
     .await
     .map_err(|e| e.to_string())?;
 
-    if !req.check_ws && req.host == "e1.whatsapp.net" {
-        return Ok(started.elapsed().as_millis() as u32);
-    }
-
     let maybe_stream = match req.strategy {
         Some(strat) => MaybeDesyncStream::Desync(Box::new(DesyncFirstWriteStream::with_strategy(
             tcp, req.compat, strat,
@@ -1004,11 +1001,24 @@ async fn test_single_compat_service_attempt(
         if !ok {
             return Err(format!("Body stalled at {kb} KB"));
         }
+    } else if !req.check_ws && req.host.eq_ignore_ascii_case("mmg.whatsapp.net") {
+        let l7 = L7ProbeSpec {
+            http_path: "/".to_string(),
+            ok_http_statuses: vec![200, 301, 302, 400, 403, 404],
+            geo_block_markers: Vec::new(),
+            check_geo_block: false,
+            check_body_20kb: false,
+        };
+        let out = probe_tls_http_l7(&mut tls, &req.host, &l7, Duration::from_millis(2200)).await;
+        if !out.ok {
+            return Err(out.detail);
+        }
     }
     if req.check_ws {
-        probe_telegram_ws_upgrade(&mut tls, &req.host, timeout)
+        let dc_id = if req.host.contains('4') { 4u8 } else { 2u8 };
+        probe_telegram_ws_e2e_over_stream(&mut tls, &req.host, "/apiws", None, dc_id, timeout)
             .await
-            .map_err(|e| format!("WS upgrade failed ({e})"))?;
+            .map_err(|e| format!("WS+MTProto check failed ({e})"))?;
     }
     Ok(started.elapsed().as_millis() as u32)
 }
@@ -1139,7 +1149,7 @@ async fn probe_compat_service(
                                 ok: true,
                                 rtt_ms: Some(rtt),
                                 strategy: Some(strategy_name(strat).to_string()),
-                                detail: Some(format!("WS 101 OK ({ip})")),
+                                detail: Some(format!("WS 101 + MTProto OK ({ip})")),
                             };
                         }
                         Err(e) => last_err = e,
@@ -1194,11 +1204,12 @@ async fn probe_compat_service(
                         if let Ok(mut tls) =
                             connect_tls_stream(maybe, &relay.host, &tls_profile, timeout).await
                         {
-                            if probe_telegram_ws_upgrade_with_path(
+                            if probe_telegram_ws_e2e_over_stream(
                                 &mut tls,
                                 &relay.host,
                                 &relay_path,
                                 Some(&domains[0]),
+                                2,
                                 timeout,
                             )
                             .await
@@ -1214,17 +1225,18 @@ async fn probe_compat_service(
                                             .map(|s| format!("ws_relay+{}", strategy_name(s)))
                                             .unwrap_or_else(|| "ws_relay".to_string()),
                                     ),
-                                    detail: Some(format!("WS Relay 101 OK ({ip})")),
+                                    detail: Some(format!("WS Relay 101 + MTProto OK ({ip})")),
                                 };
                             }
                         }
                     } else {
                         let mut tcp = tcp;
-                        if probe_telegram_ws_upgrade_with_path(
+                        if probe_telegram_ws_e2e_over_stream(
                             &mut tcp,
                             &relay.host,
                             &relay_path,
                             Some(&domains[0]),
+                            2,
                             timeout,
                         )
                         .await
@@ -1236,7 +1248,7 @@ async fn probe_compat_service(
                                 ok: true,
                                 rtt_ms: Some(started.elapsed().as_millis() as u32),
                                 strategy: Some("ws_relay_http".to_string()),
-                                detail: Some(format!("WS Relay 101 OK ({ip})")),
+                                detail: Some(format!("WS Relay 101 + MTProto OK ({ip})")),
                             };
                         }
                     }
@@ -1272,7 +1284,7 @@ async fn probe_compat_service(
                     rtt_ms: Some(hit.rtt_ms),
                     strategy: Some(strat_label),
                     detail: Some(format!(
-                        "CF Proxy {} 101 OK ({} @ {})",
+                        "CF Proxy {} 101 + MTProto OK ({} @ {})",
                         transport_tag, hit.domain, hit.edge_ip
                     )),
                 };
@@ -1297,47 +1309,6 @@ async fn probe_compat_service(
             rtt_ms: None,
             strategy: None,
             detail: Some("DNS lookup failed".to_string()),
-        };
-    }
-
-    if host == "e1.whatsapp.net" {
-        let mut last_err = "TCP 443 unreachable".to_string();
-        for ip in ips.into_iter().take(2) {
-            match test_single_compat_service_attempt(
-                CompatServiceProbeTarget {
-                    ip,
-                    port: 443,
-                    host: host.to_string(),
-                    compat: compat.clone(),
-                    strategy: None,
-                    check_body: false,
-                    check_ws: false,
-                },
-                &tls_profile,
-                protector.as_ref(),
-            )
-            .await
-            {
-                Ok(rtt) => {
-                    return NodeServiceCheck {
-                        service: service.to_string(),
-                        host: host.to_string(),
-                        ok: true,
-                        rtt_ms: Some(rtt),
-                        strategy: Some("tcp".to_string()),
-                        detail: Some("TCP 443 OK".to_string()),
-                    };
-                }
-                Err(e) => last_err = e,
-            }
-        }
-        return NodeServiceCheck {
-            service: service.to_string(),
-            host: host.to_string(),
-            ok: false,
-            rtt_ms: None,
-            strategy: None,
-            detail: Some(last_err),
         };
     }
 
@@ -1555,7 +1526,8 @@ async fn probe_node_async(
                 } else if node.id.contains("messengers") {
                     vec![
                         ("Telegram", "kws2.web.telegram.org", false, true),
-                        ("WhatsApp", "e1.whatsapp.net", false, false),
+                        ("WhatsApp", "www.whatsapp.com", true, false),
+                        ("WhatsApp Media", "mmg.whatsapp.net", false, false),
                     ]
                 } else if node.id.contains("discord") {
                     vec![

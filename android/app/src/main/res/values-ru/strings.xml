@@ -816,6 +816,7 @@
     <string name="autotune_stage_verify">Проверка активных стратегий…</string>
     <string name="autotune_stage_external_nodes">Проверка прокси и реле…</string>
     <string name="autotune_stage_cf_proxy">Проверка Telegram CF-реле…</string>
+    <string name="autotune_badge_runtime_degraded">сбой · подбор</string>
     <string name="svc_detail_root_cause_fmt">Причина сбоя: %1$s</string>
     <string name="service_root_cause_outage">Сервис вернул HTTP 5xx (сбой на стороне самого сайта). Рабочая стратегия сохранена.</string>
 
