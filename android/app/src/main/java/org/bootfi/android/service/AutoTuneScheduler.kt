@@ -18,6 +18,8 @@ data class SchedulerBudget(
     val batterySaverActive: Boolean = false,
 )
 
+enum class RetryReason { EVALUATION, DEGRADATION, FAILURE }
+
 data class SchedulerState(
     val phase: AutoTunePhase = AutoTunePhase.IDLE,
     val activeOperationId: Long? = null,
@@ -28,11 +30,13 @@ data class SchedulerState(
     val partialSuppressUntilMonoMs: Long = 0L,
     val retriesInWindow: Int = 0,
     val windowStartedMonoMs: Long = 0L,
-    val retryScheduled: Boolean = false,
+    val retryReason: RetryReason? = null,
+    val lastOperationId: Long = 0L,
     val pendingIsOneShotManual: Boolean = false,
     val degradedFailureStreak: Int = 0,
-    val pendingCoalescedReason: String? = null,
-)
+) {
+    val retryScheduled: Boolean get() = retryReason != null
+}
 
 sealed interface SchedulerEvent {
     data class SignalEvaluate(
@@ -54,6 +58,8 @@ sealed interface SchedulerEvent {
         val context: AutoTuneContextFingerprint,
         val backgroundPermitted: Boolean,
         val isManualMode: Boolean,
+        val isMetered: Boolean = false,
+        val serviceFailureStreak: Int? = null,
     ) : SchedulerEvent
 
     data class TimerFired(
@@ -72,6 +78,7 @@ sealed interface SchedulerEvent {
         val effectiveBlockedCount: Int,
         val isCancelled: Boolean,
         val minSuccessCooldownMs: Long = AutoTuneScheduler.MIN_RETRY_AFTER_FINISH_MS,
+        val diagnosticError: Boolean = false,
     ) : SchedulerEvent
 
     data class Invalidate(
@@ -84,6 +91,7 @@ sealed interface SchedulerEffect {
         val operationId: Long,
         val context: AutoTuneContextFingerprint,
         val isOneShotManual: Boolean,
+        val requireFullSearch: Boolean,
     ) : SchedulerEffect
 
     data class ScheduleRetryTimer(
@@ -106,19 +114,11 @@ sealed interface SchedulerEffect {
     ) : SchedulerEffect
 }
 
-/**
- * Pure deterministic Auto-Tune scheduler state machine (`B11`, `T11`).
- * Guarantees:
- * 1. Fresh-cache short-circuit never hides active session degradation (`>= 6` independent failures, 0 successes).
- * 2. Monotonic retry timing respects `max(finished + 60s, started + 90s, partialSuppress, budget)`.
- * 3. Early wakeup reschedules the remaining interval instead of dropping retries.
- * 4. One-shot manual probe never escalates to background retries.
- * 5. Coalesces concurrent signals cleanly and rejects stale `(operationId, context)` completions.
- */
+/** The clock, budget and operation IDs are inputs so the same events always produce the same decisions. */
 object AutoTuneScheduler {
     const val MIN_RETRY_AFTER_FINISH_MS = 60_000L
     const val MIN_RETRY_AFTER_START_MS = 90_000L
-    const val PARTIAL_SUPPRESS_MS = 10L * 60L * 1000L
+    const val PARTIAL_SUPPRESS_MS = 10L * 60_000L
     const val DEGRADATION_FAILURE_THRESHOLD = 6
 
     fun reduce(
@@ -126,220 +126,158 @@ object AutoTuneScheduler {
         event: SchedulerEvent,
         monotonicNowMs: Long,
         budget: SchedulerBudget = SchedulerBudget(),
-        nextOperationId: Long = (state.activeOperationId ?: 0L) + 1L,
-    ): Pair<SchedulerState, List<SchedulerEffect>> = when (event) {
-        is SchedulerEvent.Invalidate -> {
-            val effects = buildList {
-                if (state.activeOperationId != null) add(SchedulerEffect.CancelActiveProbe)
-                if (state.retryScheduled) add(SchedulerEffect.CancelRetryTimer)
+        nextOperationId: Long = state.lastOperationId + 1,
+    ): Pair<SchedulerState, List<SchedulerEffect>> {
+        val effects = mutableListOf<SchedulerEffect>()
+        val now = monotonicNowMs
+
+        fun stop(phase: AutoTunePhase, context: AutoTuneContextFingerprint?): SchedulerState {
+            if (state.activeOperationId != null) effects += SchedulerEffect.CancelActiveProbe
+            if (state.retryScheduled) effects += SchedulerEffect.CancelRetryTimer
+            return SchedulerState(phase = phase, activeContext = context, lastOperationId = state.lastOperationId)
+        }
+
+        fun evaluate(
+            signal: SchedulerEvent.SignalEvaluate,
+            fromTimer: Boolean = false,
+            initial: SchedulerState = state,
+        ): SchedulerState {
+            val ctx = signal.context
+            if (!signal.hasNetwork || signal.hasCaptivePortal) return stop(AutoTunePhase.OFFLINE, ctx)
+            val sameContext = initial.activeContext == ctx
+            val manual = signal.isOneShotManual
+            if (sameContext && initial.pendingIsOneShotManual) return initial
+            if (!manual && (signal.isManualMode || !signal.backgroundPermitted)) {
+                return stop(if (signal.isManualMode) AutoTunePhase.MANUAL_OVERRIDE else AutoTunePhase.IDLE, ctx)
             }
-            val next = state.copy(
-                phase = AutoTunePhase.IDLE,
-                activeOperationId = null,
-                retryScheduled = false,
-                pendingIsOneShotManual = false,
-                degradedFailureStreak = 0,
-                pendingCoalescedReason = null,
+            val current = if (sameContext) initial else stop(AutoTunePhase.IDLE, ctx)
+            if (current.activeOperationId != null) return current
+            if (!manual && (budget.batterySaverActive || (signal.isMetered && !budget.meteredAllowed))) {
+                if (current.retryScheduled && !fromTimer) effects += SchedulerEffect.CancelRetryTimer
+                return current.copy(phase = AutoTunePhase.IDLE, retryReason = null)
+            }
+            val degraded = current.degradedFailureStreak >= DEGRADATION_FAILURE_THRESHOLD
+            if (!manual && signal.hasFreshCache && !degraded && !current.retryScheduled && current.retriesInWindow == 0) {
+                return current.copy(phase = AutoTunePhase.RESTORED_CACHE)
+            }
+            if (!manual && current.retriesInWindow > budget.maxRetriesPerWindow &&
+                now - current.windowStartedMonoMs < budget.windowMs
+            ) return current
+
+            if (!manual && now < current.nextRetryAllowedMonoMs) {
+                if (current.retryScheduled && !fromTimer) return current
+                val reason = current.retryReason ?: if (degraded) RetryReason.DEGRADATION else RetryReason.EVALUATION
+                effects += SchedulerEffect.ScheduleRetryTimer(current.nextRetryAllowedMonoMs - now, current.nextRetryAllowedMonoMs)
+                return current.copy(phase = AutoTunePhase.DEGRADED_RETRY, retryReason = reason)
+            }
+            if (current.retryScheduled && !fromTimer) effects += SchedulerEffect.CancelRetryTimer
+            effects += SchedulerEffect.LaunchProbe(nextOperationId, ctx, manual, requireFullSearch = manual || degraded)
+            return current.copy(
+                phase = AutoTunePhase.PROBING,
+                activeOperationId = nextOperationId,
+                lastOperationId = nextOperationId,
+                operationStartedMonoMs = now,
+                pendingIsOneShotManual = manual,
+                retryReason = null,
             )
-            next to effects
         }
 
-        is SchedulerEvent.SignalEvaluate -> {
-            if (!event.hasNetwork || event.hasCaptivePortal) {
-                val effects = buildList {
-                    if (state.activeOperationId != null) add(SchedulerEffect.CancelActiveProbe)
-                    if (state.retryScheduled) add(SchedulerEffect.CancelRetryTimer)
-                }
-                state.copy(
-                    phase = AutoTunePhase.OFFLINE,
-                    activeOperationId = null,
-                    retryScheduled = false,
-                ) to effects
-            } else if (event.isManualMode && !event.isOneShotManual) {
-                state.copy(phase = AutoTunePhase.MANUAL_OVERRIDE) to emptyList()
-            } else if (!event.isOneShotManual && !event.backgroundPermitted) {
-                state.copy(phase = AutoTunePhase.IDLE) to emptyList()
-            } else if (!event.isOneShotManual && (budget.batterySaverActive || (event.isMetered && !budget.meteredAllowed))) {
-                state.copy(phase = AutoTunePhase.IDLE) to emptyList()
-            } else if (state.activeOperationId != null && state.activeContext == event.context) {
-                // Single-flight coalescing: already probing the exact same context.
-                state.copy(pendingCoalescedReason = event.reason) to emptyList()
-            } else if (!event.isOneShotManual && event.hasFreshCache && state.degradedFailureStreak < DEGRADATION_FAILURE_THRESHOLD) {
-                state.copy(
-                    phase = AutoTunePhase.RESTORED_CACHE,
-                    activeContext = event.context,
-                ) to emptyList()
-            } else if (!event.isOneShotManual && monotonicNowMs < state.nextRetryAllowedMonoMs) {
-                val remaining = (state.nextRetryAllowedMonoMs - monotonicNowMs).coerceAtLeast(1L)
-                state.copy(
-                    phase = AutoTunePhase.DEGRADED_RETRY,
-                    activeContext = event.context,
-                    retryScheduled = true,
-                ) to listOf(
-                    SchedulerEffect.ScheduleRetryTimer(remaining, state.nextRetryAllowedMonoMs),
+        val next = when (event) {
+            is SchedulerEvent.Invalidate -> stop(AutoTunePhase.IDLE, null)
+            is SchedulerEvent.SignalEvaluate -> evaluate(event)
+            is SchedulerEvent.TimerFired -> {
+                if (!state.retryScheduled || state.activeContext != event.context) return state to emptyList()
+                evaluate(
+                    SchedulerEvent.SignalEvaluate(
+                        "retry", event.context, event.hasNetwork, event.hasCaptivePortal, event.backgroundPermitted,
+                        hasFreshCache = false, isManualMode = event.isManualMode, isMetered = event.isMetered,
+                    ),
+                    fromTimer = true,
                 )
-            } else {
-                val effects = buildList {
-                    if (state.activeOperationId != null) add(SchedulerEffect.CancelActiveProbe)
-                    if (state.retryScheduled) add(SchedulerEffect.CancelRetryTimer)
-                    add(
-                        SchedulerEffect.LaunchProbe(
-                            operationId = nextOperationId,
-                            context = event.context,
-                            isOneShotManual = event.isOneShotManual,
+            }
+            is SchedulerEvent.DegradedObserved -> {
+                if (event.isPolicyOrCancelOrOffline || state.activeContext != event.context ||
+                    state.activeOperationId != null || event.isManualMode || !event.backgroundPermitted
+                ) return state to emptyList()
+
+                val streak = event.serviceFailureStreak ?: if (event.successes > 0) 0 else {
+                    (state.degradedFailureStreak.toLong() + event.independentFailures.coerceAtLeast(0))
+                        .coerceAtMost(DEGRADATION_FAILURE_THRESHOLD.toLong()).toInt()
+                }
+                val updated = state.copy(degradedFailureStreak = streak)
+                if (streak >= DEGRADATION_FAILURE_THRESHOLD) {
+                    // All automatic starts go through the same gates, including power and retry limits.
+                    evaluate(
+                        SchedulerEvent.SignalEvaluate(
+                            "degraded", event.context, hasNetwork = true, hasCaptivePortal = false,
+                            backgroundPermitted = event.backgroundPermitted, hasFreshCache = false,
+                            isManualMode = event.isManualMode, isMetered = event.isMetered,
                         ),
+                        initial = updated,
                     )
-                }
-                state.copy(
-                    phase = AutoTunePhase.PROBING,
-                    activeOperationId = nextOperationId,
-                    activeContext = event.context,
-                    operationStartedMonoMs = monotonicNowMs,
-                    retryScheduled = false,
-                    pendingIsOneShotManual = event.isOneShotManual,
-                    pendingCoalescedReason = null,
-                ) to effects
-            }
-        }
-
-        is SchedulerEvent.DegradedObserved -> {
-            if (event.isPolicyOrCancelOrOffline || event.context != state.activeContext) {
-                state to emptyList()
-            } else if (event.successes > 0) {
-                state.copy(degradedFailureStreak = 0) to emptyList()
-            } else {
-                val nextStreak = state.degradedFailureStreak + event.independentFailures.coerceAtLeast(0)
-                if (nextStreak >= DEGRADATION_FAILURE_THRESHOLD &&
-                    !event.isManualMode &&
-                    event.backgroundPermitted &&
-                    state.activeOperationId == null
-                ) {
-                    if (monotonicNowMs < state.nextRetryAllowedMonoMs) {
-                        val remaining = (state.nextRetryAllowedMonoMs - monotonicNowMs).coerceAtLeast(1L)
-                        state.copy(
-                            degradedFailureStreak = nextStreak,
-                            phase = AutoTunePhase.DEGRADED_RETRY,
-                            retryScheduled = true,
-                        ) to listOf(
-                            SchedulerEffect.ScheduleRetryTimer(remaining, state.nextRetryAllowedMonoMs),
-                        )
-                    } else {
-                        state.copy(
-                            degradedFailureStreak = nextStreak,
-                            phase = AutoTunePhase.PROBING,
-                            activeOperationId = nextOperationId,
-                            operationStartedMonoMs = monotonicNowMs,
-                            retryScheduled = false,
-                            pendingIsOneShotManual = false,
-                        ) to listOf(
-                            SchedulerEffect.LaunchProbe(
-                                operationId = nextOperationId,
-                                context = event.context,
-                                isOneShotManual = false,
-                            ),
-                        )
+                } else if (updated.retryReason == RetryReason.DEGRADATION) {
+                    effects += SchedulerEffect.CancelRetryTimer
+                    val phase = when {
+                        now < updated.partialSuppressUntilMonoMs -> AutoTunePhase.PARTIAL
+                        updated.operationFinishedMonoMs > 0 -> AutoTunePhase.APPLIED
+                        else -> AutoTunePhase.RESTORED_CACHE
                     }
-                } else {
-                    state.copy(degradedFailureStreak = nextStreak) to emptyList()
-                }
+                    updated.copy(retryReason = null, phase = phase)
+                } else updated
             }
+            is SchedulerEvent.ProbeCompleted -> complete(state, event, now, budget, effects)
+        }
+        return next to effects
+    }
+
+    private fun complete(
+        state: SchedulerState,
+        event: SchedulerEvent.ProbeCompleted,
+        now: Long,
+        budget: SchedulerBudget,
+        effects: MutableList<SchedulerEffect>,
+    ): SchedulerState {
+        if (event.operationId != state.activeOperationId || event.context != state.activeContext) {
+            effects += SchedulerEffect.DropStaleResult(event.operationId, "context_or_operation_mismatch")
+            return state
+        }
+        val manual = state.pendingIsOneShotManual
+        val finished = state.copy(
+            activeOperationId = null,
+            operationFinishedMonoMs = now,
+            pendingIsOneShotManual = false,
+        )
+        if (event.isCancelled) return finished.copy(phase = AutoTunePhase.IDLE)
+        val earliest = state.operationStartedMonoMs + MIN_RETRY_AFTER_START_MS
+        if (!event.baseInternetOk || event.diagnosticError) {
+            val phase = if (event.diagnosticError) AutoTunePhase.DEGRADED_RETRY else AutoTunePhase.OFFLINE
+            if (manual) return finished.copy(phase = if (event.diagnosticError) AutoTunePhase.IDLE else phase)
+            val inWindow = state.retriesInWindow > 0 && now - state.windowStartedMonoMs < budget.windowMs
+            val count = if (inWindow) state.retriesInWindow + 1 else 1
+            val start = if (inWindow) state.windowStartedMonoMs else now
+            val withinBudget = count <= budget.maxRetriesPerWindow
+            val backoff = MIN_RETRY_AFTER_FINISH_MS shl (count - 1).coerceAtMost(3)
+            val deadline = maxOf(earliest, now + backoff, if (withinBudget) 0L else start + budget.windowMs)
+            if (withinBudget) effects += SchedulerEffect.ScheduleRetryTimer(deadline - now, deadline)
+            return finished.copy(
+                phase = if (!withinBudget && event.diagnosticError) AutoTunePhase.IDLE else phase,
+                nextRetryAllowedMonoMs = deadline,
+                retriesInWindow = count,
+                windowStartedMonoMs = start,
+                retryReason = if (withinBudget) RetryReason.FAILURE else null,
+            )
         }
 
-        is SchedulerEvent.TimerFired -> {
-            if (!state.retryScheduled ||
-                !event.hasNetwork ||
-                event.hasCaptivePortal ||
-                !event.backgroundPermitted ||
-                event.isManualMode ||
-                event.context != state.activeContext ||
-                budget.batterySaverActive ||
-                (event.isMetered && !budget.meteredAllowed)
-            ) {
-                state.copy(retryScheduled = false) to emptyList()
-            } else if (monotonicNowMs < state.nextRetryAllowedMonoMs) {
-                // Early wake-up: reschedule remaining interval rather than losing retry (`B11`, `T11`).
-                val remaining = (state.nextRetryAllowedMonoMs - monotonicNowMs).coerceAtLeast(1L)
-                state.copy(retryScheduled = true) to listOf(
-                    SchedulerEffect.ScheduleRetryTimer(remaining, state.nextRetryAllowedMonoMs),
-                )
-            } else {
-                state.copy(
-                    phase = AutoTunePhase.PROBING,
-                    activeOperationId = nextOperationId,
-                    operationStartedMonoMs = monotonicNowMs,
-                    retryScheduled = false,
-                    pendingIsOneShotManual = false,
-                ) to listOf(
-                    SchedulerEffect.LaunchProbe(
-                        operationId = nextOperationId,
-                        context = event.context,
-                        isOneShotManual = false,
-                    ),
-                )
-            }
-        }
-
-        is SchedulerEvent.ProbeCompleted -> {
-            if (state.activeOperationId != event.operationId || state.activeContext != event.context) {
-                state to listOf(
-                    SchedulerEffect.DropStaleResult(event.operationId, "context_or_operation_mismatch"),
-                )
-            } else if (event.isCancelled) {
-                state.copy(
-                    phase = AutoTunePhase.IDLE,
-                    activeOperationId = null,
-                    operationFinishedMonoMs = monotonicNowMs,
-                    pendingIsOneShotManual = false,
-                ) to emptyList()
-            } else if (!event.baseInternetOk) {
-                val windowActive = (monotonicNowMs - state.windowStartedMonoMs) < budget.windowMs
-                val nextRetries = if (windowActive) state.retriesInWindow + 1 else 1
-                val nextWindowStart = if (windowActive) state.windowStartedMonoMs else monotonicNowMs
-                val deadline = maxOf(
-                    monotonicNowMs + MIN_RETRY_AFTER_FINISH_MS,
-                    state.operationStartedMonoMs + MIN_RETRY_AFTER_START_MS,
-                )
-                val shouldScheduleRetry = !state.pendingIsOneShotManual && nextRetries <= budget.maxRetriesPerWindow
-                val effects = if (shouldScheduleRetry) {
-                    listOf(SchedulerEffect.ScheduleRetryTimer(deadline - monotonicNowMs, deadline))
-                } else {
-                    emptyList()
-                }
-                state.copy(
-                    phase = AutoTunePhase.OFFLINE,
-                    activeOperationId = null,
-                    operationFinishedMonoMs = monotonicNowMs,
-                    nextRetryAllowedMonoMs = deadline,
-                    retriesInWindow = nextRetries,
-                    windowStartedMonoMs = nextWindowStart,
-                    retryScheduled = shouldScheduleRetry,
-                    pendingIsOneShotManual = false,
-                ) to effects
-            } else {
-                val isPartial = event.effectiveBlockedCount > 0
-                val partialCooldown = if (isPartial) monotonicNowMs + PARTIAL_SUPPRESS_MS else 0L
-                val minCooldown = maxOf(
-                    monotonicNowMs + event.minSuccessCooldownMs,
-                    state.operationStartedMonoMs + MIN_RETRY_AFTER_START_MS,
-                    partialCooldown,
-                )
-                state.copy(
-                    phase = if (isPartial) AutoTunePhase.PARTIAL else AutoTunePhase.APPLIED,
-                    activeOperationId = null,
-                    operationFinishedMonoMs = monotonicNowMs,
-                    nextRetryAllowedMonoMs = if (state.pendingIsOneShotManual) 0L else minCooldown,
-                    partialSuppressUntilMonoMs = partialCooldown,
-                    retriesInWindow = 0,
-                    degradedFailureStreak = 0,
-                    pendingIsOneShotManual = false,
-                ) to listOf(
-                    SchedulerEffect.PublishOutcome(
-                        operationId = event.operationId,
-                        context = event.context,
-                        isPartial = isPartial,
-                    ),
-                )
-            }
-        }
+        val partial = event.effectiveBlockedCount > 0
+        val suppressUntil = if (partial && !manual) now + PARTIAL_SUPPRESS_MS else 0L
+        effects += SchedulerEffect.PublishOutcome(event.operationId, event.context, partial)
+        return finished.copy(
+            phase = if (partial) AutoTunePhase.PARTIAL else AutoTunePhase.APPLIED,
+            nextRetryAllowedMonoMs = if (manual) 0L else maxOf(earliest, now + event.minSuccessCooldownMs, suppressUntil),
+            partialSuppressUntilMonoMs = suppressUntil,
+            retriesInWindow = 0,
+            windowStartedMonoMs = 0,
+            degradedFailureStreak = 0,
+        )
     }
 }

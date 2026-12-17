@@ -3,6 +3,8 @@ package org.bootfi.android
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import kotlinx.serialization.encodeToString
@@ -54,6 +56,14 @@ class BootfiInstrumentedTest {
     @Test
     fun mainActivityRendersPrimaryUi() {
         composeRule.onNodeWithText("BootFI").assertIsDisplayed()
-        composeRule.onNodeWithText("1 / 5").assertIsDisplayed()
+        composeRule.onNodeWithText("01 / 03").assertIsDisplayed()
+        fun text(id: Int) = composeRule.onNodeWithText(composeRule.activity.getString(id))
+        text(R.string.action_next).performScrollTo().performClick()
+        composeRule.onNodeWithText("02 / 03").performScrollTo().assertIsDisplayed()
+        text(R.string.privacy_toggle_bg_probes).performScrollTo().assertIsDisplayed()
+        text(R.string.onb_to_calibration).performScrollTo().performClick()
+        composeRule.onNodeWithText("03 / 03").performScrollTo().assertIsDisplayed()
+        text(R.string.onb_cal_title).assertIsDisplayed()
+        text(R.string.onb_autotune_run).performScrollTo().assertIsDisplayed()
     }
 }

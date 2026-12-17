@@ -11,7 +11,6 @@ import org.bootfi.android.model.AvailabilityDiagReportDto
 import org.bootfi.android.model.AvailabilityDiagRequestDto
 import org.bootfi.android.model.BlockRootCause
 import org.bootfi.android.model.DiagProgressEventDto
-import org.bootfi.android.model.DomainDnsPolicy
 import org.bootfi.android.model.DomainRouteAction
 import org.bootfi.android.model.DomainStrategyMethod
 import org.bootfi.android.model.NodeConfig
@@ -49,9 +48,6 @@ object AdaptiveMtuPolicy {
  */
 object AutonomousStrategyPlanner {
     const val CACHE_FRESH_TTL_MS = 6L * 60L * 60L * 1000L
-    const val MIN_RETUNE_COOLDOWN_MS = 90_000L
-    const val PARTIAL_SUPPRESS_MS = 10L * 60L * 1000L
-    const val DEGRADED_RETRY_BASE_MS = 60_000L
 
     private val CORE_CATEGORIES = listOf(
         "youtube" to "YouTube",
@@ -76,46 +72,8 @@ object AutonomousStrategyPlanner {
         val newlyPenalized: Map<String, List<String>> = emptyMap(),
         val schedulerFailures: Int = 0,
         val schedulerSuccesses: Int = 0,
+        val failuresByCategory: Map<String, Int> = emptyMap(),
     )
-
-    fun canonicalStrategyToken(mode: TcpDesyncMode): String = when (mode) {
-        TcpDesyncMode.AUTO -> "auto"
-        TcpDesyncMode.RAW_SPLIT -> "raw_split"
-        TcpDesyncMode.RAW_MULTI_SPLIT -> "raw_multisplit"
-        TcpDesyncMode.MSS_SPLIT -> "mss_split"
-        TcpDesyncMode.DISORDER -> "disorder"
-        TcpDesyncMode.SPLIT -> "split"
-        TcpDesyncMode.OOB -> "raw_oob"
-        TcpDesyncMode.DIS_OOB -> "disoob"
-        TcpDesyncMode.HYBRID_TLSREC_OOB -> "hybrid_tlsrec_oob"
-        TcpDesyncMode.HYBRID_MSS_OOB -> "hybrid_mss_oob"
-        TcpDesyncMode.HYBRID_DISORDER_TLSREC -> "hybrid_disorder_tlsrec"
-        TcpDesyncMode.OOB_MULTISPLIT -> "oob_multisplit"
-        TcpDesyncMode.TTL2_DISORDER_MSS -> "ttl2_disorder_mss"
-        TcpDesyncMode.TTL3_DISORDER_OOB -> "ttl3_disorder_oob"
-        TcpDesyncMode.TLSREC_VER_FUZZ -> "tlsrec_ver_fuzz"
-        TcpDesyncMode.SNI_MICRO_LADDER -> "sni_micro_ladder"
-        TcpDesyncMode.HYBRID_WINCLAMP_OOB -> "hybrid_winclamp_oob"
-        TcpDesyncMode.SPLIT1_OOB_SNI -> "split1_oob_sni"
-        TcpDesyncMode.OOB_POS1 -> "oob_pos1"
-        TcpDesyncMode.FAKE_TTL_TLSREC -> "fake_ttl_tlsrec"
-        TcpDesyncMode.FAKE_TTL_OOB -> "fake_ttl_oob"
-        TcpDesyncMode.SPLIT1_DISORDER_SNI -> "split1_disorder_sni"
-        TcpDesyncMode.DISORDER1_TLSREC_SNI -> "disorder1_tlsrec_sni"
-        TcpDesyncMode.HOST_FAKE_SPLIT -> "host_fake_split"
-        TcpDesyncMode.FAKE_TTL3_TLSREC_OOB -> "fake_ttl3_tlsrec_oob"
-        TcpDesyncMode.MULTI_DISORDER_SNI -> "multi_disorder_sni"
-        TcpDesyncMode.WINCLAMP_MSS_DISORDER -> "winclamp_mss_disorder"
-    }
-
-    fun isModePenalized(mode: TcpDesyncMode, penalizedStrategies: Map<String, List<String>>): Boolean {
-        if (mode == TcpDesyncMode.AUTO || penalizedStrategies.isEmpty()) return false
-        val tok = canonicalStrategyToken(mode)
-        val altTok = mode.name.lowercase()
-        return penalizedStrategies.values.any { list ->
-            list.any { it.equals(tok, ignoreCase = true) || it.equals(altTok, ignoreCase = true) }
-        }
-    }
 
     fun evaluateServiceHealthDeltas(
         prevHealth: Map<String, ServiceRuntimeHealthDto>,
@@ -124,19 +82,24 @@ object AutonomousStrategyPlanner {
         val degraded = linkedSetOf<String>()
         val recovered = linkedSetOf<String>()
         val penalized = linkedMapOf<String, MutableList<String>>()
-        var maxBadAmongDegraded = 0
+        val failures = linkedMapOf<String, Int>()
         var totalCleanSuccess = 0L
 
         for ((cat, cur) in curHealth) {
-            val prev = prevHealth[cat]
-            val dFail = (cur.failureCount - (prev?.failureCount ?: 0L)).coerceAtLeast(0L)
-            val dStall = (cur.stallCount - (prev?.stallCount ?: 0L)).coerceAtLeast(0L)
-            val dFallback = (cur.fallbackCount - (prev?.fallbackCount ?: 0L)).coerceAtLeast(0L)
-            val dSucc = (cur.successCount - (prev?.successCount ?: 0L)).coerceAtLeast(0L)
-            val dBad = dFail + dStall + dFallback
-
-            val isDegraded = (dBad > 0L && (dSucc == 0L || dBad >= dSucc * 2L)) ||
-                cur.consecutiveFailures >= AutoTuneScheduler.DEGRADATION_FAILURE_THRESHOLD
+            // Rust clears the whole service record on a policy change. A stall
+            // increments failure_count too, and the same flow can use a fallback.
+            val prev = prevHealth[cat]?.takeIf {
+                cur.failureCount >= it.failureCount && cur.stallCount >= it.stallCount &&
+                    cur.fallbackCount >= it.fallbackCount && cur.successCount >= it.successCount
+            } ?: ServiceRuntimeHealthDto()
+            val dBad = maxOf(
+                cur.failureCount - prev.failureCount,
+                cur.stallCount - prev.stallCount,
+                cur.fallbackCount - prev.fallbackCount,
+            )
+            val dSucc = cur.successCount - prev.successCount
+            val isDegraded = dBad > 0L && (dBad / 2 >= dSucc ||
+                cur.consecutiveFailures >= AutoTuneScheduler.DEGRADATION_FAILURE_THRESHOLD)
             if (isDegraded) {
                 degraded.add(cat)
                 val badTok = cur.lastFailedStrategy?.takeIf { it.isNotBlank() }
@@ -144,14 +107,11 @@ object AutonomousStrategyPlanner {
                 if (badTok != null) {
                     penalized.getOrPut(cat) { mutableListOf() }.add(badTok)
                 }
-                maxBadAmongDegraded = maxOf(
-                    maxBadAmongDegraded,
-                    dBad.toInt(),
-                    cur.consecutiveFailures,
-                )
-            } else if (dSucc > 0L && dBad == 0L && cur.consecutiveFailures == 0) {
+                failures[cat] = dBad.coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+            } else if (dSucc > 0L && cur.consecutiveFailures == 0) {
                 recovered.add(cat)
-                totalCleanSuccess += dSucc
+                totalCleanSuccess = (totalCleanSuccess + dSucc.coerceAtMost(Int.MAX_VALUE.toLong()))
+                    .coerceAtMost(Int.MAX_VALUE.toLong())
             }
         }
 
@@ -159,7 +119,8 @@ object AutonomousStrategyPlanner {
             degradedCategories = degraded,
             recoveredCategories = recovered,
             newlyPenalized = penalized,
-            schedulerFailures = if (degraded.isNotEmpty()) maxBadAmongDegraded else 0,
+            failuresByCategory = failures,
+            schedulerFailures = failures.values.maxOrNull() ?: 0,
             schedulerSuccesses = if (degraded.isNotEmpty()) 0 else totalCleanSuccess.toInt(),
         )
     }
@@ -183,19 +144,20 @@ object AutonomousStrategyPlanner {
 
     enum class VerifyOutcome {
         DEVICE_OFFLINE,
+        INCONCLUSIVE,
         STILL_HEALTHY,
         NEEDS_FULL_SEARCH,
     }
 
-    fun evaluateVerifyReport(report: AvailabilityDiagReportDto?): VerifyOutcome {
-        if (report == null || !report.ok || !report.summary.baseInternetOk) {
-            return VerifyOutcome.DEVICE_OFFLINE
-        }
-        return if (effectiveBlockedCount(report) == 0) {
-            VerifyOutcome.STILL_HEALTHY
-        } else {
-            VerifyOutcome.NEEDS_FULL_SEARCH
-        }
+    fun evaluateVerifyReport(
+        report: AvailabilityDiagReportDto?,
+        blockedCount: Int = report?.let(::effectiveBlockedCount) ?: 0,
+    ): VerifyOutcome = when {
+        report == null || shouldAutoRetryAfterReport(report) -> VerifyOutcome.DEVICE_OFFLINE
+        !report.ok || report.error != null || report.targets.none { it.category != "reference" } ->
+            VerifyOutcome.INCONCLUSIVE
+        blockedCount > 0 -> VerifyOutcome.NEEDS_FULL_SEARCH
+        else -> VerifyOutcome.STILL_HEALTHY
     }
 
     /**
@@ -209,6 +171,7 @@ object AutonomousStrategyPlanner {
     ): NodeKind.LocalCompat {
         val maskedProfile = ProfileSanitizer.applyConsentMask(profile, consents)
         val compatNodes = maskedProfile.nodes
+            .filter { it.enabled }
             .sortedBy { it.priority }
             .mapNotNull { it.kind as? NodeKind.LocalCompat }
         val base = compatNodes.firstOrNull()
@@ -253,14 +216,20 @@ object AutonomousStrategyPlanner {
     }
 
     fun shouldRefreshCachedStrategy(learned: LearnedNetworkStrategy, nowMs: Long): Boolean {
-        if (learned.updatedAtMs <= 0L) return true
+        if (learned.updatedAtMs <= 0L || learned.updatedAtMs > nowMs) return true
         return (nowMs - learned.updatedAtMs) >= CACHE_FRESH_TTL_MS
     }
 
-    /**
-     * Automatic retries happen ONLY when the whole network appears offline; permanent carrier IP
-     * blocks already exhausted Wave 1 + Wave 2 and surface cleanly as PARTIAL without infinite looping.
-     */
+    internal fun coversActiveServices(learned: LearnedNetworkStrategy, profile: ProfileConfig): Boolean =
+        DomainProfileDefaults.enforceExternalNodeGate(profile).domainProfiles.all { pack ->
+            !pack.enabled || pack.rules.all { rule ->
+                !rule.enabled || rule.action is DomainRouteAction.Block ||
+                    (rule.probes.isEmpty() && rule.domains.isEmpty()) ||
+                    rule.id in learned.serviceStatuses || "${pack.id}:${rule.id}" in learned.resolvedServiceStrategies
+            }
+        }
+
+    /** A completed search with blocked services must not start an offline retry loop. */
     fun shouldAutoRetryAfterReport(report: AvailabilityDiagReportDto): Boolean =
         report.ok && !report.summary.baseInternetOk
 
@@ -517,46 +486,17 @@ object AutonomousStrategyPlanner {
         status == ServiceCheckStatus.OK_VIA_RELAY ||
         status == ServiceCheckStatus.OK_VIA_SMART_DNS
 
-    private fun isGroupBlocked(
-        category: String,
-        targets: List<ServiceTargetReportDto>,
-    ): Boolean {
-        if (targets.isEmpty()) return false
-        if (category == "telegram") {
-            val transportTargets = targets.filter { isTelegramTransportTarget(it) }
-            if (transportTargets.isNotEmpty()) {
-                return transportTargets.all { isBlockedStatus(it.status) }
-            }
-            return targets.all { isBlockedStatus(it.status) }
-        }
-        if (targets.all { isBlockedStatus(it.status) }) return true
-        if (targets.any { isCriticalServiceTarget(it) && isBlockedStatus(it.status) }) return true
-        val hasAnyBlocked = targets.any { isBlockedStatus(it.status) }
-        val hasAnyBypass = targets.any { isBypassStatus(it.status) }
-        return hasAnyBlocked && !hasAnyBypass
-    }
-
-    /**
-     * Counts blocked service groups (`youtube`, `telegram`, or active domain rule IDs),
-     * ensuring broken non-Telegram critical API endpoints (e.g., `youtubei.googleapis.com`) and
-     * direct-only partial failures always trigger recovery instead of false green state.
-     */
-    fun effectiveBlockedCount(report: AvailabilityDiagReportDto): Int {
-        val grouped = report.targets
-            .filter { it.category != "reference" }
+    /** One representative per service drives both the badge and the scheduler decision. */
+    internal fun serviceTargets(report: AvailabilityDiagReportDto): Map<String, ServiceTargetReportDto> =
+        report.targets.filter { it.category != "reference" }
             .groupBy { it.serviceId ?: it.category }
-        if (grouped.isNotEmpty() && report.targets.any { it.profileId != null }) {
-            return grouped.entries.count { (cat, targets) -> isGroupBlocked(cat, targets) }
-        }
-        var blockedCategories = 0
-        for ((cat, _) in CORE_CATEGORIES) {
-            val catTargets = report.targets.filter { it.category == cat }
-            if (isGroupBlocked(cat, catTargets)) {
-                blockedCategories += 1
-            }
-        }
-        return blockedCategories
-    }
+            .mapValues { (category, targets) -> requireNotNull(pickBestTargetForCategory(category, targets)) }
+
+    fun effectiveBlockedCount(report: AvailabilityDiagReportDto): Int =
+        serviceTargets(report).values.count { isBlockedStatus(it.status) }
+
+    internal fun summarizeCategoryStatuses(report: AvailabilityDiagReportDto): Map<String, String> =
+        serviceTargets(report).mapValues { (_, target) -> statusTokenForTarget(target) }
 
     fun buildLearnedAndNodesFromReport(
         profile: ProfileConfig,
@@ -570,12 +510,12 @@ object AutonomousStrategyPlanner {
         val directOnlyCategories = statuses
             .filter { (cat, st) -> (st == "ok" || st == "ws") && cat !in nextCats }
             .keys
-        // On partial success or when some categories work Direct while only others needed desync,
-        // keep global fallback in AUTO so Direct-capable apps (e.g., YouTube on Wi-Fi) are not forced
-        // into another service's OOB/TTL strategy while locking proven winners in sniStrategyMap.
+        // Only service categories vote on the global fallback. Host-specific
+        // overrides must not turn one service into several votes.
+        val tunedCategories = statuses.keys.count { it in nextCats }
         val nextGlobal = when {
             effBlocked > 0 -> TcpDesyncMode.AUTO
-            directOnlyCategories.isNotEmpty() && nextCats.size < directOnlyCategories.size -> TcpDesyncMode.AUTO
+            tunedCategories < directOnlyCategories.size -> TcpDesyncMode.AUTO
             else -> summary.recommendedDesyncMode ?: TcpDesyncMode.AUTO
         }
         val nextMss = requiredTcpMssForMode(nextGlobal)
@@ -811,26 +751,6 @@ object AutonomousStrategyPlanner {
         }
     }
 
-    private fun summarizeCategoryStatuses(report: AvailabilityDiagReportDto): Map<String, String> {
-        val out = linkedMapOf<String, String>()
-        val grouped = report.targets
-            .filter { it.category != "reference" }
-            .groupBy { it.serviceId ?: it.category }
-        if (grouped.isNotEmpty()) {
-            for ((cat, targets) in grouped) {
-                val best = pickBestTargetForCategory(cat, targets) ?: continue
-                out[cat] = statusTokenForTarget(best)
-            }
-            return out
-        }
-        for ((cat, _) in CORE_CATEGORIES) {
-            val targets = report.targets.filter { it.category == cat }
-            val best = pickBestTargetForCategory(cat, targets) ?: continue
-            out[cat] = statusTokenForTarget(best)
-        }
-        return out
-    }
-
     private fun pickBestTargetForCategory(
         category: String,
         targets: List<ServiceTargetReportDto>,
@@ -857,6 +777,8 @@ object AutonomousStrategyPlanner {
         if (blockedTargets.isNotEmpty() && bypassTargets.isEmpty()) {
             return blockedTargets.minByOrNull { targetPriority(it.status) }
         }
+        targets.firstOrNull { isCriticalServiceTarget(it) && it.status == ServiceCheckStatus.SERVICE_UNAVAILABLE }
+            ?.let { return it }
         if (bypassTargets.isNotEmpty()) {
             return bypassTargets.minByOrNull { targetPriority(it.status) }
         }
@@ -881,7 +803,7 @@ object AutonomousStrategyPlanner {
         ServiceCheckStatus.NETWORK_OFFLINE -> 14
     }
 
-    private fun isBlockedStatus(status: ServiceCheckStatus): Boolean = when (status) {
+    internal fun isBlockedStatus(status: ServiceCheckStatus): Boolean = when (status) {
         ServiceCheckStatus.OK_DIRECT,
         ServiceCheckStatus.OK_WITH_DESYNC,
         ServiceCheckStatus.OK_VIA_SMART_DNS,

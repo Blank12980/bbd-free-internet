@@ -34,7 +34,7 @@
 │       ├── nativebridge/       # `NativeEngine`, `NativeCallbacks`
 │       ├── model/              # `@Serializable` DTO и парсеры статусов ядра
 │       ├── data/               # `SecretStore` (AndroidKeyStore), `ProfileRepository`, `EffectiveConfigurationResolver`, `NetworkKnowledgeStore`, `QualityHistoryStore`, `ConfigParsers`, `GitHubUpdater`
-│       ├── service/            # `BootfiVpnService`, `AutoTuneScheduler`, `NetworkMonitor`, `BootfiQuickTileService`, `BootfiBootReceiver`
+│       ├── service/            # `BootfiVpnService`, `AutoTuneScheduler`, `AutoTuneHealth`, `AutoTuneProbe`, `AutoTunePlanner`, `NetworkMonitor`, `BootfiQuickTileService`, `BootfiBootReceiver`
 │       └── ui/                 # Тема (4 режима + WCAG solver), компоненты (`ServiceDetailSheet`, `AppearanceSheet`), `MainViewModel`, `MainActivity`, Compose-экраны (`HomeScreen`, `PrivacyCenterScreen`, `SystemScreen`, `DeveloperSection` и др.)
 └── scripts/
     ├── build-native-android.ps1
@@ -84,6 +84,15 @@ python scripts\check-repo-hygiene.py
 ```powershell
 .\android\gradlew.bat -p android connectedDebugAndroidTest
 ```
+
+### Выборочные проверки автоподбора
+
+```powershell
+cargo test -p bootfi-transport diagnostics::tests
+.\android\gradlew.bat -p android :app:testDebugUnitTest --tests "*AutoTune*" --tests "*mobileDesyncModes*"
+```
+
+В `connectedDebugAndroidTest` входит `AutoTuneNativeTest`. Тест передаёт запрос через JNI и отклоняет защиту сокетов до подключения, чтобы проверить сценарий недоступности сети без зависимости от внешних сервисов.
 
 ## Соглашения по разработке
 

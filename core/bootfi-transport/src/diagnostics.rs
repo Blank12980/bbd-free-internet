@@ -5,9 +5,9 @@ use crate::dns::{build_dns_query, extract_dns_answers, resolve_dns_doh};
 use crate::error::TransportError;
 use crate::google_gfe::{discover_reachable_google_gfe_ip, is_google_gfe_eligible_host};
 use crate::local_compat::{
-    resolve_strategy, strategy_name, strategy_tcp_mss, strategy_tcp_window_clamp,
-    strategy_to_desync_mode, DesyncFirstWriteStream, DesyncStrategy, WAVE1_STRATEGIES,
-    WAVE2_STRATEGIES,
+    resolve_sni_override_mode, resolve_strategy, strategy_name, strategy_tcp_mss,
+    strategy_tcp_window_clamp, strategy_to_desync_mode, DesyncFirstWriteStream, DesyncStrategy,
+    WAVE1_STRATEGIES, WAVE2_STRATEGIES,
 };
 use crate::socket::{
     bind_udp_protected, connect_tcp_protected, connect_tcp_protected_with_opts, SharedProtector,
@@ -3027,8 +3027,25 @@ async fn probe_target_direct_stage(
 
 struct WaveExecutionResult {
     results: Vec<StrategyProbeResult>,
-    winning_ep: Option<(IpAddr, String)>,
+    endpoints: HashMap<String, (IpAddr, String)>,
     combo_geo_desync: Option<(DesyncStrategy, BlockRootCause, String)>,
+}
+
+fn apply_winning_measurement(
+    report: &mut ServiceTargetReport,
+    best: &str,
+    endpoints: HashMap<String, (IpAddr, String)>,
+) {
+    report.tls_rtt_ms = report
+        .strategies
+        .iter()
+        .filter(|s| s.ok && s.strategy == best)
+        .filter_map(|s| s.tls_rtt_ms)
+        .min();
+    if let Some((ip, host)) = endpoints.get(best) {
+        report.resolved_ip = Some(ip.to_string());
+        report.host.clone_from(host);
+    }
 }
 
 /// Runs a single strategy wave (`WAVE1_STRATEGIES`, `WAVE2_STRATEGIES`, or Wave 0 hot winner)
@@ -3058,7 +3075,7 @@ async fn run_target_strategy_wave(
     } else {
         return WaveExecutionResult {
             results: Vec::new(),
-            winning_ep: None,
+            endpoints: HashMap::new(),
             combo_geo_desync: None,
         };
     };
@@ -3099,9 +3116,8 @@ async fn run_target_strategy_wave(
     }
 
     let mut results: Vec<StrategyProbeResult> = Vec::new();
-    let mut winning_ep: Option<(IpAddr, String)> = None;
+    let mut winners = HashMap::new();
     let mut combo_geo_desync: Option<(DesyncStrategy, BlockRootCause, String)> = None;
-    let mut ok_count = 0usize;
     let wave_deadline = tokio::time::Instant::now() + wave_budget;
     let mut grace_deadline: Option<tokio::time::Instant> = None;
 
@@ -3137,14 +3153,9 @@ async fn run_target_strategy_wave(
                     break;
                 }
                 if item.ok {
-                    ok_count += 1;
-                    if winning_ep.is_none() {
-                        winning_ep = Some((ep_ip, ep_host));
-                    }
-                    if ok_count >= max_wins_needed {
-                        results.push(item);
-                        break;
-                    }
+                    winners
+                        .entry(item.strategy.clone())
+                        .or_insert((ep_ip, ep_host));
                     if grace_deadline.is_none() {
                         grace_deadline =
                             Some(tokio::time::Instant::now() + Duration::from_millis(400));
@@ -3159,6 +3170,9 @@ async fn run_target_strategy_wave(
                     }
                     results.push(item);
                 }
+                if winners.len() >= max_wins_needed {
+                    break;
+                }
             }
             Ok(Some(Err(_))) => continue,
             Ok(None) | Err(_) => break,
@@ -3167,7 +3181,7 @@ async fn run_target_strategy_wave(
     set.abort_all();
     WaveExecutionResult {
         results,
-        winning_ep,
+        endpoints: winners,
         combo_geo_desync,
     }
 }
@@ -3249,6 +3263,8 @@ fn rank_winning_strategy(
                     .then_with(|| cnt_a.cmp(cnt_b))
                     .then_with(|| score_b.cmp(&score_a))
                     .then_with(|| bias_a.cmp(&bias_b))
+                    .then_with(|| strategy_order_rank(name_b).cmp(&strategy_order_rank(name_a)))
+                    .then_with(|| name_b.cmp(name_a))
             })?;
     canonical_strategy_info(best_name).map(|(strat, canon, _)| (strat, canon))
 }
@@ -3348,25 +3364,30 @@ fn build_summary_with_smart_dns_and_penalties(
         {
             telegram_ip_blocked = true;
         }
-        for s in &t.strategies {
-            if s.ok {
-                let Some((_, canon, _)) = canonical_strategy_info(s.strategy.as_str()) else {
-                    continue;
-                };
-                let rtt = u64::from(s.tls_rtt_ms.unwrap_or(500));
+        // Count coverage across targets. Retries on other endpoints of one target
+        // contribute only its best successful latency, regardless of completion order.
+        let mut target_wins = BTreeMap::new();
+        for s in t.strategies.iter().filter(|s| s.ok) {
+            if let Some((_, canon, _)) = canonical_strategy_info(&s.strategy) {
+                let rtt = u64::from(s.tls_rtt_ms.unwrap_or(5000));
+                let best = target_wins.entry(canon).or_insert(rtt);
+                *best = (*best).min(rtt);
+            }
+        }
+        for (canon, rtt) in target_wins {
+            if !is_strategy_penalized(penalized, &t.category, canon) {
                 let entry = strat_wins.entry(canon).or_insert((0, 0));
                 entry.0 += 1;
                 entry.1 += rtt;
-
-                if !t.category.is_empty() && t.category != "reference" {
-                    let cat_entry = cat_wins
-                        .entry(t.category.clone())
-                        .or_default()
-                        .entry(canon)
-                        .or_insert((0, 0));
-                    cat_entry.0 += 1;
-                    cat_entry.1 += rtt;
-                }
+            }
+            if !t.category.is_empty() && t.category != "reference" {
+                let cat_entry = cat_wins
+                    .entry(t.category.clone())
+                    .or_default()
+                    .entry(canon)
+                    .or_insert((0, 0));
+                cat_entry.0 += 1;
+                cat_entry.1 += rtt;
             }
         }
 
@@ -3561,6 +3582,26 @@ pub async fn run_availability_diagnostics_with_progress(
     .await
 }
 
+fn target_mode(req: &AvailabilityDiagRequest, spec: &DynTargetSpec) -> Option<TcpDesyncMode> {
+    let modes = &req.compat_profile.sni_strategy_map;
+    resolve_sni_override_mode(Some(&spec.host), modes)
+        .or_else(|| modes.get(&spec.category).copied())
+}
+
+fn cached_strategy(req: &AvailabilityDiagRequest, spec: &DynTargetSpec) -> Option<DesyncStrategy> {
+    target_mode(req, spec)
+        .or(req.cached_desync_hint)
+        .filter(|mode| *mode != TcpDesyncMode::Auto)
+        .map(|mode| resolve_strategy(mode, None))
+        .filter(|strategy| {
+            !is_strategy_penalized(
+                &req.penalized_strategies,
+                &spec.category,
+                strategy_name(*strategy),
+            )
+        })
+}
+
 /// Full root-cause availability and strategy diagnostics with access to `SecretBundle` for WSS Relay / Proxy probing.
 pub async fn run_availability_diagnostics_with_secrets(
     req: &AvailabilityDiagRequest,
@@ -3576,6 +3617,49 @@ pub async fn run_availability_diagnostics_with_secrets(
         26
     });
     let hard_deadline = tokio::time::Instant::now() + hard_cap;
+    // Individual stages share the search budget. Allow one second to collect
+    // completed measurements, including when the last wave used its full budget.
+    let stages = run_diagnostic_stages(req, secrets, protector, progress, &cancel, hard_deadline);
+    match tokio::time::timeout_at(hard_deadline + Duration::from_secs(1), stages).await {
+        Ok(report) => report,
+        Err(_) => failed_diagnostics(req.mode, started, &cancel, "diagnostics_timeout"),
+    }
+}
+
+fn failed_diagnostics(
+    mode: AvailabilityDiagMode,
+    started: Instant,
+    cancel: &AtomicBool,
+    reason: &str,
+) -> AvailabilityDiagReport {
+    let error = if cancel.load(Ordering::Relaxed) {
+        "cancelled"
+    } else {
+        reason
+    };
+    AvailabilityDiagReport {
+        ok: false,
+        mode,
+        elapsed_ms: started.elapsed().as_millis() as u32,
+        summary: AvailabilityDiagSummary {
+            verdict_code: error.to_owned(),
+            ..AvailabilityDiagSummary::default()
+        },
+        targets: Vec::new(),
+        error: Some(error.to_owned()),
+    }
+}
+
+async fn run_diagnostic_stages(
+    req: &AvailabilityDiagRequest,
+    secrets: &SecretBundle,
+    protector: SharedProtector,
+    progress: Option<DiagProgressSink>,
+    cancel: &Arc<AtomicBool>,
+    hard_deadline: tokio::time::Instant,
+) -> AvailabilityDiagReport {
+    let started = Instant::now();
+    let cancel = Arc::clone(cancel);
     let sem = Arc::new(Semaphore::new(MAX_PARALLEL_PROBES));
     let phase1_timeout = Duration::from_millis(1600);
 
@@ -3742,6 +3826,8 @@ pub async fn run_availability_diagnostics_with_secrets(
                 &outcome.report,
             );
             outcomes[idx] = Some((spec, outcome));
+        } else {
+            return failed_diagnostics(req.mode, started, &cancel, "incomplete_diagnostics");
         }
         if cancel.load(Ordering::Relaxed) {
             direct_set.abort_all();
@@ -3802,6 +3888,7 @@ pub async fn run_availability_diagnostics_with_secrets(
 
                 let mut preferred_ext_id: Option<String> = None;
                 let mut explicit_desync: Option<TcpDesyncMode> = None;
+                let mut learned_desync: Option<TcpDesyncMode> = None;
                 let mut prefer_telegram_ws = false;
                 if let Some(rule) = matching_rule {
                     match &rule.action {
@@ -3819,11 +3906,11 @@ pub async fn run_availability_diagnostics_with_secrets(
                                         preferred_ext_id = rb.proxy_node_id.clone();
                                     }
                                     DomainStrategyMethod::DpiDesync => {
-                                        explicit_desync = rb.desync_mode;
+                                        learned_desync = rb.desync_mode;
                                     }
                                     DomainStrategyMethod::TelegramWs => {
                                         prefer_telegram_ws = true;
-                                        explicit_desync = rb.desync_mode;
+                                        learned_desync = rb.desync_mode;
                                     }
                                     DomainStrategyMethod::Direct
                                     | DomainStrategyMethod::SmartDns
@@ -3916,13 +4003,8 @@ pub async fn run_availability_diagnostics_with_secrets(
                     && (out.resolved_ip.is_some() || !out.ws_endpoints.is_empty())
                 {
                     let mode_to_verify = explicit_desync
-                        .or_else(|| req.compat_profile.sni_strategy_map.get(&spec.host).copied())
-                        .or_else(|| {
-                            req.compat_profile
-                                .sni_strategy_map
-                                .get(&spec.category)
-                                .copied()
-                        })
+                        .or_else(|| target_mode(req, spec))
+                        .or(learned_desync)
                         .or(req.cached_desync_hint)
                         .unwrap_or(req.compat_profile.desync_mode);
                     let single_strat = [resolve_strategy(mode_to_verify, None)];
@@ -3956,17 +4038,8 @@ pub async fn run_availability_diagnostics_with_secrets(
                         } else {
                             DomainStrategyMethod::DpiDesync
                         });
-                        out.report.tls_rtt_ms = out
-                            .report
-                            .strategies
-                            .iter()
-                            .find(|s| s.ok && s.strategy == best)
-                            .and_then(|s| s.tls_rtt_ms);
                         out.report.detail = Some(format!("Verified active strategy {best}"));
-                        if let Some((wip, whost)) = wres.winning_ep {
-                            out.report.resolved_ip = Some(wip.to_string());
-                            out.report.host = whost;
-                        }
+                        apply_winning_measurement(&mut out.report, &best, wres.endpoints);
                         solved = true;
                     }
                 }
@@ -4093,13 +4166,8 @@ pub async fn run_availability_diagnostics_with_secrets(
         })
         .collect();
 
-    let mut hot_winner: Option<DesyncStrategy> = req
-        .cached_desync_hint
-        .filter(|m| *m != TcpDesyncMode::Auto)
-        .map(|m| resolve_strategy(m, None));
-
-    // Stage 2b: Wave 0 (Hot Winner) — single-probe fast sweep using cached strategy hint
-    if let Some(hint_strat) = hot_winner {
+    // Stage 2b: try each target's own cached winner before the broad search.
+    if req.cached_desync_hint.is_some() {
         let wave0_rem = hard_deadline
             .saturating_duration_since(tokio::time::Instant::now())
             .min(Duration::from_millis(2200));
@@ -4112,19 +4180,16 @@ pub async fn run_availability_diagnostics_with_secrets(
                 "wave0",
                 36,
                 started,
-                Some(strategy_name(hint_strat)),
+                None,
                 Some("Testing hot winner strategy"),
             );
             let mut wave0_set = JoinSet::new();
-            let mut remaining = Vec::new();
-            let wave_slice = [hint_strat];
-            let hint_name = strategy_name(hint_strat);
             for &idx in &pending_dpi_indices {
                 if let Some((spec, out)) = outcomes[idx].as_ref() {
-                    if is_strategy_penalized(&req.penalized_strategies, &spec.category, hint_name) {
-                        remaining.push(idx);
+                    let Some(hint) = cached_strategy(req, spec) else {
                         continue;
-                    }
+                    };
+                    let wave_slice = [hint];
                     let spec_c = spec.clone();
                     let primary_ip = out.resolved_ip;
                     let ws_eps = out.ws_endpoints.clone();
@@ -4182,10 +4247,7 @@ pub async fn run_availability_diagnostics_with_secrets(
                             out.report.winning_method = Some(DomainStrategyMethod::DpiDesync);
                             out.report.detail = Some(format!("Bypassed with {b} (Wave 0)"));
                             out.needs_desync = false;
-                            if let Some((wip, whost)) = wres.winning_ep {
-                                out.report.resolved_ip = Some(wip.to_string());
-                                out.report.host = whost;
-                            }
+                            apply_winning_measurement(&mut out.report, &b, wres.endpoints);
                             emit_target_progress(
                                 &progress,
                                 "wave0",
@@ -4195,13 +4257,15 @@ pub async fn run_availability_diagnostics_with_secrets(
                                 "ok_desync",
                                 &out.report,
                             );
-                        } else {
-                            remaining.push(idx);
                         }
                     }
                 }
             }
-            pending_dpi_indices = remaining;
+            pending_dpi_indices.retain(|&idx| {
+                outcomes[idx]
+                    .as_ref()
+                    .is_some_and(|(_, out)| out.needs_desync)
+            });
         }
     }
 
@@ -4291,9 +4355,6 @@ pub async fn run_availability_diagnostics_with_secrets(
                         out.needs_desync = false;
                         out.needs_geo_ip_bypass = true;
                         out.combo_desync = Some(strat);
-                        if hot_winner.is_none() {
-                            hot_winner = Some(strat);
-                        }
                         out.report.status = ServiceCheckStatus::BothPathAndGeoBlocked;
                         out.report.root_cause = BlockRootCause::BothPathAndService;
                         out.report.best_desync = Some(strategy_name(strat).to_string());
@@ -4320,13 +4381,7 @@ pub async fn run_availability_diagnostics_with_secrets(
                         out.report.winning_method = Some(DomainStrategyMethod::DpiDesync);
                         out.report.detail = Some(format!("Bypassed with {b}"));
                         out.needs_desync = false;
-                        if hot_winner.is_none() {
-                            hot_winner = parse_desync_strategy_name(b);
-                        }
-                        if let Some((wip, whost)) = wres.winning_ep {
-                            out.report.resolved_ip = Some(wip.to_string());
-                            out.report.host = whost;
-                        }
+                        apply_winning_measurement(&mut out.report, b, wres.endpoints);
                         emit_target_progress(
                             &progress,
                             "wave1",
@@ -4453,9 +4508,6 @@ pub async fn run_availability_diagnostics_with_secrets(
                         out.needs_desync = false;
                         out.needs_geo_ip_bypass = true;
                         out.combo_desync = Some(strat);
-                        if hot_winner.is_none() {
-                            hot_winner = Some(strat);
-                        }
                         out.report.status = ServiceCheckStatus::BothPathAndGeoBlocked;
                         out.report.root_cause = BlockRootCause::BothPathAndService;
                         out.report.best_desync = Some(strategy_name(strat).to_string());
@@ -4482,13 +4534,7 @@ pub async fn run_availability_diagnostics_with_secrets(
                         out.report.winning_method = Some(DomainStrategyMethod::DpiDesync);
                         out.report.detail = Some(format!("Bypassed with {b}"));
                         out.needs_desync = false;
-                        if hot_winner.is_none() {
-                            hot_winner = parse_desync_strategy_name(b);
-                        }
-                        if let Some((wip, whost)) = wres.winning_ep {
-                            out.report.resolved_ip = Some(wip.to_string());
-                            out.report.host = whost;
-                        }
+                        apply_winning_measurement(&mut out.report, b, wres.endpoints);
                         emit_target_progress(
                             &progress,
                             "wave2",
@@ -4752,10 +4798,7 @@ pub async fn run_availability_diagnostics_with_secrets(
                                 Some(DomainStrategyMethod::TelegramWs);
                             relay_out.report.detail = Some(format!("WS Relay bypassed with {b}"));
                             relay_out.needs_desync = false;
-                            if let Some((wip, whost)) = wres.winning_ep {
-                                relay_out.report.resolved_ip = Some(wip.to_string());
-                                relay_out.report.host = whost;
-                            }
+                            apply_winning_measurement(&mut relay_out.report, &b, wres.endpoints);
                         }
                     }
                     *out = relay_out;
@@ -5017,6 +5060,69 @@ mod tests {
     use crate::socket::NoopProtector;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
+
+    #[test]
+    fn cached_winner_prefers_host_then_category_and_scopes_penalties() {
+        let mut req = AvailabilityDiagRequest {
+            cached_desync_hint: Some(TcpDesyncMode::RawSplit),
+            ..Default::default()
+        };
+        let spec = DynTargetSpec::from(QUICK_TARGETS[0]);
+        assert_eq!(
+            cached_strategy(&req, &spec),
+            Some(DesyncStrategy::RawSplitSni)
+        );
+        req.compat_profile
+            .sni_strategy_map
+            .insert(spec.category.clone(), TcpDesyncMode::MssSplit);
+        assert_eq!(
+            cached_strategy(&req, &spec),
+            Some(DesyncStrategy::MssSplitSni)
+        );
+        req.compat_profile
+            .sni_strategy_map
+            .insert(spec.host.clone(), TcpDesyncMode::RawMultiSplit);
+        req.penalized_strategies
+            .insert("unrelated".into(), vec!["raw_multisplit".into()]);
+        assert_eq!(
+            cached_strategy(&req, &spec),
+            Some(DesyncStrategy::RawMultiSplitSni)
+        );
+        req.penalized_strategies
+            .insert(spec.category.clone(), vec!["raw_multisplit".into()]);
+        assert_eq!(cached_strategy(&req, &spec), None);
+    }
+
+    #[test]
+    fn ties_rank_consistently_and_timeout_is_distinct_from_cancellation() {
+        for _ in 0..32 {
+            let wins = HashMap::from([
+                ("host_fake_split", (1, 20)),
+                ("split1_disorder_sni", (1, 20)),
+            ]);
+            assert_eq!(
+                rank_winning_strategy(wins, &BTreeMap::new(), "*").map(|(_, s)| s),
+                Some("split1_disorder_sni")
+            );
+        }
+        for cancelled in [false, true] {
+            let report = failed_diagnostics(
+                AvailabilityDiagMode::VerifyOnly,
+                Instant::now(),
+                &AtomicBool::new(cancelled),
+                "diagnostics_timeout",
+            );
+            assert!(!report.ok);
+            assert_eq!(
+                report.error.as_deref(),
+                Some(if cancelled {
+                    "cancelled"
+                } else {
+                    "diagnostics_timeout"
+                })
+            );
+        }
+    }
 
     #[test]
     fn http80_classifier_flags_external_dpi_redirect() {
@@ -5977,6 +6083,50 @@ mod tests {
         assert_eq!(
             s2.recommended_category_modes.get("youtubei.googleapis.com"),
             Some(&TcpDesyncMode::FakeTtlTlsRec)
+        );
+
+        // Several successful endpoints for the same strategy on one target are one vote.
+        let mut repeated = split_targets.clone();
+        let duplicate = repeated[1].strategies[1].clone();
+        repeated[1].strategies.push(duplicate);
+        let dedup = build_summary(true, Vec::new(), false, &repeated);
+        assert_eq!(
+            dedup.recommended_category_modes,
+            s2.recommended_category_modes
+        );
+        assert_eq!(dedup.recommended_desync_mode, s2.recommended_desync_mode);
+
+        let endpoints = HashMap::from([
+            (
+                "raw_split".into(),
+                (IpAddr::V4(Ipv4Addr::LOCALHOST), "first.example".into()),
+            ),
+            (
+                "fake_ttl_tlsrec".into(),
+                (
+                    IpAddr::V4(Ipv4Addr::new(192, 0, 2, 4)),
+                    "best.example".into(),
+                ),
+            ),
+        ]);
+        apply_winning_measurement(&mut repeated[1], "fake_ttl_tlsrec", endpoints);
+        assert_eq!(repeated[1].host, "best.example");
+        assert_eq!(repeated[1].resolved_ip.as_deref(), Some("192.0.2.4"));
+        assert_eq!(repeated[1].tls_rtt_ms, Some(60));
+
+        // A category-specific penalty cannot become the global default through that category.
+        let penalties = BTreeMap::from([("youtube".to_owned(), vec!["raw_split".to_owned()])]);
+        let ranked = build_summary_with_smart_dns_and_penalties(
+            true,
+            Vec::new(),
+            false,
+            &split_targets,
+            Vec::new(),
+            &penalties,
+        );
+        assert_eq!(
+            ranked.recommended_desync_mode,
+            Some(TcpDesyncMode::FakeTtlTlsRec)
         );
 
         let offline_hint_but_passing = vec![make_target(

@@ -2400,9 +2400,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         controller.syncStrategyControlMode()
         if (mode == StrategyControlMode.AUTONOMOUS) {
             pushToast(title = appStr(R.string.toast_autotune_enabled), tone = ToastTone.OK)
-            if (BootfiVpnService.globalState.value.sessionId != null) {
-                controller.triggerAutoTuneNow()
-            }
         } else {
             pushToast(title = appStr(R.string.toast_manual_mode_enabled), tone = ToastTone.WARN)
         }
