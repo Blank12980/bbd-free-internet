@@ -19,6 +19,10 @@ use crate::telegram_ws::{
     telegram_ip_to_dc, verify_mtproto_over_tcp, TELEGRAM_WS_PRIMARY_GATEWAY_IP,
 };
 use crate::tls::{connect_tls_stream, TlsClientProfile};
+use crate::whatsapp_vip::{
+    discover_reachable_whatsapp_vip_ip, is_same_whatsapp_blocked_prefix,
+    is_whatsapp_mmx_eligible_host, prioritize_distinct_prefix_ips,
+};
 use bootfi_model::{
     is_private_or_lan_ip, AvailabilityDiagMode, AvailabilityDiagReport, AvailabilityDiagRequest,
     AvailabilityDiagSummary, BlockRootCause, DiagProgressEvent, DomainProfileConfig,
@@ -641,9 +645,7 @@ pub async fn probe_tls_body_20kb<S>(
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
-    let req = format!(
-        "GET / HTTP/1.1\r\nHost: {host}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n"
-    );
+    let req = crate::diag_l7::build_l7_http_get_request(host, "/");
     if tokio::time::timeout(timeout, tls.write_all(req.as_bytes()))
         .await
         .is_err()
@@ -719,88 +721,103 @@ async fn resolve_via_doh_ips(
     host: &str,
     doh_list: &[WorkingDoh],
     dns_timeout: Duration,
-    protector: &dyn SocketProtector,
+    protector: &SharedProtector,
 ) -> (Vec<IpAddr>, Option<u32>) {
     let started = Instant::now();
     let tls = TlsClientProfile::default();
-    let mut out = Vec::with_capacity(4);
-    for doh in doh_list.iter().take(2) {
+    let mut set = JoinSet::new();
+    for doh in doh_list.iter().take(3) {
         for qtype in [1u16, 28u16] {
-            if let Ok(query) = build_dns_query(0x6b21, host, qtype) {
+            let Ok(query) = build_dns_query(0x6b21, host, qtype) else {
+                continue;
+            };
+            let addr = doh.addr;
+            let doh_host = doh.host;
+            let doh_path = doh.path;
+            let tls_c = tls.clone();
+            let prot_c = Arc::clone(protector);
+            set.spawn(async move {
+                let mut ips_out = Vec::with_capacity(4);
                 if let Ok(resp) = resolve_dns_doh(
-                    doh.addr,
-                    doh.host,
-                    doh.path,
+                    addr,
+                    doh_host,
+                    doh_path,
                     &query,
-                    &tls,
+                    &tls_c,
                     dns_timeout,
-                    protector,
+                    prot_c.as_ref(),
                 )
                 .await
                 {
                     if let Some((ips, _)) = extract_dns_answers(&resp) {
                         for ip in ips {
-                            if !is_private_or_lan_ip(ip) && !out.contains(&ip) {
-                                out.push(ip);
+                            if !is_private_or_lan_ip(ip) && !ips_out.contains(&ip) {
+                                ips_out.push(ip);
                             }
                         }
                     }
                 }
-            }
-        }
-        if !out.is_empty() {
-            return (out, Some(started.elapsed().as_millis() as u32));
+                ips_out
+            });
         }
     }
-    (out, None)
+
+    let mut out = Vec::with_capacity(8);
+    let mut first_ms = None;
+    while let Some(res) = set.join_next().await {
+        if let Ok(ips) = res {
+            if !ips.is_empty() && first_ms.is_none() {
+                first_ms = Some(started.elapsed().as_millis() as u32);
+            }
+            for ip in ips {
+                if !out.contains(&ip) {
+                    out.push(ip);
+                }
+            }
+        }
+    }
+    (prioritize_distinct_prefix_ips(out, &[], 6), first_ms)
 }
 
-/// Resolves a domain to up to 3 non-private IPs (IPv4 preferred) using protected DoH FIRST
-/// (never blocking on Android TUN bionic DNS), falling back to `tokio::net::lookup_host` only
-/// when `doh_list` is empty.
+/// Resolves a domain to up to 6 non-private IPs across distinct prefixes (IPv4 preferred) using
+/// protected DoH FIRST (never blocking on Android TUN bionic DNS), falling back to
+/// `tokio::net::lookup_host` only when `doh_list` is empty.
 async fn resolve_target_ips(
     host: &str,
     port: u16,
     doh_list: &[WorkingDoh],
     dns_timeout: Duration,
-    protector: &dyn SocketProtector,
+    protector: &SharedProtector,
 ) -> (Vec<IpAddr>, Option<u32>, bool) {
     let started = Instant::now();
     if !doh_list.is_empty() {
         let (ips, ms) = resolve_via_doh_ips(host, doh_list, dns_timeout, protector).await;
         if !ips.is_empty() {
-            let mut ordered: Vec<IpAddr> = ips.iter().copied().filter(|ip| ip.is_ipv4()).collect();
-            for ip in ips {
-                if ip.is_ipv6() && !ordered.contains(&ip) {
-                    ordered.push(ip);
-                }
-            }
-            ordered.truncate(3);
-            return (ordered, ms, false);
+            return (prioritize_distinct_prefix_ips(ips, &[], 6), ms, false);
         }
     }
 
     let sys_res = tokio::time::timeout(dns_timeout, tokio::net::lookup_host((host, port))).await;
     let mut hijacked = false;
     if let Ok(Ok(addrs)) = sys_res {
-        let mut v4s = Vec::new();
-        let mut v6s = Vec::new();
+        let mut raw_ips = Vec::new();
         for sa in addrs {
             let ip = sa.ip();
             if is_private_or_lan_ip(ip) {
                 hijacked = true;
                 continue;
             }
-            if sa.is_ipv4() && !v4s.contains(&ip) {
-                v4s.push(ip);
-            } else if sa.is_ipv6() && !v6s.contains(&ip) {
-                v6s.push(ip);
+            if !raw_ips.contains(&ip) {
+                raw_ips.push(ip);
             }
         }
-        v4s.extend(v6s);
-        v4s.truncate(3);
-        if !v4s.is_empty() {
-            return (v4s, Some(started.elapsed().as_millis() as u32), hijacked);
+        let ordered = prioritize_distinct_prefix_ips(raw_ips, &[], 6);
+        if !ordered.is_empty() {
+            return (
+                ordered,
+                Some(started.elapsed().as_millis() as u32),
+                hijacked,
+            );
         }
     }
 
@@ -812,7 +829,7 @@ async fn resolve_target_ip(
     port: u16,
     doh_list: &[WorkingDoh],
     dns_timeout: Duration,
-    protector: &dyn SocketProtector,
+    protector: &SharedProtector,
 ) -> (Option<IpAddr>, Option<u32>, bool) {
     let (ips, ms, hijacked) =
         resolve_target_ips(host, port, doh_list, dns_timeout, protector).await;
@@ -883,13 +900,14 @@ async fn probe_base_host_with_path(
     expected_statuses: &[u16],
     doh_list: &[WorkingDoh],
     timeout: Duration,
-    protector: &dyn SocketProtector,
+    protector: &SharedProtector,
 ) -> bool {
     let (ip_opt, _, _) = resolve_target_ip(host, 443, doh_list, timeout, protector).await;
     let Some(ip) = ip_opt else {
         return false;
     };
-    let Ok(tcp) = connect_tcp_protected(SocketAddr::new(ip, 443), timeout, protector, true).await
+    let Ok(tcp) =
+        connect_tcp_protected(SocketAddr::new(ip, 443), timeout, protector.as_ref(), true).await
     else {
         return false;
     };
@@ -1280,25 +1298,21 @@ async fn discover_telegram_ws_endpoints(
             &primary_host,
             doh_list,
             Duration::from_millis(1200),
-            protector.as_ref(),
+            &protector,
         );
-        let doh_fut2 = resolve_via_doh_ips(
-            &alt_host,
-            doh_list,
-            Duration::from_millis(1200),
-            protector.as_ref(),
-        );
+        let doh_fut2 =
+            resolve_via_doh_ips(&alt_host, doh_list, Duration::from_millis(1200), &protector);
         let doh_fut3 = resolve_via_doh_ips(
             &planet_host,
             doh_list,
             Duration::from_millis(1200),
-            protector.as_ref(),
+            &protector,
         );
         let doh_fut4 = resolve_via_doh_ips(
             "web.telegram.org",
             doh_list,
             Duration::from_millis(1200),
-            protector.as_ref(),
+            &protector,
         );
         let ((ips1, _), (ips2, _), (ips3, _), (ips4, _)) =
             tokio::join!(doh_fut1, doh_fut2, doh_fut3, doh_fut4);
@@ -1411,6 +1425,7 @@ async fn probe_telegram_alt_ports(
 struct DirectStageOutcome {
     report: ServiceTargetReport,
     resolved_ip: Option<IpAddr>,
+    alt_ips: Vec<IpAddr>,
     ws_endpoints: Vec<(IpAddr, String)>,
     needs_desync: bool,
     needs_geo_ip_bypass: bool,
@@ -1522,7 +1537,7 @@ async fn probe_telegram_ws_relay_direct(
     } else {
         if !doh_list.is_empty() {
             let (doh_ips, ms) =
-                resolve_via_doh_ips(&relay.host, doh_list, dns_timeout, protector.as_ref()).await;
+                resolve_via_doh_ips(&relay.host, doh_list, dns_timeout, &protector).await;
             dns_ms = ms;
             for ip in doh_ips {
                 if !relay_ips.contains(&ip) {
@@ -1531,14 +1546,8 @@ async fn probe_telegram_ws_relay_direct(
             }
         }
         if relay_ips.is_empty() {
-            let (sys_ip, ms, _) = resolve_target_ip(
-                &relay.host,
-                relay.port,
-                doh_list,
-                dns_timeout,
-                protector.as_ref(),
-            )
-            .await;
+            let (sys_ip, ms, _) =
+                resolve_target_ip(&relay.host, relay.port, doh_list, dns_timeout, &protector).await;
             if dns_ms.is_none() {
                 dns_ms = ms;
             }
@@ -1628,6 +1637,7 @@ async fn probe_telegram_ws_relay_direct(
                             proxy_node_id: None,
                         },
                         resolved_ip: Some(ip),
+                        alt_ips: Vec::new(),
                         ws_endpoints: vec![(ip, relay.host)],
                         needs_desync: false,
                         needs_geo_ip_bypass: false,
@@ -1689,6 +1699,7 @@ async fn probe_telegram_ws_relay_direct(
                     proxy_node_id: None,
                 },
                 resolved_ip: Some(ip),
+                alt_ips: Vec::new(),
                 ws_endpoints: vec![(ip, relay.host)],
                 needs_desync: false,
                 needs_geo_ip_bypass: false,
@@ -1760,6 +1771,7 @@ async fn probe_telegram_ws_relay_direct(
                         proxy_node_id: None,
                     },
                     resolved_ip: Some(ip),
+                    alt_ips: Vec::new(),
                     ws_endpoints: vec![(ip, relay.host)],
                     needs_desync: false,
                     needs_geo_ip_bypass: false,
@@ -1811,6 +1823,7 @@ async fn probe_telegram_ws_relay_direct(
                 proxy_node_id: None,
             },
             resolved_ip: Some(first_ip),
+            alt_ips: Vec::new(),
             ws_endpoints: ws_eps,
             needs_desync: true,
             needs_geo_ip_bypass: false,
@@ -1890,6 +1903,7 @@ async fn probe_telegram_cf_proxy_direct(
             proxy_node_id: None,
         },
         resolved_ip: Some(hit.edge_ip),
+        alt_ips: Vec::new(),
         ws_endpoints: Vec::new(),
         needs_desync: false,
         needs_geo_ip_bypass: false,
@@ -1898,6 +1912,156 @@ async fn probe_telegram_cf_proxy_direct(
         ws_request_path: None,
         ws_target_hdr: None,
     })
+}
+
+struct DirectTlsL7Result {
+    direct_tls_ok: bool,
+    tls_rtt_ms: Option<u32>,
+    http_status: Option<u16>,
+    http_dpi_redirect: bool,
+    body_probe_kb: Option<u32>,
+    body_ok: bool,
+    cert_mitm: bool,
+    direct_err: Option<String>,
+    l7_root_cause: BlockRootCause,
+}
+
+async fn probe_direct_tls_and_l7(
+    tcp_stream: tokio::net::TcpStream,
+    spec: &DynTargetSpec,
+    tls_timeout: Duration,
+) -> DirectTlsL7Result {
+    let tls_profile = TlsClientProfile::default();
+    let tls_started = Instant::now();
+    let tls_res = connect_tls_stream(tcp_stream, &spec.host, &tls_profile, tls_timeout).await;
+
+    let mut direct_tls_ok = false;
+    let mut tls_rtt_ms = None;
+    let mut http_status = None;
+    let mut http_dpi_redirect = false;
+    let mut body_probe_kb = None;
+    let mut body_ok = true;
+    let mut cert_mitm = false;
+    let mut direct_err = None;
+    let mut l7_root_cause = BlockRootCause::None;
+
+    match tls_res {
+        Ok(mut tls) => {
+            direct_tls_ok = true;
+            tls_rtt_ms = Some(tls_started.elapsed().as_millis() as u32);
+            if let Some(ref l7_spec) = spec.l7_spec {
+                let l7 =
+                    probe_tls_http_l7(&mut tls, &spec.host, l7_spec, Duration::from_millis(2200))
+                        .await;
+                http_status = l7.http_status;
+                http_dpi_redirect = l7.http_dpi_redirect;
+                body_probe_kb = Some(l7.body_kb);
+                if !l7.ok {
+                    body_ok = false;
+                    l7_root_cause = l7.root_cause;
+                    direct_err = Some(l7.detail);
+                }
+            } else if spec.check_body_probe {
+                let (ok, kb) =
+                    probe_tls_body_20kb(&mut tls, &spec.host, Duration::from_millis(2200)).await;
+                body_ok = ok;
+                body_probe_kb = Some(kb);
+                if !ok {
+                    l7_root_cause = BlockRootCause::PathDpi16kThrottle;
+                    direct_err = Some(format!("Body stalled at {kb} KB (16KB throttle)"));
+                }
+            }
+        }
+        Err(TransportError::TlsCert(msg)) => {
+            cert_mitm = true;
+            l7_root_cause = BlockRootCause::PathCertMitm;
+            direct_err = Some(format!("TLS certificate mismatch/MITM ({msg})"));
+        }
+        Err(e) => {
+            l7_root_cause = BlockRootCause::PathDpiTls;
+            direct_err = Some(format!("TLS handshake failed ({e})"));
+        }
+    }
+
+    DirectTlsL7Result {
+        direct_tls_ok,
+        tls_rtt_ms,
+        http_status,
+        http_dpi_redirect,
+        body_probe_kb,
+        body_ok,
+        cert_mitm,
+        direct_err,
+        l7_root_cause,
+    }
+}
+
+async fn race_tcp_connect_candidates(
+    ips: &[IpAddr],
+    port: u16,
+    tcp_timeout: Duration,
+    sem: &Arc<Semaphore>,
+    protector: &SharedProtector,
+) -> (
+    Option<(IpAddr, tokio::net::TcpStream, u32)>,
+    Option<TransportError>,
+) {
+    if ips.is_empty() {
+        return (None, None);
+    }
+    if ips.len() == 1 {
+        let cand_ip = ips[0];
+        let permit = sem.acquire().await.ok();
+        let started = Instant::now();
+        let res = connect_tcp_protected(
+            SocketAddr::new(cand_ip, port),
+            tcp_timeout,
+            protector.as_ref(),
+            true,
+        )
+        .await;
+        drop(permit);
+        return match res {
+            Ok(s) => (
+                Some((cand_ip, s, started.elapsed().as_millis() as u32)),
+                None,
+            ),
+            Err(e) => (None, Some(e)),
+        };
+    }
+
+    let mut last_err = None;
+    for chunk in ips.chunks(3) {
+        let mut set = JoinSet::new();
+        for &cand_ip in chunk {
+            let sem_c = Arc::clone(sem);
+            let prot_c = Arc::clone(protector);
+            set.spawn(async move {
+                let _permit = sem_c.acquire().await.ok();
+                let started = Instant::now();
+                let res = connect_tcp_protected(
+                    SocketAddr::new(cand_ip, port),
+                    tcp_timeout,
+                    prot_c.as_ref(),
+                    true,
+                )
+                .await;
+                (cand_ip, res, started.elapsed().as_millis() as u32)
+            });
+        }
+        while let Some(joined) = set.join_next().await {
+            if let Ok((cand_ip, res, rtt)) = joined {
+                match res {
+                    Ok(s) => {
+                        set.abort_all();
+                        return (Some((cand_ip, s, rtt)), last_err);
+                    }
+                    Err(e) => last_err = Some(e),
+                }
+            }
+        }
+    }
+    (None, last_err)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2004,6 +2168,7 @@ async fn probe_target_direct_stage(
                             proxy_node_id: None,
                         },
                         resolved_ip: Some(alt_ip),
+                        alt_ips: Vec::new(),
                         ws_endpoints,
                         needs_desync: false,
                         needs_geo_ip_bypass: false,
@@ -2058,6 +2223,7 @@ async fn probe_target_direct_stage(
                     proxy_node_id: None,
                 },
                 resolved_ip: None,
+                alt_ips: Vec::new(),
                 ws_endpoints,
                 needs_desync: false,
                 needs_geo_ip_bypass: base_internet_ok,
@@ -2142,6 +2308,7 @@ async fn probe_target_direct_stage(
                                     proxy_node_id: None,
                                 },
                                 resolved_ip: Some(*test_ip),
+                                alt_ips: Vec::new(),
                                 ws_endpoints,
                                 needs_desync: false,
                                 needs_geo_ip_bypass: false,
@@ -2192,6 +2359,7 @@ async fn probe_target_direct_stage(
                 proxy_node_id: None,
             },
             resolved_ip: primary_ip,
+            alt_ips: Vec::new(),
             ws_endpoints,
             needs_desync: true,
             needs_geo_ip_bypass: false,
@@ -2205,14 +2373,7 @@ async fn probe_target_direct_stage(
     let (resolved_ips, dns_ms, dns_hijacked) = if let Some(octets) = spec.fixed_ip {
         (vec![IpAddr::V4(Ipv4Addr::from(octets))], None, false)
     } else {
-        resolve_target_ips(
-            &spec.host,
-            spec.port,
-            &doh_list,
-            dns_timeout,
-            protector.as_ref(),
-        )
-        .await
+        resolve_target_ips(&spec.host, spec.port, &doh_list, dns_timeout, &protector).await
     };
 
     let Some(first_ip) = resolved_ips.first().copied() else {
@@ -2262,6 +2423,7 @@ async fn probe_target_direct_stage(
                 proxy_node_id: None,
             },
             resolved_ip: None,
+            alt_ips: Vec::new(),
             ws_endpoints: Vec::new(),
             needs_desync: false,
             needs_geo_ip_bypass: base_internet_ok,
@@ -2275,29 +2437,8 @@ async fn probe_target_direct_stage(
     let first_ip_str = first_ip.to_string();
     let is_full = mode == AvailabilityDiagMode::Full;
 
-    let mut tcp_connected: Option<(IpAddr, tokio::net::TcpStream, u32)> = None;
-    let mut last_tcp_err = None;
-    for &cand_ip in &resolved_ips {
-        let permit = sem.acquire().await.ok();
-        let tcp_started = Instant::now();
-        let tcp_res = connect_tcp_protected(
-            SocketAddr::new(cand_ip, spec.port),
-            tcp_timeout,
-            protector.as_ref(),
-            true,
-        )
-        .await;
-        drop(permit);
-        match tcp_res {
-            Ok(s) => {
-                tcp_connected = Some((cand_ip, s, tcp_started.elapsed().as_millis() as u32));
-                break;
-            }
-            Err(e) => {
-                last_tcp_err = Some(e);
-            }
-        }
-    }
+    let (mut tcp_connected, mut last_tcp_err) =
+        race_tcp_connect_candidates(&resolved_ips, spec.port, tcp_timeout, &sem, &protector).await;
 
     if tcp_connected.is_none() && resolved_ips.len() == 1 && base_internet_ok {
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -2323,41 +2464,74 @@ async fn probe_target_direct_stage(
     }
 
     let mut used_gfe_fallback = false;
-    if tcp_connected.is_none() && spec.port == 443 && is_google_gfe_eligible_host(&spec.host) {
+    let mut used_wa_vip_fallback = false;
+    if tcp_connected.is_none() && spec.port == 443 {
         let doh_tuples: Vec<(SocketAddr, &str, &str)> =
             doh_list.iter().map(|d| (d.addr, d.host, d.path)).collect();
-        if let Some(gfe_ip) = discover_reachable_google_gfe_ip(
-            first_ip,
-            443,
-            &doh_tuples,
-            tcp_timeout,
-            Arc::clone(&protector),
-        )
-        .await
-        {
-            let permit = sem.acquire().await.ok();
-            let tcp_started = Instant::now();
-            let tcp_res = connect_tcp_protected(
-                SocketAddr::new(gfe_ip, 443),
+        if is_google_gfe_eligible_host(&spec.host) {
+            if let Some(gfe_ip) = discover_reachable_google_gfe_ip(
+                first_ip,
+                443,
+                &doh_tuples,
                 tcp_timeout,
-                protector.as_ref(),
-                true,
+                Arc::clone(&protector),
             )
-            .await;
-            drop(permit);
-            match tcp_res {
-                Ok(s) => {
-                    used_gfe_fallback = true;
-                    tcp_connected = Some((gfe_ip, s, tcp_started.elapsed().as_millis() as u32));
+            .await
+            {
+                let permit = sem.acquire().await.ok();
+                let tcp_started = Instant::now();
+                let tcp_res = connect_tcp_protected(
+                    SocketAddr::new(gfe_ip, 443),
+                    tcp_timeout,
+                    protector.as_ref(),
+                    true,
+                )
+                .await;
+                drop(permit);
+                match tcp_res {
+                    Ok(s) => {
+                        used_gfe_fallback = true;
+                        tcp_connected = Some((gfe_ip, s, tcp_started.elapsed().as_millis() as u32));
+                    }
+                    Err(e) => {
+                        last_tcp_err = Some(e);
+                    }
                 }
-                Err(e) => {
-                    last_tcp_err = Some(e);
+            }
+        } else if is_whatsapp_mmx_eligible_host(&spec.host) {
+            if let Some(wa_ip) = discover_reachable_whatsapp_vip_ip(
+                &resolved_ips,
+                443,
+                &doh_tuples,
+                tcp_timeout,
+                Arc::clone(&protector),
+            )
+            .await
+            {
+                let permit = sem.acquire().await.ok();
+                let tcp_started = Instant::now();
+                let tcp_res = connect_tcp_protected(
+                    SocketAddr::new(wa_ip, 443),
+                    tcp_timeout,
+                    protector.as_ref(),
+                    true,
+                )
+                .await;
+                drop(permit);
+                match tcp_res {
+                    Ok(s) => {
+                        used_wa_vip_fallback = true;
+                        tcp_connected = Some((wa_ip, s, tcp_started.elapsed().as_millis() as u32));
+                    }
+                    Err(e) => {
+                        last_tcp_err = Some(e);
+                    }
                 }
             }
         }
     }
 
-    let (ip, ip_str, mut tcp_stream, tcp_rtt_ms) = match tcp_connected {
+    let (ip, ip_str, tcp_stream, tcp_rtt_ms) = match tcp_connected {
         Some((cand_ip, s, rtt)) => (cand_ip, cand_ip.to_string(), s, Some(rtt)),
         None => {
             let status = if base_internet_ok {
@@ -2406,6 +2580,7 @@ async fn probe_target_direct_stage(
                     proxy_node_id: None,
                 },
                 resolved_ip: None,
+                alt_ips: Vec::new(),
                 ws_endpoints: Vec::new(),
                 needs_desync: false,
                 needs_geo_ip_bypass: base_internet_ok,
@@ -2416,6 +2591,14 @@ async fn probe_target_direct_stage(
             };
         }
     };
+
+    let (ip, ip_str, mut tcp_stream, tcp_rtt_ms) = (ip, ip_str, tcp_stream, tcp_rtt_ms);
+    let alt_ips: Vec<IpAddr> = resolved_ips
+        .iter()
+        .copied()
+        .filter(|&cand| !is_same_whatsapp_blocked_prefix(cand, ip))
+        .take(3)
+        .collect();
 
     if !spec.is_tls {
         if spec.category == "telegram" || is_telegram_dc_ip(ip) {
@@ -2460,6 +2643,7 @@ async fn probe_target_direct_stage(
                             proxy_node_id: None,
                         },
                         resolved_ip: Some(ip),
+                        alt_ips: Vec::new(),
                         ws_endpoints: Vec::new(),
                         needs_desync: false,
                         needs_geo_ip_bypass: false,
@@ -2504,6 +2688,7 @@ async fn probe_target_direct_stage(
                             proxy_node_id: None,
                         },
                         resolved_ip: None,
+                        alt_ips: Vec::new(),
                         ws_endpoints: Vec::new(),
                         needs_desync: false,
                         needs_geo_ip_bypass: base_internet_ok,
@@ -2547,6 +2732,7 @@ async fn probe_target_direct_stage(
                 proxy_node_id: None,
             },
             resolved_ip: Some(ip),
+            alt_ips: Vec::new(),
             ws_endpoints: Vec::new(),
             needs_desync: false,
             needs_geo_ip_bypass: false,
@@ -2580,59 +2766,21 @@ async fn probe_target_direct_stage(
         }
     };
 
-    let tls_profile = TlsClientProfile::default();
-    let tls_started = Instant::now();
-    let tls_fut = connect_tls_stream(tcp_stream, &spec.host, &tls_profile, tls_timeout);
-    let ((mut http_status, mut http_dpi_redirect), (quic_ok, quic_rtt_ms), tls_res) =
-        tokio::join!(http_fut, quic_fut, tls_fut);
+    let tls_l7_fut = probe_direct_tls_and_l7(tcp_stream, &spec, tls_timeout);
+    let ((mut http_status, mut http_dpi_redirect), (quic_ok, quic_rtt_ms), tls_l7) =
+        tokio::join!(http_fut, quic_fut, tls_l7_fut);
 
-    let mut direct_tls_ok = false;
-    let mut tls_rtt_ms = None;
-    let mut body_probe_kb = None;
-    let mut body_ok = true;
-    let mut cert_mitm = false;
-    let mut direct_err = None;
-    let mut l7_root_cause = BlockRootCause::None;
-
-    match tls_res {
-        Ok(mut tls) => {
-            direct_tls_ok = true;
-            tls_rtt_ms = Some(tls_started.elapsed().as_millis() as u32);
-            if let Some(ref l7_spec) = spec.l7_spec {
-                let l7 =
-                    probe_tls_http_l7(&mut tls, &spec.host, l7_spec, Duration::from_millis(2200))
-                        .await;
-                if http_status.is_none() {
-                    http_status = l7.http_status;
-                }
-                http_dpi_redirect = http_dpi_redirect || l7.http_dpi_redirect;
-                body_probe_kb = Some(l7.body_kb);
-                if !l7.ok {
-                    body_ok = false;
-                    l7_root_cause = l7.root_cause;
-                    direct_err = Some(l7.detail);
-                }
-            } else if spec.check_body_probe {
-                let (ok, kb) =
-                    probe_tls_body_20kb(&mut tls, &spec.host, Duration::from_millis(2200)).await;
-                body_ok = ok;
-                body_probe_kb = Some(kb);
-                if !ok {
-                    l7_root_cause = BlockRootCause::PathDpi16kThrottle;
-                    direct_err = Some(format!("Body stalled at {kb} KB (16KB throttle)"));
-                }
-            }
-        }
-        Err(TransportError::TlsCert(msg)) => {
-            cert_mitm = true;
-            l7_root_cause = BlockRootCause::PathCertMitm;
-            direct_err = Some(format!("TLS certificate mismatch/MITM ({msg})"));
-        }
-        Err(e) => {
-            l7_root_cause = BlockRootCause::PathDpiTls;
-            direct_err = Some(format!("TLS handshake failed ({e})"));
-        }
+    let direct_tls_ok = tls_l7.direct_tls_ok;
+    let tls_rtt_ms = tls_l7.tls_rtt_ms;
+    if http_status.is_none() {
+        http_status = tls_l7.http_status;
     }
+    http_dpi_redirect = http_dpi_redirect || tls_l7.http_dpi_redirect;
+    let body_probe_kb = tls_l7.body_probe_kb;
+    let body_ok = tls_l7.body_ok;
+    let cert_mitm = tls_l7.cert_mitm;
+    let direct_err = tls_l7.direct_err;
+    let l7_root_cause = tls_l7.l7_root_cause;
 
     if direct_tls_ok && body_ok {
         return DirectStageOutcome {
@@ -2659,6 +2807,8 @@ async fn probe_target_direct_stage(
                 strategies: Vec::new(),
                 detail: Some(if used_gfe_fallback {
                     format!("GFE IP fallback OK ({ip})")
+                } else if used_wa_vip_fallback {
+                    format!("WhatsApp VIP fallback OK ({ip})")
                 } else {
                     "Direct TLS + L7 OK".to_string()
                 }),
@@ -2671,6 +2821,7 @@ async fn probe_target_direct_stage(
                 proxy_node_id: None,
             },
             resolved_ip: Some(ip),
+            alt_ips,
             ws_endpoints: Vec::new(),
             needs_desync: false,
             needs_geo_ip_bypass: false,
@@ -2714,6 +2865,7 @@ async fn probe_target_direct_stage(
                 proxy_node_id: None,
             },
             resolved_ip: None,
+            alt_ips: Vec::new(),
             ws_endpoints: Vec::new(),
             needs_desync: false,
             needs_geo_ip_bypass: base_internet_ok,
@@ -2758,6 +2910,7 @@ async fn probe_target_direct_stage(
                 proxy_node_id: None,
             },
             resolved_ip: Some(ip),
+            alt_ips: Vec::new(),
             ws_endpoints: Vec::new(),
             needs_desync: false,
             needs_geo_ip_bypass: false,
@@ -2812,6 +2965,7 @@ async fn probe_target_direct_stage(
                 proxy_node_id: None,
             },
             resolved_ip: Some(ip),
+            alt_ips: Vec::new(),
             ws_endpoints: Vec::new(),
             needs_desync: false,
             needs_geo_ip_bypass: true,
@@ -2860,6 +3014,7 @@ async fn probe_target_direct_stage(
             proxy_node_id: None,
         },
         resolved_ip: Some(ip),
+        alt_ips,
         ws_endpoints: Vec::new(),
         needs_desync: true,
         needs_geo_ip_bypass: false,
@@ -3471,7 +3626,7 @@ pub async fn run_availability_diagnostics_with_secrets(
             &[200, 204, 301, 302, 303, 307, 308],
             &working_doh,
             phase1_timeout,
-            protector.as_ref(),
+            &protector,
         ),
         probe_base_host_with_path(
             "cp.cloudflare.com",
@@ -3479,7 +3634,7 @@ pub async fn run_availability_diagnostics_with_secrets(
             &[200, 204],
             &working_doh,
             phase1_timeout,
-            protector.as_ref(),
+            &protector,
         ),
         async {
             if req.mode == AvailabilityDiagMode::Full {
@@ -3489,7 +3644,7 @@ pub async fn run_availability_diagnostics_with_secrets(
                     &[200, 204],
                     &working_doh,
                     phase1_timeout,
-                    protector.as_ref(),
+                    &protector,
                 )
                 .await
             } else {
@@ -4359,6 +4514,181 @@ pub async fn run_availability_diagnostics_with_secrets(
                         );
                     }
                 }
+            }
+        }
+    }
+
+    // Alternate-prefix IP retry for non-WS TLS targets still blocked after Wave 2
+    let alt_ip_rem = hard_deadline.saturating_duration_since(tokio::time::Instant::now());
+    if base_internet_ok
+        && !cancel.load(Ordering::Relaxed)
+        && alt_ip_rem >= Duration::from_millis(1200)
+    {
+        let doh_tuples: Vec<(SocketAddr, &str, &str)> = working_doh
+            .iter()
+            .map(|d| (d.addr, d.host, d.path))
+            .collect();
+        for slot in &mut outcomes {
+            if cancel.load(Ordering::Relaxed) {
+                break;
+            }
+            let rem = hard_deadline.saturating_duration_since(tokio::time::Instant::now());
+            if rem < Duration::from_millis(1200) {
+                break;
+            }
+            let Some((spec, out)) = slot.as_mut() else {
+                continue;
+            };
+            if spec.check_ws_upgrade
+                || !spec.is_tls
+                || !matches!(
+                    out.report.status,
+                    ServiceCheckStatus::DpiTlsBlock | ServiceCheckStatus::DpiThrottle16k
+                )
+            {
+                continue;
+            }
+
+            let mut excluded = Vec::new();
+            if let Some(ip) = out.resolved_ip {
+                excluded.push(ip);
+            }
+            let mut found_alt: Option<(IpAddr, tokio::net::TcpStream, u32)> = None;
+            for &cand in out.alt_ips.iter().take(2) {
+                let tcp_started = Instant::now();
+                match connect_tcp_protected(
+                    SocketAddr::new(cand, spec.port),
+                    Duration::from_millis(1400),
+                    protector.as_ref(),
+                    true,
+                )
+                .await
+                {
+                    Ok(s) => {
+                        found_alt = Some((cand, s, tcp_started.elapsed().as_millis() as u32));
+                        break;
+                    }
+                    Err(_) => excluded.push(cand),
+                }
+            }
+            if found_alt.is_none() && is_whatsapp_mmx_eligible_host(&spec.host) {
+                if let Some(vip) = discover_reachable_whatsapp_vip_ip(
+                    &excluded,
+                    spec.port,
+                    &doh_tuples,
+                    Duration::from_millis(1600),
+                    Arc::clone(&protector),
+                )
+                .await
+                {
+                    let tcp_started = Instant::now();
+                    if let Ok(s) = connect_tcp_protected(
+                        SocketAddr::new(vip, spec.port),
+                        Duration::from_millis(1400),
+                        protector.as_ref(),
+                        true,
+                    )
+                    .await
+                    {
+                        found_alt = Some((vip, s, tcp_started.elapsed().as_millis() as u32));
+                    }
+                }
+            }
+
+            let Some((alt_ip, tcp_stream, alt_tcp_rtt)) = found_alt else {
+                continue;
+            };
+            let direct_res = probe_direct_tls_and_l7(tcp_stream, spec, tls_timeout).await;
+            if direct_res.direct_tls_ok && direct_res.body_ok {
+                out.resolved_ip = Some(alt_ip);
+                out.needs_desync = false;
+                out.needs_geo_ip_bypass = false;
+                out.report.status = ServiceCheckStatus::OkDirect;
+                out.report.resolved_ip = Some(alt_ip.to_string());
+                out.report.tcp_ok = true;
+                out.report.tcp_rtt_ms = Some(alt_tcp_rtt);
+                out.report.tls_ok = Some(true);
+                out.report.tls_rtt_ms = direct_res.tls_rtt_ms;
+                out.report.http_status = direct_res.http_status;
+                out.report.http_dpi_redirect = direct_res.http_dpi_redirect;
+                out.report.body_probe_kb = direct_res.body_probe_kb;
+                out.report.best_desync = None;
+                out.report.root_cause = BlockRootCause::None;
+                out.report.winning_method = Some(DomainStrategyMethod::Direct);
+                out.report.detail = Some(format!("Direct TLS + L7 OK (alt IP {alt_ip})"));
+                emit_target_progress(
+                    &progress,
+                    "alt_ip",
+                    81,
+                    started,
+                    spec,
+                    "ok_direct",
+                    &out.report,
+                );
+                continue;
+            }
+
+            let wave1_filtered: Vec<DesyncStrategy> = WAVE1_STRATEGIES
+                .iter()
+                .copied()
+                .filter(|s| {
+                    !is_strategy_penalized(
+                        &req.penalized_strategies,
+                        &spec.category,
+                        strategy_name(*s),
+                    )
+                })
+                .collect();
+            if wave1_filtered.is_empty() {
+                continue;
+            }
+            let wres = run_target_strategy_wave(
+                spec.clone(),
+                Some(alt_ip),
+                Vec::new(),
+                out.port_override,
+                None,
+                None,
+                &wave1_filtered,
+                1,
+                rem.min(Duration::from_millis(3500)),
+                tls_timeout,
+                req.compat_profile.clone(),
+                Arc::clone(&sem),
+                Arc::clone(&protector),
+                Arc::clone(&cancel),
+            )
+            .await;
+            let alt_best = pick_best_from_results_with_penalty(
+                &wres.results,
+                &req.penalized_strategies,
+                &spec.category,
+            );
+            out.report.strategies.extend(wres.results);
+            out.report
+                .strategies
+                .sort_by_key(|r| strategy_order_rank(&r.strategy));
+            if let Some(b) = alt_best {
+                out.resolved_ip = Some(alt_ip);
+                out.needs_desync = false;
+                out.needs_geo_ip_bypass = false;
+                out.report.status = ServiceCheckStatus::OkWithDesync;
+                out.report.resolved_ip = Some(alt_ip.to_string());
+                out.report.tcp_ok = true;
+                out.report.tcp_rtt_ms = Some(alt_tcp_rtt);
+                out.report.best_desync = Some(b.clone());
+                out.report.root_cause = BlockRootCause::None;
+                out.report.winning_method = Some(DomainStrategyMethod::DpiDesync);
+                out.report.detail = Some(format!("Bypassed with {b} (alt IP {alt_ip})"));
+                emit_target_progress(
+                    &progress,
+                    "alt_ip",
+                    81,
+                    started,
+                    spec,
+                    "ok_desync",
+                    &out.report,
+                );
             }
         }
     }

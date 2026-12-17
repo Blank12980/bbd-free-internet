@@ -188,7 +188,7 @@ object DomainProfileDefaults {
                     DomainProbeSpec(
                         host = "mmg.whatsapp.net",
                         httpPath = "/",
-                        okHttpStatuses = listOf(200, 400, 403, 404),
+                        okHttpStatuses = listOf(200, 301, 302, 400, 401, 403, 404, 405, 410),
                         checkQuic = true,
                     ),
                     DomainProbeSpec(
@@ -584,12 +584,17 @@ object DomainProfileDefaults {
                 }
                 if (dp.id == PACK_BASE_ID && dp.builtin && nextRule.id == "whatsapp") {
                     val canonicalWa = canonicalBase.rules.first { it.id == "whatsapp" }
+                    val canonicalMmgStatuses = listOf(200, 301, 302, 400, 401, 403, 404, 405, 410)
                     val updatedProbes = nextRule.probes.map { p ->
                         if (p.host == "web.whatsapp.com" && (p.httpPath == "/" || 400 !in p.okHttpStatuses)) {
                             p.copy(
                                 httpPath = "/favicon.ico",
                                 okHttpStatuses = listOf(200, 301, 302, 304, 400),
                             )
+                        } else if (p.host.equals("mmg.whatsapp.net", ignoreCase = true) &&
+                            (301 !in p.okHttpStatuses || 405 !in p.okHttpStatuses)
+                        ) {
+                            p.copy(okHttpStatuses = canonicalMmgStatuses)
                         } else {
                             p
                         }

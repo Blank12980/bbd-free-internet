@@ -25,17 +25,17 @@ use bootfi_transport::{
     dns_response_rcode, extract_dns_answers, extract_dns_min_ttl, extract_tls_sni_host,
     global_cf_proxy_pool, has_dns_rebinding_answer, http_connect, https_connect,
     is_google_gfe_eligible_host, is_quic_443_datagram, is_telegram_dc_ip,
-    parse_and_patch_mtproto_init, parse_dns_question, resolve_dns_doh, resolve_dns_doh_desync,
-    resolve_dns_doh_over_stream, resolve_dns_dot, resolve_dns_dot_over_stream,
-    resolve_dns_tcp_over_stream, resolve_dns_udp, resolve_sni_override_mode, resolve_strategy,
-    restore_tcp_window_clamp, send_udp_with_compat, socks5_connect, socks5_udp_associate,
-    strategy_name, strategy_tcp_mss, strategy_tcp_window_clamp, telegram_dc_mtproto_fallback_addrs,
-    telegram_ip_to_dc, tls_client_hello_expected_len, write_tcp_initial_with_compat,
-    write_tcp_initial_with_strategy, CfFailureKind, DesyncStrategy, DesyncStrategyCache,
-    DnsCacheKey, GoogleGfeFallbackCache, IsolatedDnsCache, MtprotoAbridgedSplitter, ProxyAuth,
-    ProxyTarget, SharedProtector, TelegramWsEvent, TelegramWsFailCache, TelegramWsStream,
-    TlsClientProfile, TransportError, WireGuardTunnel, WsRouteWinner, AUTO_CHAIN,
-    WIN_CLAMP_RESTORE_BYTES,
+    is_whatsapp_mmx_eligible_host, parse_and_patch_mtproto_init, parse_dns_question,
+    resolve_dns_doh, resolve_dns_doh_desync, resolve_dns_doh_over_stream, resolve_dns_dot,
+    resolve_dns_dot_over_stream, resolve_dns_tcp_over_stream, resolve_dns_udp,
+    resolve_sni_override_mode, resolve_strategy, restore_tcp_window_clamp, send_udp_with_compat,
+    socks5_connect, socks5_udp_associate, strategy_name, strategy_tcp_mss,
+    strategy_tcp_window_clamp, telegram_dc_mtproto_fallback_addrs, telegram_ip_to_dc,
+    tls_client_hello_expected_len, write_tcp_initial_with_compat, write_tcp_initial_with_strategy,
+    CfFailureKind, DesyncStrategy, DesyncStrategyCache, DnsCacheKey, GoogleGfeFallbackCache,
+    IsolatedDnsCache, MtprotoAbridgedSplitter, ProxyAuth, ProxyTarget, SharedProtector,
+    TelegramWsEvent, TelegramWsFailCache, TelegramWsStream, TlsClientProfile, TransportError,
+    WhatsappVipFallbackCache, WireGuardTunnel, WsRouteWinner, AUTO_CHAIN, WIN_CLAMP_RESTORE_BYTES,
 };
 use parking_lot::Mutex;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -43,6 +43,12 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+#[derive(Debug, Default)]
+struct RuntimeVipFailover {
+    gfe: GoogleGfeFallbackCache,
+    wa: WhatsappVipFallbackCache,
+}
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, oneshot, Notify};
@@ -458,7 +464,7 @@ struct SessionState {
     dns_status: Arc<Mutex<Option<DnsRuntimeStatus>>>,
     desync_cache: Arc<DesyncStrategyCache>,
     tg_ws_cache: Arc<TelegramWsFailCache>,
-    gfe_cache: Arc<GoogleGfeFallbackCache>,
+    gfe_cache: Arc<RuntimeVipFailover>,
     storm_sampler: IngressStormSampler<DecisionReason>,
     events: EventRingBuffer,
     blocked_flows: u64,
@@ -2622,7 +2628,7 @@ async fn connect_external_or_direct(
     attempt_timeout: Duration,
     protector: &SharedProtector,
     gfe_domain_hint: Option<&str>,
-    gfe_cache: &GoogleGfeFallbackCache,
+    gfe_cache: &RuntimeVipFailover,
     ngen: NetworkGeneration,
 ) -> Result<Box<dyn AsyncReadWriteUnpin>, TransportError> {
     match &node.kind {
@@ -2826,7 +2832,7 @@ async fn send_initial_and_pump_node(
     attempt_timeout: Duration,
     protector: &SharedProtector,
     gfe_domain_hint: Option<&str>,
-    gfe_cache: &GoogleGfeFallbackCache,
+    gfe_cache: &RuntimeVipFailover,
     to_upstream_rx: &mut mpsc::Receiver<Vec<u8>>,
     from_upstream_tx: &mpsc::Sender<Vec<u8>>,
     wake: &Notify,
@@ -4376,7 +4382,7 @@ async fn connect_tcp_with_fallbacks(
     tcp_window_clamp: Option<u32>,
     is_tg_dc: bool,
     sni_host: Option<&str>,
-    gfe_cache: &GoogleGfeFallbackCache,
+    gfe_cache: &RuntimeVipFailover,
     ngen: NetworkGeneration,
 ) -> Result<tokio::net::TcpStream, bootfi_transport::TransportError> {
     connect_tcp_with_fallbacks_inner(
@@ -4403,14 +4409,17 @@ async fn connect_tcp_with_fallbacks_inner(
     tcp_window_clamp: Option<u32>,
     is_tg_dc: bool,
     sni_host: Option<&str>,
-    gfe_cache: &GoogleGfeFallbackCache,
+    gfe_cache: &RuntimeVipFailover,
     ngen: NetworkGeneration,
     gfe_trigger_port: u16,
 ) -> Result<tokio::net::TcpStream, bootfi_transport::TransportError> {
     let gfe_eligible =
         dst_sa.port() == gfe_trigger_port && sni_host.is_some_and(is_google_gfe_eligible_host);
+    let wa_eligible = !gfe_eligible
+        && dst_sa.port() == gfe_trigger_port
+        && sni_host.is_some_and(is_whatsapp_mmx_eligible_host);
     if gfe_eligible {
-        if let Some(cached_ip) = gfe_cache.cached_ip(ngen, dst_sa.ip()) {
+        if let Some(cached_ip) = gfe_cache.gfe.cached_ip(ngen, dst_sa.ip()) {
             let cached_timeout = attempt_timeout.min(Duration::from_millis(1500));
             match connect_tcp_protected_with_opts(
                 SocketAddr::new(cached_ip, gfe_trigger_port),
@@ -4423,12 +4432,29 @@ async fn connect_tcp_with_fallbacks_inner(
             .await
             {
                 Ok(s) => return Ok(s),
-                Err(_) => gfe_cache.invalidate_gfe_ip(ngen, cached_ip),
+                Err(_) => gfe_cache.gfe.invalidate_gfe_ip(ngen, cached_ip),
+            }
+        }
+    } else if wa_eligible {
+        if let Some(cached_ip) = gfe_cache.wa.cached_ip(ngen, dst_sa.ip()) {
+            let cached_timeout = attempt_timeout.min(Duration::from_millis(1500));
+            match connect_tcp_protected_with_opts(
+                SocketAddr::new(cached_ip, gfe_trigger_port),
+                cached_timeout,
+                protector.as_ref(),
+                true,
+                tcp_mss,
+                tcp_window_clamp,
+            )
+            .await
+            {
+                Ok(s) => return Ok(s),
+                Err(_) => gfe_cache.wa.invalidate_vip_ip(ngen, cached_ip),
             }
         }
     }
 
-    let first_timeout = if gfe_eligible {
+    let first_timeout = if gfe_eligible || wa_eligible {
         attempt_timeout.min(Duration::from_millis(1200))
     } else {
         attempt_timeout
@@ -4447,6 +4473,23 @@ async fn connect_tcp_with_fallbacks_inner(
         Err(first_err) => {
             if gfe_eligible {
                 if let Ok((stream, _gfe_ip)) = gfe_cache
+                    .gfe
+                    .resolve_and_connect(
+                        ngen,
+                        dst_sa.ip(),
+                        gfe_trigger_port,
+                        attempt_timeout.min(Duration::from_millis(1800)),
+                        Arc::clone(protector),
+                        tcp_mss,
+                        tcp_window_clamp,
+                    )
+                    .await
+                {
+                    return Ok(stream);
+                }
+            } else if wa_eligible {
+                if let Ok((stream, _wa_ip)) = gfe_cache
+                    .wa
                     .resolve_and_connect(
                         ngen,
                         dst_sa.ip(),
@@ -4618,7 +4661,7 @@ async fn run_local_compat_tcp_flow(
     protector: SharedProtector,
     desync_cache: Arc<DesyncStrategyCache>,
     tg_ws_cache: Arc<TelegramWsFailCache>,
-    gfe_cache: Arc<GoogleGfeFallbackCache>,
+    gfe_cache: Arc<RuntimeVipFailover>,
     mut to_upstream_rx: mpsc::Receiver<Vec<u8>>,
     from_upstream_tx: mpsc::Sender<Vec<u8>>,
     wake: Arc<Notify>,
@@ -4793,7 +4836,7 @@ async fn continue_local_compat_tcp_with_initial(
     protector: SharedProtector,
     desync_cache: Arc<DesyncStrategyCache>,
     tg_ws_cache: Arc<TelegramWsFailCache>,
-    gfe_cache: Arc<GoogleGfeFallbackCache>,
+    gfe_cache: Arc<RuntimeVipFailover>,
     mut to_upstream_rx: mpsc::Receiver<Vec<u8>>,
     from_upstream_tx: mpsc::Sender<Vec<u8>>,
     wake: Arc<Notify>,
@@ -6057,7 +6100,7 @@ async fn run_session_loop(
         dns_status: Arc::new(Mutex::new(None)),
         desync_cache: Arc::new(DesyncStrategyCache::default()),
         tg_ws_cache: Arc::new(TelegramWsFailCache::default()),
-        gfe_cache: Arc::new(GoogleGfeFallbackCache::default()),
+        gfe_cache: Arc::new(RuntimeVipFailover::default()),
         storm_sampler: IngressStormSampler::new(),
         events: EventRingBuffer::new(128),
         blocked_flows: 0,
@@ -7107,7 +7150,7 @@ mod tests {
             dns_status: Arc::new(Mutex::new(None)),
             desync_cache: Arc::new(DesyncStrategyCache::default()),
             tg_ws_cache: Arc::new(TelegramWsFailCache::default()),
-            gfe_cache: Arc::new(GoogleGfeFallbackCache::default()),
+            gfe_cache: Arc::new(RuntimeVipFailover::default()),
             storm_sampler: IngressStormSampler::new(),
             events: EventRingBuffer::new(16),
             blocked_flows: 0,
@@ -7606,14 +7649,21 @@ mod tests {
         let local_port = listener.local_addr()?.port();
         let blocked_vip_ip = IpAddr::V4(Ipv4Addr::new(172, 217, 114, 4));
         let public_gfe_ip = IpAddr::V4(Ipv4Addr::new(142, 250, 23, 147));
-        let gfe_cache = GoogleGfeFallbackCache::default();
+        let gfe_cache = RuntimeVipFailover::default();
         let prot: SharedProtector = Arc::new(bootfi_transport::NoopProtector);
 
         // Private loopback IPs must never be recorded as production GFE candidates; public GFE IP is cached per /20.
-        gfe_cache.record_working_ip(1, blocked_vip_ip, IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)));
-        assert_eq!(gfe_cache.cached_ip(1, blocked_vip_ip), None);
-        gfe_cache.record_working_ip(1, blocked_vip_ip, public_gfe_ip);
-        assert_eq!(gfe_cache.cached_ip(1, blocked_vip_ip), Some(public_gfe_ip));
+        gfe_cache
+            .gfe
+            .record_working_ip(1, blocked_vip_ip, IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)));
+        assert_eq!(gfe_cache.gfe.cached_ip(1, blocked_vip_ip), None);
+        gfe_cache
+            .gfe
+            .record_working_ip(1, blocked_vip_ip, public_gfe_ip);
+        assert_eq!(
+            gfe_cache.gfe.cached_ip(1, blocked_vip_ip),
+            Some(public_gfe_ip)
+        );
 
         assert!(!is_google_gfe_eligible_host(
             "rr1---sn-test.googlevideo.com"
@@ -7654,6 +7704,85 @@ mod tests {
             false,
             Some("youtubei.googleapis.com"),
             &gfe_cache,
+            1,
+            local_port,
+        )
+        .await?;
+        assert!(accept_task.await?.is_ok());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn wa_vip_fallback_connects_to_cached_ip_for_mmg_and_skips_chat_and_regional_media(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let local_port = listener.local_addr()?.port();
+        let blocked_wa_vip = IpAddr::V4(Ipv4Addr::new(157, 240, 0, 60));
+        let working_wa_vip = IpAddr::V4(Ipv4Addr::new(57, 144, 65, 32));
+        let vip_failover = RuntimeVipFailover::default();
+        let prot: SharedProtector = Arc::new(bootfi_transport::NoopProtector);
+
+        vip_failover.wa.record_working_ip(
+            1,
+            blocked_wa_vip,
+            IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)),
+        );
+        assert_eq!(vip_failover.wa.cached_ip(1, blocked_wa_vip), None);
+        vip_failover
+            .wa
+            .record_working_ip(1, blocked_wa_vip, working_wa_vip);
+        assert_eq!(
+            vip_failover.wa.cached_ip(1, blocked_wa_vip),
+            Some(working_wa_vip)
+        );
+
+        assert!(is_whatsapp_mmx_eligible_host("mmg.whatsapp.net"));
+        assert!(is_whatsapp_mmx_eligible_host("www.whatsapp.com"));
+        assert!(!is_whatsapp_mmx_eligible_host("e1.whatsapp.net"));
+        assert!(!is_whatsapp_mmx_eligible_host("g.whatsapp.net"));
+        assert!(!is_whatsapp_mmx_eligible_host("chat.cdn.whatsapp.net"));
+        assert!(!is_whatsapp_mmx_eligible_host(
+            "media-arn2-1.cdn.whatsapp.net"
+        ));
+        assert!(!is_whatsapp_mmx_eligible_host(
+            "media.fhel3-1.fna.whatsapp.net"
+        ));
+
+        let closed_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let closed_port = closed_listener.local_addr()?.port();
+        drop(closed_listener);
+        let closed_sa = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), closed_port);
+        for host in [
+            "e1.whatsapp.net",
+            "chat.cdn.whatsapp.net",
+            "media.fhel3-1.fna.whatsapp.net",
+        ] {
+            let res = connect_tcp_with_fallbacks_inner(
+                closed_sa,
+                Duration::from_millis(150),
+                &prot,
+                None,
+                None,
+                false,
+                Some(host),
+                &vip_failover,
+                1,
+                closed_port,
+            )
+            .await;
+            assert!(res.is_err());
+        }
+
+        let accept_task = tokio::spawn(async move { listener.accept().await });
+        let _stream = connect_tcp_with_fallbacks_inner(
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), local_port),
+            Duration::from_millis(300),
+            &prot,
+            None,
+            None,
+            false,
+            Some("mmg.whatsapp.net"),
+            &vip_failover,
             1,
             local_port,
         )

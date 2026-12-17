@@ -10,6 +10,7 @@ pub mod proxy;
 pub mod socket;
 pub mod telegram_ws;
 pub mod tls;
+pub mod whatsapp_vip;
 pub mod wireguard;
 pub mod wss_relay;
 
@@ -24,5 +25,6 @@ pub use socket::*;
 pub use telegram_ws::*;
 pub use tls::*;
 pub use tokio_rustls::client::TlsStream;
+pub use whatsapp_vip::*;
 pub use wireguard::*;
 pub use wss_relay::*;

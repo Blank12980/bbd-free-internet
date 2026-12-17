@@ -477,6 +477,38 @@ class PrivacyConsentAndUpdaterTests {
             .first { it.host == "web.whatsapp.com" }
         assertEquals("/favicon.ico", migratedWaProbe.httpPath)
         assertEquals(listOf(200, 301, 302, 304, 400), migratedWaProbe.okHttpStatuses)
+
+        val expectedMmgStatuses = listOf(200, 301, 302, 400, 401, 403, 404, 405, 410)
+        val canonicalMmg = base.rules.first { it.id == "whatsapp" }.probes.first { it.host == "mmg.whatsapp.net" }
+        assertEquals(expectedMmgStatuses, canonicalMmg.okHttpStatuses)
+
+        val legacyMmgBase = base.copy(
+            rules = base.rules.map { rule ->
+                if (rule.id == "whatsapp") {
+                    rule.copy(
+                        probes = rule.probes.map { p ->
+                            if (p.host == "mmg.whatsapp.net") {
+                                p.copy(okHttpStatuses = listOf(200, 400, 403, 404))
+                            } else {
+                                p
+                            }
+                        },
+                    )
+                } else {
+                    rule
+                }
+            },
+        )
+        val migratedMmg = DomainProfileDefaults.seedDefaultsIfEmpty(
+            BootfiDefaultPresets.defaultServicesProfile().copy(domainProfiles = listOf(legacyMmgBase)),
+        )
+            .domainProfiles
+            .first { it.id == DomainProfileDefaults.PACK_BASE_ID }
+            .rules
+            .first { it.id == "whatsapp" }
+            .probes
+            .first { it.host == "mmg.whatsapp.net" }
+        assertEquals(expectedMmgStatuses, migratedMmg.okHttpStatuses)
     }
 
     @Test

@@ -14,9 +14,9 @@ use tokio::net::TcpStream;
 use tokio::task::JoinSet;
 
 const DEFAULT_GFE_DOH: [([u8; 4], &str, &str); 3] = [
-    ([9, 9, 9, 9], "dns.quad9.net", "/dns-query"),
     ([1, 1, 1, 1], "one.one.one.one", "/dns-query"),
     ([8, 8, 8, 8], "dns.google", "/dns-query"),
+    ([9, 9, 9, 9], "dns.quad9.net", "/dns-query"),
 ];
 
 const GFE_SEED_HOSTS: [&str; 3] = ["googleapis.com", "www.youtube.com", "youtube.com"];

@@ -17,16 +17,17 @@ use bootfi_model::{
 use bootfi_transport::{
     build_dns_query, build_ws_relay_request_path, candidate_gateway_ips_with_overrides,
     cloudflare_relay_edge_fallbacks, connect_tcp_protected, connect_tcp_protected_with_opts,
-    connect_tls_stream, discover_reachable_google_gfe_ip, extract_dns_answers, http_connect,
-    https_connect, is_google_gfe_eligible_host, parse_telegram_ws_relay_url, probe_cf_proxy_for_dc,
-    probe_telegram_ws_e2e_over_stream, probe_tls_body_20kb, probe_tls_http_l7, probe_wss_relay,
-    resolve_dns_doh, resolve_sni_override_mode, resolve_strategy,
-    run_availability_diagnostics_with_progress, run_availability_diagnostics_with_secrets,
-    socks5_connect, socks5_udp_associate, strategy_name, strategy_tcp_mss,
-    strategy_tcp_window_clamp, DesyncFirstWriteStream, DesyncStrategy, DiagProgressSink,
-    L7ProbeSpec, MaybeDesyncStream, ProxyAuth, ProxyTarget, SharedProtector, SocketProtector,
-    TelegramWsStream, TlsClientProfile, TransportError, WireGuardTunnel, WAVE1_STRATEGIES,
-    WAVE2_STRATEGIES,
+    connect_tls_stream, discover_reachable_google_gfe_ip, discover_reachable_whatsapp_vip_ip,
+    extract_dns_answers, http_connect, https_connect, is_google_gfe_eligible_host,
+    is_same_whatsapp_blocked_prefix, is_whatsapp_mmx_eligible_host, parse_telegram_ws_relay_url,
+    prioritize_distinct_prefix_ips, probe_cf_proxy_for_dc, probe_telegram_ws_e2e_over_stream,
+    probe_tls_body_20kb, probe_tls_http_l7, probe_wss_relay, resolve_dns_doh,
+    resolve_sni_override_mode, resolve_strategy, run_availability_diagnostics_with_progress,
+    run_availability_diagnostics_with_secrets, socks5_connect, socks5_udp_associate, strategy_name,
+    strategy_tcp_mss, strategy_tcp_window_clamp, DesyncFirstWriteStream, DesyncStrategy,
+    DiagProgressSink, L7ProbeSpec, MaybeDesyncStream, ProxyAuth, ProxyTarget, SharedProtector,
+    SocketProtector, TelegramWsStream, TlsClientProfile, TransportError, WireGuardTunnel,
+    WAVE1_STRATEGIES, WAVE2_STRATEGIES,
 };
 use jni::objects::{GlobalRef, JClass, JObject, JString, JValue};
 use jni::sys::{jboolean, jint, jlong, JNI_FALSE, JNI_TRUE};
@@ -892,63 +893,89 @@ async fn resolve_probe_addr(host: &str, port: u16, allow_ipv6: bool) -> Result<S
         .ok_or_else(|| format!("No IP resolved for {host}"))
 }
 
-async fn resolve_host_ips_protected_doh(
+async fn query_doh_endpoints_concurrently(
     host: &str,
+    endpoints: &[([u8; 4], &'static str)],
     tls_profile: &TlsClientProfile,
-    protector: &dyn SocketProtector,
+    timeout: Duration,
+    protector: &SharedProtector,
 ) -> Vec<IpAddr> {
-    if let Ok(ip) = host.parse::<IpAddr>() {
-        return vec![ip];
-    }
-    const DOH: [([u8; 4], &str); 2] = [
-        ([9, 9, 9, 9], "dns.quad9.net"),
-        ([1, 1, 1, 1], "one.one.one.one"),
-    ];
-    let timeout = Duration::from_millis(1200);
-    let mut out = Vec::with_capacity(3);
-    for (octets, doh_host) in DOH {
+    let mut set = tokio::task::JoinSet::new();
+    for &(octets, doh_host) in endpoints {
         let sa = SocketAddr::new(IpAddr::V4(Ipv4Addr::from(octets)), 443);
         for qtype in [1u16, 28u16] {
-            if let Ok(q) = build_dns_query(0x3a19, host, qtype) {
+            let Ok(q) = build_dns_query(0x3a19, host, qtype) else {
+                continue;
+            };
+            let tls_c = tls_profile.clone();
+            let prot_c = Arc::clone(protector);
+            set.spawn(async move {
+                let mut ips_out = Vec::with_capacity(4);
                 if let Ok(resp) = resolve_dns_doh(
                     sa,
                     doh_host,
                     "/dns-query",
                     &q,
-                    tls_profile,
+                    &tls_c,
                     timeout,
-                    protector,
+                    prot_c.as_ref(),
                 )
                 .await
                 {
                     if let Some((ips, _)) = extract_dns_answers(&resp) {
                         for ip in ips {
-                            if !is_private_or_lan_ip(ip) && !out.contains(&ip) {
-                                out.push(ip);
+                            if !is_private_or_lan_ip(ip) && !ips_out.contains(&ip) {
+                                ips_out.push(ip);
                             }
                         }
                     }
                 }
-            }
-        }
-        if !out.is_empty() {
-            let mut ordered: Vec<IpAddr> = out.iter().copied().filter(|ip| ip.is_ipv4()).collect();
-            for ip in out {
-                if ip.is_ipv6() && !ordered.contains(&ip) {
-                    ordered.push(ip);
-                }
-            }
-            ordered.truncate(3);
-            return ordered;
+                ips_out
+            });
         }
     }
-    Vec::new()
+    let mut out = Vec::with_capacity(8);
+    while let Some(joined) = set.join_next().await {
+        if let Ok(ips) = joined {
+            for ip in ips {
+                if !out.contains(&ip) {
+                    out.push(ip);
+                }
+            }
+        }
+    }
+    out
+}
+
+async fn resolve_host_ips_protected_doh(
+    host: &str,
+    tls_profile: &TlsClientProfile,
+    protector: &SharedProtector,
+) -> Vec<IpAddr> {
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return vec![ip];
+    }
+    const PRIMARY_DOH: [([u8; 4], &str); 3] = [
+        ([1, 1, 1, 1], "one.one.one.one"),
+        ([8, 8, 8, 8], "dns.google"),
+        ([94, 140, 14, 140], "unfiltered.adguard-dns.com"),
+    ];
+    const FALLBACK_DOH: [([u8; 4], &str); 1] = [([9, 9, 9, 9], "dns.quad9.net")];
+    let timeout = Duration::from_millis(1200);
+    let mut out =
+        query_doh_endpoints_concurrently(host, &PRIMARY_DOH, tls_profile, timeout, protector).await;
+    if out.is_empty() {
+        out =
+            query_doh_endpoints_concurrently(host, &FALLBACK_DOH, tls_profile, timeout, protector)
+                .await;
+    }
+    prioritize_distinct_prefix_ips(out, &[], 6)
 }
 
 async fn resolve_host_protected_doh(
     host: &str,
     tls_profile: &TlsClientProfile,
-    protector: &dyn SocketProtector,
+    protector: &SharedProtector,
 ) -> Option<IpAddr> {
     resolve_host_ips_protected_doh(host, tls_profile, protector)
         .await
@@ -1004,7 +1031,7 @@ async fn test_single_compat_service_attempt(
     } else if !req.check_ws && req.host.eq_ignore_ascii_case("mmg.whatsapp.net") {
         let l7 = L7ProbeSpec {
             http_path: "/".to_string(),
-            ok_http_statuses: vec![200, 301, 302, 400, 403, 404],
+            ok_http_statuses: vec![200, 301, 302, 400, 401, 403, 404, 405, 410],
             geo_block_markers: Vec::new(),
             check_geo_block: false,
             check_body_20kb: false,
@@ -1164,7 +1191,7 @@ async fn probe_compat_service(
         {
             let mut relay_ips = Vec::new();
             if let Some(ip) =
-                resolve_host_protected_doh(&relay.host, &tls_profile, protector.as_ref()).await
+                resolve_host_protected_doh(&relay.host, &tls_profile, &protector).await
             {
                 relay_ips.push(ip);
             }
@@ -1300,7 +1327,7 @@ async fn probe_compat_service(
         };
     }
 
-    let ips = resolve_host_ips_protected_doh(host, &tls_profile, protector.as_ref()).await;
+    let ips = resolve_host_ips_protected_doh(host, &tls_profile, &protector).await;
     if ips.is_empty() {
         return NodeServiceCheck {
             service: service.to_string(),
@@ -1312,38 +1339,155 @@ async fn probe_compat_service(
         };
     }
 
-    let mut reachable_ip: Option<IpAddr> = None;
-    for &cand_ip in ips.iter().take(3) {
-        if connect_tcp_protected(
-            SocketAddr::new(cand_ip, 443),
-            Duration::from_millis(1500),
-            protector.as_ref(),
-            true,
-        )
-        .await
-        .is_ok()
-        {
-            reachable_ip = Some(cand_ip);
-            break;
-        }
-    }
+    let mut reachable_ip = race_tcp_443(&ips, Duration::from_millis(1500), &protector).await;
     let mut used_gfe_fallback = false;
-    if reachable_ip.is_none() && is_google_gfe_eligible_host(host) {
-        reachable_ip = discover_reachable_google_gfe_ip(
-            ips[0],
-            443,
-            &[],
-            Duration::from_millis(1600),
-            Arc::clone(&protector),
-        )
-        .await;
-        if reachable_ip.is_some() {
-            used_gfe_fallback = true;
+    let mut used_wa_vip_fallback = false;
+    if reachable_ip.is_none() {
+        if is_google_gfe_eligible_host(host) {
+            reachable_ip = discover_reachable_google_gfe_ip(
+                ips[0],
+                443,
+                &[],
+                Duration::from_millis(1600),
+                Arc::clone(&protector),
+            )
+            .await;
+            if reachable_ip.is_some() {
+                used_gfe_fallback = true;
+            }
+        } else if is_whatsapp_mmx_eligible_host(host) {
+            reachable_ip = discover_reachable_whatsapp_vip_ip(
+                &ips,
+                443,
+                &[],
+                Duration::from_millis(1800),
+                Arc::clone(&protector),
+            )
+            .await;
+            if reachable_ip.is_some() {
+                used_wa_vip_fallback = true;
+            }
         }
     }
     let ip = reachable_ip.unwrap_or(ips[0]);
 
-    let last_err = if effective_mode == TcpDesyncMode::Auto {
+    let first_res = probe_compat_service_on_ip(
+        service,
+        host,
+        ip,
+        check_body,
+        effective_mode,
+        used_gfe_fallback,
+        used_wa_vip_fallback,
+        compat,
+        &tls_profile,
+        &protector,
+    )
+    .await;
+    if let Ok(check) = first_res {
+        return check;
+    }
+    let last_err = match first_res {
+        Err(e) => e,
+        Ok(_) => String::new(),
+    };
+
+    let alt_ips: Vec<IpAddr> = ips
+        .iter()
+        .copied()
+        .filter(|&cand| !is_same_whatsapp_blocked_prefix(cand, ip))
+        .collect();
+    let mut alt_used_wa_vip = false;
+    let mut alt_ip = race_tcp_443(&alt_ips, Duration::from_millis(1500), &protector).await;
+    if alt_ip.is_none() && is_whatsapp_mmx_eligible_host(host) {
+        alt_ip = discover_reachable_whatsapp_vip_ip(
+            &[ip],
+            443,
+            &[],
+            Duration::from_millis(1800),
+            Arc::clone(&protector),
+        )
+        .await;
+        if alt_ip.is_some() {
+            alt_used_wa_vip = true;
+        }
+    }
+    if let Some(cand_ip) = alt_ip {
+        if let Ok(check) = probe_compat_service_on_ip(
+            service,
+            host,
+            cand_ip,
+            check_body,
+            effective_mode,
+            false,
+            alt_used_wa_vip,
+            compat,
+            &tls_profile,
+            &protector,
+        )
+        .await
+        {
+            return check;
+        }
+    }
+
+    NodeServiceCheck {
+        service: service.to_string(),
+        host: host.to_string(),
+        ok: false,
+        rtt_ms: None,
+        strategy: None,
+        detail: Some(last_err),
+    }
+}
+
+async fn race_tcp_443(
+    ips: &[IpAddr],
+    timeout: Duration,
+    protector: &SharedProtector,
+) -> Option<IpAddr> {
+    let candidates: Vec<IpAddr> = ips.iter().copied().take(4).collect();
+    if candidates.is_empty() {
+        return None;
+    }
+    let mut set = tokio::task::JoinSet::new();
+    for cand_ip in candidates {
+        let prot_c = Arc::clone(protector);
+        set.spawn(async move {
+            let ok = connect_tcp_protected(
+                SocketAddr::new(cand_ip, 443),
+                timeout,
+                prot_c.as_ref(),
+                true,
+            )
+            .await
+            .is_ok();
+            (cand_ip, ok)
+        });
+    }
+    while let Some(joined) = set.join_next().await {
+        if let Ok((cand_ip, true)) = joined {
+            set.abort_all();
+            return Some(cand_ip);
+        }
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn probe_compat_service_on_ip(
+    service: &str,
+    host: &str,
+    ip: IpAddr,
+    check_body: bool,
+    effective_mode: TcpDesyncMode,
+    used_gfe_fallback: bool,
+    used_wa_vip_fallback: bool,
+    compat: &LocalCompatProfile,
+    tls_profile: &TlsClientProfile,
+    protector: &SharedProtector,
+) -> Result<NodeServiceCheck, String> {
+    if effective_mode == TcpDesyncMode::Auto {
         if let Ok(rtt) = test_single_compat_service_attempt(
             CompatServiceProbeTarget {
                 ip,
@@ -1354,27 +1498,31 @@ async fn probe_compat_service(
                 check_body,
                 check_ws: false,
             },
-            &tls_profile,
+            tls_profile,
             protector.as_ref(),
         )
         .await
         {
-            return NodeServiceCheck {
+            return Ok(NodeServiceCheck {
                 service: service.to_string(),
                 host: host.to_string(),
                 ok: true,
                 rtt_ms: Some(rtt),
                 strategy: Some(if used_gfe_fallback {
                     "gfe_fallback".to_string()
+                } else if used_wa_vip_fallback {
+                    "wa_vip_fallback".to_string()
                 } else {
                     "direct".to_string()
                 }),
                 detail: Some(if used_gfe_fallback {
                     format!("GFE fallback OK ({ip})")
+                } else if used_wa_vip_fallback {
+                    format!("WhatsApp VIP fallback OK ({ip})")
                 } else {
                     "Direct TLS OK".to_string()
                 }),
-            };
+            });
         }
 
         if let Ok((strat, rtt)) = run_compat_strategy_wave(
@@ -1383,44 +1531,39 @@ async fn probe_compat_service(
             compat,
             check_body,
             &WAVE1_STRATEGIES,
-            &tls_profile,
-            &protector,
+            tls_profile,
+            protector,
         )
         .await
         {
-            return NodeServiceCheck {
+            return Ok(NodeServiceCheck {
                 service: service.to_string(),
                 host: host.to_string(),
                 ok: true,
                 rtt_ms: Some(rtt),
                 strategy: Some(strategy_name(strat).to_string()),
                 detail: Some(format!("Bypassed with {}", strategy_name(strat))),
-            };
+            });
         }
 
-        match run_compat_strategy_wave(
+        run_compat_strategy_wave(
             ip,
             host,
             compat,
             check_body,
             &WAVE2_STRATEGIES,
-            &tls_profile,
-            &protector,
+            tls_profile,
+            protector,
         )
         .await
-        {
-            Ok((strat, rtt)) => {
-                return NodeServiceCheck {
-                    service: service.to_string(),
-                    host: host.to_string(),
-                    ok: true,
-                    rtt_ms: Some(rtt),
-                    strategy: Some(strategy_name(strat).to_string()),
-                    detail: Some(format!("Bypassed with {}", strategy_name(strat))),
-                };
-            }
-            Err(e) => e,
-        }
+        .map(|(strat, rtt)| NodeServiceCheck {
+            service: service.to_string(),
+            host: host.to_string(),
+            ok: true,
+            rtt_ms: Some(rtt),
+            strategy: Some(strategy_name(strat).to_string()),
+            detail: Some(format!("Bypassed with {}", strategy_name(strat))),
+        })
     } else {
         let explicit_strat = resolve_strategy(effective_mode, None);
         let explicit_err = match test_single_compat_service_attempt(
@@ -1433,20 +1576,20 @@ async fn probe_compat_service(
                 check_body,
                 check_ws: false,
             },
-            &tls_profile,
+            tls_profile,
             protector.as_ref(),
         )
         .await
         {
             Ok(rtt) => {
-                return NodeServiceCheck {
+                return Ok(NodeServiceCheck {
                     service: service.to_string(),
                     host: host.to_string(),
                     ok: true,
                     rtt_ms: Some(rtt),
                     strategy: Some(strategy_name(explicit_strat).to_string()),
                     detail: Some(format!("Bypassed with {}", strategy_name(explicit_strat))),
-                };
+                });
             }
             Err(e) => e,
         };
@@ -1460,30 +1603,21 @@ async fn probe_compat_service(
                 check_body,
                 check_ws: false,
             },
-            &tls_profile,
+            tls_profile,
             protector.as_ref(),
         )
         .await
         {
-            return NodeServiceCheck {
+            return Ok(NodeServiceCheck {
                 service: service.to_string(),
                 host: host.to_string(),
                 ok: true,
                 rtt_ms: Some(rtt),
                 strategy: Some("direct".to_string()),
                 detail: Some("Direct TLS fallback OK".to_string()),
-            };
+            });
         }
-        explicit_err
-    };
-
-    NodeServiceCheck {
-        service: service.to_string(),
-        host: host.to_string(),
-        ok: false,
-        rtt_ms: None,
-        strategy: None,
-        detail: Some(last_err),
+        Err(explicit_err)
     }
 }
 

@@ -1,0 +1,564 @@
+use crate::dns::{build_dns_query, extract_dns_answers, resolve_dns_doh};
+use crate::error::TransportError;
+use crate::socket::{connect_tcp_protected, connect_tcp_protected_with_opts, SharedProtector};
+use crate::tls::TlsClientProfile;
+use bootfi_model::is_private_or_lan_ip;
+use parking_lot::Mutex;
+use std::collections::{HashMap, HashSet};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::net::TcpStream;
+use tokio::task::JoinSet;
+
+const DEFAULT_WA_DOH: [([u8; 4], &str, &str); 3] = [
+    ([1, 1, 1, 1], "one.one.one.one", "/dns-query"),
+    ([8, 8, 8, 8], "dns.google", "/dns-query"),
+    (
+        [94, 140, 14, 140],
+        "unfiltered.adguard-dns.com",
+        "/dns-query",
+    ),
+];
+
+const WA_MMX_SEED_HOSTS: [&str; 4] = [
+    "mmx-ds.cdn.whatsapp.net",
+    "www.whatsapp.com",
+    "web.whatsapp.com",
+    "mmg.whatsapp.net",
+];
+
+const MAX_PREFIX_CACHE_ENTRIES: usize = 64;
+const PREFIX_CACHE_TTL: Duration = Duration::from_secs(300);
+const POOL_CACHE_TTL: Duration = Duration::from_secs(60);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum WaPrefixKey {
+    V4(u32),
+    V6([u16; 3]),
+}
+
+fn wa_prefix_key(ip: IpAddr) -> WaPrefixKey {
+    match ip {
+        IpAddr::V4(v4) => WaPrefixKey::V4(u32::from(v4) & 0xffff_0000),
+        IpAddr::V6(v6) => {
+            let s = v6.segments();
+            WaPrefixKey::V6([s[0], s[1], s[2]])
+        }
+    }
+}
+
+/// Returns true only for WhatsApp hosts served interchangeably by Meta's `mmx-ds.cdn.whatsapp.net` edge cluster.
+pub fn is_whatsapp_mmx_eligible_host(host: &str) -> bool {
+    let norm = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    matches!(
+        norm.as_str(),
+        "mmg.whatsapp.net"
+            | "www.whatsapp.com"
+            | "web.whatsapp.com"
+            | "pps.whatsapp.net"
+            | "static.whatsapp.net"
+            | "mmx-ds.cdn.whatsapp.net"
+            | "whatsapp.com"
+            | "whatsapp.net"
+    )
+}
+
+/// Returns true when two IP addresses fall in the same IPv4 `/16` or IPv6 `/48` prefix.
+pub fn is_same_whatsapp_blocked_prefix(a: IpAddr, b: IpAddr) -> bool {
+    wa_prefix_key(a) == wa_prefix_key(b)
+}
+
+/// Filters out private/LAN IPs and prefixes present in `excluded_ips`, prioritizing one IPv4
+/// per distinct `/16`, then extra IPv4s, then distinct IPv6 `/48`s, truncated to `max_ips`.
+pub fn prioritize_distinct_prefix_ips(
+    raw_ips: Vec<IpAddr>,
+    excluded_ips: &[IpAddr],
+    max_ips: usize,
+) -> Vec<IpAddr> {
+    let mut v4_unique_prefix = Vec::new();
+    let mut v4_extra = Vec::new();
+    let mut v6_unique_prefix = Vec::new();
+    let mut v6_extra = Vec::new();
+    let mut seen_ips = HashSet::new();
+    let mut seen_prefixes = HashSet::new();
+
+    for ip in raw_ips {
+        if is_private_or_lan_ip(ip) {
+            continue;
+        }
+        if excluded_ips
+            .iter()
+            .any(|&ex| is_same_whatsapp_blocked_prefix(ip, ex))
+        {
+            continue;
+        }
+        if !seen_ips.insert(ip) {
+            continue;
+        }
+        let key = wa_prefix_key(ip);
+        if ip.is_ipv4() {
+            if seen_prefixes.insert(key) {
+                v4_unique_prefix.push(ip);
+            } else {
+                v4_extra.push(ip);
+            }
+        } else if seen_prefixes.insert(key) {
+            v6_unique_prefix.push(ip);
+        } else {
+            v6_extra.push(ip);
+        }
+    }
+
+    let mut ordered = Vec::with_capacity(
+        v4_unique_prefix.len() + v4_extra.len() + v6_unique_prefix.len() + v6_extra.len(),
+    );
+    ordered.extend(v4_unique_prefix);
+    ordered.extend(v4_extra);
+    ordered.extend(v6_unique_prefix);
+    ordered.extend(v6_extra);
+    ordered.truncate(max_ips);
+    ordered
+}
+
+async fn resolve_whatsapp_vip_pool(
+    doh_endpoints: &[(SocketAddr, &str, &str)],
+    timeout: Duration,
+    protector: &SharedProtector,
+) -> Vec<IpAddr> {
+    let doh_list: Vec<(SocketAddr, String, String)> = if doh_endpoints.is_empty() {
+        DEFAULT_WA_DOH
+            .iter()
+            .map(|(octets, host, path)| {
+                (
+                    SocketAddr::new(IpAddr::V4(Ipv4Addr::from(*octets)), 443),
+                    (*host).to_string(),
+                    (*path).to_string(),
+                )
+            })
+            .collect()
+    } else {
+        doh_endpoints
+            .iter()
+            .take(3)
+            .map(|(sa, h, p)| (*sa, (*h).to_string(), (*p).to_string()))
+            .collect()
+    };
+
+    let per_dns_timeout = timeout.clamp(Duration::from_millis(700), Duration::from_millis(1400));
+    let tls = TlsClientProfile::default();
+    let mut set = JoinSet::new();
+
+    for (doh_sa, doh_host, doh_path) in doh_list {
+        for seed in WA_MMX_SEED_HOSTS {
+            for qtype in [1u16, 28u16] {
+                let Ok(query) = build_dns_query(0x7d29, seed, qtype) else {
+                    continue;
+                };
+                let doh_host_c = doh_host.clone();
+                let doh_path_c = doh_path.clone();
+                let tls_c = tls.clone();
+                let prot_c = Arc::clone(protector);
+                set.spawn(async move {
+                    let mut out = Vec::with_capacity(4);
+                    if let Ok(resp) = resolve_dns_doh(
+                        doh_sa,
+                        &doh_host_c,
+                        &doh_path_c,
+                        &query,
+                        &tls_c,
+                        per_dns_timeout,
+                        prot_c.as_ref(),
+                    )
+                    .await
+                    {
+                        if let Some((ips, _)) = extract_dns_answers(&resp) {
+                            for ip in ips {
+                                if !is_private_or_lan_ip(ip) && !out.contains(&ip) {
+                                    out.push(ip);
+                                }
+                            }
+                        }
+                    }
+                    out
+                });
+            }
+        }
+    }
+
+    let mut merged = Vec::with_capacity(16);
+    while let Some(res) = set.join_next().await {
+        if let Ok(ips) = res {
+            for ip in ips {
+                if !merged.contains(&ip) {
+                    merged.push(ip);
+                }
+            }
+        }
+    }
+    prioritize_distinct_prefix_ips(merged, &[], 12)
+}
+
+/// Discovers a reachable Meta `mmx-ds.cdn.whatsapp.net` VIP avoiding prefixes in `excluded_ips`.
+pub async fn discover_reachable_whatsapp_vip_ip(
+    excluded_ips: &[IpAddr],
+    port: u16,
+    doh_endpoints: &[(SocketAddr, &str, &str)],
+    timeout: Duration,
+    protector: SharedProtector,
+) -> Option<IpAddr> {
+    let pool = resolve_whatsapp_vip_pool(doh_endpoints, timeout, &protector).await;
+    let candidates = prioritize_distinct_prefix_ips(pool, excluded_ips, 6);
+    if candidates.is_empty() {
+        return None;
+    }
+
+    let tcp_timeout = timeout.clamp(Duration::from_millis(700), Duration::from_millis(1600));
+    let mut race = JoinSet::new();
+    for ip in candidates {
+        let prot_c = Arc::clone(&protector);
+        race.spawn(async move {
+            let res = connect_tcp_protected(
+                SocketAddr::new(ip, port),
+                tcp_timeout,
+                prot_c.as_ref(),
+                true,
+            )
+            .await;
+            (ip, res.is_ok())
+        });
+    }
+    while let Some(res) = race.join_next().await {
+        if let Ok((ip, true)) = res {
+            race.abort_all();
+            return Some(ip);
+        }
+    }
+    None
+}
+
+#[derive(Default)]
+struct WaVipCacheInner {
+    net_gen: u64,
+    prefix_to_ip: HashMap<WaPrefixKey, (IpAddr, Instant)>,
+    pool: Option<(u64, Instant, Vec<IpAddr>)>,
+}
+
+impl std::fmt::Debug for WaVipCacheInner {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WaVipCacheInner")
+            .field("net_gen", &self.net_gen)
+            .field("prefix_entries", &self.prefix_to_ip.len())
+            .finish()
+    }
+}
+
+/// Thread-safe, network-generation-scoped cache mapping blackholed Meta WhatsApp VIP prefixes
+/// (`/16` IPv4 or `/48` IPv6) to reachable `mmx-ds.cdn.whatsapp.net` edge IPs.
+#[derive(Debug, Default)]
+pub struct WhatsappVipFallbackCache {
+    inner: Mutex<WaVipCacheInner>,
+}
+
+impl WhatsappVipFallbackCache {
+    fn reset_if_stale_gen(inner: &mut WaVipCacheInner, net_gen: u64) {
+        if inner.net_gen != net_gen {
+            inner.net_gen = net_gen;
+            inner.prefix_to_ip.clear();
+            inner.pool = None;
+        }
+    }
+
+    /// Returns a freshly cached reachable WhatsApp VIP for `blocked_ip`'s prefix in `net_gen`, if any.
+    pub fn cached_ip(&self, net_gen: u64, blocked_ip: IpAddr) -> Option<IpAddr> {
+        let mut inner = self.inner.lock();
+        Self::reset_if_stale_gen(&mut inner, net_gen);
+        let key = wa_prefix_key(blocked_ip);
+        let (ip, recorded_at) = *inner.prefix_to_ip.get(&key)?;
+        if recorded_at.elapsed() > PREFIX_CACHE_TTL {
+            inner.prefix_to_ip.remove(&key);
+            return None;
+        }
+        Some(ip)
+    }
+
+    /// Records a working WhatsApp VIP for `blocked_ip`'s prefix within `net_gen`.
+    pub fn record_working_ip(&self, net_gen: u64, blocked_ip: IpAddr, vip_ip: IpAddr) {
+        if is_private_or_lan_ip(vip_ip) || is_same_whatsapp_blocked_prefix(blocked_ip, vip_ip) {
+            return;
+        }
+        let mut inner = self.inner.lock();
+        Self::reset_if_stale_gen(&mut inner, net_gen);
+        let key = wa_prefix_key(blocked_ip);
+        if inner.prefix_to_ip.len() >= MAX_PREFIX_CACHE_ENTRIES
+            && !inner.prefix_to_ip.contains_key(&key)
+        {
+            let now = Instant::now();
+            inner
+                .prefix_to_ip
+                .retain(|_, (_, ts)| now.saturating_duration_since(*ts) <= PREFIX_CACHE_TTL);
+            if inner.prefix_to_ip.len() >= MAX_PREFIX_CACHE_ENTRIES {
+                if let Some(oldest_key) = inner
+                    .prefix_to_ip
+                    .iter()
+                    .min_by_key(|(_, (_, ts))| *ts)
+                    .map(|(k, _)| *k)
+                {
+                    inner.prefix_to_ip.remove(&oldest_key);
+                }
+            }
+        }
+        inner.prefix_to_ip.insert(key, (vip_ip, Instant::now()));
+    }
+
+    /// Evicts `vip_ip` from both prefix cache and candidate pool after a connection failure.
+    pub fn invalidate_vip_ip(&self, net_gen: u64, vip_ip: IpAddr) {
+        let mut inner = self.inner.lock();
+        Self::reset_if_stale_gen(&mut inner, net_gen);
+        inner.prefix_to_ip.retain(|_, (ip, _)| *ip != vip_ip);
+        if let Some((_, _, ref mut pool)) = inner.pool {
+            pool.retain(|ip| *ip != vip_ip);
+        }
+    }
+
+    async fn resolve_pool_cached(
+        &self,
+        net_gen: u64,
+        timeout: Duration,
+        protector: &SharedProtector,
+    ) -> Vec<IpAddr> {
+        {
+            let mut inner = self.inner.lock();
+            Self::reset_if_stale_gen(&mut inner, net_gen);
+            if let Some((gen, fetched_at, ref pool)) = inner.pool {
+                if gen == net_gen && fetched_at.elapsed() <= POOL_CACHE_TTL && !pool.is_empty() {
+                    return pool.clone();
+                }
+            }
+        }
+
+        let resolved = resolve_whatsapp_vip_pool(&[], timeout, protector).await;
+        if !resolved.is_empty() {
+            let mut inner = self.inner.lock();
+            if inner.net_gen == net_gen {
+                inner.pool = Some((net_gen, Instant::now(), resolved.clone()));
+            }
+        }
+        resolved
+    }
+
+    /// Connects to a cached or freshly discovered reachable WhatsApp VIP avoiding `blocked_ip`'s prefix.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn resolve_and_connect(
+        &self,
+        net_gen: u64,
+        blocked_ip: IpAddr,
+        port: u16,
+        timeout: Duration,
+        protector: SharedProtector,
+        tcp_mss: Option<u16>,
+        tcp_window_clamp: Option<u32>,
+    ) -> Result<(TcpStream, IpAddr), TransportError> {
+        if let Some(cached) = self.cached_ip(net_gen, blocked_ip) {
+            match connect_tcp_protected_with_opts(
+                SocketAddr::new(cached, port),
+                timeout,
+                protector.as_ref(),
+                true,
+                tcp_mss,
+                tcp_window_clamp,
+            )
+            .await
+            {
+                Ok(stream) => return Ok((stream, cached)),
+                Err(_) => self.invalidate_vip_ip(net_gen, cached),
+            }
+        }
+
+        let pool = self.resolve_pool_cached(net_gen, timeout, &protector).await;
+        let candidates = prioritize_distinct_prefix_ips(pool, &[blocked_ip], 4);
+        if candidates.is_empty() {
+            return Err(TransportError::Protocol(
+                "No alternate WhatsApp VIP candidates available".to_string(),
+            ));
+        }
+
+        let mut race = JoinSet::new();
+        for cand_ip in candidates {
+            let prot_c = Arc::clone(&protector);
+            race.spawn(async move {
+                let res = connect_tcp_protected_with_opts(
+                    SocketAddr::new(cand_ip, port),
+                    timeout,
+                    prot_c.as_ref(),
+                    true,
+                    tcp_mss,
+                    tcp_window_clamp,
+                )
+                .await;
+                (cand_ip, res)
+            });
+        }
+
+        let mut last_err = None;
+        while let Some(joined) = race.join_next().await {
+            if let Ok((cand_ip, res)) = joined {
+                match res {
+                    Ok(stream) => {
+                        race.abort_all();
+                        self.record_working_ip(net_gen, blocked_ip, cand_ip);
+                        return Ok((stream, cand_ip));
+                    }
+                    Err(err) => last_err = Some(err),
+                }
+            }
+        }
+
+        Err(last_err.unwrap_or_else(|| {
+            TransportError::Protocol("All WhatsApp VIP fallback attempts failed".to_string())
+        }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::NoopProtector;
+    use std::net::Ipv6Addr;
+    use tokio::net::TcpListener;
+
+    #[test]
+    fn whatsapp_mmx_host_filter_allows_cluster_and_excludes_chat_or_regional_media() {
+        for host in [
+            "mmg.whatsapp.net",
+            "MMG.WHATSAPP.NET.",
+            "www.whatsapp.com",
+            "web.whatsapp.com",
+            "pps.whatsapp.net",
+            "static.whatsapp.net",
+            "mmx-ds.cdn.whatsapp.net",
+            "whatsapp.com",
+            "whatsapp.net",
+        ] {
+            assert!(is_whatsapp_mmx_eligible_host(host), "expected {host} true");
+        }
+
+        for host in [
+            "e1.whatsapp.net",
+            "e16.whatsapp.net",
+            "g.whatsapp.net",
+            "chat.cdn.whatsapp.net",
+            "media-arn2-1.cdn.whatsapp.net",
+            "media.fhel3-1.fna.whatsapp.net",
+            "example.com",
+            "",
+        ] {
+            assert!(
+                !is_whatsapp_mmx_eligible_host(host),
+                "expected {host} false"
+            );
+        }
+    }
+
+    #[test]
+    fn whatsapp_prefix_grouping_uses_v4_16_and_v6_48() {
+        let legacy_31 = IpAddr::V4(Ipv4Addr::new(31, 13, 72, 52));
+        let legacy_157_a = IpAddr::V4(Ipv4Addr::new(157, 240, 0, 60));
+        let legacy_157_b = IpAddr::V4(Ipv4Addr::new(157, 240, 205, 60));
+        let edge_57 = IpAddr::V4(Ipv4Addr::new(57, 144, 65, 32));
+        let edge_57_b = IpAddr::V4(Ipv4Addr::new(57, 144, 245, 32));
+
+        assert!(is_same_whatsapp_blocked_prefix(legacy_157_a, legacy_157_b));
+        assert!(is_same_whatsapp_blocked_prefix(edge_57, edge_57_b));
+        assert!(!is_same_whatsapp_blocked_prefix(legacy_31, legacy_157_a));
+        assert!(!is_same_whatsapp_blocked_prefix(legacy_31, edge_57));
+        assert!(!is_same_whatsapp_blocked_prefix(legacy_157_a, edge_57));
+
+        let v6a = IpAddr::V6(Ipv6Addr::new(0x2a03, 0x2880, 0xf277, 0x01cd, 0, 0, 0, 1));
+        let v6b = IpAddr::V6(Ipv6Addr::new(0x2a03, 0x2880, 0xf277, 0x0200, 0, 0, 0, 2));
+        let v6c = IpAddr::V6(Ipv6Addr::new(0x2a03, 0x2880, 0xf31a, 0x0120, 0, 0, 0, 1));
+        assert!(is_same_whatsapp_blocked_prefix(v6a, v6b));
+        assert!(!is_same_whatsapp_blocked_prefix(v6a, v6c));
+    }
+
+    #[test]
+    fn prioritize_distinct_prefix_ips_filters_and_orders_v4_16_first() {
+        let raw = vec![
+            IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
+            IpAddr::V4(Ipv4Addr::new(157, 240, 0, 60)),
+            IpAddr::V4(Ipv4Addr::new(57, 144, 65, 32)),
+            IpAddr::V4(Ipv4Addr::new(57, 144, 245, 32)),
+            IpAddr::V4(Ipv4Addr::new(31, 13, 72, 52)),
+            IpAddr::V6(Ipv6Addr::new(0x2a03, 0x2880, 0xf277, 0x01cd, 0, 0, 0, 1)),
+        ];
+        let excluded = [IpAddr::V4(Ipv4Addr::new(157, 240, 205, 60))];
+        let out = prioritize_distinct_prefix_ips(raw, &excluded, 6);
+        assert_eq!(
+            out,
+            vec![
+                IpAddr::V4(Ipv4Addr::new(57, 144, 65, 32)),
+                IpAddr::V4(Ipv4Addr::new(31, 13, 72, 52)),
+                IpAddr::V4(Ipv4Addr::new(57, 144, 245, 32)),
+                IpAddr::V6(Ipv6Addr::new(0x2a03, 0x2880, 0xf277, 0x01cd, 0, 0, 0, 1)),
+            ]
+        );
+    }
+
+    #[test]
+    fn whatsapp_vip_cache_hit_invalidate_and_generation_reset_work() {
+        let cache = WhatsappVipFallbackCache::default();
+        let blocked_vip = IpAddr::V4(Ipv4Addr::new(157, 240, 0, 60));
+        let same_block_vip = IpAddr::V4(Ipv4Addr::new(157, 240, 205, 60));
+        let working_vip = IpAddr::V4(Ipv4Addr::new(57, 144, 65, 32));
+
+        assert_eq!(cache.cached_ip(1, blocked_vip), None);
+        cache.record_working_ip(1, blocked_vip, same_block_vip);
+        cache.record_working_ip(1, blocked_vip, IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)));
+        assert_eq!(cache.cached_ip(1, blocked_vip), None);
+
+        cache.record_working_ip(1, blocked_vip, working_vip);
+        assert_eq!(cache.cached_ip(1, blocked_vip), Some(working_vip));
+        assert_eq!(cache.cached_ip(1, same_block_vip), Some(working_vip));
+
+        cache.invalidate_vip_ip(1, working_vip);
+        assert_eq!(cache.cached_ip(1, blocked_vip), None);
+
+        cache.record_working_ip(1, blocked_vip, working_vip);
+        assert_eq!(cache.cached_ip(2, blocked_vip), None);
+    }
+
+    #[tokio::test]
+    async fn whatsapp_vip_cache_resolve_and_connect_uses_cached_ip(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let local_port = listener.local_addr()?.port();
+        let blocked_vip = IpAddr::V4(Ipv4Addr::new(157, 240, 0, 60));
+        let cache = WhatsappVipFallbackCache::default();
+        {
+            let mut inner = cache.inner.lock();
+            inner.net_gen = 7;
+            inner.prefix_to_ip.insert(
+                wa_prefix_key(blocked_vip),
+                (IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), Instant::now()),
+            );
+        }
+
+        let accept_task = tokio::spawn(async move { listener.accept().await });
+        let protector: SharedProtector = Arc::new(NoopProtector);
+        let (stream, connected_ip) = cache
+            .resolve_and_connect(
+                7,
+                blocked_vip,
+                local_port,
+                Duration::from_millis(1000),
+                protector,
+                None,
+                None,
+            )
+            .await?;
+        assert_eq!(connected_ip, IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)));
+        drop(stream);
+        assert!(accept_task.await?.is_ok());
+        Ok(())
+    }
+}

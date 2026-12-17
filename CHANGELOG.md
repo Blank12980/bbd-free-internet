@@ -2,6 +2,15 @@
 
 Все заметные изменения проекта **BootFI** фиксируются в этом файле. Формат основан на [Keep a Changelog](https://keepachangelog.com/ru/1.1.0/), нумерация версий следует [Semantic Versioning](https://semver.org/).
 
+## [1.0.8] - 2026-12-17
+
+### Исправлено
+- **Ложное `WhatsApp ✗ dpi_tls · dpi` в AutoTune (`www.whatsapp.com`):** в `probe_tls_http_l7` (`diag_l7.rs`) и `probe_tls_body_20kb` (`diagnostics.rs`) добавлены стандартные браузерные заголовки Fetch Metadata (`Accept-Language`, `Sec-Fetch-Dest: document`, `Sec-Fetch-Mode: navigate`, `Sec-Fetch-Site: none`) через общий `build_l7_http_get_request`, благодаря чему `www.whatsapp.com/` отвечает `HTTP/1.1 200 OK` (>20 КБ) вместо `HTTP/1.1 400 Bad Request`.
+- **Ложное `WhatsApp Media ✗` и нестабильные пробы WhatsApp по ротации IP (`mmg.whatsapp.net` / `mmx-ds.cdn.whatsapp.net`):**
+  - Добавлен модуль `whatsapp_vip.rs` (`WhatsappVipFallbackCache`, `discover_reachable_whatsapp_vip_ip`, `prioritize_distinct_prefix_ips`), подключённый в `diagnostics.rs`, `bootfi-jni` (`probe_compat_service`) и `bootfi-engine` (`session.rs`) для автоматического переключения кластера `mmx-ds.cdn.whatsapp.net` с заблокированных `/16` подсетей Meta (`31.13.*`, `157.240.*`) на достижимые edge-IP (без подмены `e*.whatsapp.net`, `chat.cdn.whatsapp.net` и региональных media-хостов).
+  - В `diagnostics.rs` и `bootfi-jni` `DoH`-резолверы опрашиваются конкурентно (`1.1.1.1`, `8.8.8.8`, `94.140.14.140` до `9.9.9.9`), собирают несколько разных `/16`-префиксов с параллельной гонкой TCP:443 и ретраем на альтернативном `/16` после неудачи на первом IP.
+  - В `bootfi-jni` и `DomainProfileDefaults.kt` (`Base Pack` + миграция в `seedDefaultsIfEmpty`) согласован список допустимых ответов `mmg.whatsapp.net` (`200, 301, 302, 400, 401, 403, 404, 405, 410`).
+
 ## [1.0.7] - 2026-12-16
 
 ### Добавлено

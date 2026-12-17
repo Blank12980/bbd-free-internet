@@ -266,6 +266,15 @@ pub fn classify_l7_http_response(
     }
 }
 
+/// Builds an HTTP/1.1 GET probe request including standard browser Fetch Metadata headers
+/// so CDN edges (e.g. Meta/WhatsApp) treat it like a normal navigation request.
+pub fn build_l7_http_get_request(host: &str, path: &str) -> String {
+    let norm_path = if path.trim().is_empty() { "/" } else { path };
+    format!(
+        "GET {norm_path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36\r\nAccept: text/html,application/json;q=0.9,*/*;q=0.8\r\nAccept-Language: en-US,en;q=0.9\r\nAccept-Encoding: identity\r\nSec-Fetch-Dest: document\r\nSec-Fetch-Mode: navigate\r\nSec-Fetch-Site: none\r\nConnection: close\r\n\r\n"
+    )
+}
+
 /// Sends an HTTP GET over an established TLS stream and runs full L7 root-cause classification.
 pub async fn probe_tls_http_l7<S>(
     tls: &mut S,
@@ -276,10 +285,7 @@ pub async fn probe_tls_http_l7<S>(
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
-    let req = format!(
-        "GET {} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36\r\nAccept: text/html,application/json;q=0.9,*/*;q=0.8\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n",
-        spec.http_path
-    );
+    let req = build_l7_http_get_request(host, &spec.http_path);
     if tokio::time::timeout(timeout, tls.write_all(req.as_bytes()))
         .await
         .is_err()
@@ -994,5 +1000,66 @@ mod tests {
         let waf_res = classify_l7_http_response(cf_waf_503, "chatgpt.com", &spec, true);
         assert!(!waf_res.ok);
         assert_eq!(waf_res.root_cause, BlockRootCause::ServiceWafChallenge);
+    }
+
+    #[test]
+    fn l7_http_request_includes_fetch_metadata_and_accepts_whatsapp_statuses() {
+        let req = build_l7_http_get_request("www.whatsapp.com", "/");
+        assert!(req.starts_with("GET / HTTP/1.1\r\nHost: www.whatsapp.com\r\n"));
+        assert!(req.contains("Accept-Language: en-US,en;q=0.9\r\n"));
+        assert!(req.contains("Sec-Fetch-Dest: document\r\n"));
+        assert!(req.contains("Sec-Fetch-Mode: navigate\r\n"));
+        assert!(req.contains("Sec-Fetch-Site: none\r\n"));
+        assert!(req.contains("Accept-Encoding: identity\r\n"));
+        assert!(req.contains("Connection: close\r\n"));
+        assert_eq!(
+            build_l7_http_get_request("www.whatsapp.com", "   ")
+                .lines()
+                .next(),
+            Some("GET / HTTP/1.1")
+        );
+
+        let mmg_spec = L7ProbeSpec {
+            http_path: "/".to_string(),
+            ok_http_statuses: vec![200, 301, 302, 400, 401, 403, 404, 405, 410],
+            geo_block_markers: Vec::new(),
+            check_geo_block: false,
+            check_body_20kb: false,
+        };
+        for raw in [
+            b"HTTP/1.1 404 default_vip_404\r\nContent-Length: 10\r\n\r\n0123456789".as_slice(),
+            b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\n\r\n".as_slice(),
+            b"HTTP/1.1 410 Gone\r\nContent-Length: 0\r\n\r\n".as_slice(),
+        ] {
+            let out = classify_l7_http_response(raw, "mmg.whatsapp.net", &mmg_spec, true);
+            assert!(out.ok);
+            assert_eq!(out.root_cause, BlockRootCause::None);
+        }
+
+        let wa_web_spec = L7ProbeSpec {
+            http_path: "/".to_string(),
+            ok_http_statuses: vec![200, 301, 302],
+            geo_block_markers: Vec::new(),
+            check_geo_block: false,
+            check_body_20kb: true,
+        };
+        let mut wa_ok = b"HTTP/1.1 200 OK\r\nContent-Length: 24576\r\n\r\n".to_vec();
+        wa_ok.resize(wa_ok.len() + 24_576, b'a');
+        let ok_out = classify_l7_http_response(&wa_ok, "www.whatsapp.com", &wa_web_spec, true);
+        assert!(ok_out.ok);
+        assert_eq!(ok_out.root_cause, BlockRootCause::None);
+
+        let mut wa_stall = b"HTTP/1.1 200 OK\r\nContent-Length: 40000\r\n\r\n".to_vec();
+        wa_stall.resize(wa_stall.len() + 16_384, b'a');
+        let stall_out =
+            classify_l7_http_response(&wa_stall, "www.whatsapp.com", &wa_web_spec, true);
+        assert!(!stall_out.ok);
+        assert_eq!(stall_out.root_cause, BlockRootCause::PathDpi16kThrottle);
+
+        let unexpected_418 = b"HTTP/1.1 418 I'm a teapot\r\nContent-Length: 0\r\n\r\n";
+        let err_out =
+            classify_l7_http_response(unexpected_418, "mmg.whatsapp.net", &mmg_spec, true);
+        assert!(!err_out.ok);
+        assert_eq!(err_out.root_cause, BlockRootCause::PathDpiTls);
     }
 }
