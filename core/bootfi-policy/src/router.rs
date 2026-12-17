@@ -36,6 +36,8 @@ struct NodeRuntime {
     escalated_once: bool,
     in_flight_probe: bool,
     recent_samples: VecDeque<RouteSample>,
+    voice_silence: [(u8, u64); 2],
+    voice_samples: [VecDeque<RouteSample>; 2],
 }
 
 impl NodeRuntime {
@@ -75,7 +77,7 @@ impl NodeRuntime {
             },
             NodeKind::HttpsProxy(hsp) => CapabilitySet {
                 tcp: true,
-                udp: false,
+                udp: hsp.connect_udp,
                 ipv4: true,
                 ipv6: hsp.allow_ipv6,
                 encrypted_to_node: true,
@@ -108,6 +110,8 @@ impl NodeRuntime {
             escalated_once: false,
             in_flight_probe: false,
             recent_samples: VecDeque::with_capacity(HYSTERESIS_WINDOW_LEN * 2),
+            voice_silence: Default::default(),
+            voice_samples: Default::default(),
         }
     }
 
@@ -129,19 +133,29 @@ impl NodeRuntime {
         }
     }
 
-    fn metric_for(&self, quality: QualityProfile) -> Option<u64> {
-        if self.recent_samples.len() < HYSTERESIS_WINDOW_LEN {
+    fn samples(&self, query: &RouteQuery<'_>) -> &VecDeque<RouteSample> {
+        if query.proto == TransportProto::Udp && query.quality == QualityProfile::Voice {
+            &self.voice_samples[usize::from(query.requested_family == IpFamily::V6)]
+        } else {
+            &self.recent_samples
+        }
+    }
+
+    fn metric_for(&self, query: &RouteQuery<'_>) -> Option<u64> {
+        let quality = query.quality;
+        if self.samples(query).len() < HYSTERESIS_WINDOW_LEN {
             return None;
         }
-        let all: Vec<&RouteSample> = self.recent_samples.iter().collect();
+        let all: Vec<&RouteSample> = self.samples(query).iter().collect();
         Some(Self::score_slice(&all, quality))
     }
 
-    fn two_window_metrics(&self, quality: QualityProfile) -> Option<(u64, u64)> {
-        if self.recent_samples.len() < HYSTERESIS_WINDOW_LEN * 2 {
+    fn two_window_metrics(&self, query: &RouteQuery<'_>) -> Option<(u64, u64)> {
+        let quality = query.quality;
+        if self.samples(query).len() < HYSTERESIS_WINDOW_LEN * 2 {
             return None;
         }
-        let all: Vec<&RouteSample> = self.recent_samples.iter().collect();
+        let all: Vec<&RouteSample> = self.samples(query).iter().collect();
         let w1 = Self::score_slice(&all[..HYSTERESIS_WINDOW_LEN], quality);
         let w2 = Self::score_slice(
             &all[HYSTERESIS_WINDOW_LEN..HYSTERESIS_WINDOW_LEN * 2],
@@ -281,6 +295,8 @@ impl RouteEngine {
             runtime.capabilities.verified = None;
             runtime.capabilities.verified_at_ms = None;
             runtime.recent_samples.clear();
+            runtime.voice_silence = Default::default();
+            runtime.voice_samples = Default::default();
             runtime.last_failure_window_start_ms = None;
             if !matches!(runtime.health, NodeHealthState::NeedsFix { .. }) {
                 runtime.health = NodeHealthState::Unknown;
@@ -481,6 +497,19 @@ impl RouteEngine {
             .iter()
             .any(|(id, _)| !self.nodes.get(id).is_some_and(|rt| rt.is_direct));
 
+        // Voice discovery may receive no response on a working TCP node. After two
+        // separate silent flows prefer another eligible path, never introducing Direct.
+        if proto == TransportProto::Udp && quality == QualityProfile::Voice {
+            let usable = |(id, family): &(NodeId, IpFamily)| {
+                let rt = &self.nodes[id];
+                let (misses, until) = rt.voice_silence[usize::from(*family == IpFamily::V6)];
+                !(has_non_direct && rt.is_direct) && (misses < 2 || now_ms >= until)
+            };
+            if eligible.iter().any(usable) {
+                eligible.retain(usable);
+            }
+        }
+
         // Prefer previously working route unless a challenger achieves >=15% improvement over two windows.
         // Never allow a Direct node in last_good to hijack traffic when a LocalCompat or external node is eligible.
         let key = (quality, proto, requested_family);
@@ -488,10 +517,7 @@ impl RouteEngine {
             let prev_is_direct = self.nodes.get(prev_id).is_some_and(|rt| rt.is_direct);
             if !(has_non_direct && prev_is_direct) {
                 if let Some((_, prev_fam)) = eligible.iter().find(|(id, _)| id == prev_id) {
-                    let prev_score = self
-                        .nodes
-                        .get(prev_id)
-                        .and_then(|rt| rt.metric_for(quality));
+                    let prev_score = self.nodes.get(prev_id).and_then(|rt| rt.metric_for(query));
 
                     if let Some(base) = prev_score {
                         let challenger = eligible.iter().find(|(id, _)| {
@@ -504,7 +530,7 @@ impl RouteEngine {
                             if let Some((w1, w2)) = self
                                 .nodes
                                 .get(id)
-                                .and_then(|rt| rt.two_window_metrics(quality))
+                                .and_then(|rt| rt.two_window_metrics(query))
                             {
                                 let thresh = base.saturating_mul(HYSTERESIS_IMPROVEMENT_NUM);
                                 w1.saturating_mul(HYSTERESIS_IMPROVEMENT_DEN) <= thresh
@@ -604,6 +630,20 @@ impl RouteEngine {
         };
         let prev_health = rt.health;
         rt.in_flight_probe = false;
+        let voice = proto == TransportProto::Udp && quality == QualityProfile::Voice;
+        let index = usize::from(family == IpFamily::V6);
+        if proto == TransportProto::Udp && failure.is_none() && sample.is_none() {
+            if voice {
+                let (count, until) = rt.voice_silence[index];
+                let count = if now_ms < until {
+                    count.saturating_add(1)
+                } else {
+                    1
+                };
+                rt.voice_silence[index] = (count, now_ms.saturating_add(COOLDOWN_SHORT_MS));
+            }
+            return (true, None);
+        }
 
         match failure {
             None => {
@@ -614,10 +654,16 @@ impl RouteEngine {
                 rt.success_count = rt.success_count.saturating_add(1);
                 if let Some(s) = sample {
                     rt.last_rtt_ms = Some(s.latency_ms);
-                    if rt.recent_samples.len() == HYSTERESIS_WINDOW_LEN * 2 {
-                        rt.recent_samples.pop_front();
+                    let samples = if voice {
+                        rt.voice_silence[index] = (0, 0);
+                        &mut rt.voice_samples[index]
+                    } else {
+                        &mut rt.recent_samples
+                    };
+                    if samples.len() == HYSTERESIS_WINDOW_LEN * 2 {
+                        samples.pop_front();
                     }
-                    rt.recent_samples.push_back(s);
+                    samples.push_back(s);
                 }
                 self.last_good
                     .insert((quality, proto, family), node_id.to_string());

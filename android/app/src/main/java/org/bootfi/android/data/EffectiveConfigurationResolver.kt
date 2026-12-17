@@ -3,6 +3,8 @@ package org.bootfi.android.data
 import org.bootfi.android.model.AutoTuneOverlaySource
 import org.bootfi.android.model.AutoTuneRuntimeOverlay
 import org.bootfi.android.model.BlockRootCause
+import org.bootfi.android.model.DomainRouteAction
+import org.bootfi.android.model.DomainServiceRule
 import org.bootfi.android.model.DomainStrategyMethod
 import org.bootfi.android.model.EffectiveFieldDiff
 import org.bootfi.android.model.NodeKind
@@ -32,6 +34,19 @@ object EffectiveConfigurationResolver {
                 strat.method == DomainStrategyMethod.DIRECT &&
                 strat.rootCause == BlockRootCause.NONE
         }
+
+    private fun DomainServiceRule.bind(profileId: String, overlay: AutoTuneRuntimeOverlay): DomainServiceRule {
+        if (action != DomainRouteAction.Auto) return this
+        val key = "$profileId:$id"
+        val byHost = probes.mapNotNull { probe ->
+            val host = probe.host.lowercase()
+            overlay.resolvedServiceStrategies["$key@$host"]?.let { host to it }
+        }.toMap()
+        return copy(
+            resolvedBinding = overlay.resolvedServiceStrategies[key] ?: resolvedBinding,
+            resolvedByHost = resolvedByHost + byHost,
+        )
+    }
 
     fun resolve(
         userProfile: ProfileConfig,
@@ -105,6 +120,7 @@ object EffectiveConfigurationResolver {
                 kind = compat.copy(
                     desyncMode = if (keepNodeAutoForDirect) TcpDesyncMode.AUTO else validOverlay.desyncMode,
                     sniStrategyMap = validOverlay.categoryModes.ifEmpty { compat.sniStrategyMap },
+                    preferredAddresses = validOverlay.preferredAddresses,
                     tcpMss = if (keepNodeAutoForDirect) null else validOverlay.tcpMss,
                     telegramWsBridge = compat.telegramWsBridge,
                     telegramDcIps = if (validOverlay.telegramDcIps.isNotEmpty()) {
@@ -119,10 +135,7 @@ object EffectiveConfigurationResolver {
         val mergedDomainProfiles = if (validOverlay.resolvedServiceStrategies.isNotEmpty()) {
             consentMasked.domainProfiles.map { dp ->
                 dp.copy(
-                    rules = dp.rules.map { rule ->
-                        val resolved = validOverlay.resolvedServiceStrategies["${dp.id}:${rule.id}"]
-                        if (resolved != null) rule.copy(resolvedBinding = resolved) else rule
-                    },
+                    rules = dp.rules.map { it.bind(dp.id, validOverlay) },
                 )
             }
         } else {
@@ -139,7 +152,7 @@ object EffectiveConfigurationResolver {
 
         return EffectiveConfiguration(
             runtimeProfile = consentMasked.copy(nodes = mergedNodes, domainProfiles = mergedDomainProfiles),
-            activeOverlay = if (diffs.isNotEmpty()) validOverlay else null,
+            activeOverlay = if (diffs.isNotEmpty() || validOverlay.preferredAddresses.isNotEmpty()) validOverlay else null,
             diffs = diffs,
         )
     }
@@ -172,10 +185,7 @@ object EffectiveConfigurationResolver {
         val updatedDomainProfiles = if (overlay.resolvedServiceStrategies.isNotEmpty()) {
             userProfile.domainProfiles.map { dp ->
                 dp.copy(
-                    rules = dp.rules.map { rule ->
-                        val resolved = overlay.resolvedServiceStrategies["${dp.id}:${rule.id}"]
-                        if (resolved != null) rule.copy(resolvedBinding = resolved) else rule
-                    },
+                    rules = dp.rules.map { it.bind(dp.id, overlay) },
                 )
             }
         } else {

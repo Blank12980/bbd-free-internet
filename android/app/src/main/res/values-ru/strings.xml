@@ -167,6 +167,7 @@
     <string name="field_udp_associate">Поддержка UDP ASSOCIATE</string>
     <string name="field_remote_dns">Удалённое разрешение DNS (ATYP Domain)</string>
     <string name="field_plaintext_auth">Разрешить открытый пароль без TLS (RFC 1929)</string>
+    <string name="field_connect_udp">UDP через MASQUE (нужна поддержка CONNECT-UDP)</string>
     <string name="field_classical_curves">Откат на классические кривые TLS</string>
     <string name="import_node_title">Импорт WireGuard / AmneziaWG .conf или URI</string>
     <string name="import_node_hint">Вставьте содержимое WireGuard / AmneziaWG .conf или socks5:// / http:// / https://</string>

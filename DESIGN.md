@@ -45,6 +45,8 @@ BootFI использует минималистичную систему **Quie
 8. **Система и Разработка (`SystemScreen` + `DeveloperSection`):** иерархический Settings Hub вместо тесных табов (`Главная настроек`, `Приватность и данные`, `Сеть и DPI`, `Диагностика и журнал`, `Профили и импорт`, `Обновления и о приложении`) + раздел `Разработка`.
 9. **Единая проекция поверхностей (`BootfiSurfaceProjection`):** `HomeScreen`, приватное уведомление Android (`VISIBILITY_PRIVATE`), обезличенная публичная версия на экране блокировки (`setPublicVersion`) и Quick Settings Tile синхронно отражают состояние и фазы применения ревизий.
 
+В редакторе HTTPS-прокси `QuietSwitchRow` для CONNECT-UDP по умолчанию выключен и скрыт у других типов узлов. У включённого узла подпись содержит `+ UDP`. В деталях диагностики каждая проверенная версия QUIC занимает отдельный элемент строки. Отсутствие данных обозначается `?`, ответ о версиях обозначается `VN`, подтверждённый TLS и статус HTTP/3 показаны раздельно.
+
 ## Доступность и локализация
 
 - Поддержка масштабного шрифта, минимальных областей нажатия `>= 44–48.dp`, выбор языка приложения (`Как на устройстве` / `Русский` / `English`, [`BootfiLocaleHelper`](android/app/src/main/java/org/bootfi/android/data/BootfiLocaleHelper.kt)), переведённый слой ошибок [`BootfiErrorTranslator`](android/app/src/main/java/org/bootfi/android/data/BootfiErrorTranslator.kt) и полная локализация: английский по умолчанию ([`values/strings.xml`](android/app/src/main/res/values/strings.xml)) и русский ([`values-ru/strings.xml`](android/app/src/main/res/values-ru/strings.xml)).

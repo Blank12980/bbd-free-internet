@@ -271,6 +271,12 @@ fn validate_local_compat_mss_sni_map_and_telegram_dc_ips() -> Result<(), serde_j
         TcpDesyncMode::FakeTtl3TlsRecOob,
         TcpDesyncMode::MultiDisorderSni,
         TcpDesyncMode::WinClampMssDisorder,
+        TcpDesyncMode::EarlyTwo,
+        TcpDesyncMode::EarlyFour,
+        TcpDesyncMode::EarlyName,
+        TcpDesyncMode::EarlyTwoPaced,
+        TcpDesyncMode::EarlyFourPaced,
+        TcpDesyncMode::EarlyNamePaced,
     ] {
         let m_json = serde_json::to_string(&extra_mode)?;
         let m_parsed: TcpDesyncMode = serde_json::from_str(&m_json)?;
@@ -420,6 +426,7 @@ fn smart_dns_catalog_contains_all_18_providers_and_roundtrips() -> Result<(), se
                     is_tls: true,
                 }],
                 resolved_binding: None,
+                resolved_by_host: Default::default(),
             }],
         }],
         ..Default::default()
@@ -485,6 +492,7 @@ fn validate_wss_relay_and_domain_rule_references() {
             telegram_ws_bridge: false,
             probes: Vec::new(),
             resolved_binding: None,
+            resolved_by_host: Default::default(),
         }],
     });
     let bad_dp = validate_profile(&prof, "org.bootfi.android");

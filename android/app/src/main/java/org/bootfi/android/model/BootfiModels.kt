@@ -1,5 +1,6 @@
 package org.bootfi.android.model
 
+import kotlinx.serialization.EncodeDefault
 import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
@@ -245,6 +246,9 @@ data class DomainServiceRule(
     @SerialName("telegram_ws_bridge") val telegramWsBridge: Boolean = false,
     val probes: List<DomainProbeSpec> = emptyList(),
     @SerialName("resolved_binding") val resolvedBinding: ResolvedDomainStrategy? = null,
+    @OptIn(ExperimentalSerializationApi::class)
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    @SerialName("resolved_by_host") val resolvedByHost: Map<String, ResolvedDomainStrategy> = emptyMap(),
 )
 
 @Serializable
@@ -434,6 +438,24 @@ enum class TcpDesyncMode {
 
     @SerialName("winclamp_mss_disorder")
     WINCLAMP_MSS_DISORDER,
+
+    @SerialName("early_two")
+    EARLY_TWO,
+
+    @SerialName("early_four")
+    EARLY_FOUR,
+
+    @SerialName("early_name")
+    EARLY_NAME,
+
+    @SerialName("early_two_paced")
+    EARLY_TWO_PACED,
+
+    @SerialName("early_four_paced")
+    EARLY_FOUR_PACED,
+
+    @SerialName("early_name_paced")
+    EARLY_NAME_PACED,
 }
 
 @Serializable
@@ -459,6 +481,9 @@ sealed class NodeKind {
         @SerialName("fake_ttl") val fakeTtl: Int = 6,
         @SerialName("telegram_ws_bridge") val telegramWsBridge: Boolean = false,
         @SerialName("tcp_mss") val tcpMss: Int? = null,
+        @OptIn(ExperimentalSerializationApi::class)
+        @EncodeDefault(EncodeDefault.Mode.NEVER)
+        @SerialName("preferred_addresses") val preferredAddresses: Map<String, List<String>> = emptyMap(),
         @SerialName("sni_strategy_map") val sniStrategyMap: Map<String, TcpDesyncMode> = emptyMap(),
         @SerialName("telegram_dc_ips") val telegramDcIps: Map<Int, String> = emptyMap(),
         @SerialName("telegram_ws_relay_url") val telegramWsRelayUrl: String? = null,
@@ -576,6 +601,10 @@ sealed class NodeKind {
         @SerialName("password_ref") val passwordRef: String? = null,
         @SerialName("allow_ipv6") val allowIpv6: Boolean = false,
         @SerialName("allow_classical_curves_fallback") val allowClassicalCurvesFallback: Boolean = true,
+        // Preserve the canonical JSON and checksum of existing profile containers.
+        @OptIn(ExperimentalSerializationApi::class)
+        @EncodeDefault(EncodeDefault.Mode.NEVER)
+        @SerialName("connect_udp") val connectUdp: Boolean = false,
     ) : NodeKind()
 
     @Serializable
@@ -983,6 +1012,15 @@ data class StrategyProbeResultDto(
 )
 
 @Serializable
+data class QuicEvidenceDto(
+    val version: Int,
+    @SerialName("udp_reply") val udpReply: Boolean = false,
+    @SerialName("version_negotiation") val versionNegotiation: Boolean = false,
+    @SerialName("verified_ms") val verifiedMs: Long? = null,
+    @SerialName("http_status") val httpStatus: Int? = null,
+)
+
+@Serializable
 data class ServiceTargetReportDto(
     val id: String,
     val category: String,
@@ -1000,6 +1038,7 @@ data class ServiceTargetReportDto(
     @SerialName("http_status") val httpStatus: Int? = null,
     @SerialName("http_dpi_redirect") val httpDpiRedirect: Boolean = false,
     @SerialName("body_probe_kb") val bodyProbeKb: Int? = null,
+    @SerialName("quic_probes") val quicProbes: List<QuicEvidenceDto> = emptyList(),
     @SerialName("quic_ok") val quicOk: Boolean? = null,
     @SerialName("quic_rtt_ms") val quicRttMs: Int? = null,
     @SerialName("best_desync") val bestDesync: String? = null,

@@ -264,6 +264,52 @@ class AutoTuneResilienceTests {
     }
 
     @Test
+    fun failingMediaKeepsItsReserveAndDoesNotPreventChatLearning() {
+        val old = learned.copy(resolvedServiceStrategies = mapOf(
+            "pack_base:whatsapp@mmg.whatsapp.net" to ResolvedDomainStrategy(
+                DomainStrategyMethod.DPI_DESYNC, desyncMode = TcpDesyncMode.SPLIT,
+            ),
+        ))
+        val chat = target.copy(
+            category = "whatsapp", serviceId = "whatsapp", host = "web.whatsapp.com",
+            tlsOk = true, resolvedIp = "8.8.8.8",
+        )
+        val media = chat.copy(host = "mmg.whatsapp.net", status = ServiceCheckStatus.DPI_THROTTLE_16K)
+        val report = verified.copy(mode = AvailabilityDiagMode.FULL, targets = listOf(chat, media),
+            summary = verified.summary.copy(resolvedServiceStrategies = mapOf(
+                "pack_base:whatsapp@web.whatsapp.com" to ResolvedDomainStrategy(DomainStrategyMethod.DIRECT),
+            )),
+        )
+        val next = requireNotNull(AutoTuneResult.from(report, report.mode).learn(profile, old, 600))
+        assertEquals(2, next.resolvedServiceStrategies.size)
+        assertEquals(mapOf("web.whatsapp.com" to listOf("8.8.8.8")), next.preferredAddresses)
+        val stored = org.bootfi.android.data.BootfiJson.encodeToString(LearnedNetworkStrategy.serializer(), next)
+        assertFalse(stored.contains("8.8.8.8"))
+        val probe = AutoTuneProbe(profile, consent, next, emptyMap(), launch, "wifi")
+        probe.run({ true }) { request ->
+            val rule = request.domainProfiles.first { it.id == "pack_base" }.rules.first { it.id == "whatsapp" }
+            assertEquals(TcpDesyncMode.SPLIT, rule.resolvedByHost["mmg.whatsapp.net"]?.desyncMode)
+            assertEquals(DomainStrategyMethod.DIRECT, rule.resolvedByHost["web.whatsapp.com"]?.method)
+            assertTrue(request.compatProfile.preferredAddresses.isEmpty())
+            verified
+        }
+    }
+
+    @Test
+    fun voiceFailuresNeverPenalizeGatewayOrTriggerTlsProbes() {
+        val health = AutoTuneHealth()
+        val voice = ServiceRuntimeHealthDto(failureCount = 9, lastFailedStrategy = "connect_udp")
+        val first = health.observe(context, mapOf("discord.voice" to voice), 1)
+        assertEquals(setOf("discord"), first.degradedCategories)
+        assertEquals(0, first.schedulerFailures)
+        assertTrue(health.snapshot(context, 1).isEmpty())
+        val next = health.observe(context, mapOf(
+            "discord.voice" to voice, "discord.gateway" to ServiceRuntimeHealthDto(successCount = 1),
+        ), 2)
+        assertTrue(next.recoveredCategories.isEmpty())
+    }
+
+    @Test
     fun serviceStreaksDoNotMixAndPenaltiesRecoverExpireAndStayLocal() {
         val health = AutoTuneHealth()
         fun counters(video: Long, chat: Long, successes: Long = 0) = mapOf(

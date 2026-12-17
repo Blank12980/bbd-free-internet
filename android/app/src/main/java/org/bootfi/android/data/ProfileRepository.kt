@@ -114,6 +114,7 @@ data class LearnedNetworkStrategy(
     @SerialName("service_statuses") val serviceStatuses: Map<String, String> = emptyMap(),
     @SerialName("resolved_service_strategies") val resolvedServiceStrategies: Map<String, ResolvedDomainStrategy> = emptyMap(),
     @SerialName("working_smart_dns") val workingSmartDns: List<String> = emptyList(),
+    @kotlinx.serialization.Transient val preferredAddresses: Map<String, List<String>> = emptyMap(),
 )
 
 /**

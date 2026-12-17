@@ -198,6 +198,7 @@ object ConfigParsers {
                 passwordRef = pwRef,
                 allowIpv6 = queryParams["ipv6"] == "true",
                 allowClassicalCurvesFallback = queryParams["classical_fallback"] != "false",
+                connectUdp = queryParams["connect_udp"]?.toBooleanStrict() ?: false,
             )
             "wss" -> {
                 val cleanUrl = buildString {

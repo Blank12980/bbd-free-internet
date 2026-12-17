@@ -498,6 +498,21 @@ object AutonomousStrategyPlanner {
     internal fun summarizeCategoryStatuses(report: AvailabilityDiagReportDto): Map<String, String> =
         serviceTargets(report).mapValues { (_, target) -> statusTokenForTarget(target) }
 
+    /** Session-local hints can only rank members of a fresh answer for this exact host. */
+    internal fun verifiedAddresses(report: AvailabilityDiagReportDto): Map<String, List<String>> =
+        report.targets.asSequence()
+            .filter { it.category != "reference" && it.port == 443 && it.tlsOk == true }
+            .filter { it.status == ServiceCheckStatus.OK_DIRECT || it.status == ServiceCheckStatus.OK_WITH_DESYNC }
+            .mapNotNull { target ->
+                val address = target.resolvedIp?.takeIf {
+                    it.length in 2..45 && it.all { c -> c in "0123456789abcdefABCDEF.:" }
+                } ?: return@mapNotNull null
+                target.host.lowercase() to address
+            }
+            .take(128)
+            .groupBy({ it.first }, { it.second })
+            .mapValues { (_, ips) -> ips.distinct().take(2) }
+
     fun buildLearnedAndNodesFromReport(
         profile: ProfileConfig,
         report: AvailabilityDiagReportDto,
@@ -554,6 +569,7 @@ object AutonomousStrategyPlanner {
             serviceStatuses = statuses,
             resolvedServiceStrategies = summary.resolvedServiceStrategies,
             workingSmartDns = summary.workingSmartDns,
+            preferredAddresses = verifiedAddresses(report),
         )
         return nextNodes to learned
     }

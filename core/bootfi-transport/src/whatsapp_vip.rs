@@ -117,6 +117,14 @@ pub fn prioritize_distinct_prefix_ips(
     ordered.extend(v4_extra);
     ordered.extend(v6_unique_prefix);
     ordered.extend(v6_extra);
+    // Keep the IPv4-first VIP preference but never truncate away the only other family.
+    if max_ips >= 2 && ordered.len() > max_ips {
+        if let Some(i) = ordered.iter().position(IpAddr::is_ipv6) {
+            if i >= max_ips {
+                ordered[1..=i].rotate_right(1);
+            }
+        }
+    }
     ordered.truncate(max_ips);
     ordered
 }

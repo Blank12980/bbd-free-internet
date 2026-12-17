@@ -10,8 +10,7 @@ use crate::local_compat::{
     WAVE1_STRATEGIES, WAVE2_STRATEGIES,
 };
 use crate::socket::{
-    bind_udp_protected, connect_tcp_protected, connect_tcp_protected_with_opts, SharedProtector,
-    SocketProtector,
+    connect_tcp_protected, connect_tcp_protected_with_opts, SharedProtector, SocketProtector,
 };
 use crate::telegram_ws::{
     build_ws_relay_request_path, cloudflare_relay_edge_fallbacks, is_telegram_dc_ip,
@@ -90,11 +89,11 @@ impl From<TargetSpec> for DynTargetSpec {
             check_http80: s.check_http80,
             check_body_probe: s.check_body_probe,
             check_quic: s.check_quic,
-            check_ws_upgrade: s.check_ws_upgrade,
+            check_ws_upgrade: s.check_ws_upgrade && s.host != crate::gateway::HOST,
             profile_id: None,
             service_id: None,
             strategy_chain: Vec::new(),
-            l7_spec: None,
+            l7_spec: (s.host == crate::gateway::HOST).then(crate::gateway::spec),
         }
     }
 }
@@ -202,8 +201,9 @@ fn build_targets_from_domain_profiles(
                         fixed_ip,
                         check_http80: false,
                         check_body_probe: probe.check_body_20kb,
-                        check_quic: probe.check_quic,
-                        check_ws_upgrade: probe.check_ws_upgrade,
+                        check_quic: probe.check_quic && !rule.block_quic_443,
+                        check_ws_upgrade: probe.check_ws_upgrade
+                            && !probe.host.eq_ignore_ascii_case(crate::gateway::HOST),
                         profile_id: Some(prof.id.clone()),
                         service_id: Some(rule.id.clone()),
                         strategy_chain: chain.clone(),
@@ -519,45 +519,12 @@ pub fn classify_http80_response(raw: &str, expected_host: &str) -> (Option<u16>,
     (status, redirect_suspected)
 }
 
-/// Builds a 1200-byte RFC 9000 QUIC v1 Initial UDP datagram for QUIC reachability probing.
+/// A protected Initial for wire-format checks. Network probes supply the real server name.
 pub fn build_minimal_quic_initial() -> Vec<u8> {
-    let mut pkt = vec![0u8; 1200];
-    pkt[0] = 0xc3; // Long Header Initial
-    pkt[1..5].copy_from_slice(&[0x00, 0x00, 0x00, 0x01]); // QUIC v1
-    pkt[5] = 0x08; // DCID len = 8
-    pkt[6..14].copy_from_slice(b"BOOTFIQ1");
-    pkt[14] = 0x00; // SCID len = 0
-    pkt[15] = 0x00; // Token len = 0
-    pkt[16] = 0x44; // 2-byte varint length (~1180 bytes)
-    pkt[17] = 0x9c;
-    pkt[18] = 0x01; // Packet number
-    pkt
-}
-
-/// Probes whether a UDP endpoint responds to an Initial QUIC datagram (detects QUIC/UDP 443 drop).
-async fn probe_quic_443(
-    ip: IpAddr,
-    timeout: Duration,
-    protector: &dyn SocketProtector,
-) -> (bool, Option<u32>) {
-    let bind_ip = if ip.is_ipv4() {
-        IpAddr::V4(Ipv4Addr::UNSPECIFIED)
-    } else {
-        IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED)
-    };
-    let Ok(sock) = bind_udp_protected(SocketAddr::new(bind_ip, 0), protector) else {
-        return (false, None);
-    };
-    let pkt = build_minimal_quic_initial();
-    let started = Instant::now();
-    if sock.send_to(&pkt, SocketAddr::new(ip, 443)).await.is_err() {
-        return (false, None);
-    }
-    let mut buf = [0u8; 2048];
-    match tokio::time::timeout(timeout, sock.recv_from(&mut buf)).await {
-        Ok(Ok((n, _))) if n > 0 => (true, Some(started.elapsed().as_millis() as u32)),
-        _ => (false, None),
-    }
+    crate::quic_probe::sample_initial().unwrap_or_else(|| {
+        tracing::warn!("Cannot construct diagnostic QUIC Initial");
+        Vec::new()
+    })
 }
 
 /// Performs a lightweight HTTP/80 HEAD probe to catch clear-text DPI RSTs or block-page redirects.
@@ -728,7 +695,9 @@ async fn resolve_via_doh_ips(
     let mut set = JoinSet::new();
     for doh in doh_list.iter().take(3) {
         for qtype in [1u16, 28u16] {
-            let Ok(query) = build_dns_query(0x6b21, host, qtype) else {
+            let id = rand::random();
+            let expected_host = host.trim_end_matches('.').to_ascii_lowercase();
+            let Ok(query) = build_dns_query(id, host, qtype) else {
                 continue;
             };
             let addr = doh.addr;
@@ -749,9 +718,19 @@ async fn resolve_via_doh_ips(
                 )
                 .await
                 {
+                    if crate::dns::parse_dns_question(&resp) != Some((id, expected_host, qtype))
+                        || resp[2] & 0xfa != 0x80
+                        || resp[3] & 15 != 0
+                        || resp[4..6] != [0, 1]
+                    {
+                        return ips_out;
+                    }
                     if let Some((ips, _)) = extract_dns_answers(&resp) {
-                        for ip in ips {
-                            if !is_private_or_lan_ip(ip) && !ips_out.contains(&ip) {
+                        for ip in ips.into_iter().take(32) {
+                            if (ip.is_ipv4() == (qtype == 1))
+                                && !is_private_or_lan_ip(ip)
+                                && !ips_out.contains(&ip)
+                            {
                                 ips_out.push(ip);
                             }
                         }
@@ -779,6 +758,74 @@ async fn resolve_via_doh_ips(
     (prioritize_distinct_prefix_ips(out, &[], 6), first_ms)
 }
 
+/// Use one already approved resolver, at most one AliasMode hop, and the same DNS deadline.
+/// Bindings are discarded at the end of discovery. The original hostname is used for TLS.
+async fn discover_binding(
+    host: &str,
+    doh: &WorkingDoh,
+    timeout: Duration,
+    protector: &SharedProtector,
+) -> Option<crate::dns::bindings::Binding> {
+    let started = Instant::now();
+    let lookup = async {
+        let mut name = host.to_owned();
+        let mut ttl = u32::MAX;
+        for _ in 0..2 {
+            let id = rand::random();
+            let query = build_dns_query(id, &name, 65).ok()?;
+            let response = resolve_dns_doh(
+                doh.addr,
+                doh.host,
+                doh.path,
+                &query,
+                &TlsClientProfile::default(),
+                timeout,
+                protector.as_ref(),
+            )
+            .await
+            .ok()?;
+            let mut record = crate::dns::bindings::service_binding(&response, id, &name, 65)?;
+            ttl = ttl.min(record.ttl);
+            if record.priority == 0 {
+                if record.target == name || record.target == host {
+                    return None;
+                }
+                name = record.target;
+                continue;
+            }
+            if record.http11 && record.ips.is_empty() {
+                let target = if record.target.is_empty() {
+                    &name
+                } else {
+                    &record.target
+                };
+                if target != host {
+                    record.ips =
+                        resolve_via_doh_ips(target, std::slice::from_ref(doh), timeout, protector)
+                            .await
+                            .0;
+                }
+            }
+            record.ttl = ttl;
+            return (started.elapsed().as_secs() < u64::from(ttl)).then_some(record);
+        }
+        None
+    };
+    tokio::time::timeout(timeout, lookup).await.ok().flatten()
+}
+
+fn prioritize_paths(ips: &mut Vec<IpAddr>, hints: &[IpAddr]) {
+    if let Some(ip) = hints.iter().find(|ip| !ips.contains(ip)) {
+        ips.insert(ips.len().min(1), *ip);
+    }
+    if let Some(first) = ips.first() {
+        if let Some(other) = ips.iter().position(|ip| ip.is_ipv4() != first.is_ipv4()) {
+            ips[1..=other].rotate_right(1);
+        }
+    }
+    ips.truncate(6);
+}
+
 /// Resolves a domain to up to 6 non-private IPs across distinct prefixes (IPv4 preferred) using
 /// protected DoH FIRST (never blocking on Android TUN bionic DNS), falling back to
 /// `tokio::net::lookup_host` only when `doh_list` is empty.
@@ -792,9 +839,7 @@ async fn resolve_target_ips(
     let started = Instant::now();
     if !doh_list.is_empty() {
         let (ips, ms) = resolve_via_doh_ips(host, doh_list, dns_timeout, protector).await;
-        if !ips.is_empty() {
-            return (prioritize_distinct_prefix_ips(ips, &[], 6), ms, false);
-        }
+        return (ips, ms, false);
     }
 
     let sys_res = tokio::time::timeout(dns_timeout, tokio::net::lookup_host((host, port))).await;
@@ -1002,7 +1047,7 @@ async fn probe_single_strategy(
         }
     };
     let tls_profile = TlsClientProfile {
-        alpn_http11: do_ws_upgrade,
+        alpn_http11: do_ws_upgrade || host == crate::gateway::HOST,
         ..TlsClientProfile::default()
     };
     let wrapped = DesyncFirstWriteStream::with_strategy(tcp, compat, strategy);
@@ -1112,6 +1157,12 @@ fn strategy_order_rank(name: &str) -> usize {
         "disoob" => 25,
         "disorder" => 26,
         "oob" => 27,
+        "early_two" => 28,
+        "early_four" => 29,
+        "early_name" => 30,
+        "early_two_paced" => 31,
+        "early_four_paced" => 32,
+        "early_name_paced" => 33,
         _ => 99,
     }
 }
@@ -1153,6 +1204,10 @@ pub(crate) fn is_strategy_penalized(
         })
     };
     penalized.get(category).is_some_and(|l| matches_list(l))
+        || category
+            .split_once('.')
+            .and_then(|(service, _)| penalized.get(service))
+            .is_some_and(|l| matches_list(l))
         || penalized.get("*").is_some_and(|l| matches_list(l))
 }
 
@@ -1625,6 +1680,7 @@ async fn probe_telegram_ws_relay_direct(
                             body_probe_kb: None,
                             quic_ok: None,
                             quic_rtt_ms: None,
+                            quic_probes: Vec::new(),
                             best_desync: Some("ws_relay".to_string()),
                             strategies: Vec::new(),
                             detail: Some(format!("WS Relay 101 + MTProto OK ({})", relay.host)),
@@ -1684,6 +1740,7 @@ async fn probe_telegram_ws_relay_direct(
                     body_probe_kb: None,
                     quic_ok: None,
                     quic_rtt_ms: None,
+                    quic_probes: Vec::new(),
                     best_desync: Some("ws_relay_http".to_string()),
                     strategies: Vec::new(),
                     detail: Some(format!(
@@ -1756,6 +1813,7 @@ async fn probe_telegram_ws_relay_direct(
                         body_probe_kb: None,
                         quic_ok: None,
                         quic_rtt_ms: None,
+                        quic_probes: Vec::new(),
                         best_desync: Some("ws_relay_http".to_string()),
                         strategies: Vec::new(),
                         detail: Some(format!(
@@ -1811,6 +1869,7 @@ async fn probe_telegram_ws_relay_direct(
                 body_probe_kb: None,
                 quic_ok: None,
                 quic_rtt_ms: None,
+                quic_probes: Vec::new(),
                 best_desync: None,
                 strategies: Vec::new(),
                 detail: Some(format!("WS Relay TLS DPI on {}", relay.host)),
@@ -1888,6 +1947,7 @@ async fn probe_telegram_cf_proxy_direct(
             body_probe_kb: None,
             quic_ok: None,
             quic_rtt_ms: None,
+            quic_probes: Vec::new(),
             best_desync: Some(strat_label),
             strategies: Vec::new(),
             detail: Some(format!(
@@ -1931,7 +1991,10 @@ async fn probe_direct_tls_and_l7(
     spec: &DynTargetSpec,
     tls_timeout: Duration,
 ) -> DirectTlsL7Result {
-    let tls_profile = TlsClientProfile::default();
+    let tls_profile = TlsClientProfile {
+        alpn_http11: spec.host == crate::gateway::HOST,
+        ..TlsClientProfile::default()
+    };
     let tls_started = Instant::now();
     let tls_res = connect_tls_stream(tcp_stream, &spec.host, &tls_profile, tls_timeout).await;
 
@@ -1996,6 +2059,33 @@ async fn probe_direct_tls_and_l7(
     }
 }
 
+type CheckedPath = (IpAddr, Option<u32>, DirectTlsL7Result);
+
+/// Race diagnostics only. Never replay a TUN request, and never retry a certificate or
+/// application rejection as if it were a transport failure.
+async fn select_checked_path(
+    primary: impl std::future::Future<Output = CheckedPath>,
+    backup: impl std::future::Future<Output = Option<CheckedPath>>,
+) -> CheckedPath {
+    tokio::pin!(primary, backup);
+    tokio::select! {
+        biased;
+        first=&mut primary=>{
+            let result=&first.2;
+            if result.cert_mitm || (result.direct_tls_ok && result.body_ok)
+                || matches!(result.l7_root_cause,BlockRootCause::ServiceOutage|BlockRootCause::ServiceGeoBlocked|BlockRootCause::ServiceWafChallenge)
+                || matches!(result.http_status,Some(401|403|429|500..=599)) {
+                return first;
+            }
+            backup.await.filter(|(_,_,r)|r.direct_tls_ok && r.body_ok).unwrap_or(first)
+        },
+        other=&mut backup=>{
+            if let Some(winner)=other.filter(|(_,_,r)|r.direct_tls_ok && r.body_ok){winner}
+            else{primary.await}
+        },
+    }
+}
+
 async fn race_tcp_connect_candidates(
     ips: &[IpAddr],
     port: u16,
@@ -2033,10 +2123,14 @@ async fn race_tcp_connect_candidates(
     let mut last_err = None;
     for chunk in ips.chunks(3) {
         let mut set = JoinSet::new();
-        for &cand_ip in chunk {
+        for (rank, &cand_ip) in chunk.iter().enumerate() {
             let sem_c = Arc::clone(sem);
             let prot_c = Arc::clone(protector);
             set.spawn(async move {
+                if rank != 0 {
+                    tokio::time::sleep(Duration::from_millis(if rank == 1 { 100 } else { 250 }))
+                        .await;
+                }
                 let _permit = sem_c.acquire().await.ok();
                 let started = Instant::now();
                 let res = connect_tcp_protected(
@@ -2154,6 +2248,7 @@ async fn probe_target_direct_stage(
                             body_probe_kb: None,
                             quic_ok: None,
                             quic_rtt_ms: None,
+                            quic_probes: Vec::new(),
                             best_desync: Some(strat),
                             strategies: Vec::new(),
                             detail: Some(format!(
@@ -2204,6 +2299,7 @@ async fn probe_target_direct_stage(
                     body_probe_kb: None,
                     quic_ok: None,
                     quic_rtt_ms: None,
+                    quic_probes: Vec::new(),
                     best_desync: None,
                     strategies: Vec::new(),
                     detail: Some(
@@ -2296,6 +2392,7 @@ async fn probe_target_direct_stage(
                                     body_probe_kb: None,
                                     quic_ok: None,
                                     quic_rtt_ms: None,
+                                    quic_probes: Vec::new(),
                                     best_desync: None,
                                     strategies: Vec::new(),
                                     detail: Some("WS 101 + MTProto resPQ OK".to_string()),
@@ -2347,6 +2444,7 @@ async fn probe_target_direct_stage(
                 body_probe_kb: None,
                 quic_ok: None,
                 quic_rtt_ms: None,
+                quic_probes: Vec::new(),
                 best_desync: None,
                 strategies: Vec::new(),
                 detail: direct_err,
@@ -2370,10 +2468,36 @@ async fn probe_target_direct_stage(
         };
     }
 
+    let is_full = mode == AvailabilityDiagMode::Full;
+    let mut supports_quic = true;
     let (resolved_ips, dns_ms, dns_hijacked) = if let Some(octets) = spec.fixed_ip {
         (vec![IpAddr::V4(Ipv4Addr::from(octets))], None, false)
     } else {
-        resolve_target_ips(&spec.host, spec.port, &doh_list, dns_timeout, &protector).await
+        let started = Instant::now();
+        let hints = async {
+            if is_full && spec.is_tls && spec.port == 443 {
+                discover_binding(&spec.host, doh_list.first()?, dns_timeout, &protector).await
+            } else {
+                None
+            }
+        };
+        let ((mut ips, ms, hijacked), binding) = tokio::join!(
+            resolve_target_ips(&spec.host, spec.port, &doh_list, dns_timeout, &protector),
+            hints
+        );
+        let binding = binding.filter(|b| started.elapsed().as_secs() < u64::from(b.ttl));
+        let hints = binding
+            .as_ref()
+            .filter(|b| b.http11)
+            .map(|b| b.ips.as_slice())
+            .unwrap_or_default();
+        supports_quic = binding.as_ref().is_none_or(|b| {
+            b.h3 && (b.target.is_empty()
+                || b.target == spec.host
+                || b.ips.iter().any(|ip| ips.contains(ip)))
+        });
+        prioritize_paths(&mut ips, hints);
+        (ips, ms, hijacked)
     };
 
     let Some(first_ip) = resolved_ips.first().copied() else {
@@ -2407,6 +2531,7 @@ async fn probe_target_direct_stage(
                 body_probe_kb: None,
                 quic_ok: None,
                 quic_rtt_ms: None,
+                quic_probes: Vec::new(),
                 best_desync: None,
                 strategies: Vec::new(),
                 detail: Some(if dns_hijacked {
@@ -2435,7 +2560,6 @@ async fn probe_target_direct_stage(
     };
 
     let first_ip_str = first_ip.to_string();
-    let is_full = mode == AvailabilityDiagMode::Full;
 
     let (mut tcp_connected, mut last_tcp_err) =
         race_tcp_connect_candidates(&resolved_ips, spec.port, tcp_timeout, &sem, &protector).await;
@@ -2531,9 +2655,21 @@ async fn probe_target_direct_stage(
         }
     }
 
+    let probe_quic = is_full
+        && spec.is_tls
+        && spec.check_quic
+        && !compat.block_quic_443
+        && spec.port == 443
+        && supports_quic;
     let (ip, ip_str, tcp_stream, tcp_rtt_ms) = match tcp_connected {
         Some((cand_ip, s, rtt)) => (cand_ip, cand_ip.to_string(), s, Some(rtt)),
         None => {
+            let quic_probes = if probe_quic && base_internet_ok {
+                crate::quic_probe::compare(&spec.host, first_ip, protector.as_ref()).await
+            } else {
+                Vec::new()
+            };
+            let quic_rtt_ms = quic_probes.iter().filter_map(|p| p.verified_ms).min();
             let status = if base_internet_ok {
                 ServiceCheckStatus::IpTcpBlocked
             } else {
@@ -2566,8 +2702,9 @@ async fn probe_target_direct_stage(
                     http_status: None,
                     http_dpi_redirect: false,
                     body_probe_kb: None,
-                    quic_ok: None,
-                    quic_rtt_ms: None,
+                    quic_ok: quic_rtt_ms.map(|_| true),
+                    quic_rtt_ms,
+                    quic_probes,
                     best_desync: None,
                     strategies: Vec::new(),
                     detail: Some(detail),
@@ -2593,13 +2730,6 @@ async fn probe_target_direct_stage(
     };
 
     let (ip, ip_str, mut tcp_stream, tcp_rtt_ms) = (ip, ip_str, tcp_stream, tcp_rtt_ms);
-    let alt_ips: Vec<IpAddr> = resolved_ips
-        .iter()
-        .copied()
-        .filter(|&cand| !is_same_whatsapp_blocked_prefix(cand, ip))
-        .take(3)
-        .collect();
-
     if !spec.is_tls {
         if spec.category == "telegram" || is_telegram_dc_ip(ip) {
             let dc_id = telegram_ip_to_dc(ip).map(|(dc, _)| dc).unwrap_or_else(|| {
@@ -2631,6 +2761,7 @@ async fn probe_target_direct_stage(
                             body_probe_kb: None,
                             quic_ok: None,
                             quic_rtt_ms: None,
+                            quic_probes: Vec::new(),
                             best_desync: None,
                             strategies: Vec::new(),
                             detail: Some("MTProto resPQ OK".to_string()),
@@ -2674,6 +2805,7 @@ async fn probe_target_direct_stage(
                             body_probe_kb: None,
                             quic_ok: None,
                             quic_rtt_ms: None,
+                            quic_probes: Vec::new(),
                             best_desync: None,
                             strategies: Vec::new(),
                             detail: Some(format!(
@@ -2720,6 +2852,7 @@ async fn probe_target_direct_stage(
                 body_probe_kb: None,
                 quic_ok: None,
                 quic_rtt_ms: None,
+                quic_probes: Vec::new(),
                 best_desync: None,
                 strategies: Vec::new(),
                 detail: Some("TCP SYN-ACK OK".to_string()),
@@ -2743,6 +2876,56 @@ async fn probe_target_direct_stage(
         };
     }
 
+    let primary = async {
+        (
+            ip,
+            tcp_rtt_ms,
+            probe_direct_tls_and_l7(tcp_stream, &spec, tls_timeout).await,
+        )
+    };
+    let backup = async {
+        if mode == AvailabilityDiagMode::VerifyOnly || used_gfe_fallback || used_wa_vip_fallback {
+            return None;
+        }
+        let next = resolved_ips
+            .iter()
+            .copied()
+            .filter(|addr| *addr != ip)
+            .min_by_key(|addr| {
+                (
+                    addr.is_ipv4() == ip.is_ipv4(),
+                    is_same_whatsapp_blocked_prefix(*addr, ip),
+                )
+            })?;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let _permit = tokio::time::timeout(tcp_timeout, sem.acquire())
+            .await
+            .ok()?
+            .ok()?;
+        let start = Instant::now();
+        let socket = connect_tcp_protected(
+            SocketAddr::new(next, spec.port),
+            tcp_timeout,
+            protector.as_ref(),
+            true,
+        )
+        .await
+        .ok()?;
+        let rtt = Some(start.elapsed().as_millis() as u32);
+        Some((
+            next,
+            rtt,
+            probe_direct_tls_and_l7(socket, &spec, tls_timeout).await,
+        ))
+    };
+    let (ip, tcp_rtt_ms, tls_l7) = select_checked_path(primary, backup).await;
+    let ip_str = ip.to_string();
+    let alt_ips = resolved_ips
+        .iter()
+        .copied()
+        .filter(|&candidate| candidate != ip)
+        .take(3)
+        .collect();
     let http_fut = async {
         if is_full && spec.check_http80 {
             probe_http80(
@@ -2757,18 +2940,16 @@ async fn probe_target_direct_stage(
         }
     };
     let quic_fut = async {
-        if is_full && spec.check_quic {
-            let (ok, ms) =
-                probe_quic_443(ip, Duration::from_millis(1000), protector.as_ref()).await;
-            (Some(ok), ms)
+        if probe_quic && !tls_l7.cert_mitm {
+            crate::quic_probe::compare(&spec.host, ip, protector.as_ref()).await
         } else {
-            (None, None)
+            Vec::new()
         }
     };
 
-    let tls_l7_fut = probe_direct_tls_and_l7(tcp_stream, &spec, tls_timeout);
-    let ((mut http_status, mut http_dpi_redirect), (quic_ok, quic_rtt_ms), tls_l7) =
-        tokio::join!(http_fut, quic_fut, tls_l7_fut);
+    let ((mut http_status, mut http_dpi_redirect), quic_probes) = tokio::join!(http_fut, quic_fut);
+    let quic_rtt_ms = quic_probes.iter().filter_map(|p| p.verified_ms).min();
+    let quic_ok = quic_rtt_ms.map(|_| true);
 
     let direct_tls_ok = tls_l7.direct_tls_ok;
     let tls_rtt_ms = tls_l7.tls_rtt_ms;
@@ -2803,6 +2984,7 @@ async fn probe_target_direct_stage(
                 body_probe_kb,
                 quic_ok,
                 quic_rtt_ms,
+                quic_probes,
                 best_desync: None,
                 strategies: Vec::new(),
                 detail: Some(if used_gfe_fallback {
@@ -2853,6 +3035,7 @@ async fn probe_target_direct_stage(
                 body_probe_kb,
                 quic_ok,
                 quic_rtt_ms,
+                quic_probes,
                 best_desync: None,
                 strategies: Vec::new(),
                 detail: direct_err,
@@ -2898,6 +3081,7 @@ async fn probe_target_direct_stage(
                 body_probe_kb,
                 quic_ok,
                 quic_rtt_ms,
+                quic_probes,
                 best_desync: None,
                 strategies: Vec::new(),
                 detail: direct_err,
@@ -2953,6 +3137,7 @@ async fn probe_target_direct_stage(
                 body_probe_kb,
                 quic_ok,
                 quic_rtt_ms,
+                quic_probes,
                 best_desync: None,
                 strategies: Vec::new(),
                 detail: direct_err,
@@ -3002,6 +3187,7 @@ async fn probe_target_direct_stage(
             body_probe_kb,
             quic_ok,
             quic_rtt_ms,
+            quic_probes,
             best_desync: None,
             strategies: Vec::new(),
             detail: direct_err,
@@ -3042,6 +3228,9 @@ fn apply_winning_measurement(
         .filter(|s| s.ok && s.strategy == best)
         .filter_map(|s| s.tls_rtt_ms)
         .min();
+    if report.tls_ok.is_some() && report.tls_rtt_ms.is_some() {
+        report.tls_ok = Some(true);
+    }
     if let Some((ip, host)) = endpoints.get(best) {
         report.resolved_ip = Some(ip.to_string());
         report.host.clone_from(host);
@@ -3081,7 +3270,11 @@ async fn run_target_strategy_wave(
     };
     let target_port = port_override.unwrap_or(spec.port);
 
+    let slots = Arc::new(Semaphore::new(4));
     for &strat in wave {
+        if !compat.tls_record_split && strategy_name(strat).starts_with("early_") {
+            continue;
+        }
         for (ep_ip, ep_host) in &endpoints {
             let ip_copy = *ep_ip;
             let host_copy = ep_host.clone();
@@ -3093,7 +3286,9 @@ async fn run_target_strategy_wave(
             let l7_c = spec.l7_spec.clone();
             let ws_path_c = ws_request_path.clone();
             let ws_hdr_c = ws_target_hdr.clone();
+            let local_slots = Arc::clone(&slots);
             set.spawn(async move {
+                let _slot = local_slots.acquire().await;
                 let res = probe_single_strategy(
                     ip_copy,
                     target_port,
@@ -3189,6 +3384,12 @@ async fn run_target_strategy_wave(
 fn canonical_strategy_info(name: &str) -> Option<(DesyncStrategy, &'static str, u8)> {
     match name {
         "raw_split" => Some((DesyncStrategy::RawSplitSni, "raw_split", 4)),
+        "early_two" => Some((DesyncStrategy::EarlyTwo, "early_two", 2)),
+        "early_four" => Some((DesyncStrategy::EarlyFour, "early_four", 2)),
+        "early_name" => Some((DesyncStrategy::EarlyName, "early_name", 2)),
+        "early_two_paced" => Some((DesyncStrategy::EarlyTwoPaced, "early_two_paced", 2)),
+        "early_four_paced" => Some((DesyncStrategy::EarlyFourPaced, "early_four_paced", 2)),
+        "early_name_paced" => Some((DesyncStrategy::EarlyNamePaced, "early_name_paced", 2)),
         "raw_multisplit" => Some((DesyncStrategy::RawMultiSplitSni, "raw_multisplit", 3)),
         "mss_split" => Some((DesyncStrategy::MssSplitSni, "mss_split", 2)),
         "split1_oob_sni" => Some((DesyncStrategy::Split1OobSni, "split1_oob_sni", 2)),
@@ -3375,7 +3576,14 @@ fn build_summary_with_smart_dns_and_penalties(
             }
         }
         for (canon, rtt) in target_wins {
-            if !is_strategy_penalized(penalized, &t.category, canon) {
+            if is_strategy_penalized(
+                penalized,
+                crate::service_role::service_role(&t.category, &t.host, t.host.parse().ok()),
+                canon,
+            ) {
+                continue;
+            }
+            {
                 let entry = strat_wins.entry(canon).or_insert((0, 0));
                 entry.0 += 1;
                 entry.1 += rtt;
@@ -3463,21 +3671,32 @@ fn build_summary_with_smart_dns_and_penalties(
                     }
                 }
             };
-            if should_insert {
+            let binding = ResolvedDomainStrategy {
+                method,
+                root_cause: t.root_cause,
+                desync_mode,
+                tcp_mss,
+                smart_dns_id: t.smart_dns_id.clone(),
+                backup_smart_dns_id: t.backup_smart_dns_id.clone(),
+                proxy_node_id: t.proxy_node_id.clone(),
+                rtt_ms: t.tls_rtt_ms.or(t.tcp_rtt_ms),
+                detail: t.detail.clone(),
+            };
+            if is_ok
+                && matches!(
+                    sid.as_str(),
+                    "youtube" | "whatsapp" | "discord" | "telegram"
+                )
+                && t.port == 443
+                && t.host.parse::<IpAddr>().is_err()
+            {
                 resolved_service_strategies.insert(
-                    key,
-                    ResolvedDomainStrategy {
-                        method,
-                        root_cause: t.root_cause,
-                        desync_mode,
-                        tcp_mss,
-                        smart_dns_id: t.smart_dns_id.clone(),
-                        backup_smart_dns_id: t.backup_smart_dns_id.clone(),
-                        proxy_node_id: t.proxy_node_id.clone(),
-                        rtt_ms: t.tls_rtt_ms.or(t.tcp_rtt_ms),
-                        detail: t.detail.clone(),
-                    },
+                    format!("{key}@{}", t.host.to_ascii_lowercase()),
+                    binding.clone(),
                 );
+            }
+            if should_insert {
+                resolved_service_strategies.insert(key, binding);
             }
         }
     }
@@ -3588,6 +3807,10 @@ fn target_mode(req: &AvailabilityDiagRequest, spec: &DynTargetSpec) -> Option<Tc
         .or_else(|| modes.get(&spec.category).copied())
 }
 
+fn penalty_scope(spec: &DynTargetSpec) -> &str {
+    crate::service_role::service_role(&spec.category, &spec.host, spec.host.parse().ok())
+}
+
 fn cached_strategy(req: &AvailabilityDiagRequest, spec: &DynTargetSpec) -> Option<DesyncStrategy> {
     target_mode(req, spec)
         .or(req.cached_desync_hint)
@@ -3596,7 +3819,7 @@ fn cached_strategy(req: &AvailabilityDiagRequest, spec: &DynTargetSpec) -> Optio
         .filter(|strategy| {
             !is_strategy_penalized(
                 &req.penalized_strategies,
-                &spec.category,
+                penalty_scope(spec),
                 strategy_name(*strategy),
             )
         })
@@ -3703,7 +3926,7 @@ async fn run_diagnostic_stages(
         };
     }
 
-    let (yaru_ok, cf_204_ok, gstatic_ok, cf_quic_ok) = tokio::join!(
+    let (yaru_ok, cf_204_ok, gstatic_ok) = tokio::join!(
         probe_base_host_with_path(
             "ya.ru",
             "/",
@@ -3735,19 +3958,6 @@ async fn run_diagnostic_stages(
                 false
             }
         },
-        async {
-            if req.mode == AvailabilityDiagMode::Full {
-                let (ok, _) = probe_quic_443(
-                    IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)),
-                    Duration::from_millis(1000),
-                    protector.as_ref(),
-                )
-                .await;
-                Some(ok)
-            } else {
-                None
-            }
-        }
     );
     let base_internet_ok = yaru_ok || cf_204_ok || gstatic_ok || !working_doh.is_empty();
 
@@ -3899,7 +4109,11 @@ async fn run_diagnostic_stages(
                             explicit_desync = Some(*mode);
                         }
                         DomainRouteAction::Auto => {
-                            if let Some(ref rb) = rule.resolved_binding {
+                            if let Some(rb) = rule
+                                .resolved_by_host
+                                .get(&spec.host)
+                                .or(rule.resolved_binding.as_ref())
+                            {
                                 match rb.method {
                                     DomainStrategyMethod::UserProxy
                                     | DomainStrategyMethod::WssRelay => {
@@ -4029,7 +4243,7 @@ async fn run_diagnostic_stages(
                     if let Some(best) = pick_best_from_results_with_penalty(
                         &out.report.strategies,
                         &req.penalized_strategies,
-                        &spec.category,
+                        penalty_scope(spec),
                     ) {
                         out.report.status = ServiceCheckStatus::OkWithDesync;
                         out.report.best_desync = Some(best.clone());
@@ -4240,7 +4454,7 @@ async fn run_diagnostic_stages(
                         } else if let Some(b) = pick_best_from_results_with_penalty(
                             &out.report.strategies,
                             &req.penalized_strategies,
-                            &spec.category,
+                            penalty_scope(spec),
                         ) {
                             out.report.status = ServiceCheckStatus::OkWithDesync;
                             out.report.best_desync = Some(b.clone());
@@ -4285,7 +4499,7 @@ async fn run_diagnostic_stages(
                     .filter(|s| {
                         !is_strategy_penalized(
                             &req.penalized_strategies,
-                            &spec.category,
+                            penalty_scope(spec),
                             strategy_name(*s),
                         )
                     })
@@ -4332,7 +4546,7 @@ async fn run_diagnostic_stages(
                 let all_w1_penalized = WAVE1_STRATEGIES.iter().all(|s| {
                     is_strategy_penalized(
                         &req.penalized_strategies,
-                        &spec.category,
+                        penalty_scope(spec),
                         strategy_name(*s),
                     )
                 });
@@ -4374,7 +4588,7 @@ async fn run_diagnostic_stages(
                     } else if let Some(ref b) = pick_best_from_results_with_penalty(
                         &out.report.strategies,
                         &req.penalized_strategies,
-                        &spec.category,
+                        penalty_scope(spec),
                     ) {
                         out.report.status = ServiceCheckStatus::OkWithDesync;
                         out.report.best_desync = Some(b.clone());
@@ -4445,7 +4659,7 @@ async fn run_diagnostic_stages(
                     .filter(|s| {
                         !is_strategy_penalized(
                             &req.penalized_strategies,
-                            &spec.category,
+                            penalty_scope(spec),
                             strategy_name(*s),
                         )
                     })
@@ -4454,7 +4668,7 @@ async fn run_diagnostic_stages(
                 for &s in WAVE1_STRATEGIES.iter().chain(WAVE2_STRATEGIES.iter()) {
                     if is_strategy_penalized(
                         &req.penalized_strategies,
-                        &spec.category,
+                        penalty_scope(spec),
                         strategy_name(s),
                     ) && !wave2_list.contains(&s)
                     {
@@ -4527,7 +4741,7 @@ async fn run_diagnostic_stages(
                     } else if let Some(ref b) = pick_best_from_results_with_penalty(
                         &out.report.strategies,
                         &req.penalized_strategies,
-                        &spec.category,
+                        penalty_scope(spec),
                     ) {
                         out.report.status = ServiceCheckStatus::OkWithDesync;
                         out.report.best_desync = Some(b.clone());
@@ -4680,7 +4894,7 @@ async fn run_diagnostic_stages(
                 .filter(|s| {
                     !is_strategy_penalized(
                         &req.penalized_strategies,
-                        &spec.category,
+                        penalty_scope(spec),
                         strategy_name(*s),
                     )
                 })
@@ -4708,7 +4922,7 @@ async fn run_diagnostic_stages(
             let alt_best = pick_best_from_results_with_penalty(
                 &wres.results,
                 &req.penalized_strategies,
-                &spec.category,
+                penalty_scope(spec),
             );
             out.report.strategies.extend(wres.results);
             out.report
@@ -4790,7 +5004,7 @@ async fn run_diagnostic_stages(
                         if let Some(b) = pick_best_from_results_with_penalty(
                             &relay_out.report.strategies,
                             &req.penalized_strategies,
-                            &spec.category,
+                            penalty_scope(spec),
                         ) {
                             relay_out.report.status = ServiceCheckStatus::OkWithDesync;
                             relay_out.report.best_desync = Some(b.clone());
@@ -4998,16 +5212,8 @@ async fn run_diagnostic_stages(
         .map(|(_, out)| out.report)
         .collect();
 
-    let mut quic_any_ok = cf_quic_ok == Some(true);
-    let mut quic_any_fail = cf_quic_ok == Some(false);
-    for t in &targets {
-        match t.quic_ok {
-            Some(true) => quic_any_ok = true,
-            Some(false) => quic_any_fail = true,
-            None => {}
-        }
-    }
-    let quic_blocked = !quic_any_ok && quic_any_fail;
+    // Absence of a verified response cannot prove a network-wide UDP restriction.
+    let quic_blocked = false;
 
     let summary = build_summary_with_smart_dns_and_penalties(
         base_internet_ok,
@@ -5139,6 +5345,47 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn paths_require_l7_progress_and_respect_trust_failure() {
+        let mut ips = vec![
+            IpAddr::from([8, 8, 8, 8]),
+            IpAddr::from([1, 1, 1, 1]),
+            IpAddr::from([9, 9, 9, 9]),
+            IpAddr::from([0x2606u16, 0x4700, 0x4700, 0, 0, 0, 0, 0x1111]),
+        ];
+        prioritize_paths(&mut ips, &[IpAddr::from([1, 0, 0, 1])]);
+        assert!(ips[1].is_ipv6());
+        assert_eq!(ips[2], IpAddr::from([1, 0, 0, 1]));
+        let path = |i: usize, ok: bool, cert: bool| {
+            (
+                ips[i],
+                Some(1),
+                DirectTlsL7Result {
+                    direct_tls_ok: !cert,
+                    body_ok: ok,
+                    cert_mitm: cert,
+                    tls_rtt_ms: None,
+                    http_status: None,
+                    http_dpi_redirect: false,
+                    body_probe_kb: None,
+                    direct_err: None,
+                    l7_root_cause: BlockRootCause::None,
+                },
+            )
+        };
+        let won = select_checked_path(async { path(0, false, false) }, async {
+            Some(path(1, true, false))
+        })
+        .await;
+        assert_eq!(won.0, ips[1]);
+        let failed =
+            select_checked_path(async { path(0, false, true) }, async { panic!("no retry") }).await;
+        assert!(failed.2.cert_mitm);
+        let fast =
+            select_checked_path(std::future::pending(), async { Some(path(1, true, false)) }).await;
+        assert_eq!(fast.0, ips[1]);
+    }
+
     #[test]
     fn quic_initial_packet_has_valid_rfc9000_long_header() {
         let pkt = build_minimal_quic_initial();
@@ -5169,6 +5416,7 @@ mod tests {
                 body_probe_kb: Some(20),
                 quic_ok: Some(false),
                 quic_rtt_ms: None,
+                quic_probes: Vec::new(),
                 best_desync: Some("raw_split".to_string()),
                 strategies: vec![
                     StrategyProbeResult {
@@ -5221,6 +5469,7 @@ mod tests {
                 body_probe_kb: None,
                 quic_ok: None,
                 quic_rtt_ms: None,
+                quic_probes: Vec::new(),
                 best_desync: None,
                 strategies: Vec::new(),
                 detail: None,
@@ -5365,6 +5614,7 @@ mod tests {
                 body_probe_kb: Some(20),
                 quic_ok: Some(false),
                 quic_rtt_ms: None,
+                quic_probes: Vec::new(),
                 best_desync: Some("raw_multisplit".to_string()),
                 strategies: vec![StrategyProbeResult {
                     strategy: "raw_multisplit".to_string(),
@@ -5401,6 +5651,7 @@ mod tests {
                 body_probe_kb: None,
                 quic_ok: Some(false),
                 quic_rtt_ms: None,
+                quic_probes: Vec::new(),
                 best_desync: Some("mss_split".to_string()),
                 strategies: vec![StrategyProbeResult {
                     strategy: "mss_split".to_string(),
@@ -5462,6 +5713,7 @@ mod tests {
             body_probe_kb: None,
             quic_ok: None,
             quic_rtt_ms: None,
+            quic_probes: Vec::new(),
             best_desync: Some("hybrid_mss_oob".to_string()),
             strategies: vec![StrategyProbeResult {
                 strategy: "hybrid_mss_oob".to_string(),
@@ -5543,6 +5795,12 @@ mod tests {
             "host_fake_split",
             "fake_ttl3_tlsrec_oob",
             "multi_disorder_sni",
+            "early_two",
+            "early_four",
+            "early_name",
+            "early_two_paced",
+            "early_four_paced",
+            "early_name_paced",
             "winclamp_mss_disorder",
         ] {
             assert!(
@@ -5575,6 +5833,7 @@ mod tests {
                 body_probe_kb: None,
                 quic_ok: None,
                 quic_rtt_ms: None,
+                quic_probes: Vec::new(),
                 best_desync: None,
                 strategies: Vec::new(),
                 detail: None,
@@ -5605,6 +5864,7 @@ mod tests {
                 body_probe_kb: None,
                 quic_ok: None,
                 quic_rtt_ms: None,
+                quic_probes: Vec::new(),
                 best_desync: Some("cf_ws80".to_string()),
                 strategies: Vec::new(),
                 detail: Some("CF Proxy WS/80 101 OK (pclead.co.uk @ 162.159.136.232)".to_string()),
@@ -5661,6 +5921,7 @@ mod tests {
                     is_tls: true,
                 }],
                 resolved_binding: None,
+                resolved_by_host: Default::default(),
             }],
         };
         let mut p_disabled = p1.clone();
@@ -5731,6 +5992,7 @@ mod tests {
                     },
                 ],
                 resolved_binding: None,
+                resolved_by_host: Default::default(),
             }],
         };
 
@@ -5773,6 +6035,7 @@ mod tests {
                 body_probe_kb: None,
                 quic_ok: None,
                 quic_rtt_ms: None,
+                quic_probes: Vec::new(),
                 best_desync: Some("Proxy EU".to_string()),
                 strategies: Vec::new(),
                 detail: None,
@@ -5803,6 +6066,7 @@ mod tests {
                 body_probe_kb: None,
                 quic_ok: None,
                 quic_rtt_ms: None,
+                quic_probes: Vec::new(),
                 best_desync: None,
                 strategies: Vec::new(),
                 detail: None,
@@ -5833,6 +6097,7 @@ mod tests {
                 body_probe_kb: None,
                 quic_ok: None,
                 quic_rtt_ms: None,
+                quic_probes: Vec::new(),
                 best_desync: None,
                 strategies: Vec::new(),
                 detail: Some("Origin HTTP 503 outage".to_string()),
@@ -5898,6 +6163,7 @@ mod tests {
                 body_probe_kb: Some(20),
                 quic_ok: Some(false),
                 quic_rtt_ms: None,
+                quic_probes: Vec::new(),
                 best_desync: None,
                 strategies: Vec::new(),
                 detail: Some("Direct TLS + L7 OK".to_string()),
@@ -5928,6 +6194,7 @@ mod tests {
                 body_probe_kb: None,
                 quic_ok: None,
                 quic_rtt_ms: None,
+                quic_probes: Vec::new(),
                 best_desync: Some("raw_split".to_string()),
                 strategies: vec![StrategyProbeResult {
                     strategy: "raw_split".to_string(),
@@ -5996,6 +6263,7 @@ mod tests {
                 body_probe_kb: None,
                 quic_ok: None,
                 quic_rtt_ms: None,
+                quic_probes: Vec::new(),
                 best_desync: best_desync.map(str::to_string),
                 strategies: strats,
                 detail: None,

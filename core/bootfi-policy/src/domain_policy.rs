@@ -32,6 +32,7 @@ pub struct DomainMatch<'a> {
     pub profile_id: &'a str,
     pub rule_index: usize,
     pub rule: &'a DomainServiceRule,
+    pub binding: Option<&'a bootfi_model::ResolvedDomainStrategy>,
     pub profile: &'a DomainProfileConfig,
 }
 
@@ -58,6 +59,10 @@ pub fn match_domain_in_profiles<'a>(
                 .any(|pat| domain_matches_pattern(&normalized, pat))
             {
                 return Some(DomainMatch {
+                    binding: rule
+                        .resolved_by_host
+                        .get(&normalized)
+                        .or(rule.resolved_binding.as_ref()),
                     profile_index: p_idx,
                     profile_id: &prof.id,
                     rule_index: r_idx,
@@ -90,6 +95,7 @@ pub fn match_ip_in_profiles<'a>(
                 .any(|net| net.contains(&ip));
             if matched {
                 return Some(DomainMatch {
+                    binding: rule.resolved_binding.as_ref(),
                     profile_index: p_idx,
                     profile_id: &prof.id,
                     rule_index: r_idx,
@@ -125,9 +131,7 @@ fn is_strict_safe_domain_match(profile: &ProfileConfig, dm: &DomainMatch<'_>) ->
             .iter()
             .any(|n| n.enabled && n.id == *node_id && n.kind.is_external_node()),
         DomainRouteAction::Auto => dm
-            .rule
-            .resolved_binding
-            .as_ref()
+            .binding
             .and_then(|rb| rb.proxy_node_id.as_ref())
             .is_some_and(|nid| {
                 profile

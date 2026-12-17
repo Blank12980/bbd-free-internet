@@ -389,6 +389,8 @@ pub struct DomainServiceRule {
     pub probes: Vec<DomainProbeSpec>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resolved_binding: Option<ResolvedDomainStrategy>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub resolved_by_host: BTreeMap<String, ResolvedDomainStrategy>,
 }
 
 /// Ordered domain-based profile (e.g. Base Pack, Social, AI Services, or user-created).
@@ -620,6 +622,18 @@ pub enum TcpDesyncMode {
     MultiDisorderSni,
     #[serde(rename = "winclamp_mss_disorder")]
     WinClampMssDisorder,
+    #[serde(rename = "early_two")]
+    EarlyTwo,
+    #[serde(rename = "early_four")]
+    EarlyFour,
+    #[serde(rename = "early_name")]
+    EarlyName,
+    #[serde(rename = "early_two_paced")]
+    EarlyTwoPaced,
+    #[serde(rename = "early_four_paced")]
+    EarlyFourPaced,
+    #[serde(rename = "early_name_paced")]
+    EarlyNamePaced,
 }
 
 fn default_fake_ttl() -> u8 {
@@ -690,6 +704,9 @@ pub struct LocalCompatProfile {
     pub tcp_mss: Option<u16>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub sni_strategy_map: BTreeMap<String, TcpDesyncMode>,
+    /// Session-only preference. Can reorder but never add DNS answers.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub preferred_addresses: BTreeMap<String, Vec<std::net::IpAddr>>,
     #[serde(
         default,
         skip_serializing_if = "BTreeMap::is_empty",
@@ -724,6 +741,7 @@ impl Default for LocalCompatProfile {
             telegram_ws_bridge: false,
             tcp_mss: None,
             sni_strategy_map: BTreeMap::new(),
+            preferred_addresses: BTreeMap::new(),
             telegram_dc_ips: BTreeMap::new(),
             telegram_ws_relay_url: None,
             telegram_cf_proxy_enabled: true,
@@ -802,6 +820,9 @@ pub struct HttpsProxyConfig {
     pub allow_ipv6: bool,
     #[serde(default)]
     pub allow_classical_curves_fallback: bool,
+    /// RFC 9298 over authenticated HTTPS. Never inferred from ordinary CONNECT.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub connect_udp: bool,
 }
 
 /// WebSocket-over-TLS TCP Relay node (e.g. Google Cloud Run or Cloudflare Workers).

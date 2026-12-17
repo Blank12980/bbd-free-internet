@@ -50,7 +50,7 @@ dependencies = [
 
 [[package]]
 name = "bootfi-bench"
-version = "1.0.9"
+version = "1.1.0"
 dependencies = [
  "base64",
  "bootfi-engine",
@@ -67,7 +67,7 @@ dependencies = [
 
 [[package]]
 name = "bootfi-engine"
-version = "1.0.9"
+version = "1.1.0"
 dependencies = [
  "bootfi-model",
  "bootfi-policy",
@@ -85,7 +85,7 @@ dependencies = [
 
 [[package]]
 name = "bootfi-jni"
-version = "1.0.9"
+version = "1.1.0"
 dependencies = [
  "bootfi-engine",
  "bootfi-model",
@@ -101,7 +101,7 @@ dependencies = [
 
 [[package]]
 name = "bootfi-model"
-version = "1.0.9"
+version = "1.1.0"
 dependencies = [
  "base64",
  "hex",
@@ -115,7 +115,7 @@ dependencies = [
 
 [[package]]
 name = "bootfi-policy"
-version = "1.0.9"
+version = "1.1.0"
 dependencies = [
  "bootfi-model",
  "ipnet",
@@ -124,7 +124,7 @@ dependencies = [
 
 [[package]]
 name = "bootfi-transport"
-version = "1.0.9"
+version = "1.1.0"
 dependencies = [
  "base64",
  "bootfi-model",
@@ -136,6 +136,8 @@ dependencies = [
  "rand",
  "rustls",
  "rustls-pki-types",
+ "serde",
+ "serde_json",
  "socket2 0.5.10",
  "thiserror 2.0.21",
  "tokio",

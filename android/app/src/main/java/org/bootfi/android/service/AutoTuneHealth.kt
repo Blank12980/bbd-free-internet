@@ -39,6 +39,7 @@ internal class AutoTuneHealth {
         for ((category, failures) in delta.failuresByCategory) {
             val limit = AutoTuneScheduler.DEGRADATION_FAILURE_THRESHOLD
             streaks[category] = ((streaks[category] ?: 0) + failures.coerceAtMost(limit)).coerceAtMost(limit)
+            if (category.endsWith(".voice")) continue
             for (name in delta.newlyPenalized[category].orEmpty()) {
                 val recent = penalties.getOrPut(category) { linkedMapOf() }
                 recent.remove(name)
@@ -48,7 +49,14 @@ internal class AutoTuneHealth {
         }
         // Only fresh observations trigger decisions. A healthy unrelated service
         // must neither clear a pending retry nor repeat a previously consumed signal.
-        return delta.copy(schedulerFailures = streaks.values.maxOrNull() ?: 0)
+        // Voice transport quality is handled by the UDP route selector. A TLS sweep
+        // cannot establish whether an encrypted call is healthy.
+        val active = streaks.keys.map { it.substringBefore('.') }.toSet()
+        return delta.copy(
+            degradedCategories = delta.degradedCategories.map { it.substringBefore('.') }.toSet(),
+            recoveredCategories = delta.recoveredCategories.map { it.substringBefore('.') }.toSet() - active,
+            schedulerFailures = streaks.filterKeys { !it.endsWith(".voice") }.values.maxOrNull() ?: 0,
+        )
     }
 
     fun snapshot(current: AutoTuneContextFingerprint, nowMs: Long): Map<String, List<String>> {

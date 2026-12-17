@@ -887,6 +887,9 @@ private fun NodeEditorSheetContent(
             },
         )
     }
+    var connectUdp by remember {
+        mutableStateOf((initial?.kind as? NodeKind.HttpsProxy)?.connectUdp ?: false)
+    }
     var udpAssociate by remember {
         mutableStateOf((initial?.kind as? NodeKind.Socks5)?.udpAssociate ?: true)
     }
@@ -1382,6 +1385,11 @@ private fun NodeEditorSheetContent(
                 }
                 if (type == NewNodeType.HTTPS) {
                     QuietSwitchRow(
+                        title = stringResource(R.string.field_connect_udp),
+                        checked = connectUdp,
+                        onCheckedChange = { connectUdp = it },
+                    )
+                    QuietSwitchRow(
                         title = stringResource(R.string.field_classical_curves),
                         checked = allowClassicalCurves,
                         onCheckedChange = { allowClassicalCurves = it },
@@ -1530,6 +1538,7 @@ private fun NodeEditorSheetContent(
                             passwordRef = pwRef,
                             allowIpv6 = allowIpv6,
                             allowClassicalCurvesFallback = allowClassicalCurves,
+                            connectUdp = connectUdp,
                         )
                     }
                     NewNodeType.HTTP -> {
@@ -1594,6 +1603,6 @@ private fun describeNode(node: NodeConfig): String = when (val k = node.kind) {
     is NodeKind.Socks5 ->
         "SOCKS5 ${k.host}:${k.port} (UDP=${k.udpAssociate}, RemoteDNS=${k.remoteDns})"
     is NodeKind.HttpProxy -> "HTTP CONNECT ${k.host}:${k.port}"
-    is NodeKind.HttpsProxy -> "HTTPS CONNECT ${k.host}:${k.port}"
+    is NodeKind.HttpsProxy -> "HTTPS CONNECT ${k.host}:${k.port}" + if (k.connectUdp) " + UDP" else ""
     is NodeKind.WssRelay -> "WSS Relay · ${k.url}"
 }

@@ -259,9 +259,7 @@ pub fn preview_route_with_engine(
                     ),
                     DomainRouteAction::Auto => {
                         let sel = dm
-                            .rule
-                            .resolved_binding
-                            .as_ref()
+                            .binding
                             .and_then(|rb| {
                                 rb.proxy_node_id.clone().or_else(|| {
                                     rb.smart_dns_id.as_ref().map(|id| format!("smart_dns:{id}"))

@@ -89,6 +89,11 @@ python scripts\check-repo-hygiene.py
 
 ```powershell
 cargo test -p bootfi-transport diagnostics::tests
+cargo test -p bootfi-transport --test adaptive
+cargo test -p bootfi-transport quic_probe
+cargo test -p bootfi-transport masque
+cargo test -p bootfi-transport gateway
+cargo test -p bootfi-transport dns::bindings
 .\android\gradlew.bat -p android :app:testDebugUnitTest --tests "*AutoTune*" --tests "*mobileDesyncModes*"
 ```
 

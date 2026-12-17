@@ -167,6 +167,7 @@
     <string name="field_udp_associate">Enable UDP ASSOCIATE</string>
     <string name="field_remote_dns">Remote DNS resolution (ATYP Domain)</string>
     <string name="field_plaintext_auth">Allow plaintext password without TLS (RFC 1929)</string>
+    <string name="field_connect_udp">UDP via MASQUE (requires CONNECT-UDP support)</string>
     <string name="field_classical_curves">Allow classical TLS curves fallback</string>
     <string name="import_node_title">Import WireGuard / AmneziaWG .conf or URI</string>
     <string name="import_node_hint">Paste WireGuard / AmneziaWG .conf content or socks5:// / http:// / https:// URI</string>

@@ -160,8 +160,8 @@ object DomainProfileDefaults {
                     DomainProbeSpec(
                         host = "gateway.discord.gg",
                         httpPath = "/",
-                        okHttpStatuses = listOf(200, 301, 302, 400, 404, 426),
-                        checkWsUpgrade = false,
+                        okHttpStatuses = listOf(101),
+                        checkWsUpgrade = true,
                     ),
                 ),
             ),
@@ -568,13 +568,13 @@ object DomainProfileDefaults {
                 }
                 if (dp.id == PACK_BASE_ID && dp.builtin && nextRule.id == "discord") {
                     val hasLegacyGatewayProbe = nextRule.probes.any {
-                        it.host == "gateway.discord.gg" && (it.checkWsUpgrade || 404 !in it.okHttpStatuses)
+                        it.host == "gateway.discord.gg" && (!it.checkWsUpgrade || it.okHttpStatuses != listOf(101))
                     }
                     if (hasLegacyGatewayProbe) {
                         nextRule = nextRule.copy(
                             probes = nextRule.probes.map { p ->
                                 if (p.host == "gateway.discord.gg") {
-                                    p.copy(okHttpStatuses = listOf(200, 301, 302, 400, 404, 426), checkWsUpgrade = false)
+                                    p.copy(okHttpStatuses = listOf(101), checkWsUpgrade = true)
                                 } else {
                                     p
                                 }

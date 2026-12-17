@@ -7,9 +7,12 @@ import org.bootfi.android.model.AutoTuneRuntimeOverlay
 import org.bootfi.android.model.AvailabilityDiagMode
 import org.bootfi.android.model.AvailabilityDiagReportDto
 import org.bootfi.android.model.AvailabilityDiagRequestDto
+import org.bootfi.android.model.BlockRootCause
+import org.bootfi.android.model.DomainStrategyMethod
 import org.bootfi.android.model.PrivacyConsentState
 import org.bootfi.android.model.ProfileConfig
 import org.bootfi.android.model.ServiceCheckStatus
+import org.bootfi.android.model.ServiceTargetReportDto
 import org.bootfi.android.model.StrategyControlMode
 import org.bootfi.android.service.AutonomousStrategyPlanner.VerifyOutcome
 
@@ -32,6 +35,7 @@ internal fun LearnedNetworkStrategy.overlay(
     networkKey = networkKey,
     resolvedServiceStrategies = resolvedServiceStrategies,
     workingSmartDns = workingSmartDns,
+    preferredAddresses = if (source == AutoTuneOverlaySource.MEASURED_NOW) preferredAddresses else emptyMap(),
 )
 
 /** One scheduler operation owns both passes. Only evidence of path failure escalates a verification. */
@@ -103,6 +107,7 @@ internal class AutoTuneResult private constructor(
         if (outcome == ProbeOutcome.VERIFIED) {
             return requireNotNull(previous).copy(
                 updatedAtMs = nowMs,
+                preferredAddresses = AutonomousStrategyPlanner.verifiedAddresses(report),
                 elapsedMs = report.elapsedMs,
                 directOkCount = report.summary.directOkCount,
                 bypassOkCount = report.summary.bypassOkCount,
@@ -112,17 +117,28 @@ internal class AutoTuneResult private constructor(
         }
         val measured = AutonomousStrategyPlanner.buildLearnedAndNodesFromReport(profile, report, nowMs).second
         if (previous == null) return measured
-        // A 5xx supplies no evidence against the last working binding for this service.
-        val outages = measured.serviceStatuses.filterValues { it == "outage" }.keys
-        if (outages.isEmpty()) return measured
-        val hosts = report.targets.filter { (it.serviceId ?: it.category) in outages }.map { it.host.lowercase() }
-        val keep = previous.categoryModes.filterKeys { it in outages || it in hosts }
-        val bindings = previous.resolvedServiceStrategies.filterKeys { it.substringAfter(':') in outages }
+        // A partial outage cannot invalidate a sibling's binding or a known-good reserve.
+        val unresolved = report.targets.filter {
+            it.category != "reference" &&
+                (it.status == ServiceCheckStatus.SERVICE_UNAVAILABLE || AutonomousStrategyPlanner.isBlockedStatus(it.status))
+        }
+        if (unresolved.isEmpty()) return measured
+        val services = unresolved.map { it.serviceId ?: it.category }.toSet()
+        val hosts = unresolved.map { it.host.lowercase() }.toSet()
+        val keep = previous.categoryModes.filterKeys { it in services || it in hosts }
+        val priorBindings = previous.resolvedServiceStrategies.filterKeys { key ->
+            val service = key.substringAfter(':').substringBefore('@')
+            service in services && ('@' !in key || key.substringAfter('@') in hosts)
+        }
+        val newBindings = measured.resolvedServiceStrategies.filterValues {
+            it.method != DomainStrategyMethod.DIRECT ||
+                it.rootCause == BlockRootCause.NONE
+        }
         return measured.copy(
             categoryModes = keep + measured.categoryModes,
-            resolvedServiceStrategies = measured.resolvedServiceStrategies + bindings,
+            resolvedServiceStrategies = priorBindings + newBindings,
             tcpMss = measured.tcpMss ?: previous.tcpMss.takeIf { keep.isNotEmpty() },
-            telegramDcIps = if ("telegram" in outages) previous.telegramDcIps else measured.telegramDcIps,
+            telegramDcIps = if ("telegram" in services) previous.telegramDcIps + measured.telegramDcIps else measured.telegramDcIps,
         )
     }
 
@@ -130,7 +146,16 @@ internal class AutoTuneResult private constructor(
         fun from(report: AvailabilityDiagReportDto, expected: AvailabilityDiagMode): AutoTuneResult {
             val services = AutonomousStrategyPlanner.serviceTargets(report).values
             val blocked = services.count { AutonomousStrategyPlanner.isBlockedStatus(it.status) }
-            val outages = services.count { it.status == ServiceCheckStatus.SERVICE_UNAVAILABLE }
+            fun working(target: ServiceTargetReportDto) =
+                target.status != ServiceCheckStatus.SERVICE_UNAVAILABLE &&
+                    !AutonomousStrategyPlanner.isBlockedStatus(target.status)
+            // A generic web response cannot replace a failed critical API. Only accept
+            // a partial service if it has an independently verified, exact-host binding.
+            val hasWorkingTarget = services.any(::working) || report.targets.any { target ->
+                val key = "${target.profileId}:${target.serviceId}@${target.host.lowercase()}"
+                working(target) && target.tlsOk == true && target.category != "reference" &&
+                    key in report.summary.resolvedServiceStrategies
+            }
             val outcome = when {
                 report.error == "cancelled" -> ProbeOutcome.CANCELLED
                 report.mode != expected || report.error != null -> ProbeOutcome.ERROR
@@ -142,7 +167,7 @@ internal class AutoTuneResult private constructor(
                         if (expected == AvailabilityDiagMode.VERIFY_ONLY) ProbeOutcome.VERIFIED else ProbeOutcome.PASSED
                 }
             }
-            return AutoTuneResult(report, outcome, blocked, hasWorkingService = services.size > blocked + outages)
+            return AutoTuneResult(report, outcome, blocked, hasWorkingService = hasWorkingTarget)
         }
     }
 }

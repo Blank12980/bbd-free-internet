@@ -71,6 +71,16 @@ pub struct StrategyProbeResult {
     pub error: Option<String>,
 }
 
+/// Evidence from one isolated, certificate-verified QUIC probe. A UDP reply alone is inconclusive.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuicEvidence {
+    pub version: u8,
+    pub udp_reply: bool,
+    pub version_negotiation: bool,
+    pub verified_ms: Option<u32>,
+    pub http_status: Option<u16>,
+}
+
 /// Layered diagnostic report (DNS -> TCP Ping -> HTTP/80 -> TLS -> 20 KB body -> QUIC -> Desync matrix)
 /// for a single service endpoint or diagnostic host.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -102,6 +112,8 @@ pub struct ServiceTargetReport {
     pub body_probe_kb: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quic_ok: Option<bool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub quic_probes: Vec<QuicEvidence>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quic_rtt_ms: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -258,6 +270,7 @@ mod tests {
                 body_probe_kb: Some(20),
                 quic_ok: Some(false),
                 quic_rtt_ms: None,
+                quic_probes: Vec::new(),
                 best_desync: Some("split".to_string()),
                 strategies: vec![StrategyProbeResult {
                     strategy: "split".to_string(),

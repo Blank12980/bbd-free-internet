@@ -2622,6 +2622,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         desyncMode = learned.desyncMode,
                         categoryModes = learned.categoryModes,
                         tcpMss = learned.tcpMss,
+                        preferredAddresses = learned.preferredAddresses,
                         telegramDcIps = learned.telegramDcIps,
                         source = AutoTuneOverlaySource.MEASURED_NOW,
                         appliedAtMs = nowMs,

@@ -1537,6 +1537,12 @@ private fun NetworkSubSection(
                 TcpDesyncMode.FAKE_TTL3_TLSREC_OOB to "Fake3+Rec+OOB",
                 TcpDesyncMode.MULTI_DISORDER_SNI to "MultiDisorder",
                 TcpDesyncMode.WINCLAMP_MSS_DISORDER to "WinClamp+MSS",
+                TcpDesyncMode.EARLY_TWO to "TLS 2",
+                TcpDesyncMode.EARLY_FOUR to "TLS 4",
+                TcpDesyncMode.EARLY_NAME to "TLS 2+SNI",
+                TcpDesyncMode.EARLY_TWO_PACED to "TLS 2 ×",
+                TcpDesyncMode.EARLY_FOUR_PACED to "TLS 4 ×",
+                TcpDesyncMode.EARLY_NAME_PACED to "TLS 2+SNI ×",
                 TcpDesyncMode.FAKE_TTL_TLSREC to "Fake TTL+Rec",
                 TcpDesyncMode.FAKE_TTL_OOB to "Fake TTL+OOB",
                 TcpDesyncMode.OOB_POS1 to "OOB pos=1",
@@ -2449,7 +2455,17 @@ private fun AvailabilityTargetRow(
             add(if (target.httpDpiRedirect) "HTTP $code!" else "HTTP $code")
         }
         target.bodyProbeKb?.let { kb -> add("${kb}KB") }
-        target.quicOk?.let { q ->
+        for (probe in target.quicProbes) {
+            val outcome = when {
+                probe.httpStatus != null -> "HTTP/3 ${probe.httpStatus}"
+                probe.verifiedMs != null -> "TLS ✓ ${probe.verifiedMs}ms"
+                probe.versionNegotiation -> "VN"
+                probe.udpReply -> "UDP · TLS ?"
+                else -> "?"
+            }
+            add("QUIC v${probe.version} $outcome")
+        }
+        if (target.quicProbes.isEmpty()) target.quicOk?.let { q ->
             add(if (q) "QUIC ${target.quicRttMs ?: 0}ms" else "QUIC ✗")
         }
     }.joinToString(" · ")

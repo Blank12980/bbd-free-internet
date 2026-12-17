@@ -1012,8 +1012,8 @@ class AutoTuneAndNetworkLayerTests {
         assertTrue("play.googleapis.com" in migratedYt.domains)
         val migratedGwProbe = migrated.domainProfiles.single().rules.first { it.id == "discord" }
             .probes.first { it.host == "gateway.discord.gg" }
-        assertTrue(404 in migratedGwProbe.okHttpStatuses)
-        assertFalse(migratedGwProbe.checkWsUpgrade)
+        assertEquals(listOf(101), migratedGwProbe.okHttpStatuses)
+        assertTrue(migratedGwProbe.checkWsUpgrade)
 
         // 3. Telegram WS passing badge on pack_base_telegram_2 (kws2.web.telegram.org) is never
         // overwritten when raw DC IP pack_base_telegram (149.154.167.50) reports blocked.

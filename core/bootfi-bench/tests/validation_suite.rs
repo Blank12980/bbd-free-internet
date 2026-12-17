@@ -822,7 +822,9 @@ async fn local_compat_service_profile_reassembles_pq_clienthello_and_blocks_quic
     let mut pq_like = vec![0x16u8, 0x03, 0x01];
     pq_like.extend_from_slice(&(1695u16).to_be_bytes());
     pq_like.push(0x01); // ClientHello
-    pq_like.extend_from_slice(&[0u8; 1694]);
+                        // The handshake length excludes its four-byte header. A zero length is not retryable.
+    pq_like.extend_from_slice(&[0, 0x06, 0x9b]);
+    pq_like.extend_from_slice(&[0u8; 1691]);
     let tcp_dst = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10)), split_port);
     let tcp_res = tun_tcp_exchange(
         &client_tun,
@@ -1009,7 +1011,9 @@ async fn direct_warmed_last_good_never_hijacks_local_compat_and_auto_desync_fail
     let mut pq_like = vec![0x16u8, 0x03, 0x01];
     pq_like.extend_from_slice(&(1695u16).to_be_bytes());
     pq_like.push(0x01);
-    pq_like.extend_from_slice(&[0u8; 1694]);
+    // The handshake length excludes its four-byte header. A zero length is not retryable.
+    pq_like.extend_from_slice(&[0, 0x06, 0x9b]);
+    pq_like.extend_from_slice(&[0u8; 1691]);
     let tcp_dst = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10)), port);
     let tcp_res = tun_tcp_exchange(
         &client_tun,
@@ -1019,7 +1023,10 @@ async fn direct_warmed_last_good_never_hijacks_local_compat_and_auto_desync_fail
         Duration::from_secs(4),
     )
     .await;
-    let _ = srv.await;
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(5), srv).await,
+        Ok(Ok(()))
+    ));
     let echoed = match tcp_res {
         Ok(bytes) => bytes,
         Err(e) => panic!("Auto desync failover exchange failed: {e}"),

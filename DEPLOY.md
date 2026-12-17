@@ -32,7 +32,7 @@ powershell -ExecutionPolicy Bypass -File scripts\build-native-android.ps1
 2. `cargo clippy --workspace --all-targets -- -D warnings`
 3. `cargo test --workspace` и `cargo run -p bootfi-bench`
 4. `.\android\gradlew.bat -p android testDebugUnitTest lintDebug assembleDebug assembleRelease`
-5. `python scripts\audit-apk.py --release android\app\build\outputs\apk\release\app-release.apk` — проверяет все 3 ABI, несжатый `STORED` и 16 KB выравнивание ZIP/ELF сегментов `PT_LOAD` (`0x4000`), отсутствие `.debug_*` секций, бюджет размера, отсутствие дублей и ключей/секретов в APK, а также наличие подписи.
+5. `python scripts\audit-apk.py --release android\app\build\outputs\apk\release\app-release.apk` — проверяет все 3 ABI, несжатый `STORED` и 16 KB выравнивание ZIP/ELF сегментов `PT_LOAD` (`0x4000`), отсутствие `.debug_*` секций, бюджет универсального APK 15,25 МиБ (15 990 784 байта), отсутствие дублей и ключей/секретов в APK, а также наличие подписи.
 6. `apksigner verify --verbose android\app\build\outputs\apk\release\app-release.apk`
 7. `python scripts\check-repo-hygiene.py` — чистота индекса Git.
 

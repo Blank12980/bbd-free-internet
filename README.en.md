@@ -20,6 +20,14 @@
 - **Android Keystore Secrets & Sanitized Diagnostics:** Private keys and proxy passwords are encrypted with `AndroidKeyStore` AES-256-GCM and redacted from exported profiles and diagnostic snapshots.
 - **16 KB Page-Size & GitHub Releases Ready:** `minSdk 29`, `targetSdk 35`, `foregroundServiceType="systemExempted"`, stripped 16 KB ELF-aligned `.so` libraries (`arm64-v8a`, `x86_64`, `armeabi-v7a`), WireGuard / AmneziaWG `.conf` and proxy URI import, multi-profile storage, and SHA-256-verified in-app updates via GitHub Releases.
 
+### What AutoTune checks
+
+BootFI checks TLS and service responses when comparing IPv4 and IPv6 addresses. Six early ClientHello split variants are available. Discord Gateway readiness requires a valid Hello. Voice health uses observed two-way UDP traffic. A successful page or thumbnail check cannot establish video playback quality.
+
+Full diagnostics can test QUIC v1 and v2 when the target permits QUIC probes and UDP/443. `UDP` and `VN` indicate a reply without a verified connection. `TLS ✓` confirms certificate verification. `HTTP/3` shows a recognized status code. `?` indicates insufficient evidence.
+
+Enable **CONNECT-UDP** in the HTTPS proxy editor only for a trusted node that supports HTTP/1.1 Upgrade and MASQUE capsules. It is off by default. The proxy receives destination addresses and UDP datagrams. Ordinary HTTPS CONNECT supports TCP only.
+
 ## Install & Updates (GitHub Releases)
 
 1. Download the signed `bootfi-vX.Y.Z-universal-release.apk` and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/Blank12980/bbd-free-internet/releases).

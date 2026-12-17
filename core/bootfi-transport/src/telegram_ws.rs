@@ -611,7 +611,7 @@ struct WsFailState {
     cooldown_until: Option<Instant>,
 }
 
-type WsWinnerKey = (u64, u8);
+type WsWinnerKey = (u64, u8, bool);
 
 /// Cached winning transport route for `(net_gen, dc_id)` Telegram WS relay connections.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -642,20 +642,20 @@ pub struct TelegramWsFailCache {
 }
 
 impl TelegramWsFailCache {
-    pub fn preferred_winner(&self, net_gen: u64, dc_id: u8) -> Option<WsRouteWinner> {
-        self.winners.lock().get(&(net_gen, dc_id)).cloned()
+    pub fn preferred_winner(&self, net_gen: u64, dc_id: u8, media: bool) -> Option<WsRouteWinner> {
+        self.winners.lock().get(&(net_gen, dc_id, media)).cloned()
     }
 
-    pub fn record_winner(&self, net_gen: u64, dc_id: u8, winner: WsRouteWinner) {
+    pub fn record_winner(&self, net_gen: u64, dc_id: u8, media: bool, winner: WsRouteWinner) {
         let mut guard = self.winners.lock();
         if guard.len() >= 64 {
             guard.clear();
         }
-        guard.insert((net_gen, dc_id), winner);
+        guard.insert((net_gen, dc_id, media), winner);
     }
 
-    pub fn clear_winner(&self, net_gen: u64, dc_id: u8) {
-        self.winners.lock().remove(&(net_gen, dc_id));
+    pub fn clear_winner(&self, net_gen: u64, dc_id: u8, media: bool) {
+        self.winners.lock().remove(&(net_gen, dc_id, media));
     }
 
     pub fn is_direct_blocked(&self, net_gen: u64) -> bool {
@@ -3596,11 +3596,12 @@ mod tests {
             gw_ip: gw,
             strategy: Some(DesyncStrategy::RawOobSni),
         };
-        assert_eq!(cache.preferred_winner(7, 2), None);
-        cache.record_winner(7, 2, direct_win.clone());
-        assert_eq!(cache.preferred_winner(7, 2), Some(direct_win));
-        cache.clear_winner(7, 2);
-        assert_eq!(cache.preferred_winner(7, 2), None);
+        assert_eq!(cache.preferred_winner(7, 2, false), None);
+        cache.record_winner(7, 2, false, direct_win.clone());
+        assert_eq!(cache.preferred_winner(7, 2, false), Some(direct_win));
+        assert_eq!(cache.preferred_winner(7, 2, true), None);
+        cache.clear_winner(7, 2, false);
+        assert_eq!(cache.preferred_winner(7, 2, false), None);
 
         let cf_win = WsRouteWinner::CfProxy {
             domain: "pclead.co.uk".to_string(),
@@ -3608,15 +3609,15 @@ mod tests {
             use_tls: false,
             strategy: None,
         };
-        cache.record_winner(7, 4, cf_win.clone());
-        assert_eq!(cache.preferred_winner(7, 4), Some(cf_win));
+        cache.record_winner(7, 4, false, cf_win.clone());
+        assert_eq!(cache.preferred_winner(7, 4, false), Some(cf_win));
 
         assert!(!cache.is_direct_blocked(7));
         cache.mark_direct_blocked(7, Duration::from_secs(60));
         assert!(cache.is_direct_blocked(7));
 
         cache.clear();
-        assert_eq!(cache.preferred_winner(7, 4), None);
+        assert_eq!(cache.preferred_winner(7, 4, false), None);
         assert!(!cache.is_direct_blocked(7));
     }
 

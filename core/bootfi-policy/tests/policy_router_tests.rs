@@ -42,6 +42,7 @@ fn https_proxy_node(id: &str, priority: u32) -> NodeConfig {
             password_ref: None,
             allow_ipv6: false,
             allow_classical_curves_fallback: true,
+            connect_udp: false,
         }),
     }
 }
@@ -372,6 +373,27 @@ fn router_rejects_stale_events_and_detects_blackhole() {
     });
     assert_eq!(sel_udp.action, DecisionAction::Block);
     assert_eq!(sel_udp.reason, DecisionReason::NoUdpSupportOnRoute);
+
+    let mut proxy = https_proxy_node("hsp1", 20);
+    let NodeKind::HttpsProxy(ref mut config) = proxy.kind else {
+        panic!("expected HTTPS")
+    };
+    config.connect_udp = true;
+    let enabled = RouteEngine::new(7, 2, 3, &[proxy]).select_route(&RouteQuery {
+        candidates: &["hsp1".to_string()],
+        proto: TransportProto::Udp,
+        requested_family: IpFamily::V4,
+        quality: QualityProfile::Voice,
+        auto_routing: true,
+        allow_v6_to_v4_fallback: false,
+        now_ms: clock.now_ms(),
+    });
+    assert_eq!(
+        enabled.action,
+        DecisionAction::Allow {
+            node_id: "hsp1".to_string()
+        }
+    );
 
     // Check unused IPv6 import is exercised cleanly.
     let _v6 = IpAddr::V6(Ipv6Addr::LOCALHOST);
@@ -1242,6 +1264,7 @@ fn stacked_domain_profiles_respect_order_and_rule_precedence_toggle() {
                     telegram_ws_bridge: false,
                     probes: Vec::new(),
                     resolved_binding: None,
+                    resolved_by_host: Default::default(),
                 }],
             },
             DomainProfileConfig {
@@ -1269,6 +1292,7 @@ fn stacked_domain_profiles_respect_order_and_rule_precedence_toggle() {
                     telegram_ws_bridge: false,
                     probes: Vec::new(),
                     resolved_binding: None,
+                    resolved_by_host: Default::default(),
                 }],
             },
         ],
@@ -1276,7 +1300,26 @@ fn stacked_domain_profiles_respect_order_and_rule_precedence_toggle() {
     };
 
     // Profile #0 beats Profile #1 for sub.chatgpt.com, while claude.ai falls through to Profile #1.
+    prof.domain_profiles[0].rules[0].resolved_by_host.insert(
+        "sub.chatgpt.com".into(),
+        ResolvedDomainStrategy {
+            method: DomainStrategyMethod::DpiDesync,
+            desync_mode: Some(TcpDesyncMode::EarlyTwo),
+            ..Default::default()
+        },
+    );
     let m1 = match_domain_in_profiles(&prof.domain_profiles, "Sub.ChatGPT.com.");
+    assert_eq!(
+        m1.as_ref()
+            .and_then(|dm| dm.binding)
+            .and_then(|rb| rb.desync_mode),
+        Some(TcpDesyncMode::EarlyTwo)
+    );
+    assert!(
+        match_domain_in_profiles(&prof.domain_profiles, "chatgpt.com")
+            .and_then(|dm| dm.binding)
+            .is_none()
+    );
     assert_eq!(m1.as_ref().map(|m| m.profile_id), Some("pack_top"));
     let m2 = match_domain_in_profiles(&prof.domain_profiles, "claude.ai");
     assert_eq!(m2.as_ref().map(|m| m.profile_id), Some("pack_ai"));
@@ -1434,4 +1477,88 @@ fn update_policy_preserves_failure_window_escalation_and_in_flight_probe() {
         now_ms: clock.now_ms(),
     });
     assert_eq!(engine.snapshot()["wg1"].consecutive_failures, prev_failures);
+}
+
+#[test]
+fn unanswered_voice_flows_are_not_success_and_use_only_approved_udp_reserves() {
+    let mut proxy = https_proxy_node("udp-proxy", 1);
+    let NodeKind::HttpsProxy(ref mut settings) = proxy.kind else {
+        panic!("expected HTTPS")
+    };
+    settings.connect_udp = true;
+    let nodes = [proxy, wg_node("backup", 2, false)];
+    let mut policy = RouteEngine::new(3, 4, 5, &nodes);
+    let permitted = ["udp-proxy".to_string(), "backup".to_string()];
+    let query = RouteQuery {
+        candidates: &permitted,
+        proto: TransportProto::Udp,
+        requested_family: IpFamily::V4,
+        quality: QualityProfile::Voice,
+        auto_routing: true,
+        allow_v6_to_v4_fallback: false,
+        now_ms: 10_000,
+    };
+    let first = DecisionAction::Allow {
+        node_id: permitted[0].clone(),
+    };
+    assert_eq!(policy.select_route(&query).action, first);
+    for now_ms in [3_000, 7_000] {
+        policy.record_outcome(&RouteOutcome {
+            node_id: &permitted[0],
+            session_id: 3,
+            net_gen: 4,
+            policy_ver: 5,
+            proto: TransportProto::Udp,
+            family: IpFamily::V4,
+            quality: QualityProfile::Voice,
+            sample: None,
+            failure: None,
+            now_ms,
+        });
+    }
+    assert_eq!(policy.snapshot()["udp-proxy"].success_count, 0);
+    assert_eq!(
+        policy.select_route(&query).action,
+        DecisionAction::Allow {
+            node_id: permitted[1].clone()
+        }
+    );
+    assert_eq!(
+        policy
+            .select_route(&RouteQuery {
+                proto: TransportProto::Tcp,
+                ..query
+            })
+            .action,
+        first
+    );
+    assert_eq!(
+        policy
+            .select_route(&RouteQuery {
+                auto_routing: false,
+                ..query
+            })
+            .action,
+        first
+    );
+    assert_eq!(
+        policy
+            .select_route(&RouteQuery {
+                candidates: &permitted[..1],
+                ..query
+            })
+            .action,
+        first
+    );
+    assert_eq!(
+        policy
+            .select_route(&RouteQuery {
+                now_ms: 100_000,
+                ..query
+            })
+            .action,
+        first
+    );
+    policy.notify_network_change(7);
+    assert_eq!(policy.select_route(&query).action, first);
 }

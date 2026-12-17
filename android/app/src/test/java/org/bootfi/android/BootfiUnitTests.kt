@@ -269,6 +269,14 @@ class BootfiUnitTests {
         assertEquals("edge.proxy", hsp.host)
         assertEquals(8443, hsp.port)
         assertEquals("cdn.example", hsp.sniOverride)
+        assertFalse(hsp.connectUdp)
+        assertFalse(BootfiJson.encodeToString(NodeKind.serializer(), hsp).contains("connect_udp"))
+        val opted = ConfigParsers.parseProxyUri("https://edge.proxy:8443?connect_udp=true").getOrThrow().node
+        assertTrue((opted.kind as NodeKind.HttpsProxy).connectUdp)
+        val profile = ProfileConfig(nodes = listOf(opted))
+        val wire = BootfiJson.encodeToString(ProfileConfig.serializer(), profile)
+        assertEquals(profile, BootfiJson.decodeFromString(ProfileConfig.serializer(), wire))
+        assertTrue(ConfigParsers.parseProxyUri("https://edge.proxy:8443?connect_udp=maybe").isFailure)
     }
 
     @Test
@@ -1150,6 +1158,12 @@ class BootfiUnitTests {
             TcpDesyncMode.FAKE_TTL3_TLSREC_OOB,
             TcpDesyncMode.MULTI_DISORDER_SNI,
             TcpDesyncMode.WINCLAMP_MSS_DISORDER,
+            TcpDesyncMode.EARLY_TWO,
+            TcpDesyncMode.EARLY_FOUR,
+            TcpDesyncMode.EARLY_NAME,
+            TcpDesyncMode.EARLY_TWO_PACED,
+            TcpDesyncMode.EARLY_FOUR_PACED,
+            TcpDesyncMode.EARLY_NAME_PACED,
         )) {
             val encoded = BootfiJson.encodeToString(TcpDesyncMode.serializer(), mode)
             val decoded = BootfiJson.decodeFromString(TcpDesyncMode.serializer(), encoded)

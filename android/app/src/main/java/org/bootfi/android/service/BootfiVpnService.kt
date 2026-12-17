@@ -1556,7 +1556,10 @@ class BootfiVpnService : VpnService() {
                 if (publish) synchronized(runtimeHealthLock) { runtimeHealth.onApplied(launch.context) }
                 if (publish && updated != null) {
                     if (netKey != null) saveLearnedStrategy(netKey, updated, consents.rememberNetworkStrategies)
-                    if (result.outcome != ProbeOutcome.VERIFIED && controlMode == StrategyControlMode.AUTONOMOUS) {
+                    val newAddressOrder = updated.preferredAddresses != currentAutoOverlay?.preferredAddresses.orEmpty()
+                    if ((result.outcome != ProbeOutcome.VERIFIED || newAddressOrder) &&
+                        controlMode == StrategyControlMode.AUTONOMOUS
+                    ) {
                         currentAutoOverlay = updated.overlay(launch.context, netKey, AutoTuneOverlaySource.MEASURED_NOW, finishedAt)
                         commandChannel.trySend(VpnCommand.ReloadPolicy(commandSeq.incrementAndGet()))
                     }

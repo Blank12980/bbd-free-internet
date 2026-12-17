@@ -1,3 +1,4 @@
+pub(crate) mod bindings;
 use crate::error::TransportError;
 use crate::local_compat::DesyncFirstWriteStream;
 use crate::socket::{bind_udp_protected, connect_tcp_protected, SocketProtector};
@@ -74,7 +75,80 @@ fn decode_dns_name(packet: &[u8], mut offset: usize) -> Option<(String, usize)> 
     Some((labels.join("."), end_offset))
 }
 
-/// Builds a minimal RFC 1035 A (1) or AAAA (28) DNS query packet.
+/// Move previously verified addresses to the front of an existing IN A/AAAA RRset.
+/// Never synthesize RDATA or change DNSSEC, TTL, CNAME, address family or answer count.
+pub fn order_verified_answers(resp: &mut [u8], host: &str, verified: &[IpAddr]) -> Option<()> {
+    let (_, name, qtype) = parse_dns_question(resp)?;
+    if verified.is_empty()
+        || !name.eq_ignore_ascii_case(host)
+        || resp[2] & 0xfa != 0x80
+        || resp[3] & 15 != 0
+        || resp[4..6] != [0, 1]
+    {
+        return None;
+    }
+    let size = match qtype {
+        1 => 4,
+        28 => 16,
+        _ => return None,
+    };
+    let count = u16::from_be_bytes([resp[6], resp[7]]);
+    if count > 128 {
+        return None;
+    }
+    let (_, next) = decode_dns_name(resp, 12)?;
+    if resp.get(next + 2..next + 4)? != [0, 1] {
+        return None;
+    }
+    let mut pos = next + 4;
+    let mut rrset = None;
+    let mut addresses = Vec::new();
+    for _ in 0..count {
+        let (owner, start) = decode_dns_name(resp, pos)?;
+        let rr = resp.get(start..start + 10)?;
+        let len = u16::from_be_bytes([rr[8], rr[9]]) as usize;
+        pos = start + 10 + len;
+        let data = resp.get(start + 10..pos)?;
+        if rr[..2] != qtype.to_be_bytes() || rr[2..4] != [0, 1] {
+            continue;
+        }
+        let group = (owner, rr[4..8].to_vec());
+        if len != size || rrset.as_ref().is_some_and(|other| other != &group) {
+            return None;
+        }
+        rrset = Some(group);
+        let ip = if size == 4 {
+            IpAddr::from(<[u8; 4]>::try_from(data).ok()?)
+        } else {
+            IpAddr::from(<[u8; 16]>::try_from(data).ok()?)
+        };
+        addresses.push((ip, start + 10));
+    }
+    let mut first = 0;
+    for ip in verified.iter().take(2) {
+        if is_private_or_lan_ip(*ip) {
+            continue;
+        }
+        if let Some(index) = addresses
+            .iter()
+            .enumerate()
+            .skip(first)
+            .find(|(_, entry)| entry.0 == *ip)
+            .map(|(i, _)| i)
+        {
+            let offset = addresses[first].1;
+            let other = addresses[index].1;
+            for i in 0..size {
+                resp.swap(offset + i, other + i);
+            }
+            addresses[index].0 = addresses[first].0;
+            first += 1;
+        }
+    }
+    Some(())
+}
+
+/// Builds a minimal RFC 1035 DNS query packet.
 pub fn build_dns_query(id: u16, host: &str, qtype: u16) -> Result<Vec<u8>, TransportError> {
     let mut pkt = Vec::with_capacity(64);
     pkt.extend_from_slice(&id.to_be_bytes());
@@ -217,11 +291,7 @@ pub fn extract_dns_answers(resp: &[u8]) -> Option<(Vec<IpAddr>, u32)> {
         }
         offset = rdata_start + rdlen;
     }
-    let effective_ttl = if ips.is_empty() {
-        60
-    } else {
-        min_ttl.clamp(5, 300)
-    };
+    let effective_ttl = if ips.is_empty() { 60 } else { min_ttl.min(300) };
     Some((ips, effective_ttl))
 }
 

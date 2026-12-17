@@ -256,7 +256,9 @@ pub fn classify_l7_http_response(
             body_kb,
             stalled_16k: false,
             http_dpi_redirect: false,
-            root_cause: if spec.check_geo_block {
+            root_cause: if matches!(status, Some(401 | 407 | 429)) {
+                BlockRootCause::ServiceOutage
+            } else if spec.check_geo_block {
                 BlockRootCause::ServiceGeoBlocked
             } else {
                 BlockRootCause::PathDpiTls
@@ -285,6 +287,9 @@ pub async fn probe_tls_http_l7<S>(
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
+    if host.eq_ignore_ascii_case(crate::gateway::HOST) {
+        return crate::gateway::probe(tls, timeout).await;
+    }
     let req = build_l7_http_get_request(host, &spec.http_path);
     if tokio::time::timeout(timeout, tls.write_all(req.as_bytes()))
         .await
@@ -868,6 +873,12 @@ pub fn parse_desync_strategy_name(name: &str) -> Option<DesyncStrategy> {
         "fake_ttl3_tlsrec_oob" => Some(DesyncStrategy::FakeTtl3TlsRecOob),
         "multi_disorder_sni" => Some(DesyncStrategy::MultiDisorderSni),
         "winclamp_mss_disorder" => Some(DesyncStrategy::WinClampMssDisorder),
+        "early_two" => Some(DesyncStrategy::EarlyTwo),
+        "early_four" => Some(DesyncStrategy::EarlyFour),
+        "early_name" => Some(DesyncStrategy::EarlyName),
+        "early_two_paced" => Some(DesyncStrategy::EarlyTwoPaced),
+        "early_four_paced" => Some(DesyncStrategy::EarlyFourPaced),
+        "early_name_paced" => Some(DesyncStrategy::EarlyNamePaced),
         "split" => Some(DesyncStrategy::MultiSplitSniTlsRec),
         "raw_oob" => Some(DesyncStrategy::RawOobSni),
         "raw_disorder" => Some(DesyncStrategy::RawDisorderSni),
@@ -908,6 +919,17 @@ mod tests {
         let res_ok = classify_l7_http_response(ok_401, "api.openai.com", &openai_spec, true);
         assert!(res_ok.ok);
         assert_eq!(res_ok.root_cause, BlockRootCause::None);
+        let other_spec = L7ProbeSpec {
+            ok_http_statuses: vec![200],
+            ..openai_spec.clone()
+        };
+        for code in [401, 407, 429] {
+            let raw = format!("HTTP/1.1 {code} denied\r\n\r\n");
+            let denied =
+                classify_l7_http_response(raw.as_bytes(), "api.example", &other_spec, true);
+            assert!(!denied.ok);
+            assert_eq!(denied.root_cause, BlockRootCause::ServiceOutage);
+        }
 
         let geo_403 = b"HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\n\r\n{\"error\":{\"code\":\"unsupported_country_region_territory\"}}";
         let res_geo = classify_l7_http_response(geo_403, "api.openai.com", &openai_spec, true);

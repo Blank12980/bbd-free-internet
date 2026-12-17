@@ -44,10 +44,19 @@ pub enum DesyncStrategy {
     FakeTtl3TlsRecOob,
     MultiDisorderSni,
     WinClampMssDisorder,
+    EarlyTwo,
+    EarlyFour,
+    EarlyName,
+    EarlyTwoPaced,
+    EarlyFourPaced,
+    EarlyNamePaced,
 }
 
 /// Wave 1 fast core strategies (tested first concurrently).
-pub const WAVE1_STRATEGIES: [DesyncStrategy; 9] = [
+pub const WAVE1_STRATEGIES: [DesyncStrategy; 12] = [
+    DesyncStrategy::EarlyTwo,
+    DesyncStrategy::EarlyFour,
+    DesyncStrategy::EarlyName,
     DesyncStrategy::RawSplitSni,
     DesyncStrategy::RawOobSni,
     DesyncStrategy::Split1OobSni,
@@ -60,7 +69,10 @@ pub const WAVE1_STRATEGIES: [DesyncStrategy; 9] = [
 ];
 
 /// Wave 2 custom, hybrid & non-root fake-TTL strategies (tested only when Wave 1 fails).
-pub const WAVE2_STRATEGIES: [DesyncStrategy; 14] = [
+pub const WAVE2_STRATEGIES: [DesyncStrategy; 17] = [
+    DesyncStrategy::EarlyTwoPaced,
+    DesyncStrategy::EarlyFourPaced,
+    DesyncStrategy::EarlyNamePaced,
     DesyncStrategy::HostFakeSplit,
     DesyncStrategy::FakeTtl3TlsRecOob,
     DesyncStrategy::MultiDisorderSni,
@@ -79,11 +91,17 @@ pub const WAVE2_STRATEGIES: [DesyncStrategy; 14] = [
 
 /// Ordered failover strategy chain used when `TcpDesyncMode::Auto` is active,
 /// combining proven Wave 1 core methods with top Wave 2 hybrid & non-root fake strategies.
-pub const AUTO_CHAIN: [DesyncStrategy; 16] = [
+pub const AUTO_CHAIN: [DesyncStrategy; 22] = [
     DesyncStrategy::RawSplitSni,
+    DesyncStrategy::EarlyTwo,
     DesyncStrategy::MultiSplitSniTlsRec,
     DesyncStrategy::RawOobSni,
+    DesyncStrategy::EarlyName,
     DesyncStrategy::Split1OobSni,
+    DesyncStrategy::EarlyFour,
+    DesyncStrategy::EarlyTwoPaced,
+    DesyncStrategy::EarlyFourPaced,
+    DesyncStrategy::EarlyNamePaced,
     DesyncStrategy::Split1DisorderSni,
     DesyncStrategy::Disorder1TlsRecSni,
     DesyncStrategy::HostFakeSplit,
@@ -129,6 +147,12 @@ pub fn strategy_name(strategy: DesyncStrategy) -> &'static str {
         DesyncStrategy::FakeTtl3TlsRecOob => "fake_ttl3_tlsrec_oob",
         DesyncStrategy::MultiDisorderSni => "multi_disorder_sni",
         DesyncStrategy::WinClampMssDisorder => "winclamp_mss_disorder",
+        DesyncStrategy::EarlyTwo => "early_two",
+        DesyncStrategy::EarlyFour => "early_four",
+        DesyncStrategy::EarlyName => "early_name",
+        DesyncStrategy::EarlyTwoPaced => "early_two_paced",
+        DesyncStrategy::EarlyFourPaced => "early_four_paced",
+        DesyncStrategy::EarlyNamePaced => "early_name_paced",
     }
 }
 
@@ -161,6 +185,12 @@ pub fn strategy_to_desync_mode(strategy: DesyncStrategy) -> TcpDesyncMode {
         DesyncStrategy::FakeTtl3TlsRecOob => TcpDesyncMode::FakeTtl3TlsRecOob,
         DesyncStrategy::MultiDisorderSni => TcpDesyncMode::MultiDisorderSni,
         DesyncStrategy::WinClampMssDisorder => TcpDesyncMode::WinClampMssDisorder,
+        DesyncStrategy::EarlyTwo => TcpDesyncMode::EarlyTwo,
+        DesyncStrategy::EarlyFour => TcpDesyncMode::EarlyFour,
+        DesyncStrategy::EarlyName => TcpDesyncMode::EarlyName,
+        DesyncStrategy::EarlyTwoPaced => TcpDesyncMode::EarlyTwoPaced,
+        DesyncStrategy::EarlyFourPaced => TcpDesyncMode::EarlyFourPaced,
+        DesyncStrategy::EarlyNamePaced => TcpDesyncMode::EarlyNamePaced,
     }
 }
 
@@ -187,11 +217,18 @@ pub fn strategy_tcp_window_clamp(strategy: DesyncStrategy) -> Option<u32> {
     }
 }
 
+#[derive(Debug)]
+struct StrategyHistory {
+    primary: usize,
+    reserve: Option<usize>,
+    confirmed: bool,
+}
+
 /// Remembers working `AUTO_CHAIN` strategy indices per `(network_generation, sni_or_category)`,
 /// `(network_generation, destination_ip)`, and global `(network_generation)` fallback.
 #[derive(Debug, Default)]
 pub struct DesyncStrategyCache {
-    sni_winners: Mutex<HashMap<(u64, String), usize>>,
+    sni_winners: Mutex<HashMap<(u64, bool, String), StrategyHistory>>,
     winners: Mutex<HashMap<(u64, IpAddr), usize>>,
     net_winners: Mutex<HashMap<u64, usize>>,
     explicit_fallbacks: Mutex<HashMap<(u64, String), Option<DesyncStrategy>>>,
@@ -204,19 +241,23 @@ impl DesyncStrategyCache {
 
     pub fn preferred_for_flow(&self, net_gen: u64, ip: IpAddr, sni_key: Option<&str>) -> usize {
         if let Some(key) = sni_key.filter(|k| !k.is_empty()) {
-            if let Some(idx) = self
+            return self
                 .sni_winners
                 .lock()
-                .get(&(net_gen, key.to_string()))
-                .copied()
-            {
-                return idx;
-            }
+                .get(&(net_gen, ip.is_ipv6(), key.to_owned()))
+                .map_or(0, |history| history.primary);
         }
         if let Some(idx) = self.winners.lock().get(&(net_gen, ip)).copied() {
             return idx;
         }
         self.net_winners.lock().get(&net_gen).copied().unwrap_or(0)
+    }
+
+    pub fn reserve_for_flow(&self, net_gen: u64, ip: IpAddr, sni: Option<&str>) -> Option<usize> {
+        self.sni_winners
+            .lock()
+            .get(&(net_gen, ip.is_ipv6(), sni?.to_owned()))?
+            .reserve
     }
 
     pub fn record_success(&self, net_gen: u64, ip: IpAddr, idx: usize) {
@@ -236,7 +277,24 @@ impl DesyncStrategyCache {
             if sni_guard.len() >= 1024 {
                 sni_guard.clear();
             }
-            sni_guard.insert((net_gen, key.to_string()), wrapped);
+            let id = (net_gen, ip.is_ipv6(), key.to_owned());
+            let previous = sni_guard.get(&id);
+            let reserve = previous.and_then(|history| {
+                if history.confirmed && history.primary != wrapped {
+                    Some(history.primary)
+                } else {
+                    history.reserve.filter(|idx| *idx != wrapped)
+                }
+            });
+            sni_guard.insert(
+                id,
+                StrategyHistory {
+                    primary: wrapped,
+                    reserve,
+                    confirmed: true,
+                },
+            );
+            return;
         }
         {
             let mut guard = self.winners.lock();
@@ -271,7 +329,26 @@ impl DesyncStrategyCache {
             if sni_guard.len() >= 1024 {
                 sni_guard.clear();
             }
-            sni_guard.insert((net_gen, key.to_string()), next);
+            let id = (net_gen, ip.is_ipv6(), key.to_owned());
+            if let Some(history) = sni_guard.get_mut(&id) {
+                if history.primary == failed_idx {
+                    let reserve = history.reserve.take();
+                    history.primary = reserve.unwrap_or(next);
+                    history.confirmed = reserve.is_some();
+                } else if history.reserve == Some(failed_idx) {
+                    history.reserve = None;
+                }
+                return history.primary;
+            }
+            sni_guard.insert(
+                id,
+                StrategyHistory {
+                    primary: next,
+                    reserve: None,
+                    confirmed: false,
+                },
+            );
+            return next;
         }
         let mut guard = self.winners.lock();
         if guard.len() >= 1024 {
@@ -319,18 +396,95 @@ impl DesyncStrategyCache {
     }
 }
 
-/// Extracts lowercase ASCII SNI hostname from a TLS ClientHello record, if present.
-pub fn extract_tls_sni_host(payload: &[u8]) -> Option<String> {
-    let exp = tls_client_hello_expected_len(payload)?;
-    if exp > payload.len() {
-        return None;
+const MAX_HELLO_PREFIX: usize = 32 * 1024;
+
+enum HelloExtent {
+    Partial,
+    Complete { wire_len: usize, body_len: usize },
+    Invalid,
+}
+
+// A single bounded walk covers split record headers and split handshake headers.
+// Accumulate only the four length/type bytes until all records are present.
+fn hello_extent(input: &[u8]) -> HelloExtent {
+    let mut header = [0; 4];
+    let mut count = 0;
+    let mut offset = 0;
+    for _ in 0..16 {
+        let data = &input[offset..];
+        if data.len() < 5 {
+            return if data.is_empty() || data[0] == 22 {
+                HelloExtent::Partial
+            } else {
+                HelloExtent::Invalid
+            };
+        }
+        let Some(end) = tls_client_hello_expected_len(data) else {
+            return HelloExtent::Invalid;
+        };
+        offset += end;
+        if offset > MAX_HELLO_PREFIX {
+            return HelloExtent::Invalid;
+        }
+        let Some(record) = data.get(5..end) else {
+            return HelloExtent::Partial;
+        };
+        if count < 4 {
+            let n = record.len().min(4 - count);
+            header[count..count + n].copy_from_slice(&record[..n]);
+        }
+        count += record.len();
+        if header[0] != 1 {
+            return HelloExtent::Invalid;
+        }
+        if count >= 4 {
+            let wanted = 4 + u32::from_be_bytes([0, header[1], header[2], header[3]]) as usize;
+            if !(42..=MAX_HELLO_PREFIX).contains(&wanted) || count > wanted {
+                return HelloExtent::Invalid;
+            }
+            if wanted == count {
+                return HelloExtent::Complete {
+                    wire_len: offset,
+                    body_len: count,
+                };
+            }
+        }
     }
-    let (start, _, end) = find_tls_sni_bounds(&payload[5..exp])?;
-    std::str::from_utf8(&payload[5 + start..5 + end])
-        .ok()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| s.to_ascii_lowercase())
+    HelloExtent::Invalid
+}
+
+pub fn client_hello_incomplete(input: &[u8]) -> bool {
+    !input.is_empty() && matches!(hello_extent(input), HelloExtent::Partial)
+}
+
+/// Do not retry a prefix containing an HTTP request or a TLS early data record.
+pub fn standalone_client_hello(input: &[u8]) -> bool {
+    matches!(hello_extent(input),HelloExtent::Complete{wire_len,..} if wire_len==input.len())
+}
+
+/// Extract the name from a complete handshake. Keep the common single-record path allocation-free
+/// until the name is known. Neither path alters the original wire representation.
+pub fn extract_tls_sni_host(payload: &[u8]) -> Option<String> {
+    let HelloExtent::Complete { wire_len, body_len } = hello_extent(payload) else {
+        return None;
+    };
+    let mut joined = Vec::new();
+    let hello = if wire_len == body_len + 5 {
+        &payload[5..wire_len]
+    } else {
+        let mut data = &payload[..wire_len];
+        joined.reserve(body_len);
+        while !data.is_empty() {
+            let end = tls_client_hello_expected_len(data)?;
+            joined.extend_from_slice(data.get(5..end)?);
+            data = &data[end..];
+        }
+        &joined
+    };
+    let (start, _, end) = find_tls_sni_bounds(hello)?;
+    let name = std::str::from_utf8(hello.get(start..end)?).ok()?;
+    rustls_pki_types::DnsName::try_from(name).ok()?;
+    Some(name.to_ascii_lowercase())
 }
 
 fn matches_domain_suffix(host_lower: &str, suffix: &str) -> bool {
@@ -569,7 +723,7 @@ pub fn tls_client_hello_expected_len(prefix: &[u8]) -> Option<usize> {
         return None;
     }
     let rec_len = u16::from_be_bytes([prefix[3], prefix[4]]) as usize;
-    if (4..=16_379).contains(&rec_len) {
+    if (1..=16_384).contains(&rec_len) {
         Some(5 + rec_len)
     } else {
         None
@@ -666,6 +820,12 @@ pub fn find_tls_sni_bounds(rec_payload: &[u8]) -> Option<(usize, usize, usize)> 
             break;
         }
         if etype == 0x0000 && elen >= 6 {
+            let list_len = u16::from_be_bytes([rec_payload[pos], rec_payload[pos + 1]]) as usize;
+            let name_len =
+                u16::from_be_bytes([rec_payload[pos + 3], rec_payload[pos + 4]]) as usize;
+            if list_len + 2 != elen || name_len + 5 != elen || rec_payload[pos + 2] != 0 {
+                return None;
+            }
             let name_start = pos + 5;
             let name_end = pos + elen;
             if name_start < name_end {
@@ -919,6 +1079,12 @@ pub fn resolve_strategy(
         TcpDesyncMode::FakeTtl3TlsRecOob => DesyncStrategy::FakeTtl3TlsRecOob,
         TcpDesyncMode::MultiDisorderSni => DesyncStrategy::MultiDisorderSni,
         TcpDesyncMode::WinClampMssDisorder => DesyncStrategy::WinClampMssDisorder,
+        TcpDesyncMode::EarlyTwo => DesyncStrategy::EarlyTwo,
+        TcpDesyncMode::EarlyFour => DesyncStrategy::EarlyFour,
+        TcpDesyncMode::EarlyName => DesyncStrategy::EarlyName,
+        TcpDesyncMode::EarlyTwoPaced => DesyncStrategy::EarlyTwoPaced,
+        TcpDesyncMode::EarlyFourPaced => DesyncStrategy::EarlyFourPaced,
+        TcpDesyncMode::EarlyNamePaced => DesyncStrategy::EarlyNamePaced,
     }
 }
 
@@ -1059,6 +1225,50 @@ fn strategy_preferred_ttl(strategy: DesyncStrategy) -> Option<u32> {
     }
 }
 
+// Record boundaries and socket write boundaries are separate parameters. Never
+// reinterpret a second record, coalesced application bytes or incomplete input.
+fn early_records(payload: &[u8], strategy: DesyncStrategy) -> Option<(Vec<Vec<u8>>, bool)> {
+    use DesyncStrategy::*;
+    let (first, before_name, paced) = match strategy {
+        EarlyTwo | EarlyTwoPaced => (2, false, strategy == EarlyTwoPaced),
+        EarlyFour | EarlyFourPaced => (4, false, strategy == EarlyFourPaced),
+        EarlyName | EarlyNamePaced => (2, true, strategy == EarlyNamePaced),
+        _ => return None,
+    };
+    let end = tls_client_hello_expected_len(payload)?;
+    let hello = payload.get(5..end)?;
+    if hello.len() < 5
+        || hello[0] != 1
+        || 4 + u32::from_be_bytes([0, hello[1], hello[2], hello[3]]) as usize != hello.len()
+    {
+        return None;
+    }
+    let second = if before_name {
+        find_tls_sni_bounds(hello)?.0
+    } else {
+        hello.len()
+    };
+    let mut records = Vec::with_capacity(3);
+    let mut start = 0;
+    for cut in [first, second, hello.len()] {
+        if cut == start {
+            continue;
+        }
+        let part = hello.get(start..cut)?;
+        let mut record = Vec::with_capacity(part.len() + 5);
+        record.extend_from_slice(&payload[..3]);
+        record.extend_from_slice(&(part.len() as u16).to_be_bytes());
+        record.extend_from_slice(part);
+        records.push(record);
+        start = cut;
+    }
+    records.last_mut()?.extend_from_slice(&payload[end..]);
+    if !paced {
+        records = vec![records.concat()];
+    }
+    Some((records, paced))
+}
+
 fn build_desync_chunks(
     payload: &[u8],
     profile: &LocalCompatProfile,
@@ -1085,6 +1295,32 @@ fn build_desync_chunks(
 
     // 1. Specialized multi-record & author TLS ClientHello strategies
     match strategy {
+        DesyncStrategy::EarlyTwo
+        | DesyncStrategy::EarlyFour
+        | DesyncStrategy::EarlyName
+        | DesyncStrategy::EarlyTwoPaced
+        | DesyncStrategy::EarlyFourPaced
+        | DesyncStrategy::EarlyNamePaced => {
+            if profile.tls_record_split {
+                if let Some((records, paced)) = early_records(payload, strategy) {
+                    let count = records.len();
+                    for (index, data) in records.into_iter().enumerate() {
+                        chunks.push_back(DesyncChunk {
+                            data,
+                            ttl: None,
+                            use_oob: false,
+                            use_fake_tls_ttl: None,
+                            pause_after: if paced && index + 1 < count {
+                                step_delay
+                            } else {
+                                Duration::ZERO
+                            },
+                        });
+                    }
+                    return chunks;
+                }
+            }
+        }
         DesyncStrategy::HybridTlsRecOob | DesyncStrategy::HybridWinClampOob => {
             if let Some(recs) = split_tls_client_hello_multi_record(payload, 3, false) {
                 let total = recs.len();
@@ -2799,6 +3035,48 @@ mod tests {
         rec
     }
 
+    #[test]
+    fn early_framing_preserves_handshake_tail_and_write_boundaries() -> io::Result<()> {
+        let input = sample_tls_client_hello("api.example");
+        let mut with_tail = input.clone();
+        with_tail.extend_from_slice(b"tail");
+        for mode in AUTO_CHAIN
+            .into_iter()
+            .filter(|s| strategy_name(*s).starts_with("early_"))
+        {
+            let name = strategy_name(mode);
+            assert_eq!(crate::parse_desync_strategy_name(name), Some(mode));
+            assert_eq!(resolve_strategy(strategy_to_desync_mode(mode), None), mode);
+            let (records, paced) =
+                early_records(&with_tail, mode).ok_or_else(|| io::Error::other("no framing"))?;
+            assert_eq!(
+                records.len(),
+                if paced {
+                    if name.contains("name") {
+                        3
+                    } else {
+                        2
+                    }
+                } else {
+                    1
+                }
+            );
+            let wire = records.concat();
+            assert_eq!(wire[4], if name.contains("four") { 4 } else { 2 });
+            let mut rest = wire.as_slice();
+            let mut original = Vec::new();
+            while rest.len() > 4 {
+                let length = u16::from_be_bytes([rest[3], rest[4]]) as usize;
+                original.extend_from_slice(&rest[5..5 + length]);
+                rest = &rest[5 + length..];
+            }
+            assert_eq!(original, input[5..]);
+            assert_eq!(rest, b"tail");
+            assert!(early_records(&input[..input.len() - 1], mode).is_none());
+        }
+        Ok(())
+    }
+
     #[tokio::test]
     async fn desync_first_write_stream_supports_all_auto_chain_strategies() -> io::Result<()> {
         let hello = sample_tls_client_hello("www.youtube.com");
@@ -2966,6 +3244,15 @@ mod tests {
             .unwrap_or(IpAddr::from([127, 0, 0, 1]));
         cache.record_success_for_flow(1, ip1, Some("youtube"), 2);
         assert_eq!(cache.preferred_for_flow(1, ip2, Some("youtube")), 2);
+        cache.record_success_for_flow(1, ip2, Some("youtube"), 4);
+        assert_eq!(cache.reserve_for_flow(1, ip2, Some("youtube")), Some(2));
+        assert_eq!(cache.preferred_for_flow(1, ip2, Some("other")), 0);
+        assert_eq!(
+            cache.preferred_for_flow(1, IpAddr::from([1u8; 16]), Some("youtube")),
+            0
+        );
+        assert_eq!(cache.advance_for_flow(1, ip2, Some("youtube"), 4), 2);
+        assert_eq!(cache.reserve_for_flow(1, ip2, Some("youtube")), None);
     }
 
     #[tokio::test]

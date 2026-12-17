@@ -1933,7 +1933,18 @@ async fn probe_node_async(
                     ok: true,
                     rtt_ms: Some(started.elapsed().as_millis() as u32),
                     tcp: true,
-                    udp: false,
+                    udp: hsp.connect_udp
+                        && bootfi_transport::masque::connect_udp(
+                            sa,
+                            hsp,
+                            probe_target_v4,
+                            auth,
+                            Vec::new(),
+                            timeout,
+                            protector.as_ref(),
+                        )
+                        .await
+                        .is_ok(),
                     ipv4: true,
                     ipv6: hsp.allow_ipv6,
                     encrypted: true,
