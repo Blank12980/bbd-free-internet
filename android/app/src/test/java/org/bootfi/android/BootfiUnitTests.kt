@@ -7,6 +7,7 @@ import org.bootfi.android.data.BootfiErrorTranslator
 import org.bootfi.android.data.BootfiJson
 import org.bootfi.android.data.CfProxyDomainUpdater
 import org.bootfi.android.data.ConfigParsers
+import org.bootfi.android.data.DomainProfileDefaults
 import org.bootfi.android.data.DryRunDestination
 import org.bootfi.android.data.DryRunProtocol
 import org.bootfi.android.data.DryRunVerdictTone
@@ -29,17 +30,22 @@ import org.bootfi.android.model.AvailabilityDiagMode
 import org.bootfi.android.model.AvailabilityDiagReportDto
 import org.bootfi.android.model.AvailabilityDiagRequestDto
 import org.bootfi.android.model.AvailabilityDiagSummaryDto
+import org.bootfi.android.model.BlockRootCause
 import org.bootfi.android.model.CaptivePortalPolicy
 import org.bootfi.android.model.DiagProgressEventDto
 import org.bootfi.android.model.DnsConfig
+import org.bootfi.android.model.DomainStrategyMethod
 import org.bootfi.android.model.KillSwitchMode
 import org.bootfi.android.model.LocalCompatFormatters
+import org.bootfi.android.model.LockLayer
+import org.bootfi.android.model.LockLayerStateDto
 import org.bootfi.android.model.MtuConfig
 import org.bootfi.android.model.NodeConfig
 import org.bootfi.android.model.NodeKind
 import org.bootfi.android.model.NodeServiceCheckDto
 import org.bootfi.android.model.ProbeNodeResponseDto
 import org.bootfi.android.model.ProfileConfig
+import org.bootfi.android.model.ResolvedDomainStrategy
 import org.bootfi.android.model.ScopeConfig
 import org.bootfi.android.model.ServiceCheckStatus
 import org.bootfi.android.model.ServiceTargetReportDto
@@ -1485,5 +1491,149 @@ class BootfiUnitTests {
                 isRussian = true,
             ).contains("Cloudflare Proxy работает"),
         )
+    }
+
+    @Test
+    fun lockPicker_roundTripsNewModesAndThreeLayerDiagnosis() {
+        for (mode in listOf(
+            TcpDesyncMode.EARLY_TWO_HOLD,
+            TcpDesyncMode.EARLY_NAME_HOLD,
+            TcpDesyncMode.TLSREC_MICRO_16,
+            TcpDesyncMode.TLSREC_MICRO_SNI_OOB,
+            TcpDesyncMode.DISORDER_SNI_HOLD,
+            TcpDesyncMode.FAKE_TTL_EARLY_NAME,
+        )) {
+            val encoded = BootfiJson.encodeToString(TcpDesyncMode.serializer(), mode)
+            val decoded = BootfiJson.decodeFromString(TcpDesyncMode.serializer(), encoded)
+            assertEquals(mode, decoded)
+        }
+
+        val lockState = LockLayerStateDto(
+            whitelistBlocked = true,
+            whitelistBypass = "cf_clean_edge:172.67.0.1:2053",
+            tspuBlocked = true,
+            tspuKind = "tls_sni",
+            tspuBypass = "early_name_hold",
+            targetSiteBlocked = true,
+            targetSiteKind = "geo_block",
+            targetSiteBypass = "wss_relay:relay-1",
+            unlocked = true,
+        )
+        assertTrue(lockState.allThreeLayers)
+        assertEquals(3, lockState.activeLayersCount)
+
+        val resolved = ResolvedDomainStrategy(
+            method = DomainStrategyMethod.WSS_RELAY,
+            rootCause = BlockRootCause.BOTH_PATH_AND_SERVICE,
+            proxyNodeId = "relay-1",
+            activeLayers = listOf(LockLayer.WHITELIST, LockLayer.TSPU, LockLayer.TARGET_SITE),
+            outerDesyncMode = TcpDesyncMode.EARLY_NAME_HOLD,
+            edgeIpOverride = "172.67.0.1",
+            edgePortOverride = 2053,
+        )
+        val report = AvailabilityDiagReportDto(
+            ok = true,
+            mode = AvailabilityDiagMode.FULL,
+            elapsedMs = 3100,
+            summary = AvailabilityDiagSummaryDto(
+                baseInternetOk = true,
+                whitelistActive = true,
+                bypassOkCount = 1,
+                layeredUnlockCount = 1,
+                verdictCode = "desync_recommended",
+                resolvedServiceStrategies = mapOf("pack_ai:chatgpt" to resolved),
+            ),
+            targets = listOf(
+                ServiceTargetReportDto(
+                    id = "chatgpt_api",
+                    category = "chatgpt",
+                    label = "ChatGPT",
+                    host = "api.openai.com",
+                    port = 2053,
+                    status = ServiceCheckStatus.OK_VIA_RELAY,
+                    proxyNodeId = "relay-1",
+                    winningMethod = DomainStrategyMethod.WSS_RELAY,
+                    bestDesync = "CF Relay",
+                    lockDiagnosis = lockState,
+                ),
+            ),
+        )
+        val reportJson = BootfiJson.encodeToString(AvailabilityDiagReportDto.serializer(), report)
+        val parsed = BootfiJson.decodeFromString(AvailabilityDiagReportDto.serializer(), reportJson)
+        assertEquals(report, parsed)
+
+        val relayNode = NodeConfig(
+            id = "relay-1",
+            name = "CF Relay",
+            enabled = true,
+            priority = 10,
+            kind = NodeKind.WssRelay(url = "wss://relay.example.com/tunnel"),
+        )
+        val prof = ProfileConfig(
+            nodes = listOf(relayNode),
+            domainProfiles = DomainProfileDefaults.defaultDomainProfiles().map {
+                if (it.id == DomainProfileDefaults.PACK_AI_ID) it.copy(enabled = true) else it
+            },
+        )
+        val (_, learned) = AutonomousStrategyPlanner.buildLearnedAndNodesFromReport(prof, parsed, 1_700_000_010_000L)
+        assertTrue(learned.whitelistActive)
+        assertEquals(1, learned.layeredUnlockCount)
+        assertEquals(TcpDesyncMode.EARLY_NAME_HOLD, learned.resolvedServiceStrategies["pack_ai:chatgpt"]?.outerDesyncMode)
+        assertEquals("172.67.0.1", learned.resolvedServiceStrategies["pack_ai:chatgpt"]?.edgeIpOverride)
+        assertEquals(2053, learned.resolvedServiceStrategies["pack_ai:chatgpt"]?.edgePortOverride)
+
+        val badges = AutonomousStrategyPlanner.buildServiceBadges(parsed, learned, prof)
+        val chatgptBadge = badges.first { it.category == "chatgpt" }
+        assertEquals(lockState, chatgptBadge.lockDiagnosis)
+    }
+
+    @Test
+    fun xhttpAndXdriveNodesAndTurn3DesyncModesRoundTripJson() {
+        val prof = ProfileConfig(
+            nodes = listOf(
+                NodeConfig(
+                    id = "xhttp-1",
+                    name = "XHTTP Relay",
+                    enabled = true,
+                    priority = 11,
+                    kind = NodeKind.XhttpRelay(
+                        url = "https://up.example.com/xhttp",
+                        downloadUrl = "https://cdn.example.com/dn",
+                        desyncMode = TcpDesyncMode.EARLY_TWO_OOB,
+                    ),
+                ),
+                NodeConfig(
+                    id = "xdrive-1",
+                    name = "XDRIVE Relay",
+                    enabled = true,
+                    priority = 12,
+                    kind = NodeKind.XdriveRelay(
+                        putUrlTemplate = "https://store.example.com/up/{slot}",
+                        getUrlTemplate = "https://store.example.com/dn/{slot}",
+                        deleteUrlTemplate = "https://store.example.com/dn/{slot}",
+                        desyncMode = TcpDesyncMode.STMS_TINY_SPLIT,
+                        slotCount = 8,
+                    ),
+                ),
+            ),
+        )
+        val json = BootfiJson.encodeToString(ProfileConfig.serializer(), prof)
+        val decoded = BootfiJson.decodeFromString(ProfileConfig.serializer(), json)
+        assertEquals(prof, decoded)
+
+        for (mode in listOf(
+            TcpDesyncMode.EARLY_TWO_OOB,
+            TcpDesyncMode.TLSREC_MICRO_8,
+            TcpDesyncMode.TLSREC_RAND_MICRO,
+            TcpDesyncMode.TLSREC_SNI_SPLIT_HOLD,
+            TcpDesyncMode.FAKE_TTL_MICRO_SNI,
+            TcpDesyncMode.STMS_TINY_SPLIT,
+            TcpDesyncMode.DISORDER_EARLY_TWO_OOB,
+            TcpDesyncMode.HTTP_HOST_MICRO_SPLIT,
+        )) {
+            val encodedMode = BootfiJson.encodeToString(TcpDesyncMode.serializer(), mode)
+            val decodedMode = BootfiJson.decodeFromString(TcpDesyncMode.serializer(), encodedMode)
+            assertEquals(mode, decodedMode)
+        }
     }
 }

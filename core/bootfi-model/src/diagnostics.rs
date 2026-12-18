@@ -1,6 +1,6 @@
 use crate::{
-    BlockRootCause, DomainProfileConfig, DomainStrategyMethod, LocalCompatProfile, NodeConfig,
-    ResolvedDomainStrategy, SmartDnsProvider, TcpDesyncMode,
+    BlockRootCause, DomainProfileConfig, DomainStrategyMethod, LocalCompatProfile, LockLayerState,
+    NodeConfig, ResolvedDomainStrategy, SmartDnsProvider, TcpDesyncMode,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -136,12 +136,16 @@ pub struct ServiceTargetReport {
     pub backup_smart_dns_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proxy_node_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lock_diagnosis: Option<LockLayerState>,
 }
 
 /// Aggregated conclusions and actionable strategy recommendation for the tested network.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct AvailabilityDiagSummary {
     pub base_internet_ok: bool,
+    #[serde(default)]
+    pub whitelist_active: bool,
     #[serde(default)]
     pub working_doh_servers: Vec<String>,
     pub quic_blocked: bool,
@@ -161,6 +165,8 @@ pub struct AvailabilityDiagSummary {
     pub direct_ok_count: u32,
     pub bypass_ok_count: u32,
     pub blocked_count: u32,
+    #[serde(default)]
+    pub layered_unlock_count: u32,
     pub verdict_code: String,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub resolved_service_strategies: BTreeMap<String, ResolvedDomainStrategy>,
@@ -234,6 +240,7 @@ mod tests {
             elapsed_ms: 4120,
             summary: AvailabilityDiagSummary {
                 base_internet_ok: true,
+                whitelist_active: false,
                 working_doh_servers: vec!["9.9.9.9 (45 ms)".to_string()],
                 quic_blocked: true,
                 telegram_ip_blocked: true,
@@ -247,6 +254,7 @@ mod tests {
                 direct_ok_count: 2,
                 bypass_ok_count: 3,
                 blocked_count: 2,
+                layered_unlock_count: 1,
                 verdict_code: "desync_recommended".to_string(),
                 resolved_service_strategies: BTreeMap::new(),
                 working_smart_dns: Vec::new(),
@@ -287,6 +295,17 @@ mod tests {
                 smart_dns_id: None,
                 backup_smart_dns_id: None,
                 proxy_node_id: None,
+                lock_diagnosis: Some(LockLayerState {
+                    whitelist_blocked: false,
+                    whitelist_bypass: None,
+                    tspu_blocked: true,
+                    tspu_kind: Some("tls_sni".to_string()),
+                    tspu_bypass: Some("split".to_string()),
+                    target_site_blocked: false,
+                    target_site_kind: None,
+                    target_site_bypass: None,
+                    unlocked: true,
+                }),
             }],
             error: None,
         };

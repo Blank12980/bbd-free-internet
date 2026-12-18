@@ -277,11 +277,46 @@ fn validate_local_compat_mss_sni_map_and_telegram_dc_ips() -> Result<(), serde_j
         TcpDesyncMode::EarlyTwoPaced,
         TcpDesyncMode::EarlyFourPaced,
         TcpDesyncMode::EarlyNamePaced,
+        TcpDesyncMode::EarlyTwoHold,
+        TcpDesyncMode::EarlyNameHold,
+        TcpDesyncMode::TlsRecMicro16,
+        TcpDesyncMode::TlsRecMicroSniOob,
+        TcpDesyncMode::DisorderSniHold,
+        TcpDesyncMode::FakeTtlEarlyName,
     ] {
         let m_json = serde_json::to_string(&extra_mode)?;
         let m_parsed: TcpDesyncMode = serde_json::from_str(&m_json)?;
         assert_eq!(m_parsed, extra_mode);
     }
+
+    let lock_state = LockLayerState {
+        whitelist_blocked: true,
+        whitelist_bypass: Some("cf_clean_edge:172.67.0.1:2053".to_string()),
+        tspu_blocked: true,
+        tspu_kind: Some("tls_sni".to_string()),
+        tspu_bypass: Some("early_name_hold".to_string()),
+        target_site_blocked: true,
+        target_site_kind: Some("geo_block".to_string()),
+        target_site_bypass: Some("wss_relay:relay-1".to_string()),
+        unlocked: true,
+    };
+    assert!(lock_state.all_three_layers());
+    assert!(lock_state.is_multi_layer());
+    assert_eq!(
+        lock_state.active_layers(),
+        vec![LockLayer::Whitelist, LockLayer::Tspu, LockLayer::TargetSite]
+    );
+    let ls_json = serde_json::to_string(&lock_state)?;
+    let ls_parsed: LockLayerState = serde_json::from_str(&ls_json)?;
+    assert_eq!(ls_parsed, lock_state);
+
+    let legacy_resolved =
+        r#"{"method":"user_proxy","root_cause":"both_path_and_service","proxy_node_id":"p1"}"#;
+    let parsed_legacy: ResolvedDomainStrategy = serde_json::from_str(legacy_resolved)?;
+    assert!(parsed_legacy.active_layers.is_empty());
+    assert_eq!(parsed_legacy.outer_desync_mode, None);
+    assert_eq!(parsed_legacy.edge_ip_override, None);
+    assert_eq!(parsed_legacy.edge_port_override, None);
 
     if let NodeKind::LocalCompat(ref mut lc) = profile.nodes[0].kind {
         lc.tcp_mss = Some(40);
@@ -735,5 +770,87 @@ fn network_none_and_backward_compat_diag_schemas_deserialize() -> Result<(), ser
     });
     let snap: DiagnosticSnapshot = serde_json::from_value(legacy_snap_json)?;
     assert!(snap.service_health.is_empty());
+    Ok(())
+}
+
+#[test]
+fn validate_xhttp_and_xdrive_relays_and_turn3_desync_modes(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut prof = ProfileConfig::default();
+    prof.nodes.push(NodeConfig {
+        id: "xhttp_1".to_string(),
+        name: "XHTTP Relay".to_string(),
+        enabled: true,
+        priority: 12,
+        kind: NodeKind::XhttpRelay(XhttpRelayConfig {
+            url: "https://up.example.com/xhttp".to_string(),
+            download_url: Some("https://cdn.example.com/dl".to_string()),
+            sni_override: None,
+            auth_token_ref: Some("xhttp_tok".to_string()),
+            desync_mode: TcpDesyncMode::EarlyTwoOob,
+            allow_ipv6: false,
+            max_packet_up_bytes: DEFAULT_XHTTP_MAX_PACKET_UP_BYTES,
+            xmux_max_connections: DEFAULT_XHTTP_XMUX_MAX_CONNECTIONS,
+            xmux_max_requests: DEFAULT_XHTTP_XMUX_MAX_REQUESTS,
+        }),
+    });
+    prof.nodes.push(NodeConfig {
+        id: "xdrive_1".to_string(),
+        name: "XDRIVE Relay".to_string(),
+        enabled: true,
+        priority: 13,
+        kind: NodeKind::XdriveRelay(XdriveRelayConfig {
+            put_url_template: "https://store.example.com/up/{slot}".to_string(),
+            get_url_template: "https://store.example.com/dn/{slot}".to_string(),
+            delete_url_template: Some("https://store.example.com/dn/{slot}".to_string()),
+            sni_override: None,
+            auth_token_ref: None,
+            desync_mode: TcpDesyncMode::StmsTinySplit,
+            allow_ipv6: false,
+            slot_count: DEFAULT_XDRIVE_SLOT_COUNT,
+            max_chunk_bytes: DEFAULT_XDRIVE_MAX_CHUNK_BYTES,
+            poll_interval_ms: DEFAULT_XDRIVE_POLL_INTERVAL_MS,
+        }),
+    });
+    assert!(validate_profile(&prof, "org.bootfi.android").valid);
+    let round: ProfileConfig = serde_json::from_str(&serde_json::to_string(&prof)?)?;
+    assert_eq!(round, prof);
+
+    // Reject plain http:// and missing {slot} template.
+    if let NodeKind::XhttpRelay(ref mut xr) = prof.nodes[1].kind {
+        xr.url = "http://insecure.example.com/xhttp".to_string();
+        xr.max_packet_up_bytes = 512;
+    }
+    if let NodeKind::XdriveRelay(ref mut xd) = prof.nodes[2].kind {
+        xd.put_url_template = "https://store.example.com/no-placeholder".to_string();
+        xd.slot_count = 1;
+    }
+    let bad = validate_profile(&prof, "org.bootfi.android");
+    assert!(!bad.valid);
+    assert!(bad.errors.len() >= 4);
+
+    for (mode, expected) in [
+        (TcpDesyncMode::EarlyTwoOob, "\"early_two_oob\""),
+        (TcpDesyncMode::TlsRecMicro8, "\"tlsrec_micro_8\""),
+        (TcpDesyncMode::TlsRecRandMicro, "\"tlsrec_rand_micro\""),
+        (
+            TcpDesyncMode::TlsRecSniSplitHold,
+            "\"tlsrec_sni_split_hold\"",
+        ),
+        (TcpDesyncMode::FakeTtlMicroSni, "\"fake_ttl_micro_sni\""),
+        (TcpDesyncMode::StmsTinySplit, "\"stms_tiny_split\""),
+        (
+            TcpDesyncMode::DisorderEarlyTwoOob,
+            "\"disorder_early_two_oob\"",
+        ),
+        (
+            TcpDesyncMode::HttpHostMicroSplit,
+            "\"http_host_micro_split\"",
+        ),
+    ] {
+        assert_eq!(serde_json::to_string(&mode)?, expected);
+        let back: TcpDesyncMode = serde_json::from_str(expected)?;
+        assert_eq!(back, mode);
+    }
     Ok(())
 }

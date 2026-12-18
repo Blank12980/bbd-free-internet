@@ -1,9 +1,10 @@
 use crate::cloudflare_edge::{
-    discover_reachable_cloudflare_edge, is_cloudflare_discord_eligible_host,
+    discover_reachable_cloudflare_edge, is_cloudflare_discord_eligible_host, is_cloudflare_ip,
     CLOUDFLARE_ALT_HTTPS_PORTS,
 };
 use crate::diag_l7::{
-    parse_desync_strategy_name, probe_target_via_external_node, probe_tls_http_l7, L7ProbeSpec,
+    parse_desync_strategy_name, probe_target_via_external_node_layered, probe_tls_http_l7,
+    ExternalProbeError, L7ProbeSpec,
 };
 use crate::dns::{
     build_dns_query, extract_dns_answers, resolve_dns_doh, resolve_dns_doh_desync,
@@ -12,9 +13,9 @@ use crate::dns::{
 use crate::error::TransportError;
 use crate::google_gfe::{discover_reachable_google_gfe_ip, is_google_gfe_eligible_host};
 use crate::local_compat::{
-    resolve_sni_override_mode, resolve_strategy, strategy_name, strategy_tcp_mss,
+    resolve_sni_override_mode, resolve_strategy, strategy_family, strategy_name, strategy_tcp_mss,
     strategy_tcp_window_clamp, strategy_to_desync_mode, DesyncFirstWriteStream, DesyncStrategy,
-    WAVE1_STRATEGIES, WAVE2_STRATEGIES,
+    StrategyFamily, WAVE1_STRATEGIES, WAVE2_STRATEGIES,
 };
 use crate::socket::{
     connect_tcp_protected, connect_tcp_protected_with_opts, SharedProtector, SocketProtector,
@@ -32,8 +33,9 @@ use crate::whatsapp_vip::{
 use bootfi_model::{
     is_private_or_lan_ip, AvailabilityDiagMode, AvailabilityDiagReport, AvailabilityDiagRequest,
     AvailabilityDiagSummary, BlockRootCause, DiagProgressEvent, DomainProfileConfig,
-    DomainRouteAction, DomainStrategyMethod, LocalCompatProfile, NodeKind, ResolvedDomainStrategy,
-    SecretBundle, ServiceCheckStatus, ServiceTargetReport, StrategyProbeResult, TcpDesyncMode,
+    DomainRouteAction, DomainStrategyMethod, LocalCompatProfile, LockLayerState, NodeKind,
+    ResolvedDomainStrategy, SecretBundle, ServiceCheckStatus, ServiceTargetReport,
+    StrategyProbeResult, TcpDesyncMode,
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -1239,6 +1241,20 @@ fn strategy_order_rank(name: &str) -> usize {
         "early_two_paced" => 31,
         "early_four_paced" => 32,
         "early_name_paced" => 33,
+        "early_two_hold" => 34,
+        "early_name_hold" => 35,
+        "tlsrec_micro_16" => 36,
+        "tlsrec_micro_sni_oob" => 37,
+        "disorder_sni_hold" => 38,
+        "fake_ttl_early_name" => 39,
+        "early_two_oob" => 40,
+        "tlsrec_micro_8" => 41,
+        "tlsrec_rand_micro" => 42,
+        "tlsrec_sni_split_hold" => 43,
+        "fake_ttl_micro_sni" => 44,
+        "stms_tiny_split" => 45,
+        "disorder_early_two_oob" => 46,
+        "http_host_micro_split" => 47,
         _ => 99,
     }
 }
@@ -1258,6 +1274,9 @@ pub(crate) fn is_oob_strategy(name: &str) -> bool {
             | "oob_multisplit"
             | "ttl3_disorder_oob"
             | "hybrid_winclamp_oob"
+            | "tlsrec_micro_sni_oob"
+            | "early_two_oob"
+            | "disorder_early_two_oob"
     )
 }
 
@@ -1285,6 +1304,52 @@ pub(crate) fn is_strategy_penalized(
             .and_then(|(service, _)| penalized.get(service))
             .is_some_and(|l| matches_list(l))
         || penalized.get("*").is_some_and(|l| matches_list(l))
+}
+
+/// Orders Wave 2 candidates so unfailed strategy families run before families that already
+/// failed in Wave 1 or appear in `penalized`, keeping individually penalized strategies last.
+fn order_wave2_by_family_health(
+    candidates: &[DesyncStrategy],
+    wave1_results: &[StrategyProbeResult],
+    penalized: &BTreeMap<String, Vec<String>>,
+    scope: &str,
+) -> Vec<DesyncStrategy> {
+    let mut family_failures: HashMap<StrategyFamily, usize> = HashMap::new();
+    for res in wave1_results {
+        if !res.ok {
+            if let Some(strat) = parse_desync_strategy_name(&res.strategy) {
+                *family_failures.entry(strategy_family(strat)).or_insert(0) += 1;
+            }
+        }
+    }
+    for &strat in WAVE1_STRATEGIES.iter().chain(candidates.iter()) {
+        if is_strategy_penalized(penalized, scope, strategy_name(strat)) {
+            *family_failures.entry(strategy_family(strat)).or_insert(0) += 2;
+        }
+    }
+
+    let mut clean: Vec<(usize, usize, DesyncStrategy)> = candidates
+        .iter()
+        .copied()
+        .enumerate()
+        .filter(|(_, s)| !is_strategy_penalized(penalized, scope, strategy_name(*s)))
+        .map(|(orig_idx, s)| {
+            let score = family_failures
+                .get(&strategy_family(s))
+                .copied()
+                .unwrap_or(0);
+            (score, orig_idx, s)
+        })
+        .collect();
+    clean.sort_by_key(|(score, orig_idx, _)| (*score, *orig_idx));
+
+    let mut ordered: Vec<DesyncStrategy> = clean.into_iter().map(|(_, _, s)| s).collect();
+    for &s in WAVE1_STRATEGIES.iter().chain(candidates.iter()) {
+        if is_strategy_penalized(penalized, scope, strategy_name(s)) && !ordered.contains(&s) {
+            ordered.push(s);
+        }
+    }
+    ordered
 }
 
 pub(crate) fn effective_rank_score_ms(name: &str, rtt_ms: u32, penalized: bool) -> u64 {
@@ -1561,6 +1626,9 @@ struct DirectStageOutcome {
     needs_desync: bool,
     needs_geo_ip_bypass: bool,
     combo_desync: Option<DesyncStrategy>,
+    outer_desync: Option<DesyncStrategy>,
+    edge_ip_override: Option<IpAddr>,
+    used_cf_edge: bool,
     port_override: Option<u16>,
     ws_request_path: Option<String>,
     ws_target_hdr: Option<String>,
@@ -1767,6 +1835,7 @@ async fn probe_telegram_ws_relay_direct(
                             smart_dns_id: None,
                             backup_smart_dns_id: None,
                             proxy_node_id: None,
+                            lock_diagnosis: None,
                         },
                         resolved_ip: Some(ip),
                         alt_ips: Vec::new(),
@@ -1777,6 +1846,9 @@ async fn probe_telegram_ws_relay_direct(
                         port_override: Some(relay.port),
                         ws_request_path: Some(relay_path),
                         ws_target_hdr: Some(spec.host.clone()),
+                        outer_desync: None,
+                        edge_ip_override: None,
+                        used_cf_edge: false,
                     });
                 }
             }
@@ -1830,6 +1902,7 @@ async fn probe_telegram_ws_relay_direct(
                     smart_dns_id: None,
                     backup_smart_dns_id: None,
                     proxy_node_id: None,
+                    lock_diagnosis: None,
                 },
                 resolved_ip: Some(ip),
                 alt_ips: Vec::new(),
@@ -1840,6 +1913,9 @@ async fn probe_telegram_ws_relay_direct(
                 port_override: Some(relay.port),
                 ws_request_path: Some(relay_path),
                 ws_target_hdr: Some(spec.host.clone()),
+                outer_desync: None,
+                edge_ip_override: None,
+                used_cf_edge: false,
             });
         }
 
@@ -1903,6 +1979,7 @@ async fn probe_telegram_ws_relay_direct(
                         smart_dns_id: None,
                         backup_smart_dns_id: None,
                         proxy_node_id: None,
+                        lock_diagnosis: None,
                     },
                     resolved_ip: Some(ip),
                     alt_ips: Vec::new(),
@@ -1913,6 +1990,9 @@ async fn probe_telegram_ws_relay_direct(
                     port_override: Some(relay.port),
                     ws_request_path: Some(relay_path),
                     ws_target_hdr: Some(spec.host.clone()),
+                    outer_desync: None,
+                    edge_ip_override: None,
+                    used_cf_edge: false,
                 });
             }
         }
@@ -1956,6 +2036,7 @@ async fn probe_telegram_ws_relay_direct(
                 smart_dns_id: None,
                 backup_smart_dns_id: None,
                 proxy_node_id: None,
+                lock_diagnosis: None,
             },
             resolved_ip: Some(first_ip),
             alt_ips: Vec::new(),
@@ -1966,6 +2047,9 @@ async fn probe_telegram_ws_relay_direct(
             port_override: Some(relay.port),
             ws_request_path: Some(relay_path),
             ws_target_hdr: Some(spec.host.clone()),
+            outer_desync: None,
+            edge_ip_override: None,
+            used_cf_edge: false,
         });
     }
     None
@@ -2034,6 +2118,7 @@ async fn probe_telegram_cf_proxy_direct(
             smart_dns_id: None,
             backup_smart_dns_id: None,
             proxy_node_id: None,
+            lock_diagnosis: None,
         },
         resolved_ip: Some(hit.edge_ip),
         alt_ips: Vec::new(),
@@ -2044,6 +2129,9 @@ async fn probe_telegram_cf_proxy_direct(
         port_override: Some(hit.port),
         ws_request_path: None,
         ws_target_hdr: None,
+        outer_desync: None,
+        edge_ip_override: None,
+        used_cf_edge: false,
     })
 }
 
@@ -2334,6 +2422,7 @@ async fn probe_target_direct_stage(
                             smart_dns_id: None,
                             backup_smart_dns_id: None,
                             proxy_node_id: None,
+            lock_diagnosis: None,
                         },
                         resolved_ip: Some(alt_ip),
                         alt_ips: Vec::new(),
@@ -2344,6 +2433,9 @@ async fn probe_target_direct_stage(
                         port_override: Some(alt_port),
                         ws_request_path: None,
                         ws_target_hdr: None,
+        outer_desync: None,
+        edge_ip_override: None,
+        used_cf_edge: false,
                     };
                 }
             }
@@ -2390,6 +2482,7 @@ async fn probe_target_direct_stage(
                     smart_dns_id: None,
                     backup_smart_dns_id: None,
                     proxy_node_id: None,
+            lock_diagnosis: None,
                 },
                 resolved_ip: None,
                 alt_ips: Vec::new(),
@@ -2400,6 +2493,9 @@ async fn probe_target_direct_stage(
                 port_override: None,
                 ws_request_path: None,
                 ws_target_hdr: None,
+        outer_desync: None,
+        edge_ip_override: None,
+        used_cf_edge: false,
             };
         }
 
@@ -2476,6 +2572,7 @@ async fn probe_target_direct_stage(
                                     smart_dns_id: None,
                                     backup_smart_dns_id: None,
                                     proxy_node_id: None,
+                                    lock_diagnosis: None,
                                 },
                                 resolved_ip: Some(*test_ip),
                                 alt_ips: Vec::new(),
@@ -2486,6 +2583,9 @@ async fn probe_target_direct_stage(
                                 port_override: None,
                                 ws_request_path: None,
                                 ws_target_hdr: None,
+                                outer_desync: None,
+                                edge_ip_override: None,
+                                used_cf_edge: false,
                             };
                         }
                     }
@@ -2528,6 +2628,7 @@ async fn probe_target_direct_stage(
                 smart_dns_id: None,
                 backup_smart_dns_id: None,
                 proxy_node_id: None,
+                lock_diagnosis: None,
             },
             resolved_ip: primary_ip,
             alt_ips: Vec::new(),
@@ -2538,6 +2639,9 @@ async fn probe_target_direct_stage(
             port_override: None,
             ws_request_path: None,
             ws_target_hdr: None,
+            outer_desync: None,
+            edge_ip_override: None,
+            used_cf_edge: false,
         };
     }
 
@@ -2619,6 +2723,7 @@ async fn probe_target_direct_stage(
                 smart_dns_id: None,
                 backup_smart_dns_id: None,
                 proxy_node_id: None,
+                lock_diagnosis: None,
             },
             resolved_ip: None,
             alt_ips: Vec::new(),
@@ -2629,6 +2734,9 @@ async fn probe_target_direct_stage(
             port_override: None,
             ws_request_path: None,
             ws_target_hdr: None,
+            outer_desync: None,
+            edge_ip_override: None,
+            used_cf_edge: false,
         };
     };
 
@@ -2843,6 +2951,7 @@ async fn probe_target_direct_stage(
                     smart_dns_id: None,
                     backup_smart_dns_id: None,
                     proxy_node_id: None,
+                    lock_diagnosis: None,
                 },
                 resolved_ip: None,
                 alt_ips: Vec::new(),
@@ -2853,6 +2962,9 @@ async fn probe_target_direct_stage(
                 port_override: None,
                 ws_request_path: None,
                 ws_target_hdr: None,
+                outer_desync: None,
+                edge_ip_override: None,
+                used_cf_edge: false,
             };
         }
     };
@@ -2900,6 +3012,7 @@ async fn probe_target_direct_stage(
                             smart_dns_id: None,
                             backup_smart_dns_id: None,
                             proxy_node_id: None,
+                            lock_diagnosis: None,
                         },
                         resolved_ip: Some(ip),
                         alt_ips: Vec::new(),
@@ -2910,6 +3023,9 @@ async fn probe_target_direct_stage(
                         port_override: None,
                         ws_request_path: None,
                         ws_target_hdr: None,
+                        outer_desync: None,
+                        edge_ip_override: None,
+                        used_cf_edge: false,
                     };
                 }
                 Err(e) => {
@@ -2946,6 +3062,7 @@ async fn probe_target_direct_stage(
                             smart_dns_id: None,
                             backup_smart_dns_id: None,
                             proxy_node_id: None,
+                            lock_diagnosis: None,
                         },
                         resolved_ip: None,
                         alt_ips: Vec::new(),
@@ -2956,6 +3073,9 @@ async fn probe_target_direct_stage(
                         port_override: None,
                         ws_request_path: None,
                         ws_target_hdr: None,
+                        outer_desync: None,
+                        edge_ip_override: None,
+                        used_cf_edge: false,
                     };
                 }
             }
@@ -2991,6 +3111,7 @@ async fn probe_target_direct_stage(
                 smart_dns_id: None,
                 backup_smart_dns_id: None,
                 proxy_node_id: None,
+                lock_diagnosis: None,
             },
             resolved_ip: Some(ip),
             alt_ips: Vec::new(),
@@ -3001,6 +3122,9 @@ async fn probe_target_direct_stage(
             port_override: None,
             ws_request_path: None,
             ws_target_hdr: None,
+            outer_desync: None,
+            edge_ip_override: None,
+            used_cf_edge: false,
         };
     }
 
@@ -3146,6 +3270,7 @@ async fn probe_target_direct_stage(
                 smart_dns_id: None,
                 backup_smart_dns_id: None,
                 proxy_node_id: None,
+                lock_diagnosis: None,
             },
             resolved_ip: Some(ip),
             alt_ips,
@@ -3156,6 +3281,9 @@ async fn probe_target_direct_stage(
             port_override: selected_port_override,
             ws_request_path: None,
             ws_target_hdr: None,
+            outer_desync: None,
+            edge_ip_override: None,
+            used_cf_edge: false,
         };
     }
 
@@ -3191,6 +3319,7 @@ async fn probe_target_direct_stage(
                 smart_dns_id: None,
                 backup_smart_dns_id: None,
                 proxy_node_id: None,
+                lock_diagnosis: None,
             },
             resolved_ip: None,
             alt_ips: Vec::new(),
@@ -3201,6 +3330,9 @@ async fn probe_target_direct_stage(
             port_override: None,
             ws_request_path: None,
             ws_target_hdr: None,
+            outer_desync: None,
+            edge_ip_override: None,
+            used_cf_edge: false,
         };
     }
 
@@ -3237,6 +3369,7 @@ async fn probe_target_direct_stage(
                 smart_dns_id: None,
                 backup_smart_dns_id: None,
                 proxy_node_id: None,
+                lock_diagnosis: None,
             },
             resolved_ip: Some(ip),
             alt_ips: Vec::new(),
@@ -3247,6 +3380,9 @@ async fn probe_target_direct_stage(
             port_override: None,
             ws_request_path: None,
             ws_target_hdr: None,
+            outer_desync: None,
+            edge_ip_override: None,
+            used_cf_edge: false,
         };
     }
 
@@ -3293,6 +3429,7 @@ async fn probe_target_direct_stage(
                 smart_dns_id: None,
                 backup_smart_dns_id: None,
                 proxy_node_id: None,
+                lock_diagnosis: None,
             },
             resolved_ip: Some(ip),
             alt_ips: Vec::new(),
@@ -3303,6 +3440,9 @@ async fn probe_target_direct_stage(
             port_override: None,
             ws_request_path: None,
             ws_target_hdr: None,
+            outer_desync: None,
+            edge_ip_override: None,
+            used_cf_edge: false,
         };
     }
 
@@ -3343,6 +3483,7 @@ async fn probe_target_direct_stage(
             smart_dns_id: None,
             backup_smart_dns_id: None,
             proxy_node_id: None,
+            lock_diagnosis: None,
         },
         resolved_ip: Some(ip),
         alt_ips,
@@ -3353,6 +3494,9 @@ async fn probe_target_direct_stage(
         port_override: selected_port_override,
         ws_request_path: None,
         ws_target_hdr: None,
+        outer_desync: None,
+        edge_ip_override: None,
+        used_cf_edge: false,
     }
 }
 
@@ -3535,6 +3679,34 @@ fn canonical_strategy_info(name: &str) -> Option<(DesyncStrategy, &'static str, 
         "early_two_paced" => Some((DesyncStrategy::EarlyTwoPaced, "early_two_paced", 2)),
         "early_four_paced" => Some((DesyncStrategy::EarlyFourPaced, "early_four_paced", 2)),
         "early_name_paced" => Some((DesyncStrategy::EarlyNamePaced, "early_name_paced", 2)),
+        "early_two_hold" => Some((DesyncStrategy::EarlyTwoHold, "early_two_hold", 2)),
+        "early_name_hold" => Some((DesyncStrategy::EarlyNameHold, "early_name_hold", 2)),
+        "tlsrec_micro_16" => Some((DesyncStrategy::TlsRecMicro16, "tlsrec_micro_16", 1)),
+        "tlsrec_micro_sni_oob" => {
+            Some((DesyncStrategy::TlsRecMicroSniOob, "tlsrec_micro_sni_oob", 1))
+        }
+        "disorder_sni_hold" => Some((DesyncStrategy::DisorderSniHold, "disorder_sni_hold", 1)),
+        "fake_ttl_early_name" => Some((DesyncStrategy::FakeTtlEarlyName, "fake_ttl_early_name", 2)),
+        "early_two_oob" => Some((DesyncStrategy::EarlyTwoOob, "early_two_oob", 2)),
+        "tlsrec_micro_8" => Some((DesyncStrategy::TlsRecMicro8, "tlsrec_micro_8", 1)),
+        "tlsrec_rand_micro" => Some((DesyncStrategy::TlsRecRandMicro, "tlsrec_rand_micro", 1)),
+        "tlsrec_sni_split_hold" => Some((
+            DesyncStrategy::TlsRecSniSplitHold,
+            "tlsrec_sni_split_hold",
+            2,
+        )),
+        "fake_ttl_micro_sni" => Some((DesyncStrategy::FakeTtlMicroSni, "fake_ttl_micro_sni", 2)),
+        "stms_tiny_split" => Some((DesyncStrategy::StmsTinySplit, "stms_tiny_split", 1)),
+        "disorder_early_two_oob" => Some((
+            DesyncStrategy::DisorderEarlyTwoOob,
+            "disorder_early_two_oob",
+            1,
+        )),
+        "http_host_micro_split" => Some((
+            DesyncStrategy::HttpHostMicroSplit,
+            "http_host_micro_split",
+            1,
+        )),
         "raw_multisplit" => Some((DesyncStrategy::RawMultiSplitSni, "raw_multisplit", 3)),
         "mss_split" => Some((DesyncStrategy::MssSplitSni, "mss_split", 2)),
         "split1_oob_sni" => Some((DesyncStrategy::Split1OobSni, "split1_oob_sni", 2)),
@@ -3650,8 +3822,218 @@ fn build_summary_with_smart_dns(
     )
 }
 
+fn parse_edge_override_from_bypass(bypass: Option<&str>) -> (Option<String>, Option<u16>) {
+    let Some(raw) = bypass else {
+        return (None, None);
+    };
+    let rest = raw
+        .strip_prefix("cf_clean_edge:")
+        .or_else(|| raw.strip_prefix("edge:"))
+        .unwrap_or(raw);
+    if let Ok(sa) = rest.parse::<SocketAddr>() {
+        if !is_private_or_lan_ip(sa.ip()) {
+            return (Some(sa.ip().to_string()), Some(sa.port()));
+        }
+    }
+    if let Ok(ip) = rest.parse::<IpAddr>() {
+        if !is_private_or_lan_ip(ip) {
+            return (Some(ip.to_string()), None);
+        }
+    }
+    (None, None)
+}
+
+fn ensure_report_lock_diagnosis(out: &mut DirectStageOutcome, whitelist_active: bool) {
+    let mut state = out.report.lock_diagnosis.clone().unwrap_or_default();
+    let is_passing = matches!(
+        out.report.status,
+        ServiceCheckStatus::OkDirect
+            | ServiceCheckStatus::OkWithDesync
+            | ServiceCheckStatus::OkViaSmartDns
+            | ServiceCheckStatus::OkViaProxy
+            | ServiceCheckStatus::OkViaRelay
+    );
+
+    if whitelist_active
+        && (out.report.status == ServiceCheckStatus::IpTcpBlocked
+            || out.used_cf_edge
+            || out.edge_ip_override.is_some()
+            || out.report.proxy_node_id.is_some()
+            || (out.report.category == "telegram"
+                && out.report.winning_method == Some(DomainStrategyMethod::TelegramWs)))
+    {
+        state.whitelist_blocked = true;
+    }
+    if out.used_cf_edge {
+        state.whitelist_blocked = true;
+        if state.whitelist_bypass.is_none() {
+            if let (Some(ip), port) = (
+                out.edge_ip_override,
+                out.port_override.unwrap_or(out.report.port),
+            ) {
+                state.whitelist_bypass =
+                    Some(format!("cf_clean_edge:{}", SocketAddr::new(ip, port)));
+            } else {
+                state.whitelist_bypass = Some("cf_clean_edge".to_string());
+            }
+        }
+    } else if let Some(ip) = out.edge_ip_override {
+        if state.whitelist_bypass.is_none() {
+            let port = out.port_override.unwrap_or(out.report.port);
+            state.whitelist_bypass = Some(format!("edge:{}", SocketAddr::new(ip, port)));
+        }
+    } else if out.report.status == ServiceCheckStatus::OkWithDesync
+        && out
+            .report
+            .detail
+            .as_deref()
+            .is_some_and(|d| d.contains("CF Proxy"))
+    {
+        state.whitelist_blocked = true;
+        state
+            .whitelist_bypass
+            .get_or_insert_with(|| "telegram_cf_proxy".to_string());
+    }
+
+    match out.report.root_cause {
+        BlockRootCause::DnsPoisoned => {
+            state.tspu_blocked = true;
+            state
+                .tspu_kind
+                .get_or_insert_with(|| "dns_poison".to_string());
+        }
+        BlockRootCause::PathDpiTls => {
+            state.tspu_blocked = true;
+            state.tspu_kind.get_or_insert_with(|| "tls_sni".to_string());
+        }
+        BlockRootCause::PathDpi16kThrottle => {
+            state.tspu_blocked = true;
+            state
+                .tspu_kind
+                .get_or_insert_with(|| "throttle_16k".to_string());
+        }
+        BlockRootCause::PathIpBlocked => {
+            if whitelist_active {
+                state.whitelist_blocked = true;
+            } else {
+                state.tspu_blocked = true;
+                state
+                    .tspu_kind
+                    .get_or_insert_with(|| "ip_block".to_string());
+            }
+        }
+        BlockRootCause::PathCertMitm => {
+            state.tspu_blocked = true;
+            state
+                .tspu_kind
+                .get_or_insert_with(|| "cert_mitm".to_string());
+        }
+        BlockRootCause::ServiceGeoBlocked => {
+            state.target_site_blocked = true;
+            state
+                .target_site_kind
+                .get_or_insert_with(|| "geo_block".to_string());
+        }
+        BlockRootCause::ServiceWafChallenge => {
+            state.target_site_blocked = true;
+            state
+                .target_site_kind
+                .get_or_insert_with(|| "waf_challenge".to_string());
+        }
+        BlockRootCause::BothPathAndService => {
+            state.tspu_blocked = true;
+            state.tspu_kind.get_or_insert_with(|| "tls_sni".to_string());
+            state.target_site_blocked = true;
+            state
+                .target_site_kind
+                .get_or_insert_with(|| "geo_block".to_string());
+        }
+        BlockRootCause::None | BlockRootCause::ServiceOutage | BlockRootCause::NetworkOffline => {}
+    }
+
+    if let Some(strat) = out.outer_desync.or(out.combo_desync) {
+        state.tspu_blocked = true;
+        state.tspu_kind.get_or_insert_with(|| "tls_sni".to_string());
+        state.tspu_bypass = Some(strategy_name(strat).to_string());
+    } else if out.report.status == ServiceCheckStatus::OkWithDesync {
+        if let Some(ref best) = out.report.best_desync {
+            if parse_desync_strategy_name(best).is_some() {
+                state.tspu_blocked = true;
+                state.tspu_kind.get_or_insert_with(|| "tls_sni".to_string());
+                state.tspu_bypass.get_or_insert_with(|| best.clone());
+            }
+        }
+    }
+
+    if matches!(
+        out.report.status,
+        ServiceCheckStatus::OkViaProxy | ServiceCheckStatus::OkViaRelay
+    ) {
+        if let Some(ref nid) = out.report.proxy_node_id {
+            let prefix = if out.report.status == ServiceCheckStatus::OkViaRelay {
+                "wss_relay"
+            } else {
+                "proxy"
+            };
+            if state.target_site_blocked && state.target_site_bypass.is_none() {
+                state.target_site_bypass = Some(format!("{prefix}:{nid}"));
+            }
+            if state.whitelist_blocked && state.whitelist_bypass.is_none() {
+                state.whitelist_bypass = Some(format!("{prefix}:{nid}"));
+            }
+            if state.tspu_blocked && state.tspu_bypass.is_none() {
+                state.tspu_bypass = Some(format!("{prefix}:{nid}"));
+            }
+        }
+    }
+
+    state.unlocked = is_passing;
+    out.report.lock_diagnosis = Some(state);
+}
+
+fn format_lock_stack_detail(state: &LockLayerState, base_label: &str, rtt_ms: u32) -> String {
+    let mut parts = Vec::with_capacity(3);
+    if state.whitelist_blocked {
+        let how = state.whitelist_bypass.as_deref().unwrap_or("edge");
+        parts.push(format!("L1 whitelist→{how}"));
+    }
+    if state.tspu_blocked {
+        let how = state.tspu_bypass.as_deref().unwrap_or("desync");
+        parts.push(format!("L2 tspu→{how}"));
+    }
+    if state.target_site_blocked {
+        let how = state.target_site_bypass.as_deref().unwrap_or(base_label);
+        parts.push(format!("L3 site→{how}"));
+    }
+    if parts.is_empty() {
+        format!("{base_label} ({rtt_ms} ms)")
+    } else {
+        format!("{} ({rtt_ms} ms)", parts.join(" + "))
+    }
+}
+
 fn build_summary_with_smart_dns_and_penalties(
     base_internet_ok: bool,
+    working_doh_servers: Vec<String>,
+    quic_blocked: bool,
+    targets: &[ServiceTargetReport],
+    working_smart_dns: Vec<String>,
+    penalized: &BTreeMap<String, Vec<String>>,
+) -> AvailabilityDiagSummary {
+    build_summary_with_context(
+        base_internet_ok,
+        false,
+        working_doh_servers,
+        quic_blocked,
+        targets,
+        working_smart_dns,
+        penalized,
+    )
+}
+
+fn build_summary_with_context(
+    base_internet_ok: bool,
+    whitelist_active: bool,
     working_doh_servers: Vec<String>,
     quic_blocked: bool,
     targets: &[ServiceTargetReport],
@@ -3661,6 +4043,7 @@ fn build_summary_with_smart_dns_and_penalties(
     let mut direct_ok_count = 0u32;
     let mut bypass_ok_count = 0u32;
     let mut blocked_count = 0u32;
+    let mut layered_unlock_count = 0u32;
     let mut telegram_ip_blocked = false;
     let mut strat_wins: HashMap<&'static str, (u32, u64)> = HashMap::new();
     let mut cat_wins: HashMap<String, HashMap<&'static str, (u32, u64)>> = HashMap::new();
@@ -3670,6 +4053,12 @@ fn build_summary_with_smart_dns_and_penalties(
     let mut telegram_ws_passing = false;
 
     for t in targets {
+        if t.lock_diagnosis
+            .as_ref()
+            .is_some_and(|l| l.unlocked && l.is_multi_layer())
+        {
+            layered_unlock_count += 1;
+        }
         match t.status {
             ServiceCheckStatus::OkDirect => direct_ok_count += 1,
             ServiceCheckStatus::OkWithDesync
@@ -3816,6 +4205,28 @@ fn build_summary_with_smart_dns_and_penalties(
                     }
                 }
             };
+            let active_layers = t
+                .lock_diagnosis
+                .as_ref()
+                .map(|l| l.active_layers())
+                .unwrap_or_default();
+            let outer_desync_mode = t
+                .lock_diagnosis
+                .as_ref()
+                .and_then(|l| l.tspu_bypass.as_deref())
+                .and_then(parse_desync_strategy_name)
+                .map(strategy_to_desync_mode)
+                .filter(|_| {
+                    matches!(
+                        method,
+                        DomainStrategyMethod::UserProxy | DomainStrategyMethod::WssRelay
+                    )
+                });
+            let (edge_ip_override, edge_port_override) = t
+                .lock_diagnosis
+                .as_ref()
+                .map(|l| parse_edge_override_from_bypass(l.whitelist_bypass.as_deref()))
+                .unwrap_or((None, None));
             let binding = ResolvedDomainStrategy {
                 method,
                 root_cause: t.root_cause,
@@ -3826,6 +4237,10 @@ fn build_summary_with_smart_dns_and_penalties(
                 proxy_node_id: t.proxy_node_id.clone(),
                 rtt_ms: t.tls_rtt_ms.or(t.tcp_rtt_ms),
                 detail: t.detail.clone(),
+                active_layers,
+                outer_desync_mode,
+                edge_ip_override,
+                edge_port_override,
             };
             if is_ok
                 && matches!(
@@ -3901,6 +4316,8 @@ fn build_summary_with_smart_dns_and_penalties(
         || !resolved_service_strategies.is_empty() && bypass_ok_count > 0
     {
         "desync_recommended"
+    } else if whitelist_active && bypass_ok_count == 0 {
+        "whitelist_restricted"
     } else if telegram_ip_blocked && blocked_count == 0 {
         "telegram_ip_blocked"
     } else if blocked_count > 0 {
@@ -3912,6 +4329,7 @@ fn build_summary_with_smart_dns_and_penalties(
 
     AvailabilityDiagSummary {
         base_internet_ok: effective_base_internet_ok,
+        whitelist_active,
         working_doh_servers,
         quic_blocked,
         telegram_ip_blocked,
@@ -3922,6 +4340,7 @@ fn build_summary_with_smart_dns_and_penalties(
         direct_ok_count,
         bypass_ok_count,
         blocked_count,
+        layered_unlock_count,
         verdict_code,
         resolved_service_strategies,
         working_smart_dns,
@@ -4119,7 +4538,31 @@ async fn run_diagnostic_stages(
             }
         },
     );
-    let base_internet_ok = yaru_ok || cf_204_ok || gstatic_ok || !working_doh.is_empty();
+    let foreign_ok = !working_doh.is_empty() || cf_204_ok || gstatic_ok;
+    let domestic_tcp_ok = if !foreign_ok && !yaru_ok {
+        connect_tcp_protected(
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(77, 88, 55, 242)), 443),
+            Duration::from_millis(1600),
+            protector.as_ref(),
+            true,
+        )
+        .await
+        .is_ok()
+    } else {
+        false
+    };
+    let whitelist_active = !foreign_ok && (yaru_ok || domestic_tcp_ok);
+    let base_internet_ok = foreign_ok || yaru_ok || domestic_tcp_ok;
+    if whitelist_active {
+        emit_stage_progress(
+            &progress,
+            "doh",
+            12,
+            started,
+            None,
+            Some("Whitelist mode detected — foreign IPs restricted"),
+        );
+    }
 
     let specs: Vec<DynTargetSpec> = if !req.domain_profiles.is_empty() {
         let built = build_targets_from_domain_profiles(&req.domain_profiles, req.mode);
@@ -4259,6 +4702,8 @@ async fn run_diagnostic_stages(
                 let mut preferred_ext_id: Option<String> = None;
                 let mut explicit_desync: Option<TcpDesyncMode> = None;
                 let mut learned_desync: Option<TcpDesyncMode> = None;
+                let mut learned_outer_desync: Option<DesyncStrategy> = None;
+                let mut learned_edge_override: Option<SocketAddr> = None;
                 let mut prefer_telegram_ws = false;
                 if let Some(rule) = matching_rule {
                     match &rule.action {
@@ -4274,6 +4719,19 @@ async fn run_diagnostic_stages(
                                 .get(&spec.host)
                                 .or(rule.resolved_binding.as_ref())
                             {
+                                learned_outer_desync =
+                                    rb.outer_desync_mode.map(|m| resolve_strategy(m, None));
+                                learned_edge_override = rb
+                                    .edge_ip_override
+                                    .as_deref()
+                                    .and_then(|s| s.parse::<IpAddr>().ok())
+                                    .filter(|ip| !is_private_or_lan_ip(*ip))
+                                    .map(|ip| {
+                                        SocketAddr::new(
+                                            ip,
+                                            rb.edge_port_override.unwrap_or(spec.port),
+                                        )
+                                    });
                                 match rb.method {
                                     DomainStrategyMethod::UserProxy
                                     | DomainStrategyMethod::WssRelay => {
@@ -4322,7 +4780,12 @@ async fn run_diagnostic_stages(
                     }
                     for n in &ext_nodes {
                         if n.enabled && ordered_nodes.iter().all(|o| o.id != n.id) {
-                            let is_relay = matches!(n.kind, NodeKind::WssRelay(_));
+                            let is_relay = matches!(
+                                n.kind,
+                                NodeKind::WssRelay(_)
+                                    | NodeKind::XhttpRelay(_)
+                                    | NodeKind::XdriveRelay(_)
+                            );
                             let is_proxy = matches!(
                                 n.kind,
                                 NodeKind::Socks5(_)
@@ -4335,18 +4798,70 @@ async fn run_diagnostic_stages(
                         }
                     }
                     for node in ordered_nodes {
-                        if let Ok((rtt_ms, used_relay)) = probe_target_via_external_node(
+                        if let Ok(ext_ok) = probe_target_via_external_node_layered(
                             node,
                             secrets,
                             &doh_tuples,
+                            &req.compat_profile,
                             &spec.host,
                             spec.port,
                             &l7,
-                            Duration::from_millis(2200),
-                            protector.as_ref(),
+                            learned_outer_desync,
+                            learned_edge_override,
+                            false,
+                            true,
+                            Duration::from_millis(2400),
+                            Arc::clone(&protector),
                         )
                         .await
                         {
+                            let used_relay = ext_ok.used_relay;
+                            let rtt_ms = ext_ok.rtt_ms;
+                            let mut state = out.report.lock_diagnosis.clone().unwrap_or_default();
+                            if whitelist_active
+                                || ext_ok.used_cf_edge
+                                || ext_ok.used_edge_ip.is_some()
+                            {
+                                state.whitelist_blocked = true;
+                                if let (Some(eip), Some(eport)) =
+                                    (ext_ok.used_edge_ip, ext_ok.used_edge_port)
+                                {
+                                    out.edge_ip_override = Some(eip);
+                                    out.port_override = Some(eport);
+                                    out.used_cf_edge = ext_ok.used_cf_edge;
+                                    state.whitelist_bypass = Some(format!(
+                                        "{}:{}",
+                                        if ext_ok.used_cf_edge {
+                                            "cf_clean_edge"
+                                        } else {
+                                            "edge"
+                                        },
+                                        SocketAddr::new(eip, eport)
+                                    ));
+                                }
+                            }
+                            if let Some(outer_strat) = ext_ok.used_outer_desync {
+                                state.tspu_blocked = true;
+                                state.tspu_kind.get_or_insert_with(|| "tls_sni".to_string());
+                                state.tspu_bypass = Some(strategy_name(outer_strat).to_string());
+                                out.outer_desync = Some(outer_strat);
+                            }
+                            let prefix = if used_relay { "wss_relay" } else { "proxy" };
+                            if matches!(
+                                out.report.status,
+                                ServiceCheckStatus::GeoBlocked
+                                    | ServiceCheckStatus::WafBlocked
+                                    | ServiceCheckStatus::BothPathAndGeoBlocked
+                            ) || state.target_site_blocked
+                            {
+                                state.target_site_blocked = true;
+                                state
+                                    .target_site_kind
+                                    .get_or_insert_with(|| "geo_block".to_string());
+                                state.target_site_bypass = Some(format!("{prefix}:{}", node.id));
+                            }
+                            state.unlocked = true;
+                            out.report.lock_diagnosis = Some(state.clone());
                             out.report.status = if used_relay {
                                 ServiceCheckStatus::OkViaRelay
                             } else {
@@ -4360,12 +4875,8 @@ async fn run_diagnostic_stages(
                             out.report.proxy_node_id = Some(node.id.clone());
                             out.report.tls_rtt_ms = Some(rtt_ms);
                             out.report.best_desync = Some(node.name.clone());
-                            out.report.detail = Some(format!(
-                                "{} via {} ({} ms)",
-                                if used_relay { "WSS Relay" } else { "Proxy" },
-                                node.name,
-                                rtt_ms
-                            ));
+                            out.report.detail =
+                                Some(format_lock_stack_detail(&state, &node.name, rtt_ms));
                             solved = true;
                             break;
                         }
@@ -4495,13 +5006,19 @@ async fn run_diagnostic_stages(
             }
         }
 
+        for slot in &mut outcomes {
+            if let Some((_, out)) = slot.as_mut() {
+                ensure_report_lock_diagnosis(out, whitelist_active);
+            }
+        }
         let targets: Vec<ServiceTargetReport> = outcomes
             .into_iter()
             .flatten()
             .map(|(_, out)| out.report)
             .collect();
-        let summary = build_summary_with_smart_dns_and_penalties(
+        let summary = build_summary_with_context(
             base_internet_ok,
+            whitelist_active,
             working_doh_labels,
             false,
             &targets,
@@ -4813,28 +5330,12 @@ async fn run_diagnostic_stages(
         let mut wave2_set = JoinSet::new();
         for &idx in &pending_dpi_indices {
             if let Some((spec, out)) = outcomes[idx].as_ref() {
-                let mut wave2_list: Vec<DesyncStrategy> = WAVE2_STRATEGIES
-                    .iter()
-                    .copied()
-                    .filter(|s| {
-                        !is_strategy_penalized(
-                            &req.penalized_strategies,
-                            penalty_scope(spec),
-                            strategy_name(*s),
-                        )
-                    })
-                    .collect();
-                // Append penalized strategies only as last resort after all clean strategies
-                for &s in WAVE1_STRATEGIES.iter().chain(WAVE2_STRATEGIES.iter()) {
-                    if is_strategy_penalized(
-                        &req.penalized_strategies,
-                        penalty_scope(spec),
-                        strategy_name(s),
-                    ) && !wave2_list.contains(&s)
-                    {
-                        wave2_list.push(s);
-                    }
-                }
+                let wave2_list = order_wave2_by_family_health(
+                    &WAVE2_STRATEGIES,
+                    &out.report.strategies,
+                    &req.penalized_strategies,
+                    penalty_scope(spec),
+                );
                 let spec_c = spec.clone();
                 let primary_ip = out.resolved_ip;
                 let ws_eps = out.ws_endpoints.clone();
@@ -4963,7 +5464,9 @@ async fn run_diagnostic_stages(
                 || !spec.is_tls
                 || !matches!(
                     out.report.status,
-                    ServiceCheckStatus::DpiTlsBlock | ServiceCheckStatus::DpiThrottle16k
+                    ServiceCheckStatus::DpiTlsBlock
+                        | ServiceCheckStatus::DpiThrottle16k
+                        | ServiceCheckStatus::IpTcpBlocked
                 )
             {
                 continue;
@@ -5037,7 +5540,10 @@ async fn run_diagnostic_stages(
                         }
                     }
                 }
-            } else if found_alt.is_none() && is_cloudflare_discord_eligible_host(&spec.host) {
+            } else if found_alt.is_none()
+                && (is_cloudflare_discord_eligible_host(&spec.host)
+                    || out.resolved_ip.is_some_and(is_cloudflare_ip))
+            {
                 let cf_edges = discover_reachable_cloudflare_edge(
                     out.resolved_ip,
                     &CLOUDFLARE_ALT_HTTPS_PORTS,
@@ -5055,6 +5561,8 @@ async fn run_diagnostic_stages(
                     )
                     .await
                     {
+                        out.edge_ip_override = Some(edge.ip());
+                        out.used_cf_edge = true;
                         if edge.port() != spec.port {
                             out.port_override = Some(edge.port());
                             out.report.port = edge.port();
@@ -5271,7 +5779,8 @@ async fn run_diagnostic_stages(
         }
     }
 
-    // Stage 5: Geo-Block / WAF / IP-Block / Combo bypass (User Proxy -> WSS Relay)
+    // Stage 5: 3-Layer Lock-Picker — compose external Proxy / WSS Relay (Layer 3)
+    // atop clean-edge IP/port override (Layer 1) and outer DPI desync cascade (Layer 2).
     let working_smart_dns_labels: Vec<String> = Vec::new();
     let geo_indices: Vec<usize> = outcomes
         .iter()
@@ -5286,7 +5795,19 @@ async fn run_diagnostic_stages(
                         | ServiceCheckStatus::OkViaProxy
                         | ServiceCheckStatus::OkViaRelay
                 );
-                (!is_passing && out.needs_geo_ip_bypass && spec.is_tls).then_some(idx)
+                let eligible_status = out.needs_geo_ip_bypass
+                    || whitelist_active
+                    || matches!(
+                        out.report.status,
+                        ServiceCheckStatus::IpTcpBlocked
+                            | ServiceCheckStatus::DpiTlsBlock
+                            | ServiceCheckStatus::DpiThrottle16k
+                            | ServiceCheckStatus::DnsBlocked
+                            | ServiceCheckStatus::GeoBlocked
+                            | ServiceCheckStatus::WafBlocked
+                            | ServiceCheckStatus::BothPathAndGeoBlocked
+                    );
+                (!is_passing && eligible_status && spec.is_tls).then_some(idx)
             })
         })
         .collect();
@@ -5303,7 +5824,7 @@ async fn run_diagnostic_stages(
             84,
             started,
             None,
-            Some("Testing external proxies and relays"),
+            Some("Composing layered bypass (L1 edge + L2 desync + L3 node)"),
         );
 
         let doh_tuples: Vec<(SocketAddr, &str, &str)> = working_doh
@@ -5316,6 +5837,9 @@ async fn run_diagnostic_stages(
         ext_nodes.sort_by_key(|n| n.priority);
 
         for &idx in &geo_indices {
+            if cancel.load(Ordering::Relaxed) {
+                break;
+            }
             let Some((spec, out)) = outcomes[idx].as_mut() else {
                 continue;
             };
@@ -5333,11 +5857,16 @@ async fn run_diagnostic_stages(
                     check_geo_block: false,
                     check_body_20kb: spec.check_body_probe,
                 });
+                let mut saw_outer_dpi = false;
+                let mut saw_target_block: Option<&'static str> = None;
                 for node in &ext_nodes {
-                    if !node.enabled {
+                    if !node.enabled || cancel.load(Ordering::Relaxed) {
                         continue;
                     }
-                    let is_relay = matches!(node.kind, NodeKind::WssRelay(_));
+                    let is_relay = matches!(
+                        node.kind,
+                        NodeKind::WssRelay(_) | NodeKind::XhttpRelay(_) | NodeKind::XdriveRelay(_)
+                    );
                     let is_proxy = matches!(
                         node.kind,
                         NodeKind::Socks5(_) | NodeKind::HttpProxy(_) | NodeKind::HttpsProxy(_)
@@ -5348,48 +5877,156 @@ async fn run_diagnostic_stages(
                     {
                         continue;
                     }
-                    if let Ok((rtt_ms, used_relay)) = probe_target_via_external_node(
+                    match probe_target_via_external_node_layered(
                         node,
                         secrets,
                         &doh_tuples,
+                        &req.compat_profile,
                         &spec.host,
                         spec.port,
                         &l7,
-                        Duration::from_millis(2400),
-                        protector.as_ref(),
+                        None,
+                        None,
+                        true,
+                        true,
+                        Duration::from_millis(2600),
+                        Arc::clone(&protector),
                     )
                     .await
                     {
-                        out.report.status = if used_relay {
-                            ServiceCheckStatus::OkViaRelay
-                        } else {
-                            ServiceCheckStatus::OkViaProxy
-                        };
-                        out.report.winning_method = Some(if used_relay {
-                            DomainStrategyMethod::WssRelay
-                        } else {
-                            DomainStrategyMethod::UserProxy
-                        });
-                        out.report.proxy_node_id = Some(node.id.clone());
-                        out.report.tls_rtt_ms = Some(rtt_ms);
-                        out.report.best_desync = Some(node.name.clone());
-                        out.report.detail = Some(format!(
-                            "{} via {} ({} ms)",
-                            if used_relay { "WSS Relay" } else { "Proxy" },
-                            node.name,
-                            rtt_ms
-                        ));
-                        emit_target_progress(
-                            &progress,
-                            "external_nodes",
-                            88,
-                            started,
-                            spec,
-                            "ok_desync",
-                            &out.report,
-                        );
-                        break;
+                        Ok(ext_ok) => {
+                            let used_relay = ext_ok.used_relay;
+                            let rtt_ms = ext_ok.rtt_ms;
+                            let mut state = out.report.lock_diagnosis.clone().unwrap_or_default();
+                            if whitelist_active
+                                || out.report.status == ServiceCheckStatus::IpTcpBlocked
+                                || out.used_cf_edge
+                                || ext_ok.used_cf_edge
+                                || ext_ok.used_edge_ip.is_some()
+                            {
+                                state.whitelist_blocked = true;
+                                if let (Some(eip), Some(eport)) =
+                                    (ext_ok.used_edge_ip, ext_ok.used_edge_port)
+                                {
+                                    out.edge_ip_override = Some(eip);
+                                    out.port_override = Some(eport);
+                                    out.used_cf_edge = ext_ok.used_cf_edge;
+                                    state.whitelist_bypass = Some(format!(
+                                        "{}:{}",
+                                        if ext_ok.used_cf_edge {
+                                            "cf_clean_edge"
+                                        } else {
+                                            "edge"
+                                        },
+                                        SocketAddr::new(eip, eport)
+                                    ));
+                                }
+                            }
+                            if saw_outer_dpi
+                                || out.combo_desync.is_some()
+                                || ext_ok.used_outer_desync.is_some()
+                                || matches!(
+                                    out.report.status,
+                                    ServiceCheckStatus::DpiTlsBlock
+                                        | ServiceCheckStatus::DpiThrottle16k
+                                        | ServiceCheckStatus::BothPathAndGeoBlocked
+                                )
+                            {
+                                state.tspu_blocked = true;
+                                state.tspu_kind.get_or_insert_with(|| {
+                                    if out.report.status == ServiceCheckStatus::DpiThrottle16k {
+                                        "throttle_16k".to_string()
+                                    } else {
+                                        "tls_sni".to_string()
+                                    }
+                                });
+                                if let Some(outer_strat) = ext_ok.used_outer_desync {
+                                    out.outer_desync = Some(outer_strat);
+                                    state.tspu_bypass =
+                                        Some(strategy_name(outer_strat).to_string());
+                                } else if let Some(combo) = out.combo_desync {
+                                    state.tspu_bypass = Some(strategy_name(combo).to_string());
+                                }
+                            }
+                            let prefix = if used_relay { "wss_relay" } else { "proxy" };
+                            if let Some(kind) = saw_target_block {
+                                state.target_site_blocked = true;
+                                state.target_site_kind = Some(kind.to_string());
+                                state.target_site_bypass = Some(format!("{prefix}:{}", node.id));
+                            } else if matches!(
+                                out.report.status,
+                                ServiceCheckStatus::GeoBlocked
+                                    | ServiceCheckStatus::WafBlocked
+                                    | ServiceCheckStatus::BothPathAndGeoBlocked
+                            ) {
+                                state.target_site_blocked = true;
+                                state.target_site_kind.get_or_insert_with(|| {
+                                    if out.report.status == ServiceCheckStatus::WafBlocked {
+                                        "waf_challenge".to_string()
+                                    } else {
+                                        "geo_block".to_string()
+                                    }
+                                });
+                                state.target_site_bypass = Some(format!("{prefix}:{}", node.id));
+                            }
+                            state.unlocked = true;
+                            out.report.lock_diagnosis = Some(state.clone());
+                            out.report.status = if used_relay {
+                                ServiceCheckStatus::OkViaRelay
+                            } else {
+                                ServiceCheckStatus::OkViaProxy
+                            };
+                            out.report.winning_method = Some(if used_relay {
+                                DomainStrategyMethod::WssRelay
+                            } else {
+                                DomainStrategyMethod::UserProxy
+                            });
+                            out.report.proxy_node_id = Some(node.id.clone());
+                            out.report.tls_rtt_ms = Some(rtt_ms);
+                            out.report.best_desync = Some(node.name.clone());
+                            out.report.detail =
+                                Some(format_lock_stack_detail(&state, &node.name, rtt_ms));
+                            emit_target_progress(
+                                &progress,
+                                "external_nodes",
+                                88,
+                                started,
+                                spec,
+                                "ok_desync",
+                                &out.report,
+                            );
+                            break;
+                        }
+                        Err(ExternalProbeError::OuterTlsOrDpi(_)) => {
+                            saw_outer_dpi = true;
+                        }
+                        Err(ExternalProbeError::InnerGeoBlocked(_)) => {
+                            saw_target_block = Some("geo_block");
+                        }
+                        Err(ExternalProbeError::InnerWafBlocked(_)) => {
+                            saw_target_block = Some("waf_challenge");
+                        }
+                        Err(
+                            ExternalProbeError::OuterUnreachable(_)
+                            | ExternalProbeError::InnerOther(_),
+                        ) => {}
                     }
+                }
+                if !matches!(
+                    out.report.status,
+                    ServiceCheckStatus::OkViaProxy | ServiceCheckStatus::OkViaRelay
+                ) && (saw_outer_dpi || saw_target_block.is_some())
+                {
+                    let mut state = out.report.lock_diagnosis.clone().unwrap_or_default();
+                    if saw_outer_dpi {
+                        state.tspu_blocked = true;
+                        state.tspu_kind.get_or_insert_with(|| "tls_sni".to_string());
+                    }
+                    if let Some(kind) = saw_target_block {
+                        state.target_site_blocked = true;
+                        state.target_site_kind = Some(kind.to_string());
+                    }
+                    out.report.lock_diagnosis = Some(state);
                 }
             }
         }
@@ -5416,6 +6053,11 @@ async fn run_diagnostic_stages(
         }
     }
 
+    for slot in &mut outcomes {
+        if let Some((_, out)) = slot.as_mut() {
+            ensure_report_lock_diagnosis(out, whitelist_active);
+        }
+    }
     let targets: Vec<ServiceTargetReport> = outcomes
         .into_iter()
         .flatten()
@@ -5425,8 +6067,9 @@ async fn run_diagnostic_stages(
     // Absence of a verified response cannot prove a network-wide UDP restriction.
     let quic_blocked = false;
 
-    let summary = build_summary_with_smart_dns_and_penalties(
+    let summary = build_summary_with_context(
         base_internet_ok,
+        whitelist_active,
         working_doh_labels,
         quic_blocked,
         &targets,
@@ -5659,6 +6302,7 @@ mod tests {
                 smart_dns_id: None,
                 backup_smart_dns_id: None,
                 proxy_node_id: None,
+                lock_diagnosis: None,
             },
             ServiceTargetReport {
                 id: "tg_ip".to_string(),
@@ -5690,6 +6334,7 @@ mod tests {
                 smart_dns_id: None,
                 backup_smart_dns_id: None,
                 proxy_node_id: None,
+                lock_diagnosis: None,
             },
         ];
 
@@ -5841,6 +6486,7 @@ mod tests {
                 smart_dns_id: None,
                 backup_smart_dns_id: None,
                 proxy_node_id: None,
+                lock_diagnosis: None,
             },
             ServiceTargetReport {
                 id: "dc".to_string(),
@@ -5878,6 +6524,7 @@ mod tests {
                 smart_dns_id: None,
                 backup_smart_dns_id: None,
                 proxy_node_id: None,
+                lock_diagnosis: None,
             },
         ];
 
@@ -5940,6 +6587,7 @@ mod tests {
             smart_dns_id: None,
             backup_smart_dns_id: None,
             proxy_node_id: None,
+            lock_diagnosis: None,
         };
         let summary = build_summary(true, vec![], false, &[ws_target]);
         assert_eq!(
@@ -6054,6 +6702,7 @@ mod tests {
                 smart_dns_id: None,
                 backup_smart_dns_id: None,
                 proxy_node_id: None,
+                lock_diagnosis: None,
             },
             ServiceTargetReport {
                 id: "telegram_ws2".to_string(),
@@ -6085,6 +6734,7 @@ mod tests {
                 smart_dns_id: None,
                 backup_smart_dns_id: None,
                 proxy_node_id: None,
+                lock_diagnosis: None,
             },
         ];
 
@@ -6256,6 +6906,7 @@ mod tests {
                 smart_dns_id: None,
                 backup_smart_dns_id: None,
                 proxy_node_id: Some("proxy-1".to_string()),
+                lock_diagnosis: None,
             },
             ServiceTargetReport {
                 id: "claude".to_string(),
@@ -6287,6 +6938,7 @@ mod tests {
                 smart_dns_id: None,
                 backup_smart_dns_id: None,
                 proxy_node_id: Some("relay-1".to_string()),
+                lock_diagnosis: None,
             },
             ServiceTargetReport {
                 id: "gemini".to_string(),
@@ -6318,6 +6970,7 @@ mod tests {
                 smart_dns_id: None,
                 backup_smart_dns_id: None,
                 proxy_node_id: None,
+                lock_diagnosis: None,
             },
         ];
 
@@ -6384,6 +7037,7 @@ mod tests {
                 smart_dns_id: None,
                 backup_smart_dns_id: None,
                 proxy_node_id: None,
+                lock_diagnosis: None,
             },
             ServiceTargetReport {
                 id: "pack_base_youtube_2".to_string(),
@@ -6421,6 +7075,7 @@ mod tests {
                 smart_dns_id: None,
                 backup_smart_dns_id: None,
                 proxy_node_id: None,
+                lock_diagnosis: None,
             },
         ];
 
@@ -6484,6 +7139,7 @@ mod tests {
                 smart_dns_id: None,
                 backup_smart_dns_id: None,
                 proxy_node_id: None,
+                lock_diagnosis: None,
             };
 
         // Case 1: www.youtube.com OK_DIRECT, youtubei.googleapis.com DpiTlsBlock, i.ytimg.com OK_DIRECT
@@ -6729,5 +7385,187 @@ mod tests {
             "ya.ru",
             &[200, 204, 301, 302, 303, 307, 308]
         ));
+    }
+
+    #[test]
+    fn three_layer_lock_picker_summary_preserves_all_layers_and_whitelist_verdict() {
+        let mut target = ServiceTargetReport {
+            id: "chatgpt_api".to_string(),
+            category: "chatgpt".to_string(),
+            label: "ChatGPT".to_string(),
+            host: "api.openai.com".to_string(),
+            port: 2053,
+            status: ServiceCheckStatus::OkViaRelay,
+            resolved_ip: Some("172.67.0.1".to_string()),
+            dns_ms: Some(25),
+            dns_hijacked: false,
+            tcp_ok: true,
+            tcp_rtt_ms: Some(40),
+            tls_ok: Some(true),
+            tls_rtt_ms: Some(180),
+            http_status: Some(401),
+            http_dpi_redirect: false,
+            body_probe_kb: Some(1),
+            quic_ok: None,
+            quic_probes: Vec::new(),
+            quic_rtt_ms: None,
+            best_desync: Some("CF Relay".to_string()),
+            strategies: Vec::new(),
+            detail: None,
+            profile_id: Some("pack_ai".to_string()),
+            service_id: Some("chatgpt".to_string()),
+            root_cause: BlockRootCause::BothPathAndService,
+            winning_method: Some(DomainStrategyMethod::WssRelay),
+            smart_dns_id: None,
+            backup_smart_dns_id: None,
+            proxy_node_id: Some("relay-1".to_string()),
+            lock_diagnosis: Some(LockLayerState {
+                whitelist_blocked: true,
+                whitelist_bypass: Some("cf_clean_edge:172.67.0.1:2053".to_string()),
+                tspu_blocked: true,
+                tspu_kind: Some("tls_sni".to_string()),
+                tspu_bypass: Some("early_name_hold".to_string()),
+                target_site_blocked: true,
+                target_site_kind: Some("geo_block".to_string()),
+                target_site_bypass: Some("wss_relay:relay-1".to_string()),
+                unlocked: true,
+            }),
+        };
+        target.detail = target
+            .lock_diagnosis
+            .as_ref()
+            .map(|l| format_lock_stack_detail(l, "CF Relay", 180));
+
+        let summary = build_summary_with_context(
+            true,
+            true,
+            Vec::new(),
+            false,
+            &[target],
+            Vec::new(),
+            &BTreeMap::new(),
+        );
+        assert!(summary.whitelist_active);
+        assert_eq!(summary.layered_unlock_count, 1);
+        let Some(binding) = summary.resolved_service_strategies.get("pack_ai:chatgpt") else {
+            panic!("binding present");
+        };
+        assert_eq!(binding.method, DomainStrategyMethod::WssRelay);
+        assert_eq!(
+            binding.outer_desync_mode,
+            Some(TcpDesyncMode::EarlyNameHold)
+        );
+        assert_eq!(binding.edge_ip_override.as_deref(), Some("172.67.0.1"));
+        assert_eq!(binding.edge_port_override, Some(2053));
+        assert_eq!(
+            binding.active_layers,
+            vec![
+                bootfi_model::LockLayer::Whitelist,
+                bootfi_model::LockLayer::Tspu,
+                bootfi_model::LockLayer::TargetSite,
+            ]
+        );
+
+        let blocked_wl = ServiceTargetReport {
+            id: "yt".to_string(),
+            category: "youtube".to_string(),
+            label: "YouTube".to_string(),
+            host: "www.youtube.com".to_string(),
+            port: 443,
+            status: ServiceCheckStatus::IpTcpBlocked,
+            resolved_ip: None,
+            dns_ms: None,
+            dns_hijacked: false,
+            tcp_ok: false,
+            tcp_rtt_ms: None,
+            tls_ok: Some(false),
+            tls_rtt_ms: None,
+            http_status: None,
+            http_dpi_redirect: false,
+            body_probe_kb: None,
+            quic_ok: None,
+            quic_probes: Vec::new(),
+            quic_rtt_ms: None,
+            best_desync: None,
+            strategies: Vec::new(),
+            detail: None,
+            profile_id: Some("pack_base".to_string()),
+            service_id: Some("youtube".to_string()),
+            root_cause: BlockRootCause::PathIpBlocked,
+            winning_method: None,
+            smart_dns_id: None,
+            backup_smart_dns_id: None,
+            proxy_node_id: None,
+            lock_diagnosis: None,
+        };
+        let wl_summary = build_summary_with_context(
+            true,
+            true,
+            Vec::new(),
+            false,
+            &[blocked_wl],
+            Vec::new(),
+            &BTreeMap::new(),
+        );
+        assert!(wl_summary.whitelist_active);
+        assert_eq!(wl_summary.verdict_code, "whitelist_restricted");
+        assert_eq!(wl_summary.layered_unlock_count, 0);
+    }
+
+    #[test]
+    fn parse_edge_override_rejects_private_addresses() {
+        assert_eq!(
+            parse_edge_override_from_bypass(Some("cf_clean_edge:172.67.0.1:2053")),
+            (Some("172.67.0.1".to_string()), Some(2053))
+        );
+        assert_eq!(
+            parse_edge_override_from_bypass(Some("edge:192.168.1.5:443")),
+            (None, None)
+        );
+        assert_eq!(
+            parse_edge_override_from_bypass(Some("cf_clean_edge:127.0.0.1:443")),
+            (None, None)
+        );
+    }
+
+    #[test]
+    fn order_wave2_prioritizes_unfailed_strategy_families() {
+        let wave1_results = vec![
+            StrategyProbeResult {
+                strategy: "raw_oob".to_string(),
+                ok: false,
+                body_ok: Some(false),
+                tls_rtt_ms: None,
+                error: Some("reset".to_string()),
+            },
+            StrategyProbeResult {
+                strategy: "split1_oob_sni".to_string(),
+                ok: false,
+                body_ok: Some(false),
+                tls_rtt_ms: None,
+                error: Some("reset".to_string()),
+            },
+        ];
+        let mut penalized = BTreeMap::new();
+        penalized.insert("youtube".to_string(), vec!["early_two_hold".to_string()]);
+        let ordered =
+            order_wave2_by_family_health(&WAVE2_STRATEGIES, &wave1_results, &penalized, "youtube");
+        let micro_pos = ordered
+            .iter()
+            .position(|&s| s == DesyncStrategy::TlsRecMicro8)
+            .unwrap_or(usize::MAX);
+        let oob_pos = ordered
+            .iter()
+            .position(|&s| s == DesyncStrategy::EarlyTwoOob)
+            .unwrap_or(usize::MAX);
+        let pen_pos = ordered
+            .iter()
+            .position(|&s| s == DesyncStrategy::EarlyTwoHold)
+            .unwrap_or(0);
+        assert!(
+            micro_pos < oob_pos,
+            "expected MicroRecord before failed Oob"
+        );
+        assert!(oob_pos < pen_pos, "expected penalized strategy last");
     }
 }

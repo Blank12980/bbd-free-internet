@@ -263,6 +263,8 @@ object DiagnosticReportBuilder {
         is NodeKind.HttpProxy -> "http_proxy"
         is NodeKind.HttpsProxy -> "https_proxy"
         is NodeKind.WssRelay -> "wss_relay"
+        is NodeKind.XhttpRelay -> "xhttp_relay"
+        is NodeKind.XdriveRelay -> "xdrive_relay"
     }
 
     private fun classifyNodeIdPrefix(nodeId: String): String = when {
@@ -270,6 +272,8 @@ object DiagnosticReportBuilder {
         nodeId.startsWith("compat") || nodeId.startsWith("local_compat") -> "local_compat"
         nodeId.startsWith("awg") -> "amnezia_wg"
         nodeId.startsWith("wg") -> "wireguard"
+        nodeId.startsWith("xhttp") -> "xhttp_relay"
+        nodeId.startsWith("xdrive") -> "xdrive_relay"
         nodeId.startsWith("wss") || nodeId.startsWith("relay") -> "wss_relay"
         nodeId.startsWith("socks") -> "socks5"
         nodeId.startsWith("https") -> "https_proxy"

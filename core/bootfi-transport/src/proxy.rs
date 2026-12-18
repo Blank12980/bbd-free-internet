@@ -1,7 +1,11 @@
 use crate::error::TransportError;
+use crate::local_compat::{
+    write_tcp_initial_with_strategy, DesyncFirstWriteStream, DesyncStrategy,
+};
 use crate::socket::{bind_udp_protected, connect_tcp_protected, SocketProtector};
 use crate::tls::{connect_tls_stream, TlsClientProfile};
 use base64::Engine as _;
+use bootfi_model::LocalCompatProfile;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -185,6 +189,30 @@ pub async fn http_connect(
     Ok(stream)
 }
 
+/// Opens a plain HTTP CONNECT tunnel (`RFC 9110 §9.3.6`) with optional DPI framing on the
+/// outer `CONNECT` request (`http_host_mix` + `strategy`).
+pub async fn http_connect_with_compat(
+    proxy_addr: SocketAddr,
+    target: &ProxyTarget,
+    auth: Option<ProxyAuth<'_>>,
+    compat: &LocalCompatProfile,
+    strategy: Option<DesyncStrategy>,
+    timeout: Duration,
+    protector: &dyn SocketProtector,
+) -> Result<TcpStream, TransportError> {
+    if let Some(a) = &auth {
+        if !a.allow_plaintext_auth {
+            return Err(TransportError::InvalidConfig(
+                "plaintext HTTP Proxy-Authorization blocked unless explicitly opted in".to_string(),
+            ));
+        }
+    }
+
+    let mut stream = connect_tcp_protected(proxy_addr, timeout, protector, true).await?;
+    perform_http_connect_with_compat(&mut stream, target, auth, compat, strategy, timeout).await?;
+    Ok(stream)
+}
+
 /// Opens a TLS-authenticated HTTPS CONNECT tunnel (verifying proxy cert + SNI).
 pub async fn https_connect(
     proxy_addr: SocketAddr,
@@ -201,6 +229,32 @@ pub async fn https_connect(
         username: u,
         password: p,
         allow_plaintext_auth: true, // Protected by outer TLS channel to the HTTPS proxy.
+    });
+    perform_http_connect(&mut tls_stream, target, auth_ref, timeout).await?;
+    Ok(tls_stream)
+}
+
+/// Opens a TLS-authenticated HTTPS CONNECT tunnel while applying non-root DPI desync framing
+/// to the **outer** TLS ClientHello toward the proxy server itself (Layer 2 under Layer 3).
+#[allow(clippy::too_many_arguments)]
+pub async fn https_connect_with_desync(
+    proxy_addr: SocketAddr,
+    sni_host: &str,
+    target: &ProxyTarget,
+    auth: Option<(&str, &str)>,
+    tls_profile: &TlsClientProfile,
+    compat: &LocalCompatProfile,
+    strategy: DesyncStrategy,
+    timeout: Duration,
+    protector: &dyn SocketProtector,
+) -> Result<TlsStream<DesyncFirstWriteStream>, TransportError> {
+    let tcp = connect_tcp_protected(proxy_addr, timeout, protector, true).await?;
+    let desync = DesyncFirstWriteStream::with_strategy(tcp, compat.clone(), strategy);
+    let mut tls_stream = connect_tls_stream(desync, sni_host, tls_profile, timeout).await?;
+    let auth_ref = auth.map(|(u, p)| ProxyAuth {
+        username: u,
+        password: p,
+        allow_plaintext_auth: true,
     });
     perform_http_connect(&mut tls_stream, target, auth_ref, timeout).await?;
     Ok(tls_stream)
@@ -425,6 +479,49 @@ fn decode_socks5_udp_packet(pkt: &[u8]) -> Result<(SocketAddr, usize), Transport
     Ok((SocketAddr::new(ip, port), pos + 2))
 }
 
+async fn perform_http_connect_with_compat(
+    stream: &mut TcpStream,
+    target: &ProxyTarget,
+    auth: Option<ProxyAuth<'_>>,
+    compat: &LocalCompatProfile,
+    strategy: Option<DesyncStrategy>,
+    timeout: Duration,
+) -> Result<(), TransportError> {
+    let req = format_http_connect_request(target, auth);
+    match strategy {
+        Some(strat) => {
+            let mut mixed = compat.clone();
+            mixed.http_host_mix = true;
+            tokio::time::timeout(
+                timeout,
+                write_tcp_initial_with_strategy(stream, req.as_bytes(), &mixed, Some(strat)),
+            )
+            .await
+            .map_err(|_| TransportError::Timeout("HTTP CONNECT write timed out".to_string()))??;
+        }
+        None => {
+            tokio::time::timeout(timeout, stream.write_all(req.as_bytes()))
+                .await
+                .map_err(|_| {
+                    TransportError::Timeout("HTTP CONNECT write timed out".to_string())
+                })??;
+        }
+    }
+    read_http_connect_response(stream, timeout).await
+}
+
+fn format_http_connect_request(target: &ProxyTarget, auth: Option<ProxyAuth<'_>>) -> String {
+    let host_port = target.host_port_string();
+    let mut req = format!("CONNECT {host_port} HTTP/1.1\r\nHost: {host_port}\r\n");
+    if let Some(a) = auth {
+        let token = base64::engine::general_purpose::STANDARD
+            .encode(format!("{}:{}", a.username, a.password));
+        req.push_str(&format!("Proxy-Authorization: Basic {token}\r\n"));
+    }
+    req.push_str("\r\n");
+    req
+}
+
 async fn perform_http_connect<S>(
     stream: &mut S,
     target: &ProxyTarget,
@@ -434,19 +531,22 @@ async fn perform_http_connect<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let host_port = target.host_port_string();
-    let mut req = format!("CONNECT {host_port} HTTP/1.1\r\nHost: {host_port}\r\n");
-    if let Some(a) = auth {
-        let token = base64::engine::general_purpose::STANDARD
-            .encode(format!("{}:{}", a.username, a.password));
-        req.push_str(&format!("Proxy-Authorization: Basic {token}\r\n"));
-    }
-    req.push_str("\r\n");
+    let req = format_http_connect_request(target, auth);
 
     tokio::time::timeout(timeout, stream.write_all(req.as_bytes()))
         .await
         .map_err(|_| TransportError::Timeout("HTTP CONNECT write timed out".to_string()))??;
 
+    read_http_connect_response(stream, timeout).await
+}
+
+async fn read_http_connect_response<S>(
+    stream: &mut S,
+    timeout: Duration,
+) -> Result<(), TransportError>
+where
+    S: AsyncRead + Unpin,
+{
     let mut buf = Vec::with_capacity(512);
     let mut byte = [0u8; 1];
     let header_read = tokio::time::timeout(timeout, async {

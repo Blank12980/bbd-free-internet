@@ -24,10 +24,10 @@
 ├── core/
 │   ├── bootfi-model/           # Схемы конфигурации, SecretBundle (zeroize), validate_profile, метрики
 │   ├── bootfi-policy/          # Оценка политики, RouteEngine, коалесцирование, blackhole, 2-оконный гистерезис
-│   ├── bootfi-transport/       # Защита сокетов, Conscrypt TLS, local compat, SOCKS5, HTTP(S), WireGuard, DNS
+│   ├── bootfi-transport/       # Защита сокетов, Conscrypt TLS, local compat, SOCKS5, HTTP(S), WSS/XHTTP/XDRIVE, WireGuard, DNS
 │   ├── bootfi-engine/          # Парсер IP/L4, NAT и контрольные суммы, TunHandle, smoltcp, BootfiSession
 │   ├── bootfi-jni/             # JNI-мост с catch_unwind (`libbootfi_jni.so`) и реальным probing узлов
-│   └── bootfi-bench/           # Изолированные стенд-серверы, observers и матрица S01–S13
+│   └── bootfi-bench/           # Изолированные стенд-серверы, observers, матрица S01–S13 и DPI-лаборатория `dpi_lab`
 ├── android/
 │   ├── build.gradle.kts        # Корневая конфигурация Gradle
 │   └── app/src/main/java/org/bootfi/android/
@@ -59,6 +59,7 @@ cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 cargo test -p bootfi-bench --test validation_suite
+cargo test -p bootfi-bench --test dpi_lab_suite
 cargo run -p bootfi-bench
 ```
 

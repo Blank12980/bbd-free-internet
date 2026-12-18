@@ -844,6 +844,8 @@ async fn local_compat_strategies_and_udp_loopback_preserve_payload_and_cache() {
                 | DesyncStrategy::Split1DisorderSni
                 | DesyncStrategy::HostFakeSplit
                 | DesyncStrategy::MultiDisorderSni
+                | DesyncStrategy::DisorderSniHold
+                | DesyncStrategy::HttpHostMicroSplit
         ) {
             assert_eq!(received, pq_ch);
         } else {

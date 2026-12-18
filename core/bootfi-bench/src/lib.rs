@@ -1,5 +1,7 @@
 //! Local isolated test bench and synthetic network observers for BootFI validation (S01-S13).
 
+pub mod dpi_lab;
+
 use base64::Engine as _;
 use bootfi_engine::{
     build_ipv4_udp_packet, create_channel_tun_pair, parse_ip_packet, BootfiSession,

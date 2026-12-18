@@ -91,6 +91,22 @@ impl NodeRuntime {
                 encrypted_to_node: true,
                 remote_dns: true,
             },
+            NodeKind::XhttpRelay(xr) => CapabilitySet {
+                tcp: true,
+                udp: false,
+                ipv4: true,
+                ipv6: xr.allow_ipv6,
+                encrypted_to_node: true,
+                remote_dns: true,
+            },
+            NodeKind::XdriveRelay(xd) => CapabilitySet {
+                tcp: true,
+                udp: false,
+                ipv4: true,
+                ipv6: xd.allow_ipv6,
+                encrypted_to_node: true,
+                remote_dns: false,
+            },
         };
         Self {
             is_direct: matches!(cfg.kind, NodeKind::Direct),

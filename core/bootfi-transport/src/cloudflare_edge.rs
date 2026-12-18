@@ -58,6 +58,39 @@ pub const CLOUDFLARE_EDGE_POOL: [IpAddr; 32] = [
     IpAddr::V6(Ipv6Addr::new(0x2606, 0x4700, 0x10, 0, 0, 0, 0xac43, 1)),
 ];
 
+/// Returns `true` if `ip` lies inside known public Cloudflare Anycast (AS13335) prefixes.
+pub fn is_cloudflare_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let [a, b, c, _] = v4.octets();
+            (a == 104 && (16..=31).contains(&b))
+                || (a == 172 && (64..=71).contains(&b))
+                || (a == 162 && (b == 158 || b == 159))
+                || (a == 188 && b == 114 && (96..=111).contains(&c))
+                || (a == 198 && b == 41 && c >= 128)
+                || (a == 141 && b == 101 && (64..=127).contains(&c))
+                || (a == 108 && b == 162 && c >= 192)
+                || (a == 190 && b == 93 && (240..=255).contains(&c))
+                || (a == 197 && b == 234 && (240..=243).contains(&c))
+                || (a == 103 && b == 21 && (244..=247).contains(&c))
+                || (a == 103 && b == 22 && (200..=203).contains(&c))
+                || (a == 103 && b == 31 && (4..=7).contains(&c))
+                || (a == 131 && b == 0 && (72..=75).contains(&c))
+                || (a == 1 && (b == 0 || b == 1) && c == 0)
+                || (a == 1 && b == 1 && c == 1)
+        }
+        IpAddr::V6(v6) => {
+            let [s0, s1, ..] = v6.segments();
+            (s0 == 0x2606 && s1 == 0x4700)
+                || (s0 == 0x2803 && s1 == 0xf800)
+                || (s0 == 0x2400 && s1 == 0xcb00)
+                || (s0 == 0x2405 && (s1 == 0xb500 || s1 == 0x8100))
+                || (s0 == 0x2a06 && (0x98c0..=0x98c7).contains(&s1))
+                || (s0 == 0x2c0f && s1 == 0xf248)
+        }
+    }
+}
+
 /// Returns `true` if `host` belongs to Cloudflare-fronted Discord web/API/gateway/CDN domains
 /// that accept clean-edge Anycast IP and alternative HTTPS port substitution.
 pub fn is_cloudflare_discord_eligible_host(host: &str) -> bool {
@@ -437,5 +470,24 @@ mod tests {
 
         cache.invalidate(clean);
         assert!(cache.cached_for_blocked(Some(blocked)).is_empty());
+    }
+
+    #[test]
+    fn is_cloudflare_ip_classifies_as13335_v4_and_v6() {
+        assert!(is_cloudflare_ip(IpAddr::V4(Ipv4Addr::new(104, 18, 1, 2))));
+        assert!(is_cloudflare_ip(IpAddr::V4(Ipv4Addr::new(172, 67, 10, 20))));
+        assert!(is_cloudflare_ip(IpAddr::V4(Ipv4Addr::new(
+            162, 159, 135, 42
+        ))));
+        assert!(is_cloudflare_ip(IpAddr::V4(Ipv4Addr::new(188, 114, 97, 3))));
+        assert!(is_cloudflare_ip(IpAddr::V6(Ipv6Addr::new(
+            0x2606, 0x4700, 0x3030, 0, 0, 0, 0x6815, 0x1234
+        ))));
+        assert!(!is_cloudflare_ip(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8))));
+        assert!(!is_cloudflare_ip(IpAddr::V4(Ipv4Addr::new(9, 9, 9, 9))));
+        assert!(!is_cloudflare_ip(IpAddr::V4(Ipv4Addr::new(
+            77, 88, 55, 242
+        ))));
+        assert!(!is_cloudflare_ip(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1))));
     }
 }

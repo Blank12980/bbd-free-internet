@@ -120,6 +120,18 @@ object ProfileSchemaCodec {
                 } else {
                     node
                 }
+                is NodeKind.XhttpRelay -> if (!k.authTokenRef.isNullOrBlank()) {
+                    nodesNeedingKeys += node.id
+                    node.copy(kind = k.copy(authTokenRef = newUnboundRef(node.id, "tok")))
+                } else {
+                    node
+                }
+                is NodeKind.XdriveRelay -> if (!k.authTokenRef.isNullOrBlank()) {
+                    nodesNeedingKeys += node.id
+                    node.copy(kind = k.copy(authTokenRef = newUnboundRef(node.id, "tok")))
+                } else {
+                    node
+                }
                 NodeKind.Direct, is NodeKind.LocalCompat -> node
             }
         }

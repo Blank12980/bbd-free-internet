@@ -23,13 +23,14 @@ use bootfi_transport::{
     is_same_whatsapp_blocked_prefix, is_whatsapp_chat_host, is_whatsapp_mmx_eligible_host,
     parse_telegram_ws_relay_url, prioritize_distinct_prefix_ips, probe_cf_proxy_for_dc,
     probe_telegram_ws_e2e_over_stream, probe_tls_body_20kb, probe_tls_http_l7, probe_wss_relay,
-    resolve_dns_doh_with_desync_fallback, resolve_sni_override_mode, resolve_strategy,
-    run_availability_diagnostics_with_progress, run_availability_diagnostics_with_secrets,
-    socks5_connect, socks5_udp_associate, strategy_name, strategy_tcp_mss,
-    strategy_tcp_window_clamp, whatsapp_chat_fallback_addrs, DesyncFirstWriteStream,
-    DesyncStrategy, DiagProgressSink, L7ProbeSpec, MaybeDesyncStream, ProxyAuth, ProxyTarget,
-    SharedProtector, SocketProtector, TelegramWsStream, TlsClientProfile, TransportError,
-    WireGuardTunnel, CLOUDFLARE_ALT_HTTPS_PORTS, WAVE1_STRATEGIES, WAVE2_STRATEGIES,
+    probe_xdrive_relay, probe_xhttp_relay, resolve_dns_doh_with_desync_fallback,
+    resolve_sni_override_mode, resolve_strategy, run_availability_diagnostics_with_progress,
+    run_availability_diagnostics_with_secrets, socks5_connect, socks5_udp_associate, strategy_name,
+    strategy_tcp_mss, strategy_tcp_window_clamp, whatsapp_chat_fallback_addrs,
+    DesyncFirstWriteStream, DesyncStrategy, DiagProgressSink, L7ProbeSpec, MaybeDesyncStream,
+    ProxyAuth, ProxyTarget, SharedProtector, SocketProtector, TelegramWsStream, TlsClientProfile,
+    TransportError, WireGuardTunnel, CLOUDFLARE_ALT_HTTPS_PORTS, WAVE1_STRATEGIES,
+    WAVE2_STRATEGIES,
 };
 use jni::objects::{GlobalRef, JClass, JObject, JString, JValue};
 use jni::sys::{jboolean, jint, jlong, JNI_FALSE, JNI_TRUE};
@@ -2097,6 +2098,54 @@ async fn probe_node_async(
                     ipv6: wr.allow_ipv6,
                     encrypted: true,
                     remote_dns: true,
+                    failure_class: None,
+                    error: None,
+                    service_checks: Vec::new(),
+                },
+                Err(e) => ProbeNodeResponse::err(true, Some(e.failure_class()), e.to_string()),
+            }
+        }
+        NodeKind::XhttpRelay(xr) => {
+            let token = xr
+                .auth_token_ref
+                .as_deref()
+                .and_then(|r| secrets.get(r))
+                .map(|v| v.expose());
+            let tls = TlsClientProfile::default();
+            match probe_xhttp_relay(xr, token, &tls, timeout, Arc::clone(&protector)).await {
+                Ok(rtt_ms) => ProbeNodeResponse {
+                    ok: true,
+                    rtt_ms: Some(rtt_ms),
+                    tcp: true,
+                    udp: false,
+                    ipv4: true,
+                    ipv6: xr.allow_ipv6,
+                    encrypted: true,
+                    remote_dns: true,
+                    failure_class: None,
+                    error: None,
+                    service_checks: Vec::new(),
+                },
+                Err(e) => ProbeNodeResponse::err(true, Some(e.failure_class()), e.to_string()),
+            }
+        }
+        NodeKind::XdriveRelay(xd) => {
+            let token = xd
+                .auth_token_ref
+                .as_deref()
+                .and_then(|r| secrets.get(r))
+                .map(|v| v.expose());
+            let tls = TlsClientProfile::default();
+            match probe_xdrive_relay(xd, token, &tls, timeout, Arc::clone(&protector)).await {
+                Ok(rtt_ms) => ProbeNodeResponse {
+                    ok: true,
+                    rtt_ms: Some(rtt_ms),
+                    tcp: true,
+                    udp: false,
+                    ipv4: true,
+                    ipv6: xd.allow_ipv6,
+                    encrypted: true,
+                    remote_dns: false,
                     failure_class: None,
                     error: None,
                     service_checks: Vec::new(),

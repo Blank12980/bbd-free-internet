@@ -93,6 +93,8 @@ object ProfileSanitizer {
                 is NodeKind.HttpProxy -> k.passwordRef?.let { refs += it }
                 is NodeKind.HttpsProxy -> k.passwordRef?.let { refs += it }
                 is NodeKind.WssRelay -> k.authTokenRef?.let { refs += it }
+                is NodeKind.XhttpRelay -> k.authTokenRef?.let { refs += it }
+                is NodeKind.XdriveRelay -> k.authTokenRef?.let { refs += it }
                 NodeKind.Direct, is NodeKind.LocalCompat -> {}
             }
         }
@@ -114,6 +116,8 @@ data class LearnedNetworkStrategy(
     @SerialName("service_statuses") val serviceStatuses: Map<String, String> = emptyMap(),
     @SerialName("resolved_service_strategies") val resolvedServiceStrategies: Map<String, ResolvedDomainStrategy> = emptyMap(),
     @SerialName("working_smart_dns") val workingSmartDns: List<String> = emptyList(),
+    @SerialName("whitelist_active") val whitelistActive: Boolean = false,
+    @SerialName("layered_unlock_count") val layeredUnlockCount: Int = 0,
     @kotlinx.serialization.Transient val preferredAddresses: Map<String, List<String>> = emptyMap(),
 )
 

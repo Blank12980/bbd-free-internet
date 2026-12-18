@@ -19,6 +19,8 @@ mod varint;
 pub mod whatsapp_vip;
 pub mod wireguard;
 pub mod wss_relay;
+pub mod xdrive;
+pub mod xhttp;
 
 pub use cloudflare_edge::*;
 pub use diag_l7::*;
@@ -35,3 +37,5 @@ pub use tokio_rustls::client::TlsStream;
 pub use whatsapp_vip::*;
 pub use wireguard::*;
 pub use wss_relay::*;
+pub use xdrive::*;
+pub use xhttp::*;

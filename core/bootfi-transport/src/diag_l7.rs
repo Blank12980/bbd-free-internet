@@ -1,3 +1,6 @@
+use crate::cloudflare_edge::{
+    discover_reachable_cloudflare_edge_with_ref, is_cloudflare_ip, CLOUDFLARE_ALT_HTTPS_PORTS,
+};
 use crate::diagnostics::{evaluate_http_body_probe_completion, probe_tls_body_20kb};
 use crate::dns::{
     build_dns_query, extract_dns_answers, resolve_dns_doh, resolve_dns_via_smart_provider,
@@ -7,10 +10,15 @@ use crate::local_compat::{
     strategy_name, strategy_tcp_mss, strategy_tcp_window_clamp, strategy_to_desync_mode,
     DesyncFirstWriteStream, DesyncStrategy,
 };
-use crate::proxy::{http_connect, https_connect, socks5_connect, ProxyAuth, ProxyTarget};
+use crate::proxy::{
+    http_connect, http_connect_with_compat, https_connect, https_connect_with_desync,
+    socks5_connect, ProxyAuth, ProxyTarget,
+};
 use crate::socket::{connect_tcp_protected_with_opts, SharedProtector, SocketProtector};
 use crate::tls::{connect_tls_stream, TlsClientProfile};
-use crate::wss_relay::connect_wss_tcp_relay;
+use crate::wss_relay::{connect_wss_tcp_relay_with_options, AsyncIoStream};
+use crate::xdrive::connect_xdrive_relay_with_options;
+use crate::xhttp::connect_xhttp_relay_with_options;
 use bootfi_model::{
     is_private_or_lan_ip, BlockRootCause, DomainProbeSpec, LocalCompatProfile, NodeConfig,
     NodeKind, SecretBundle, SmartDnsProvider, TcpDesyncMode,
@@ -682,20 +690,106 @@ async fn resolve_node_ip(
     None
 }
 
-/// Tests reachability & L7 unblocking of `(target_host, target_port)` through a user-configured external proxy or WSS relay node.
+/// Result metadata when an external proxy or WSS relay unlocks Layer 3 (optionally stacked
+/// atop Layer 1 clean-edge IP/port override and Layer 2 outer DPI desync).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExternalProbeSuccess {
+    pub rtt_ms: u32,
+    pub used_relay: bool,
+    pub used_outer_desync: Option<DesyncStrategy>,
+    pub used_edge_ip: Option<IpAddr>,
+    pub used_edge_port: Option<u16>,
+    pub used_cf_edge: bool,
+}
+
+/// Classified failure from trying an external proxy or WSS relay node so the lock-picker can
+/// tell apart Layer 1 (outer unreachable), Layer 2 (outer TLS/DPI), and Layer 3 (inner geo/WAF).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExternalProbeError {
+    OuterUnreachable(String),
+    OuterTlsOrDpi(String),
+    InnerGeoBlocked(String),
+    InnerWafBlocked(String),
+    InnerOther(String),
+}
+
+impl ExternalProbeError {
+    pub fn into_message(self) -> String {
+        match self {
+            Self::OuterUnreachable(m)
+            | Self::OuterTlsOrDpi(m)
+            | Self::InnerGeoBlocked(m)
+            | Self::InnerWafBlocked(m)
+            | Self::InnerOther(m) => m,
+        }
+    }
+}
+
+const OUTER_HTTPS_PROXY_DESYNC_CASCADE: [DesyncStrategy; 6] = [
+    DesyncStrategy::RawSplitSni,
+    DesyncStrategy::EarlyTwo,
+    DesyncStrategy::EarlyName,
+    DesyncStrategy::RawOobSni,
+    DesyncStrategy::EarlyTwoHold,
+    DesyncStrategy::EarlyNameHold,
+];
+
+fn classify_inner_l7_err(outcome: &L7ProbeOutcome) -> ExternalProbeError {
+    match outcome.root_cause {
+        BlockRootCause::ServiceGeoBlocked => {
+            ExternalProbeError::InnerGeoBlocked(outcome.detail.clone())
+        }
+        BlockRootCause::ServiceWafChallenge => {
+            ExternalProbeError::InnerWafBlocked(outcome.detail.clone())
+        }
+        _ => ExternalProbeError::InnerOther(outcome.detail.clone()),
+    }
+}
+
+fn classify_outer_transport_err(err: TransportError) -> ExternalProbeError {
+    match err {
+        TransportError::Timeout(m) => ExternalProbeError::OuterTlsOrDpi(m),
+        TransportError::TlsCert(m) | TransportError::Auth(m) => {
+            ExternalProbeError::OuterUnreachable(m)
+        }
+        TransportError::Io(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::ConnectionRefused
+                    | std::io::ErrorKind::NetworkUnreachable
+                    | std::io::ErrorKind::HostUnreachable
+            ) =>
+        {
+            ExternalProbeError::OuterUnreachable(e.to_string())
+        }
+        other => ExternalProbeError::OuterTlsOrDpi(other.to_string()),
+    }
+}
+
+/// Layered probe through a user-configured external proxy or WSS relay node:
+/// - Applies optional Layer 1 clean-edge IP/port override (and CF clean-edge discovery)
+/// - Applies optional Layer 2 outer DPI desync (or bounded cascade on `HttpsProxy` / `WssRelay` / `HttpProxy`)
+/// - Verifies inner TLS + L7 target response (including geo/WAF markers and 20 KB body check)
 #[allow(clippy::too_many_arguments)]
-pub async fn probe_target_via_external_node(
+pub async fn probe_target_via_external_node_layered(
     node: &NodeConfig,
     secrets: &SecretBundle,
     bootstrap_doh: &[(SocketAddr, &str, &str)],
+    compat: &LocalCompatProfile,
     target_host: &str,
     target_port: u16,
     l7_spec: &L7ProbeSpec,
+    outer_desync_hint: Option<DesyncStrategy>,
+    edge_override: Option<SocketAddr>,
+    allow_outer_desync_cascade: bool,
+    allow_cf_edge_discovery: bool,
     timeout: Duration,
-    protector: &dyn SocketProtector,
-) -> Result<(u32, bool), String> {
+    protector: SharedProtector,
+) -> Result<ExternalProbeSuccess, ExternalProbeError> {
     if !node.enabled {
-        return Err("node_disabled".to_string());
+        return Err(ExternalProbeError::OuterUnreachable(
+            "node_disabled".to_string(),
+        ));
     }
     let started = Instant::now();
     let tls = TlsClientProfile::default();
@@ -706,9 +800,15 @@ pub async fn probe_target_via_external_node(
 
     match &node.kind {
         NodeKind::Socks5(s5) => {
-            let addr = resolve_node_ip(&s5.host, s5.port, bootstrap_doh, protector)
-                .await
-                .ok_or_else(|| "proxy_dns_failed".to_string())?;
+            let addr = match edge_override.filter(|sa| !is_private_or_lan_ip(sa.ip())) {
+                Some(ov) => ov,
+                None => resolve_node_ip(&s5.host, s5.port, bootstrap_doh, protector.as_ref())
+                    .await
+                    .ok_or_else(|| {
+                        ExternalProbeError::OuterUnreachable("proxy_dns_failed".to_string())
+                    })?,
+            };
+            let used_edge = edge_override.is_some_and(|ov| ov == addr);
             let pw = s5
                 .password_ref
                 .as_ref()
@@ -722,29 +822,42 @@ pub async fn probe_target_via_external_node(
                 }),
                 _ => None,
             };
-            let tcp = socks5_connect(addr, &proxy_target, auth, timeout, protector)
+            let tcp = socks5_connect(addr, &proxy_target, auth, timeout, protector.as_ref())
                 .await
-                .map_err(|e| e.to_string())?;
+                .map_err(classify_outer_transport_err)?;
             let mut inner_tls = connect_tls_stream(tcp, target_host, &tls, timeout)
                 .await
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| ExternalProbeError::InnerOther(e.to_string()))?;
             let l7 = probe_tls_http_l7(&mut inner_tls, target_host, l7_spec, timeout).await;
             if l7.ok {
-                Ok((started.elapsed().as_millis() as u32, false))
+                Ok(ExternalProbeSuccess {
+                    rtt_ms: started.elapsed().as_millis() as u32,
+                    used_relay: false,
+                    used_outer_desync: None,
+                    used_edge_ip: used_edge.then_some(addr.ip()),
+                    used_edge_port: used_edge.then_some(addr.port()),
+                    used_cf_edge: false,
+                })
             } else {
-                Err(l7.detail)
+                Err(classify_inner_l7_err(&l7))
             }
         }
         NodeKind::HttpProxy(hp) => {
-            let addr = resolve_node_ip(&hp.host, hp.port, bootstrap_doh, protector)
-                .await
-                .ok_or_else(|| "proxy_dns_failed".to_string())?;
+            let addr = match edge_override.filter(|sa| !is_private_or_lan_ip(sa.ip())) {
+                Some(ov) => ov,
+                None => resolve_node_ip(&hp.host, hp.port, bootstrap_doh, protector.as_ref())
+                    .await
+                    .ok_or_else(|| {
+                        ExternalProbeError::OuterUnreachable("proxy_dns_failed".to_string())
+                    })?,
+            };
+            let used_edge = edge_override.is_some_and(|ov| ov == addr);
             let pw = hp
                 .password_ref
                 .as_ref()
                 .and_then(|r| secrets.get(r))
                 .map(|v| v.expose().to_string());
-            let auth = match (hp.username.as_deref(), pw.as_deref()) {
+            let make_auth = || match (hp.username.as_deref(), pw.as_deref()) {
                 (Some(u), Some(p)) => Some(ProxyAuth {
                     username: u,
                     password: p,
@@ -752,23 +865,85 @@ pub async fn probe_target_via_external_node(
                 }),
                 _ => None,
             };
-            let tcp = http_connect(addr, &proxy_target, auth, timeout, protector)
-                .await
-                .map_err(|e| e.to_string())?;
+            let (tcp, used_outer_desync) = match outer_desync_hint {
+                Some(strat) => {
+                    let s = http_connect_with_compat(
+                        addr,
+                        &proxy_target,
+                        make_auth(),
+                        compat,
+                        Some(strat),
+                        timeout,
+                        protector.as_ref(),
+                    )
+                    .await
+                    .map_err(classify_outer_transport_err)?;
+                    (s, Some(strat))
+                }
+                None => {
+                    match http_connect(
+                        addr,
+                        &proxy_target,
+                        make_auth(),
+                        timeout,
+                        protector.as_ref(),
+                    )
+                    .await
+                    {
+                        Ok(s) => (s, None),
+                        Err(first_err) if allow_outer_desync_cascade => {
+                            let strat = DesyncStrategy::RawSplitSni;
+                            let s = http_connect_with_compat(
+                                addr,
+                                &proxy_target,
+                                make_auth(),
+                                compat,
+                                Some(strat),
+                                timeout,
+                                protector.as_ref(),
+                            )
+                            .await
+                            .map_err(|_| classify_outer_transport_err(first_err))?;
+                            (s, Some(strat))
+                        }
+                        Err(e) => return Err(classify_outer_transport_err(e)),
+                    }
+                }
+            };
             let mut inner_tls = connect_tls_stream(tcp, target_host, &tls, timeout)
                 .await
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| ExternalProbeError::InnerOther(e.to_string()))?;
             let l7 = probe_tls_http_l7(&mut inner_tls, target_host, l7_spec, timeout).await;
             if l7.ok {
-                Ok((started.elapsed().as_millis() as u32, false))
+                Ok(ExternalProbeSuccess {
+                    rtt_ms: started.elapsed().as_millis() as u32,
+                    used_relay: false,
+                    used_outer_desync,
+                    used_edge_ip: used_edge.then_some(addr.ip()),
+                    used_edge_port: used_edge.then_some(addr.port()),
+                    used_cf_edge: false,
+                })
             } else {
-                Err(l7.detail)
+                Err(classify_inner_l7_err(&l7))
             }
         }
         NodeKind::HttpsProxy(hsp) => {
-            let addr = resolve_node_ip(&hsp.host, hsp.port, bootstrap_doh, protector)
-                .await
-                .ok_or_else(|| "proxy_dns_failed".to_string())?;
+            let mut candidate_addrs: Vec<(SocketAddr, bool, bool)> = Vec::with_capacity(4);
+            if let Some(ov) = edge_override.filter(|sa| !is_private_or_lan_ip(sa.ip())) {
+                candidate_addrs.push((ov, true, is_cloudflare_ip(ov.ip())));
+            }
+            if let Some(resolved) =
+                resolve_node_ip(&hsp.host, hsp.port, bootstrap_doh, protector.as_ref()).await
+            {
+                if candidate_addrs.iter().all(|(sa, _, _)| *sa != resolved) {
+                    candidate_addrs.push((resolved, false, false));
+                }
+            }
+            if candidate_addrs.is_empty() {
+                return Err(ExternalProbeError::OuterUnreachable(
+                    "proxy_dns_failed".to_string(),
+                ));
+            }
             let pw = hsp
                 .password_ref
                 .as_ref()
@@ -783,26 +958,125 @@ pub async fn probe_target_via_external_node(
                 classical_curves_only: hsp.allow_classical_curves_fallback,
                 ..TlsClientProfile::default()
             };
-            let tunnel = https_connect(
-                addr,
-                sni,
-                &proxy_target,
-                auth,
-                &outer_tls,
-                timeout,
-                protector,
-            )
-            .await
-            .map_err(|e| e.to_string())?;
-            let mut inner_tls = connect_tls_stream(tunnel, target_host, &tls, timeout)
-                .await
-                .map_err(|e| e.to_string())?;
-            let l7 = probe_tls_http_l7(&mut inner_tls, target_host, l7_spec, timeout).await;
-            if l7.ok {
-                Ok((started.elapsed().as_millis() as u32, false))
-            } else {
-                Err(l7.detail)
+
+            let mut last_outer_err =
+                ExternalProbeError::OuterUnreachable("proxy_unreachable".to_string());
+            let mut cf_done = false;
+            let mut idx = 0usize;
+            while idx < candidate_addrs.len() && idx < 4 {
+                let (addr, is_edge, is_cf_edge) = candidate_addrs[idx];
+                idx += 1;
+                let mut tunnel_opt: Option<(Box<dyn AsyncIoStream>, Option<DesyncStrategy>)> = None;
+
+                if let Some(strat) = outer_desync_hint {
+                    match https_connect_with_desync(
+                        addr,
+                        sni,
+                        &proxy_target,
+                        auth,
+                        &outer_tls,
+                        compat,
+                        strat,
+                        timeout,
+                        protector.as_ref(),
+                    )
+                    .await
+                    {
+                        Ok(t) => tunnel_opt = Some((Box::new(t), Some(strat))),
+                        Err(e @ TransportError::TlsCert(_)) => {
+                            return Err(ExternalProbeError::OuterUnreachable(e.to_string()));
+                        }
+                        Err(e) => last_outer_err = classify_outer_transport_err(e),
+                    }
+                } else {
+                    match https_connect(
+                        addr,
+                        sni,
+                        &proxy_target,
+                        auth,
+                        &outer_tls,
+                        timeout,
+                        protector.as_ref(),
+                    )
+                    .await
+                    {
+                        Ok(t) => tunnel_opt = Some((Box::new(t), None)),
+                        Err(e @ TransportError::TlsCert(_)) => {
+                            return Err(ExternalProbeError::OuterUnreachable(e.to_string()));
+                        }
+                        Err(first_err) => {
+                            last_outer_err = classify_outer_transport_err(first_err);
+                            if allow_outer_desync_cascade {
+                                for &strat in &OUTER_HTTPS_PROXY_DESYNC_CASCADE {
+                                    match https_connect_with_desync(
+                                        addr,
+                                        sni,
+                                        &proxy_target,
+                                        auth,
+                                        &outer_tls,
+                                        compat,
+                                        strat,
+                                        timeout,
+                                        protector.as_ref(),
+                                    )
+                                    .await
+                                    {
+                                        Ok(t) => {
+                                            tunnel_opt = Some((Box::new(t), Some(strat)));
+                                            break;
+                                        }
+                                        Err(e @ TransportError::TlsCert(_)) => {
+                                            return Err(ExternalProbeError::OuterUnreachable(
+                                                e.to_string(),
+                                            ));
+                                        }
+                                        Err(e) => last_outer_err = classify_outer_transport_err(e),
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if let Some((tunnel, used_desync)) = tunnel_opt {
+                    let mut inner_tls = connect_tls_stream(tunnel, target_host, &tls, timeout)
+                        .await
+                        .map_err(|e| ExternalProbeError::InnerOther(e.to_string()))?;
+                    let l7 = probe_tls_http_l7(&mut inner_tls, target_host, l7_spec, timeout).await;
+                    if l7.ok {
+                        return Ok(ExternalProbeSuccess {
+                            rtt_ms: started.elapsed().as_millis() as u32,
+                            used_relay: false,
+                            used_outer_desync: used_desync,
+                            used_edge_ip: is_edge.then_some(addr.ip()),
+                            used_edge_port: is_edge.then_some(addr.port()),
+                            used_cf_edge: is_cf_edge,
+                        });
+                    }
+                    return Err(classify_inner_l7_err(&l7));
+                }
+
+                if idx == candidate_addrs.len()
+                    && allow_cf_edge_discovery
+                    && !cf_done
+                    && is_cloudflare_ip(addr.ip())
+                {
+                    cf_done = true;
+                    let discovered = discover_reachable_cloudflare_edge_with_ref(
+                        Some(addr.ip()),
+                        &CLOUDFLARE_ALT_HTTPS_PORTS,
+                        timeout.min(Duration::from_millis(1200)),
+                        protector.as_ref(),
+                    )
+                    .await;
+                    for edge in discovered.into_iter().take(2) {
+                        if candidate_addrs.iter().all(|(sa, _, _)| *sa != edge) {
+                            candidate_addrs.push((edge, true, true));
+                        }
+                    }
+                }
             }
+            Err(last_outer_err)
         }
         NodeKind::WssRelay(wr) => {
             let tok = wr
@@ -810,32 +1084,159 @@ pub async fn probe_target_via_external_node(
                 .as_ref()
                 .and_then(|r| secrets.get(r))
                 .map(|v| v.expose().to_string());
-            let stream = connect_wss_tcp_relay(
+            let (stream, meta) = connect_wss_tcp_relay_with_options(
                 wr,
                 target_host,
                 target_port,
                 tok.as_deref(),
                 &tls,
-                &LocalCompatProfile::default(),
+                compat,
+                edge_override,
+                outer_desync_hint,
+                allow_cf_edge_discovery,
+                allow_outer_desync_cascade,
                 timeout,
-                protector,
+                protector.as_ref(),
             )
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(classify_outer_transport_err)?;
             let mut inner_tls = connect_tls_stream(stream, target_host, &tls, timeout)
                 .await
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| ExternalProbeError::InnerOther(e.to_string()))?;
             let l7 = probe_tls_http_l7(&mut inner_tls, target_host, l7_spec, timeout).await;
             if l7.ok {
-                Ok((started.elapsed().as_millis() as u32, true))
+                Ok(ExternalProbeSuccess {
+                    rtt_ms: started.elapsed().as_millis() as u32,
+                    used_relay: true,
+                    used_outer_desync: meta.used_outer_desync,
+                    used_edge_ip: meta.used_edge_override.then_some(meta.connected_addr.ip()),
+                    used_edge_port: meta
+                        .used_edge_override
+                        .then_some(meta.connected_addr.port()),
+                    used_cf_edge: meta.used_cf_clean_edge,
+                })
             } else {
-                Err(l7.detail)
+                Err(classify_inner_l7_err(&l7))
             }
         }
-        NodeKind::Direct | NodeKind::LocalCompat(_) | NodeKind::WireGuard(_) => {
-            Err("unsupported_external_probe_kind".to_string())
+        NodeKind::XhttpRelay(xr) => {
+            let tok = xr
+                .auth_token_ref
+                .as_ref()
+                .and_then(|r| secrets.get(r))
+                .map(|v| v.expose().to_string());
+            let (stream, meta) = connect_xhttp_relay_with_options(
+                xr,
+                target_host,
+                target_port,
+                tok.as_deref(),
+                &tls,
+                compat,
+                edge_override,
+                outer_desync_hint,
+                allow_cf_edge_discovery,
+                allow_outer_desync_cascade,
+                timeout,
+                Arc::clone(&protector),
+            )
+            .await
+            .map_err(classify_outer_transport_err)?;
+            let mut inner_tls = connect_tls_stream(stream, target_host, &tls, timeout)
+                .await
+                .map_err(|e| ExternalProbeError::InnerOther(e.to_string()))?;
+            let l7 = probe_tls_http_l7(&mut inner_tls, target_host, l7_spec, timeout).await;
+            if l7.ok {
+                Ok(ExternalProbeSuccess {
+                    rtt_ms: started.elapsed().as_millis() as u32,
+                    used_relay: true,
+                    used_outer_desync: meta.used_outer_desync,
+                    used_edge_ip: meta.used_edge_override.then_some(meta.connected_addr.ip()),
+                    used_edge_port: meta
+                        .used_edge_override
+                        .then_some(meta.connected_addr.port()),
+                    used_cf_edge: meta.used_cf_clean_edge,
+                })
+            } else {
+                Err(classify_inner_l7_err(&l7))
+            }
         }
+        NodeKind::XdriveRelay(xd) => {
+            let tok = xd
+                .auth_token_ref
+                .as_ref()
+                .and_then(|r| secrets.get(r))
+                .map(|v| v.expose().to_string());
+            let (stream, meta) = connect_xdrive_relay_with_options(
+                xd,
+                target_host,
+                target_port,
+                tok.as_deref(),
+                &tls,
+                compat,
+                edge_override,
+                outer_desync_hint,
+                allow_cf_edge_discovery,
+                allow_outer_desync_cascade,
+                timeout,
+                Arc::clone(&protector),
+            )
+            .await
+            .map_err(classify_outer_transport_err)?;
+            let mut inner_tls = connect_tls_stream(stream, target_host, &tls, timeout)
+                .await
+                .map_err(|e| ExternalProbeError::InnerOther(e.to_string()))?;
+            let l7 = probe_tls_http_l7(&mut inner_tls, target_host, l7_spec, timeout).await;
+            if l7.ok {
+                Ok(ExternalProbeSuccess {
+                    rtt_ms: started.elapsed().as_millis() as u32,
+                    used_relay: true,
+                    used_outer_desync: meta.used_outer_desync,
+                    used_edge_ip: meta.used_edge_override.then_some(meta.connected_addr.ip()),
+                    used_edge_port: meta
+                        .used_edge_override
+                        .then_some(meta.connected_addr.port()),
+                    used_cf_edge: meta.used_cf_clean_edge,
+                })
+            } else {
+                Err(classify_inner_l7_err(&l7))
+            }
+        }
+        NodeKind::Direct | NodeKind::LocalCompat(_) | NodeKind::WireGuard(_) => Err(
+            ExternalProbeError::OuterUnreachable("unsupported_external_probe_kind".to_string()),
+        ),
     }
+}
+
+/// Tests reachability & L7 unblocking of `(target_host, target_port)` through a user-configured external proxy or WSS relay node.
+#[allow(clippy::too_many_arguments)]
+pub async fn probe_target_via_external_node(
+    node: &NodeConfig,
+    secrets: &SecretBundle,
+    bootstrap_doh: &[(SocketAddr, &str, &str)],
+    target_host: &str,
+    target_port: u16,
+    l7_spec: &L7ProbeSpec,
+    timeout: Duration,
+    protector: SharedProtector,
+) -> Result<(u32, bool), String> {
+    probe_target_via_external_node_layered(
+        node,
+        secrets,
+        bootstrap_doh,
+        &LocalCompatProfile::default(),
+        target_host,
+        target_port,
+        l7_spec,
+        None,
+        None,
+        false,
+        true,
+        timeout,
+        protector,
+    )
+    .await
+    .map(|ok| (ok.rtt_ms, ok.used_relay))
+    .map_err(ExternalProbeError::into_message)
 }
 
 /// Helper keeping clippy clean for strategy conversion.
@@ -879,6 +1280,20 @@ pub fn parse_desync_strategy_name(name: &str) -> Option<DesyncStrategy> {
         "early_two_paced" => Some(DesyncStrategy::EarlyTwoPaced),
         "early_four_paced" => Some(DesyncStrategy::EarlyFourPaced),
         "early_name_paced" => Some(DesyncStrategy::EarlyNamePaced),
+        "early_two_hold" => Some(DesyncStrategy::EarlyTwoHold),
+        "early_name_hold" => Some(DesyncStrategy::EarlyNameHold),
+        "tlsrec_micro_16" => Some(DesyncStrategy::TlsRecMicro16),
+        "tlsrec_micro_sni_oob" => Some(DesyncStrategy::TlsRecMicroSniOob),
+        "disorder_sni_hold" => Some(DesyncStrategy::DisorderSniHold),
+        "fake_ttl_early_name" => Some(DesyncStrategy::FakeTtlEarlyName),
+        "early_two_oob" => Some(DesyncStrategy::EarlyTwoOob),
+        "tlsrec_micro_8" => Some(DesyncStrategy::TlsRecMicro8),
+        "tlsrec_rand_micro" => Some(DesyncStrategy::TlsRecRandMicro),
+        "tlsrec_sni_split_hold" => Some(DesyncStrategy::TlsRecSniSplitHold),
+        "fake_ttl_micro_sni" => Some(DesyncStrategy::FakeTtlMicroSni),
+        "stms_tiny_split" => Some(DesyncStrategy::StmsTinySplit),
+        "disorder_early_two_oob" => Some(DesyncStrategy::DisorderEarlyTwoOob),
+        "http_host_micro_split" => Some(DesyncStrategy::HttpHostMicroSplit),
         "split" => Some(DesyncStrategy::MultiSplitSniTlsRec),
         "raw_oob" => Some(DesyncStrategy::RawOobSni),
         "raw_disorder" => Some(DesyncStrategy::RawDisorderSni),

@@ -569,6 +569,8 @@ object AutonomousStrategyPlanner {
             serviceStatuses = statuses,
             resolvedServiceStrategies = summary.resolvedServiceStrategies,
             workingSmartDns = summary.workingSmartDns,
+            whitelistActive = summary.whitelistActive,
+            layeredUnlockCount = summary.layeredUnlockCount,
             preferredAddresses = verifiedAddresses(report),
         )
         return nextNodes to learned
@@ -611,6 +613,7 @@ object AutonomousStrategyPlanner {
                         gatewayIp = best.resolvedIp,
                         profileId = dp.id,
                         rootCause = best.rootCause,
+                        lockDiagnosis = best.lockDiagnosis,
                     )
                 } else if (isProbing) {
                     AutoTuneServiceBadge(
@@ -689,6 +692,7 @@ object AutonomousStrategyPlanner {
                     gatewayIp = fromReport.resolvedIp,
                     profileId = fromReport.profileId,
                     rootCause = fromReport.rootCause,
+                    lockDiagnosis = fromReport.lockDiagnosis,
                 )
             } else if (isProbing) {
                 AutoTuneServiceBadge(

@@ -342,6 +342,69 @@ fn default_dot_port() -> u16 {
     853
 }
 
+/// Independent censorship / access-restriction layers detected per service.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LockLayer {
+    /// Layer 1: carrier mobile whitelist / foreign-IP default-deny restriction.
+    Whitelist,
+    /// Layer 2: ISP / TSPU DPI interference (DNS poisoning, SNI/TLS block, 16 KB stall, IP block, MITM).
+    Tspu,
+    /// Layer 3: target-side geo/country block or WAF challenge.
+    TargetSite,
+}
+
+/// Multi-layer lock diagnosis describing which of the 3 restriction layers were detected
+/// and which composed mechanism unlocked each layer.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct LockLayerState {
+    #[serde(default)]
+    pub whitelist_blocked: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub whitelist_bypass: Option<String>,
+    #[serde(default)]
+    pub tspu_blocked: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tspu_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tspu_bypass: Option<String>,
+    #[serde(default)]
+    pub target_site_blocked: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_site_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_site_bypass: Option<String>,
+    #[serde(default)]
+    pub unlocked: bool,
+}
+
+impl LockLayerState {
+    /// Returns the ordered list of detected active restriction layers.
+    pub fn active_layers(&self) -> Vec<LockLayer> {
+        let mut out = Vec::with_capacity(3);
+        if self.whitelist_blocked {
+            out.push(LockLayer::Whitelist);
+        }
+        if self.tspu_blocked {
+            out.push(LockLayer::Tspu);
+        }
+        if self.target_site_blocked {
+            out.push(LockLayer::TargetSite);
+        }
+        out
+    }
+
+    /// Returns `true` if all three restriction layers were observed simultaneously.
+    pub fn all_three_layers(&self) -> bool {
+        self.whitelist_blocked && self.tspu_blocked && self.target_site_blocked
+    }
+
+    /// Returns `true` if two or more restriction layers were observed simultaneously.
+    pub fn is_multi_layer(&self) -> bool {
+        self.active_layers().len() >= 2
+    }
+}
+
 /// Calibrated runtime strategy + DNS binding resolved for a specific domain service rule.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct ResolvedDomainStrategy {
@@ -362,6 +425,14 @@ pub struct ResolvedDomainStrategy {
     pub rtt_ms: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub active_layers: Vec<LockLayer>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outer_desync_mode: Option<TcpDesyncMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edge_ip_override: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edge_port_override: Option<u16>,
 }
 
 /// Single domain/service rule inside a `DomainProfileConfig`, ordered by priority (`0` = highest).
@@ -556,6 +627,8 @@ pub enum NodeKind {
     HttpProxy(HttpProxyConfig),
     HttpsProxy(HttpsProxyConfig),
     WssRelay(WssRelayConfig),
+    XhttpRelay(XhttpRelayConfig),
+    XdriveRelay(XdriveRelayConfig),
 }
 
 impl NodeKind {
@@ -634,6 +707,34 @@ pub enum TcpDesyncMode {
     EarlyFourPaced,
     #[serde(rename = "early_name_paced")]
     EarlyNamePaced,
+    #[serde(rename = "early_two_hold")]
+    EarlyTwoHold,
+    #[serde(rename = "early_name_hold")]
+    EarlyNameHold,
+    #[serde(rename = "tlsrec_micro_16")]
+    TlsRecMicro16,
+    #[serde(rename = "tlsrec_micro_sni_oob")]
+    TlsRecMicroSniOob,
+    #[serde(rename = "disorder_sni_hold")]
+    DisorderSniHold,
+    #[serde(rename = "fake_ttl_early_name")]
+    FakeTtlEarlyName,
+    #[serde(rename = "early_two_oob")]
+    EarlyTwoOob,
+    #[serde(rename = "tlsrec_micro_8")]
+    TlsRecMicro8,
+    #[serde(rename = "tlsrec_rand_micro")]
+    TlsRecRandMicro,
+    #[serde(rename = "tlsrec_sni_split_hold")]
+    TlsRecSniSplitHold,
+    #[serde(rename = "fake_ttl_micro_sni")]
+    FakeTtlMicroSni,
+    #[serde(rename = "stms_tiny_split")]
+    StmsTinySplit,
+    #[serde(rename = "disorder_early_two_oob")]
+    DisorderEarlyTwoOob,
+    #[serde(rename = "http_host_micro_split")]
+    HttpHostMicroSplit,
 }
 
 fn default_fake_ttl() -> u8 {
@@ -837,6 +938,84 @@ pub struct WssRelayConfig {
     pub desync_mode: TcpDesyncMode,
     #[serde(default)]
     pub allow_ipv6: bool,
+}
+
+pub const DEFAULT_XHTTP_MAX_PACKET_UP_BYTES: u32 = 12_288;
+pub const DEFAULT_XHTTP_XMUX_MAX_CONNECTIONS: u8 = 2;
+pub const DEFAULT_XHTTP_XMUX_MAX_REQUESTS: u32 = 600;
+
+fn default_xhttp_max_packet_up_bytes() -> u32 {
+    DEFAULT_XHTTP_MAX_PACKET_UP_BYTES
+}
+
+fn default_xhttp_xmux_max_connections() -> u8 {
+    DEFAULT_XHTTP_XMUX_MAX_CONNECTIONS
+}
+
+fn default_xhttp_xmux_max_requests() -> u32 {
+    DEFAULT_XHTTP_XMUX_MAX_REQUESTS
+}
+
+/// SplitHTTP (`XHTTP` `packet-up`) relay node with STMS chunking, optional asymmetric downlink,
+/// and XMUX connection rotation budgets.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct XhttpRelayConfig {
+    pub url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub download_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sni_override: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_token_ref: Option<SecretRef>,
+    #[serde(default)]
+    pub desync_mode: TcpDesyncMode,
+    #[serde(default)]
+    pub allow_ipv6: bool,
+    #[serde(default = "default_xhttp_max_packet_up_bytes")]
+    pub max_packet_up_bytes: u32,
+    #[serde(default = "default_xhttp_xmux_max_connections")]
+    pub xmux_max_connections: u8,
+    #[serde(default = "default_xhttp_xmux_max_requests")]
+    pub xmux_max_requests: u32,
+}
+
+pub const DEFAULT_XDRIVE_SLOT_COUNT: u8 = 8;
+pub const DEFAULT_XDRIVE_MAX_CHUNK_BYTES: u32 = 12_288;
+pub const DEFAULT_XDRIVE_POLL_INTERVAL_MS: u32 = 150;
+
+fn default_xdrive_slot_count() -> u8 {
+    DEFAULT_XDRIVE_SLOT_COUNT
+}
+
+fn default_xdrive_max_chunk_bytes() -> u32 {
+    DEFAULT_XDRIVE_MAX_CHUNK_BYTES
+}
+
+fn default_xdrive_poll_interval_ms() -> u32 {
+    DEFAULT_XDRIVE_POLL_INTERVAL_MS
+}
+
+/// Addressless HTTP/object-storage ring-buffer slot relay (`XDRIVE` pattern).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct XdriveRelayConfig {
+    pub put_url_template: String,
+    pub get_url_template: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delete_url_template: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sni_override: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_token_ref: Option<SecretRef>,
+    #[serde(default)]
+    pub desync_mode: TcpDesyncMode,
+    #[serde(default)]
+    pub allow_ipv6: bool,
+    #[serde(default = "default_xdrive_slot_count")]
+    pub slot_count: u8,
+    #[serde(default = "default_xdrive_max_chunk_bytes")]
+    pub max_chunk_bytes: u32,
+    #[serde(default = "default_xdrive_poll_interval_ms")]
+    pub poll_interval_ms: u32,
 }
 
 /// Backup DoH / fallback policy for encrypted DNS (`B06`, `D5`).

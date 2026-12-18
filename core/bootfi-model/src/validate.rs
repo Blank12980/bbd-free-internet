@@ -347,6 +347,109 @@ pub fn validate_profile(profile: &ProfileConfig, own_package_name: &str) -> Vali
                     });
                 }
             }
+            NodeKind::XhttpRelay(xr) => {
+                if !is_valid_https_url(&xr.url) {
+                    errors.push(ValidationError {
+                        path: format!("{prefix}.url"),
+                        code: ValidationCode::InvalidAddress,
+                        message: "XHTTP relay URL must be a valid https:// URL".to_string(),
+                    });
+                }
+                if let Some(dl) = xr
+                    .download_url
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    if !is_valid_https_url(dl) {
+                        errors.push(ValidationError {
+                            path: format!("{prefix}.download_url"),
+                            code: ValidationCode::InvalidAddress,
+                            message: "XHTTP download_url must be a valid https:// URL".to_string(),
+                        });
+                    }
+                }
+                if !(1024..=65_536).contains(&xr.max_packet_up_bytes) {
+                    errors.push(ValidationError {
+                        path: format!("{prefix}.max_packet_up_bytes"),
+                        code: ValidationCode::InvalidAddress,
+                        message: "XHTTP max_packet_up_bytes must be between 1024 and 65536"
+                            .to_string(),
+                    });
+                }
+                if !(1..=8).contains(&xr.xmux_max_connections) {
+                    errors.push(ValidationError {
+                        path: format!("{prefix}.xmux_max_connections"),
+                        code: ValidationCode::InvalidAddress,
+                        message: "XHTTP xmux_max_connections must be between 1 and 8".to_string(),
+                    });
+                }
+                if !(10..=10_000).contains(&xr.xmux_max_requests) {
+                    errors.push(ValidationError {
+                        path: format!("{prefix}.xmux_max_requests"),
+                        code: ValidationCode::InvalidAddress,
+                        message: "XHTTP xmux_max_requests must be between 10 and 10000".to_string(),
+                    });
+                }
+            }
+            NodeKind::XdriveRelay(xd) => {
+                if !is_valid_xdrive_template_url(&xd.put_url_template) {
+                    errors.push(ValidationError {
+                        path: format!("{prefix}.put_url_template"),
+                        code: ValidationCode::InvalidAddress,
+                        message:
+                            "XDRIVE put_url_template must be an https:// URL containing {slot}"
+                                .to_string(),
+                    });
+                }
+                if !is_valid_xdrive_template_url(&xd.get_url_template) {
+                    errors.push(ValidationError {
+                        path: format!("{prefix}.get_url_template"),
+                        code: ValidationCode::InvalidAddress,
+                        message:
+                            "XDRIVE get_url_template must be an https:// URL containing {slot}"
+                                .to_string(),
+                    });
+                }
+                if let Some(del) = xd
+                    .delete_url_template
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    if !is_valid_xdrive_template_url(del) {
+                        errors.push(ValidationError {
+                            path: format!("{prefix}.delete_url_template"),
+                            code: ValidationCode::InvalidAddress,
+                            message:
+                                "XDRIVE delete_url_template must be an https:// URL containing {slot}"
+                                    .to_string(),
+                        });
+                    }
+                }
+                if !(2..=32).contains(&xd.slot_count) {
+                    errors.push(ValidationError {
+                        path: format!("{prefix}.slot_count"),
+                        code: ValidationCode::InvalidAddress,
+                        message: "XDRIVE slot_count must be between 2 and 32".to_string(),
+                    });
+                }
+                if !(1024..=32_768).contains(&xd.max_chunk_bytes) {
+                    errors.push(ValidationError {
+                        path: format!("{prefix}.max_chunk_bytes"),
+                        code: ValidationCode::InvalidAddress,
+                        message: "XDRIVE max_chunk_bytes must be between 1024 and 32768"
+                            .to_string(),
+                    });
+                }
+                if !(50..=5000).contains(&xd.poll_interval_ms) {
+                    errors.push(ValidationError {
+                        path: format!("{prefix}.poll_interval_ms"),
+                        code: ValidationCode::InvalidAddress,
+                        message: "XDRIVE poll_interval_ms must be between 50 and 5000".to_string(),
+                    });
+                }
+            }
         }
     }
 
@@ -631,6 +734,63 @@ fn validate_dns_config(dns: &DnsConfig, prefix: &str, errors: &mut Vec<Validatio
         }
         DnsConfig::SystemTunnel => {}
     }
+}
+
+fn is_valid_https_url(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.bytes().any(|b| b.is_ascii_whitespace() || b < 0x20) {
+        return false;
+    }
+    let Some(idx) = trimmed.find("://") else {
+        return false;
+    };
+    if !trimmed[..idx].eq_ignore_ascii_case("https") {
+        return false;
+    }
+    let authority = trimmed[idx + 3..]
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or("");
+    if authority.is_empty() {
+        return false;
+    }
+    if let Some(rest) = authority.strip_prefix('[') {
+        let Some(end_bracket) = rest.find(']') else {
+            return false;
+        };
+        let ip_part = &rest[..end_bracket];
+        if ip_part.parse::<IpAddr>().is_err() {
+            return false;
+        }
+        let port_tail = &rest[end_bracket + 1..];
+        if let Some(port_str) = port_tail.strip_prefix(':') {
+            return port_str.parse::<u16>().is_ok_and(|p| p > 0);
+        }
+        return port_tail.is_empty();
+    }
+    if let Some((host, port_str)) = authority.rsplit_once(':') {
+        !host.is_empty()
+            && !host.contains(':')
+            && (host.contains('.') || host.parse::<IpAddr>().is_ok())
+            && port_str.parse::<u16>().is_ok_and(|p| p > 0)
+    } else {
+        !authority.contains(':') && (authority.contains('.') || authority.parse::<IpAddr>().is_ok())
+    }
+}
+
+fn is_valid_xdrive_template_url(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if !trimmed.contains("{slot}") {
+        return false;
+    }
+    let sample = trimmed
+        .replace("{slot}", "0")
+        .replace("{dir}", "up")
+        .replace("{seq}", "0");
+    if sample.contains('{') || sample.contains('}') {
+        return false;
+    }
+    is_valid_https_url(&sample)
 }
 
 fn is_valid_wss_relay_url(raw: &str) -> bool {

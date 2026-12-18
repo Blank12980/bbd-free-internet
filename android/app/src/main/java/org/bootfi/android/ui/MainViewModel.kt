@@ -1274,6 +1274,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             is NodeKind.WssRelay -> k.authTokenRef?.let { ref ->
                 secretsMap[ref]?.takeIf { it.isNotEmpty() }?.let { slots[SecretSlot.WSS_AUTH_TOKEN] = it }
             }
+            is NodeKind.XhttpRelay -> k.authTokenRef?.let { ref ->
+                secretsMap[ref]?.takeIf { it.isNotEmpty() }?.let { slots[SecretSlot.WSS_AUTH_TOKEN] = it }
+            }
+            is NodeKind.XdriveRelay -> k.authTokenRef?.let { ref ->
+                secretsMap[ref]?.takeIf { it.isNotEmpty() }?.let { slots[SecretSlot.WSS_AUTH_TOKEN] = it }
+            }
             NodeKind.Direct, is NodeKind.LocalCompat -> {}
         }
         val expectedRev = _profile.value.revision
@@ -1539,6 +1545,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                 is NodeKind.HttpProxy -> k.passwordRef != null && k.passwordRef in missingKeys
                                 is NodeKind.HttpsProxy -> k.passwordRef != null && k.passwordRef in missingKeys
                                 is NodeKind.WssRelay -> k.authTokenRef != null && k.authTokenRef in missingKeys
+                                is NodeKind.XhttpRelay -> k.authTokenRef != null && k.authTokenRef in missingKeys
+                                is NodeKind.XdriveRelay -> k.authTokenRef != null && k.authTokenRef in missingKeys
                                 else -> false
                             }
                             val parsed = if (missingForNode) {

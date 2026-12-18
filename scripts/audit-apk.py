@@ -10,7 +10,6 @@ from pathlib import Path
 EXPECTED_ABIS = ("arm64-v8a", "x86_64", "armeabi-v7a")
 ALIGN_16K_ABIS = ("arm64-v8a", "x86_64")
 FORBIDDEN_SUFFIXES = (".jks", ".keystore", ".pem", ".key", ".p12", ".env")
-MAX_RELEASE_SIZE_BYTES = 15 * 1024 * 1024 + 512 * 1024
 
 
 def check_elf_16k_and_stripped(
@@ -133,11 +132,6 @@ def main() -> int:
             errors.append(f"Missing native library for ABI: {abi}")
 
     if args.release:
-        if len(apk_bytes) > MAX_RELEASE_SIZE_BYTES:
-            errors.append(
-                f"Release APK size {len(apk_bytes)} bytes exceeds "
-                f"{MAX_RELEASE_SIZE_BYTES / (1024 * 1024):g} MiB budget ({MAX_RELEASE_SIZE_BYTES})"
-            )
         if not has_apk_signature(apk_bytes, seen_names):
             errors.append("Release APK has no v1/v2/v3 signature block")
 

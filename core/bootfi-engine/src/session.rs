@@ -22,8 +22,9 @@ use bootfi_policy::{
 use bootfi_transport::{
     bind_udp_protected, build_dns_error_response, build_dns_nodata_response, classify_sni_category,
     connect_tcp_protected, connect_tcp_protected_with_opts, connect_wss_tcp_relay,
-    dns_response_rcode, extract_dns_answers, extract_dns_min_ttl, extract_tls_sni_host,
-    global_cf_proxy_pool, has_dns_rebinding_answer, http_connect, https_connect,
+    connect_wss_tcp_relay_with_options, dns_response_rcode, extract_dns_answers,
+    extract_dns_min_ttl, extract_tls_sni_host, global_cf_proxy_pool, has_dns_rebinding_answer,
+    http_connect, http_connect_with_compat, https_connect, https_connect_with_desync,
     is_cloudflare_discord_eligible_host, is_google_gfe_eligible_host, is_quic_443_datagram,
     is_telegram_dc_ip, is_whatsapp_chat_host, is_whatsapp_mmx_eligible_host,
     parse_and_patch_mtproto_init, parse_dns_question, resolve_dns_doh, resolve_dns_doh_desync,
@@ -51,6 +52,25 @@ struct RuntimeVipFailover {
     gfe: GoogleGfeFallbackCache,
     wa: WhatsappVipFallbackCache,
     cf: CloudflareEdgeFallbackCache,
+}
+
+#[derive(Debug, Clone, Default)]
+struct StackedBindingOverrides {
+    outer_desync: Option<TcpDesyncMode>,
+    edge_override: Option<SocketAddr>,
+}
+
+fn validated_edge_override(
+    ip_str: Option<&str>,
+    port_override: Option<u16>,
+    default_port: u16,
+) -> Option<SocketAddr> {
+    let ip = ip_str?.trim().parse::<IpAddr>().ok()?;
+    if is_private_or_lan_ip(ip) {
+        return None;
+    }
+    let port = port_override.filter(|&p| p > 0).unwrap_or(default_port);
+    Some(SocketAddr::new(ip, port))
 }
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -549,6 +569,8 @@ impl SessionState {
                         | NodeKind::HttpProxy(_)
                         | NodeKind::HttpsProxy(_)
                         | NodeKind::WssRelay(_)
+                        | NodeKind::XhttpRelay(_)
+                        | NodeKind::XdriveRelay(_)
                 )
         })
     }
@@ -1616,6 +1638,8 @@ impl SessionState {
                     | NodeKind::HttpProxy(_)
                     | NodeKind::HttpsProxy(_)
                     | NodeKind::WssRelay(_)
+                    | NodeKind::XhttpRelay(_)
+                    | NodeKind::XdriveRelay(_)
             ) {
                 self.tunnel_up_bytes = self.tunnel_up_bytes.saturating_add(init_len);
             } else {
@@ -2146,6 +2170,62 @@ impl SessionState {
                         .await
                         .map(|s| UpstreamConn::Dyn(Box::new(s)))
                     }
+                    NodeKind::XhttpRelay(xr) => {
+                        let token = xr
+                            .auth_token_ref
+                            .as_deref()
+                            .and_then(|r| secrets.get(r))
+                            .map(|v| v.expose());
+                        let tls = TlsClientProfile {
+                            classical_curves_only: false,
+                            extra_roots_pem: extra_roots.clone(),
+                            ..TlsClientProfile::default()
+                        };
+                        let compat = LocalCompatProfile {
+                            desync_mode: xr.desync_mode,
+                            ..LocalCompatProfile::default()
+                        };
+                        bootfi_transport::connect_xhttp_relay(
+                            xr,
+                            &dst_sa.ip().to_string(),
+                            dst_sa.port(),
+                            token,
+                            &tls,
+                            &compat,
+                            attempt_timeout,
+                            Arc::clone(&protector),
+                        )
+                        .await
+                        .map(|s| UpstreamConn::Dyn(Box::new(s)))
+                    }
+                    NodeKind::XdriveRelay(xd) => {
+                        let token = xd
+                            .auth_token_ref
+                            .as_deref()
+                            .and_then(|r| secrets.get(r))
+                            .map(|v| v.expose());
+                        let tls = TlsClientProfile {
+                            classical_curves_only: false,
+                            extra_roots_pem: extra_roots.clone(),
+                            ..TlsClientProfile::default()
+                        };
+                        let compat = LocalCompatProfile {
+                            desync_mode: xd.desync_mode,
+                            ..LocalCompatProfile::default()
+                        };
+                        bootfi_transport::connect_xdrive_relay(
+                            xd,
+                            &dst_sa.ip().to_string(),
+                            dst_sa.port(),
+                            token,
+                            &tls,
+                            &compat,
+                            attempt_timeout,
+                            Arc::clone(&protector),
+                        )
+                        .await
+                        .map(|s| UpstreamConn::Dyn(Box::new(s)))
+                    }
                     NodeKind::WireGuard(_) => Err(TransportError::node_unavailable_stub()),
                 };
 
@@ -2357,6 +2437,7 @@ impl SessionState {
                         &protector,
                         cached_domain.as_deref(),
                         &gfe_cache,
+                        &StackedBindingOverrides::default(),
                         ngen,
                     )
                     .await
@@ -2469,6 +2550,8 @@ impl SessionState {
 
                 let mut target_node_id: Option<&str> = None;
                 let mut compat_override: Option<LocalCompatProfile> = None;
+                let mut stacked = StackedBindingOverrides::default();
+                let mut effective_dst_sa = dst_sa;
                 let domain_rule_id = Some(dm.rule.id.clone());
                 let owner_pkg = match &owner {
                     AppOwner::Known { package_name, .. } => Some(package_name.clone()),
@@ -2508,6 +2591,7 @@ impl SessionState {
                             &protector,
                             extracted_domain.as_deref(),
                             &gfe_cache,
+                            &stacked,
                             &mut to_upstream_rx,
                             &from_upstream_tx,
                             &wake,
@@ -2539,6 +2623,11 @@ impl SessionState {
                     }
                     DomainRouteAction::Auto => {
                         if let Some(rb) = dm.binding {
+                            let edge_ov = validated_edge_override(
+                                rb.edge_ip_override.as_deref(),
+                                rb.edge_port_override,
+                                dst_sa.port(),
+                            );
                             match rb.method {
                                 DomainStrategyMethod::Direct if verified_local => {
                                     compat_override = Some(base_compat.clone());
@@ -2546,6 +2635,9 @@ impl SessionState {
                                 DomainStrategyMethod::Direct => {}
                                 DomainStrategyMethod::DpiDesync
                                 | DomainStrategyMethod::SmartDnsWithDesync => {
+                                    if let Some(edge_sa) = edge_ov {
+                                        effective_dst_sa = edge_sa;
+                                    }
                                     let mut c = base_compat.clone();
                                     if let Some(m) = rb.desync_mode {
                                         c.desync_mode = m;
@@ -2563,6 +2655,12 @@ impl SessionState {
                                 DomainStrategyMethod::UserProxy
                                 | DomainStrategyMethod::WssRelay => {
                                     target_node_id = rb.proxy_node_id.as_deref();
+                                    stacked.outer_desync = rb.outer_desync_mode.or(rb.desync_mode);
+                                    stacked.edge_override = validated_edge_override(
+                                        rb.edge_ip_override.as_deref(),
+                                        rb.edge_port_override,
+                                        443,
+                                    );
                                 }
                                 DomainStrategyMethod::SmartDns => {}
                             }
@@ -2603,6 +2701,7 @@ impl SessionState {
                             &protector,
                             extracted_domain.as_deref(),
                             &gfe_cache,
+                            &stacked,
                             &mut to_upstream_rx,
                             &from_upstream_tx,
                             &wake,
@@ -2623,7 +2722,7 @@ impl SessionState {
                         default_node,
                         c,
                         default_family,
-                        dst_sa,
+                        effective_dst_sa,
                         owner_pkg,
                         domain_rule_id,
                         verified_local,
@@ -2722,6 +2821,7 @@ impl SessionState {
                     &protector,
                     extracted_domain.as_deref(),
                     &gfe_cache,
+                    &StackedBindingOverrides::default(),
                     &mut to_upstream_rx,
                     &from_upstream_tx,
                     &wake,
@@ -2777,6 +2877,7 @@ async fn connect_external_or_direct(
     protector: &SharedProtector,
     gfe_domain_hint: Option<&str>,
     gfe_cache: &RuntimeVipFailover,
+    stacked: &StackedBindingOverrides,
     ngen: NetworkGeneration,
 ) -> Result<Box<dyn AsyncReadWriteUnpin>, TransportError> {
     match &node.kind {
@@ -2822,15 +2923,18 @@ async fn connect_external_or_direct(
             }
         },
         NodeKind::Socks5(s5) => {
-            let proxy_sa = resolve_host_port(
-                &s5.host,
-                s5.port,
-                eff_family == IpFamily::V6 && s5.allow_ipv6,
-                false,
-                attempt_timeout,
-            )
-            .await
-            .ok_or_else(TransportError::node_unavailable_stub)?;
+            let proxy_sa = match stacked.edge_override {
+                Some(ov) if !is_private_or_lan_ip(ov.ip()) => ov,
+                _ => resolve_host_port(
+                    &s5.host,
+                    s5.port,
+                    eff_family == IpFamily::V6 && s5.allow_ipv6,
+                    false,
+                    attempt_timeout,
+                )
+                .await
+                .ok_or_else(TransportError::node_unavailable_stub)?,
+            };
             let auth = s5.username.as_deref().map(|u| ProxyAuth {
                 username: u,
                 password: s5
@@ -2846,15 +2950,18 @@ async fn connect_external_or_direct(
             Ok(Box::new(s))
         }
         NodeKind::HttpProxy(hp) => {
-            let proxy_sa = resolve_host_port(
-                &hp.host,
-                hp.port,
-                eff_family == IpFamily::V6 && hp.allow_ipv6,
-                false,
-                attempt_timeout,
-            )
-            .await
-            .ok_or_else(TransportError::node_unavailable_stub)?;
+            let proxy_sa = match stacked.edge_override {
+                Some(ov) if !is_private_or_lan_ip(ov.ip()) => ov,
+                _ => resolve_host_port(
+                    &hp.host,
+                    hp.port,
+                    eff_family == IpFamily::V6 && hp.allow_ipv6,
+                    false,
+                    attempt_timeout,
+                )
+                .await
+                .ok_or_else(TransportError::node_unavailable_stub)?,
+            };
             let auth = hp.username.as_deref().map(|u| ProxyAuth {
                 username: u,
                 password: hp
@@ -2865,20 +2972,40 @@ async fn connect_external_or_direct(
                     .unwrap_or(""),
                 allow_plaintext_auth: hp.allow_insecure_plaintext_auth,
             });
-            let s =
-                http_connect(proxy_sa, target, auth, attempt_timeout, protector.as_ref()).await?;
+            let s = match stacked.outer_desync {
+                Some(mode) if mode != TcpDesyncMode::Auto => {
+                    let strat = resolve_strategy(mode, None);
+                    http_connect_with_compat(
+                        proxy_sa,
+                        target,
+                        auth,
+                        &LocalCompatProfile::default(),
+                        Some(strat),
+                        attempt_timeout,
+                        protector.as_ref(),
+                    )
+                    .await?
+                }
+                _ => {
+                    http_connect(proxy_sa, target, auth, attempt_timeout, protector.as_ref())
+                        .await?
+                }
+            };
             Ok(Box::new(s))
         }
         NodeKind::HttpsProxy(hsp) => {
-            let proxy_sa = resolve_host_port(
-                &hsp.host,
-                hsp.port,
-                eff_family == IpFamily::V6 && hsp.allow_ipv6,
-                false,
-                attempt_timeout,
-            )
-            .await
-            .ok_or_else(TransportError::node_unavailable_stub)?;
+            let proxy_sa = match stacked.edge_override {
+                Some(ov) if !is_private_or_lan_ip(ov.ip()) => ov,
+                _ => resolve_host_port(
+                    &hsp.host,
+                    hsp.port,
+                    eff_family == IpFamily::V6 && hsp.allow_ipv6,
+                    false,
+                    attempt_timeout,
+                )
+                .await
+                .ok_or_else(TransportError::node_unavailable_stub)?,
+            };
             let sni = hsp.sni_override.as_deref().unwrap_or(&hsp.host);
             let auth_pair = hsp.username.as_deref().map(|u| {
                 let pw = hsp
@@ -2894,6 +3021,52 @@ async fn connect_external_or_direct(
                 extra_roots_pem: extra_roots.to_vec(),
                 ..TlsClientProfile::default()
             };
+            if let Some(mode) = stacked.outer_desync.filter(|&m| m != TcpDesyncMode::Auto) {
+                let strat = resolve_strategy(mode, None);
+                let compat = LocalCompatProfile {
+                    desync_mode: mode,
+                    ..LocalCompatProfile::default()
+                };
+                match https_connect_with_desync(
+                    proxy_sa,
+                    sni,
+                    target,
+                    auth_pair,
+                    &tls,
+                    &compat,
+                    strat,
+                    attempt_timeout,
+                    protector.as_ref(),
+                )
+                .await
+                {
+                    Ok(s) => return Ok(Box::new(s)),
+                    Err(err @ (TransportError::TlsCert(_) | TransportError::Auth(_))) => {
+                        return Err(err);
+                    }
+                    Err(_err) if hsp.allow_classical_curves_fallback => {
+                        let fallback_tls = TlsClientProfile {
+                            classical_curves_only: true,
+                            extra_roots_pem: extra_roots.to_vec(),
+                            ..TlsClientProfile::default()
+                        };
+                        let s = https_connect_with_desync(
+                            proxy_sa,
+                            sni,
+                            target,
+                            auth_pair,
+                            &fallback_tls,
+                            &compat,
+                            strat,
+                            attempt_timeout,
+                            protector.as_ref(),
+                        )
+                        .await?;
+                        return Ok(Box::new(s));
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
             match https_connect(
                 proxy_sa,
                 sni,
@@ -2941,23 +3114,117 @@ async fn connect_external_or_direct(
                 extra_roots_pem: extra_roots.to_vec(),
                 ..TlsClientProfile::default()
             };
+            let effective_outer_mode = stacked
+                .outer_desync
+                .filter(|&m| m != TcpDesyncMode::Auto)
+                .unwrap_or(wr.desync_mode);
+            let outer_strat = (effective_outer_mode != TcpDesyncMode::Auto)
+                .then(|| resolve_strategy(effective_outer_mode, None));
             let compat = LocalCompatProfile {
-                desync_mode: wr.desync_mode,
+                desync_mode: effective_outer_mode,
                 ..LocalCompatProfile::default()
             };
             let (t_host, t_port) = match target {
                 ProxyTarget::Domain { host, port } => (host.clone(), *port),
                 ProxyTarget::SocketAddr(sa) => (sa.ip().to_string(), sa.port()),
             };
-            let s = connect_wss_tcp_relay(
+            let (s, _meta) = connect_wss_tcp_relay_with_options(
                 wr,
                 &t_host,
                 t_port,
                 token,
                 &tls,
                 &compat,
+                stacked.edge_override,
+                outer_strat,
+                true,
+                true,
                 attempt_timeout,
                 protector.as_ref(),
+            )
+            .await?;
+            Ok(Box::new(s))
+        }
+        NodeKind::XhttpRelay(xr) => {
+            let token = xr
+                .auth_token_ref
+                .as_deref()
+                .and_then(|r| secrets.get(r))
+                .map(|v| v.expose());
+            let tls = TlsClientProfile {
+                classical_curves_only: false,
+                extra_roots_pem: extra_roots.to_vec(),
+                ..TlsClientProfile::default()
+            };
+            let effective_outer_mode = stacked
+                .outer_desync
+                .filter(|&m| m != TcpDesyncMode::Auto)
+                .unwrap_or(xr.desync_mode);
+            let outer_strat = (effective_outer_mode != TcpDesyncMode::Auto)
+                .then(|| resolve_strategy(effective_outer_mode, None));
+            let compat = LocalCompatProfile {
+                desync_mode: effective_outer_mode,
+                ..LocalCompatProfile::default()
+            };
+            let (t_host, t_port) = match target {
+                ProxyTarget::Domain { host, port } => (host.clone(), *port),
+                ProxyTarget::SocketAddr(sa) => (sa.ip().to_string(), sa.port()),
+            };
+            let (s, _meta) = bootfi_transport::connect_xhttp_relay_with_options(
+                xr,
+                &t_host,
+                t_port,
+                token,
+                &tls,
+                &compat,
+                stacked.edge_override,
+                outer_strat,
+                true,
+                true,
+                attempt_timeout,
+                Arc::clone(protector),
+            )
+            .await?;
+            Ok(Box::new(s))
+        }
+        NodeKind::XdriveRelay(xd) => {
+            let token = xd
+                .auth_token_ref
+                .as_deref()
+                .and_then(|r| secrets.get(r))
+                .map(|v| v.expose());
+            let tls = TlsClientProfile {
+                classical_curves_only: false,
+                extra_roots_pem: extra_roots.to_vec(),
+                ..TlsClientProfile::default()
+            };
+            let effective_outer_mode = stacked
+                .outer_desync
+                .filter(|&m| m != TcpDesyncMode::Auto)
+                .unwrap_or(xd.desync_mode);
+            let outer_strat = (effective_outer_mode != TcpDesyncMode::Auto)
+                .then(|| resolve_strategy(effective_outer_mode, None));
+            let compat = LocalCompatProfile {
+                desync_mode: effective_outer_mode,
+                ..LocalCompatProfile::default()
+            };
+            let (t_host, t_port) = match target {
+                ProxyTarget::Domain { host, port } => (host.clone(), *port),
+                ProxyTarget::SocketAddr(sa) => (sa.ip().to_string(), sa.port()),
+            };
+            let (s, _meta) = bootfi_transport::connect_xdrive_relay_with_options(
+                xd,
+                &t_host,
+                t_port,
+                token,
+                &tls,
+                &compat,
+                stacked.edge_override,
+                outer_strat,
+                true,
+                true,
+                attempt_timeout,
+                Arc::clone(protector),
             )
             .await?;
             Ok(Box::new(s))
@@ -2981,6 +3248,7 @@ async fn send_initial_and_pump_node(
     protector: &SharedProtector,
     gfe_domain_hint: Option<&str>,
     gfe_cache: &RuntimeVipFailover,
+    stacked: &StackedBindingOverrides,
     to_upstream_rx: &mut mpsc::Receiver<Vec<u8>>,
     from_upstream_tx: &mpsc::Sender<Vec<u8>>,
     wake: &Notify,
@@ -3000,6 +3268,7 @@ async fn send_initial_and_pump_node(
         protector,
         gfe_domain_hint,
         gfe_cache,
+        stacked,
         ngen,
     )
     .await
@@ -3961,6 +4230,42 @@ async fn resolve_dns_over_node_checked(
             )
             .await
         }
+        NodeKind::XhttpRelay(xr) => {
+            let token = xr
+                .auth_token_ref
+                .as_deref()
+                .and_then(|r| secrets.get(r))
+                .map(|v| v.expose());
+            let compat = LocalCompatProfile {
+                desync_mode: xr.desync_mode,
+                ..LocalCompatProfile::default()
+            };
+            resolve_dns_plan_via_proxy(
+                ProxyDnsTransport::XhttpRelay {
+                    cfg: xr,
+                    token,
+                    relay_tls: &tls,
+                    compat,
+                    protector: Arc::clone(&protector),
+                },
+                dns_cfg,
+                query,
+                fallback_dns,
+                &tls,
+                timeout,
+                live_epoch,
+                expected_epoch,
+                prot_ref,
+            )
+            .await
+        }
+        NodeKind::XdriveRelay(_) => DnsResolutionOutcome {
+            result: Err(TransportError::UdpUnsupported),
+            transport: default_transport,
+            provider_label: default_label,
+            using_fallback: false,
+            fallback_reason: None,
+        },
     }
 }
 
@@ -4018,13 +4323,20 @@ enum ProxyDnsTransport<'a> {
         relay_tls: &'a TlsClientProfile,
         compat: LocalCompatProfile,
     },
+    XhttpRelay {
+        cfg: &'a bootfi_model::XhttpRelayConfig,
+        token: Option<&'a str>,
+        relay_tls: &'a TlsClientProfile,
+        compat: LocalCompatProfile,
+        protector: SharedProtector,
+    },
 }
 
 impl ProxyDnsTransport<'_> {
     fn remote_dns(&self) -> bool {
         match self {
             Self::Socks5 { remote_dns, .. } => *remote_dns,
-            Self::HttpConnect { .. } | Self::WssRelay { .. } => true,
+            Self::HttpConnect { .. } | Self::WssRelay { .. } | Self::XhttpRelay { .. } => true,
         }
     }
 
@@ -4088,6 +4400,44 @@ impl ProxyDnsTransport<'_> {
                 )
                 .await?;
                 Ok(Box::new(ws))
+            }
+            Self::XhttpRelay {
+                cfg,
+                token,
+                relay_tls,
+                compat,
+                protector,
+            } => {
+                let (t_host, t_port) = match target {
+                    ProxyTarget::Domain { host, port } => (host.as_str(), *port),
+                    ProxyTarget::SocketAddr(sa) => {
+                        let owned = sa.ip().to_string();
+                        let s = bootfi_transport::connect_xhttp_relay(
+                            cfg,
+                            &owned,
+                            sa.port(),
+                            *token,
+                            relay_tls,
+                            compat,
+                            timeout,
+                            Arc::clone(protector),
+                        )
+                        .await?;
+                        return Ok(Box::new(s));
+                    }
+                };
+                let s = bootfi_transport::connect_xhttp_relay(
+                    cfg,
+                    t_host,
+                    t_port,
+                    *token,
+                    relay_tls,
+                    compat,
+                    timeout,
+                    Arc::clone(protector),
+                )
+                .await?;
+                Ok(Box::new(s))
             }
         }
     }
@@ -5305,14 +5655,14 @@ async fn continue_local_compat_tcp_with_initial(
         let mut attempt_plan = build_auto_attempt_plan(start_idx, is_tls_hello);
         if !compat.tls_record_split || !is_tls_hello {
             attempt_plan
-                .retain(|(_, s)| !s.is_some_and(|s| strategy_name(s).starts_with("early_")));
+                .retain(|(_, s)| !s.is_some_and(bootfi_transport::strategy_uses_tls_record_split));
         }
         if let Some(reserve) = desync_cache.reserve_for_flow(ngen, dst_sa.ip(), cache_key) {
             if attempt_plan.len() > 2
                 && Some(reserve) != attempt_plan[0].0
                 && is_tls_hello
                 && (compat.tls_record_split
-                    || !strategy_name(AUTO_CHAIN[reserve]).starts_with("early_"))
+                    || !bootfi_transport::strategy_uses_tls_record_split(AUTO_CHAIN[reserve]))
             {
                 attempt_plan.retain(|(idx, _)| *idx != Some(reserve));
                 attempt_plan.insert(1, (Some(reserve), Some(AUTO_CHAIN[reserve])));
@@ -5320,6 +5670,14 @@ async fn continue_local_compat_tcp_with_initial(
                     attempt_plan.remove(8);
                 }
             }
+        }
+        if attempt_plan.len() > 2 {
+            let tail = &mut attempt_plan[1..];
+            tail.sort_by_key(|(_, strat_opt)| {
+                strat_opt
+                    .map(|s| desync_cache.family_failure_score(ngen, s))
+                    .unwrap_or(u32::MAX)
+            });
         }
         if prefer_direct {
             attempt_plan.retain(|(_, strategy)| strategy.is_some());
@@ -5333,6 +5691,14 @@ async fn continue_local_compat_tcp_with_initial(
         let mut last_failure = Some(FailureClass::NodeUnavailable);
 
         for (attempt, (strat_idx_opt, strat_opt)) in attempt_plan.into_iter().enumerate() {
+            if attempt >= 1 {
+                if let Some(host) = sni_host.as_deref() {
+                    let pace_wait = desync_cache.pace_handshake(host, Instant::now());
+                    if !pace_wait.is_zero() {
+                        tokio::time::sleep(pace_wait).await;
+                    }
+                }
+            }
             let mss = strat_opt.and_then(|s| strategy_tcp_mss(s, &compat));
             let win_clamp = strat_opt.and_then(strategy_tcp_window_clamp);
 
@@ -5365,6 +5731,9 @@ async fn continue_local_compat_tcp_with_initial(
             if write_res.is_err() {
                 if let Some(strat_idx) = strat_idx_opt {
                     desync_cache.advance_for_flow(ngen, dst_sa.ip(), cache_key, strat_idx);
+                }
+                if let Some(strat) = strat_opt {
+                    desync_cache.record_family_failure(ngen, strat);
                 }
                 last_failure = Some(FailureClass::Network);
                 continue;
@@ -5418,6 +5787,9 @@ async fn continue_local_compat_tcp_with_initial(
                         if let Some(strat_idx) = strat_idx_opt {
                             desync_cache.advance_for_flow(ngen, dst_sa.ip(), cache_key, strat_idx);
                         }
+                        if let Some(strat) = strat_opt {
+                            desync_cache.record_family_failure(ngen, strat);
+                        }
                         last_failure = Some(FailureClass::Network);
                         continue;
                     }
@@ -5465,12 +5837,18 @@ async fn continue_local_compat_tcp_with_initial(
                         if let Some(idx) = strat_idx_opt {
                             desync_cache.record_success_for_flow(ngen, dst_sa.ip(), cache_key, idx);
                         }
+                        if let Some(strat) = strat_opt {
+                            desync_cache.record_family_success(ngen, strat);
+                        }
                     }
                     if midstream_stall
                         || matches!(failure, Some(FailureClass::BlackholeZeroDownstream))
                     {
                         if let Some(strat_idx) = strat_idx_opt {
                             desync_cache.advance_for_flow(ngen, dst_sa.ip(), cache_key, strat_idx);
+                        }
+                        if let Some(strat) = strat_opt {
+                            desync_cache.record_family_failure(ngen, strat);
                         }
                     }
                     emit_service_health_update(
@@ -5508,17 +5886,26 @@ async fn continue_local_compat_tcp_with_initial(
                     if let Some(strat_idx) = strat_idx_opt {
                         desync_cache.advance_for_flow(ngen, dst_sa.ip(), cache_key, strat_idx);
                     }
+                    if let Some(strat) = strat_opt {
+                        desync_cache.record_family_failure(ngen, strat);
+                    }
                     last_failure = Some(FailureClass::Network);
                 }
                 Ok(Err(_)) => {
                     if let Some(strat_idx) = strat_idx_opt {
                         desync_cache.advance_for_flow(ngen, dst_sa.ip(), cache_key, strat_idx);
                     }
+                    if let Some(strat) = strat_opt {
+                        desync_cache.record_family_failure(ngen, strat);
+                    }
                     last_failure = Some(FailureClass::Network);
                 }
                 Err(_) => {
                     if let Some(strat_idx) = strat_idx_opt {
                         desync_cache.advance_for_flow(ngen, dst_sa.ip(), cache_key, strat_idx);
+                    }
+                    if let Some(strat) = strat_opt {
+                        desync_cache.record_family_failure(ngen, strat);
                     }
                     last_failure = Some(FailureClass::BlackholeZeroDownstream);
                 }
@@ -6523,6 +6910,14 @@ async fn run_session_loop(
                                     .as_deref()
                                     .is_some_and(|r| changed_secrets.contains(r)),
                                 NodeKind::WssRelay(wr) => wr
+                                    .auth_token_ref
+                                    .as_deref()
+                                    .is_some_and(|r| changed_secrets.contains(r)),
+                                NodeKind::XhttpRelay(xr) => xr
+                                    .auth_token_ref
+                                    .as_deref()
+                                    .is_some_and(|r| changed_secrets.contains(r)),
+                                NodeKind::XdriveRelay(xd) => xd
                                     .auth_token_ref
                                     .as_deref()
                                     .is_some_and(|r| changed_secrets.contains(r)),

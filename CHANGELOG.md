@@ -4,6 +4,29 @@
 
 ## [Unreleased]
 
+## [1.2.0] - 2026-12-19
+
+### Добавлено
+- **3-уровневый «взломщик замков» в ядре автономного подбора (`bootfi-model`, `bootfi-transport`, `bootfi-engine`, Android):**
+  - Добавлены backward-compatible модели `LockLayer` (`whitelist`, `tspu`, `target_site`), `LockLayerState`, поля `active_layers`, `outer_desync_mode`, `edge_ip_override`, `edge_port_override` в `ResolvedDomainStrategy`, а также `whitelist_active` и `layered_unlock_count` в `AvailabilityDiagSummary` и `lockDiagnosis` в `AutoTuneServiceBadge` / `LearnedNetworkStrategy`.
+  - В `diagnostics.rs` добавлено глобальное определение режима «белых списков» (`whitelist_active`, контрольный отечественный адрес `77.88.55.242:443` / `ya.ru` при недоступности зарубежных DoH/HTTPS-целей) и многоуровневая композиция стратегий в Stage 5 / `VerifyOnly`: внешний `WssRelay` / `HttpsProxy` / `HttpProxy` / `Socks5` теперь комбинируется с clean-edge IP/alt-port (`is_cloudflare_ip`) и каскадом внешнего DPI-desync без потери предыдущих слоёв при `BothPathAndGeoBlocked`.
+  - В `bootfi-engine/src/session.rs` подключены `outer_desync_mode` и валидируемые (non-private) `edge_ip_override`/`edge_port_override` при установке потоков через `WssRelay`, `HttpsProxy`, `HttpProxy`, `Socks5` и `DpiDesync`, а также бережный `HandshakePacer` на повторных попытках к одному SNI.
+- **6 новых non-root TCP-стратегий (`local_compat.rs`, `diag_l7.rs`, `diagnostics.rs`, `BootfiModels.kt`, `SystemScreen.kt`):**
+  - `early_two_hold`, `early_name_hold`, `tlsrec_micro_16`, `tlsrec_micro_sni_oob`, `disorder_sni_hold`, `fake_ttl_early_name` (с сохранением точного байтового TLS ClientHello transcript).
+  - Добавлен `HandshakePacer` в `DesyncStrategyCache` (ограничение всплесков `>= 2` попыток за `400 мс` на одном SNI без задержки обычных подключений).
+  - Добавлен `is_cloudflare_ip` в `cloudflare_edge.rs`, расширяющий clean-edge + официальные alt-порты Cloudflare (`443/8443/2053/2083/2087/2096`) на все Cloudflare-hosted сервисы и `WssRelay`.
+- **8 новых non-root стратегий и адаптивное ранжирование семейств (`local_compat.rs`, `diag_l7.rs`, `diagnostics.rs`, `session.rs`, `BootfiModels.kt`, `SystemScreen.kt`):**
+  - Добавлены `early_two_oob`, `tlsrec_micro_8`, `tlsrec_rand_micro`, `tlsrec_sni_split_hold`, `fake_ttl_micro_sni`, `stms_tiny_split`, `disorder_early_two_oob`, `http_host_micro_split` (с сохранением точного TLS ClientHello transcript для TLS-стратегий и micro-split заголовка `Host:` для plain HTTP/1.1) и хелпер `strategy_uses_tls_record_split`.
+  - Введён `StrategyFamily` с трекингом сбоев/успехов по поколениям сети в `DesyncStrategyCache` и функцией `order_wave2_by_family_health` в `diagnostics.rs`: Wave 2 и retry-план `BootfiSession` ставят нескомпрометированные семейства обхода выше уже упавших.
+- **Транспорты `XHTTP` и `XDRIVE` (`bootfi-model`, `bootfi-policy`, `bootfi-transport`, `bootfi-engine`, `bootfi-jni`, Android):**
+  - Добавлены `NodeKind::XhttpRelay(XhttpRelayConfig)` (`SplitHTTP` `packet-up` с STMS-чанкингом `<= 12 KiB`, опциональным асимметричным `download_url`, XMUX-пулом и ротацией соединений, `ProxyDnsTransport::XhttpRelay`) и `NodeKind::XdriveRelay(XdriveRelayConfig)` (безадресный ring-buffer `PUT`/`GET`/опциональный `DELETE` по HTTPS-шаблонам `{slot}`/`{dir}`/`{seq}` с компактным фреймом `BXD1` и защитой от повторов). Оба релея проходят через общие хелперы `wss_relay` (Layer 1 clean-edge override + Cloudflare AS13335, Layer 2 outer desync cascade, строгая фильтрация приватных IP и `TlsCert`/`Auth` ошибок).
+  - В Android добавлены сериализуемые DTO `NodeKind.XhttpRelay` / `NodeKind.XdriveRelay`, поддержка секретов, диагностики, импорта/изоляции ссылок и отображения в `ConnectionsScreen`. (Редактирование полей новых релеев в форме `ConnectionsScreen` пока оставлено за JSON/импортом.)
+- **Синтетическая DPI-лаборатория `bootfi-bench::dpi_lab` и `tests/dpi_lab_suite.rs`:**
+  - Добавлены профили `SignatureDpi`, `BehavioralDpi` (stall при POST `> 16 KiB` + проверка `HandshakePacer`) и `ThreeLockGauntlet` (комбинация L1 blocked direct + L2 outer TSPU + L3 origin geo-block `403 unsupported_country_region_territory`) с метриками `TransportScorecard` (`wire_overhead_ratio`, `goodput_bps`, `ttfb_ms`, `all_layers_unlocked`) и loopback E2E-тестом `XDRIVE`.
+
+### Изменено
+- **Снят жёсткий лимит размера Release APK** в `scripts/audit-apk.py` и `DEPLOY.md` (все проверки ABI, 16 KB ELF/ZIP-выравнивания, удаления `.debug_*`, отсутствия дублей/секретов и подписи APK сохранены).
+
 ## [1.1.1] - 2026-12-18
 
 ### Добавлено
