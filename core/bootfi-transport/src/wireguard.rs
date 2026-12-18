@@ -6,10 +6,9 @@ use boringtun::noise::{Tunn, TunnResult};
 use boringtun::x25519::{PublicKey, StaticSecret};
 use parking_lot::Mutex;
 use rand::Rng as _;
-use std::collections::BTreeSet;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::net::UdpSocket;
 
 const WG_TYPE_INIT: u32 = 1;
@@ -25,6 +24,99 @@ const WG_DATA_MIN_LEN: usize = 32;
 fn read_le_u32(bytes: &[u8], offset: usize) -> Option<u32> {
     let slice = bytes.get(offset..offset + 4)?;
     Some(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+}
+
+fn header_matches(val: u32, lo: u32, hi: Option<u32>) -> bool {
+    let max = hi.unwrap_or(lo);
+    (lo..=max).contains(&val)
+}
+
+fn pick_header(lo: u32, hi: Option<u32>, rng: &mut impl rand::Rng) -> u32 {
+    let max = hi.unwrap_or(lo).max(lo);
+    if max == lo {
+        lo
+    } else {
+        rng.gen_range(lo..=max)
+    }
+}
+
+/// Evaluates an AmneziaWG 2.0/3.1 CPS (`Custom Protocol Signature`) expression for `I1..=I5`.
+/// Supports `<b 0xHEX>`, `<t>` (Unix u32 BE), `<r N>`, `<rc N>`, and `<rd N>`.
+pub fn build_awg_cps_packet(expr: &str) -> Result<Vec<u8>, TransportError> {
+    let mut rest = expr.trim();
+    if rest.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::with_capacity(128);
+    let mut rng = rand::thread_rng();
+    while !rest.is_empty() {
+        let Some(after_lt) = rest.strip_prefix('<') else {
+            return Err(TransportError::InvalidConfig(
+                "malformed AWG CPS tag".to_string(),
+            ));
+        };
+        let Some(gt) = after_lt.find('>') else {
+            return Err(TransportError::InvalidConfig(
+                "unclosed AWG CPS tag".to_string(),
+            ));
+        };
+        let tag = after_lt[..gt].trim();
+        rest = after_lt[gt + 1..].trim_start();
+
+        if tag == "t" {
+            let secs = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs() as u32)
+                .unwrap_or(0);
+            out.extend_from_slice(&secs.to_be_bytes());
+        } else if let Some(hex_raw) = tag.strip_prefix("b ") {
+            let h = hex_raw.trim();
+            let h = h
+                .strip_prefix("0x")
+                .or_else(|| h.strip_prefix("0X"))
+                .unwrap_or(h);
+            let bytes = hex::decode(h).map_err(|_| {
+                TransportError::InvalidConfig("invalid hex bytes in AWG CPS <b> tag".to_string())
+            })?;
+            out.extend_from_slice(&bytes);
+        } else if let Some(n_raw) = tag.strip_prefix("rc ") {
+            let n = n_raw.trim().parse::<usize>().map_err(|_| {
+                TransportError::InvalidConfig("invalid count in AWG CPS <rc> tag".to_string())
+            })?;
+            for _ in 0..n.min(1000) {
+                let c = if rng.gen_bool(0.5) {
+                    rng.gen_range(b'A'..=b'Z')
+                } else {
+                    rng.gen_range(b'a'..=b'z')
+                };
+                out.push(c);
+            }
+        } else if let Some(n_raw) = tag.strip_prefix("rd ") {
+            let n = n_raw.trim().parse::<usize>().map_err(|_| {
+                TransportError::InvalidConfig("invalid count in AWG CPS <rd> tag".to_string())
+            })?;
+            for _ in 0..n.min(1000) {
+                out.push(rng.gen_range(b'0'..=b'9'));
+            }
+        } else if let Some(n_raw) = tag.strip_prefix("r ") {
+            let n = n_raw.trim().parse::<usize>().map_err(|_| {
+                TransportError::InvalidConfig("invalid count in AWG CPS <r> tag".to_string())
+            })?;
+            let start = out.len();
+            out.resize(start + n.min(1000), 0);
+            rng.fill(&mut out[start..]);
+        } else {
+            return Err(TransportError::InvalidConfig(format!(
+                "unsupported AWG CPS tag '<{tag}>'"
+            )));
+        }
+        if out.len() > 1400 {
+            return Err(TransportError::InvalidConfig(
+                "AWG CPS signature packet exceeds 1400 bytes".to_string(),
+            ));
+        }
+    }
+    Ok(out)
 }
 
 fn validate_awg_params(awg: &AmneziaWgConfig) -> Result<(), TransportError> {
@@ -43,9 +135,9 @@ fn validate_awg_params(awg: &AmneziaWgConfig) -> Result<(), TransportError> {
             "AmneziaWG Jmax must be >= 1 when Jc > 0".to_string(),
         ));
     }
-    if awg.s1 > 1132 || awg.s2 > 1188 {
+    if awg.s1 > 1132 || awg.s2 > 1188 || awg.s3 > 1188 || awg.s4 > 1188 {
         return Err(TransportError::InvalidConfig(
-            "AmneziaWG S1/S2 exceed MTU limits".to_string(),
+            "AmneziaWG S1–S4 exceed MTU limits".to_string(),
         ));
     }
     if awg.s1.saturating_add(56) == awg.s2 {
@@ -53,21 +145,39 @@ fn validate_awg_params(awg: &AmneziaWgConfig) -> Result<(), TransportError> {
             "AmneziaWG S1 + 56 must not equal S2".to_string(),
         ));
     }
-    let headers = [awg.h1, awg.h2, awg.h3, awg.h4];
-    if headers.contains(&0) {
+    let mut ranges = [
+        (awg.h1, awg.h1_max.unwrap_or(awg.h1)),
+        (awg.h2, awg.h2_max.unwrap_or(awg.h2)),
+        (awg.h3, awg.h3_max.unwrap_or(awg.h3)),
+        (awg.h4, awg.h4_max.unwrap_or(awg.h4)),
+    ];
+    if ranges.iter().any(|&(lo, hi)| lo == 0 || hi < lo) {
         return Err(TransportError::InvalidConfig(
-            "AmneziaWG H1–H4 magic headers must be non-zero".to_string(),
+            "AmneziaWG H1–H4 magic headers/ranges must be non-zero with max >= min".to_string(),
         ));
     }
-    if headers.into_iter().collect::<BTreeSet<u32>>().len() != 4 {
+    ranges.sort_unstable();
+    if ranges.windows(2).any(|w| w[1].0 <= w[0].1) {
         return Err(TransportError::InvalidConfig(
-            "AmneziaWG H1–H4 magic headers must be distinct".to_string(),
+            "AmneziaWG H1–H4 magic header ranges must not overlap".to_string(),
         ));
+    }
+    for cps in [
+        awg.i1.as_deref(),
+        awg.i2.as_deref(),
+        awg.i3.as_deref(),
+        awg.i4.as_deref(),
+        awg.i5.as_deref(),
+    ] {
+        if let Some(expr) = cps.map(str::trim).filter(|s| !s.is_empty()) {
+            let _ = build_awg_cps_packet(expr)?;
+        }
     }
     Ok(())
 }
 
-/// Applies AmneziaWG (AWG 1.0) header substitution and S1/S2 random padding to a WireGuard packet.
+/// Applies AmneziaWG (AWG 1.0 / 2.0 / 3.1) header substitution (static or range-randomized)
+/// and `S1..=S4` random prefix padding to a WireGuard packet.
 pub fn obfuscate_wg_packet(wg_pkt: &[u8], awg: &AmneziaWgConfig) -> Vec<u8> {
     let Some(msg_type) = read_le_u32(wg_pkt, 0) else {
         return wg_pkt.to_vec();
@@ -81,7 +191,8 @@ pub fn obfuscate_wg_packet(wg_pkt: &[u8], awg: &AmneziaWgConfig) -> Vec<u8> {
                 rng.fill(&mut out[..s1]);
             }
             out[s1..].copy_from_slice(wg_pkt);
-            out[s1..s1 + 4].copy_from_slice(&awg.h1.to_le_bytes());
+            let h = pick_header(awg.h1, awg.h1_max, &mut rng);
+            out[s1..s1 + 4].copy_from_slice(&h.to_le_bytes());
             out
         }
         WG_TYPE_RESP => {
@@ -91,42 +202,65 @@ pub fn obfuscate_wg_packet(wg_pkt: &[u8], awg: &AmneziaWgConfig) -> Vec<u8> {
                 rng.fill(&mut out[..s2]);
             }
             out[s2..].copy_from_slice(wg_pkt);
-            out[s2..s2 + 4].copy_from_slice(&awg.h2.to_le_bytes());
+            let h = pick_header(awg.h2, awg.h2_max, &mut rng);
+            out[s2..s2 + 4].copy_from_slice(&h.to_le_bytes());
             out
         }
         WG_TYPE_COOKIE => {
-            let mut out = wg_pkt.to_vec();
-            out[0..4].copy_from_slice(&awg.h3.to_le_bytes());
+            let s3 = usize::from(awg.s3);
+            let mut out = vec![0u8; s3 + wg_pkt.len()];
+            if s3 > 0 {
+                rng.fill(&mut out[..s3]);
+            }
+            out[s3..].copy_from_slice(wg_pkt);
+            let h = pick_header(awg.h3, awg.h3_max, &mut rng);
+            out[s3..s3 + 4].copy_from_slice(&h.to_le_bytes());
             out
         }
         WG_TYPE_DATA => {
-            let mut out = wg_pkt.to_vec();
-            out[0..4].copy_from_slice(&awg.h4.to_le_bytes());
+            let s4 = usize::from(awg.s4);
+            let mut out = vec![0u8; s4 + wg_pkt.len()];
+            if s4 > 0 {
+                rng.fill(&mut out[..s4]);
+            }
+            out[s4..].copy_from_slice(wg_pkt);
+            let h = pick_header(awg.h4, awg.h4_max, &mut rng);
+            out[s4..s4 + 4].copy_from_slice(&h.to_le_bytes());
             out
         }
         _ => wg_pkt.to_vec(),
     }
 }
 
-/// Validates and strips AmneziaWG (AWG 1.0) framing back into a standard WireGuard packet.
-/// Returns `None` for junk packets or non-matching noise so callers can safely drop them.
+/// Validates and strips AmneziaWG (AWG 1.0 / 2.0 / 3.1) framing back into a standard WireGuard packet.
+/// Returns `None` for junk/CPS packets or non-matching noise so callers can safely drop them.
 pub fn deobfuscate_wg_packet(raw: &[u8], awg: &AmneziaWgConfig) -> Option<Vec<u8>> {
     let s1 = usize::from(awg.s1);
     let s2 = usize::from(awg.s2);
-    if raw.len() == WG_INIT_LEN + s1 && read_le_u32(raw, s1) == Some(awg.h1) {
+    let s3 = usize::from(awg.s3);
+    let s4 = usize::from(awg.s4);
+    if raw.len() == WG_INIT_LEN + s1
+        && read_le_u32(raw, s1).is_some_and(|v| header_matches(v, awg.h1, awg.h1_max))
+    {
         let mut out = raw[s1..].to_vec();
         out[0..4].copy_from_slice(&WG_TYPE_INIT.to_le_bytes());
         Some(out)
-    } else if raw.len() == WG_RESP_LEN + s2 && read_le_u32(raw, s2) == Some(awg.h2) {
+    } else if raw.len() == WG_RESP_LEN + s2
+        && read_le_u32(raw, s2).is_some_and(|v| header_matches(v, awg.h2, awg.h2_max))
+    {
         let mut out = raw[s2..].to_vec();
         out[0..4].copy_from_slice(&WG_TYPE_RESP.to_le_bytes());
         Some(out)
-    } else if raw.len() == WG_COOKIE_LEN && read_le_u32(raw, 0) == Some(awg.h3) {
-        let mut out = raw.to_vec();
+    } else if raw.len() == WG_COOKIE_LEN + s3
+        && read_le_u32(raw, s3).is_some_and(|v| header_matches(v, awg.h3, awg.h3_max))
+    {
+        let mut out = raw[s3..].to_vec();
         out[0..4].copy_from_slice(&WG_TYPE_COOKIE.to_le_bytes());
         Some(out)
-    } else if raw.len() >= WG_DATA_MIN_LEN && read_le_u32(raw, 0) == Some(awg.h4) {
-        let mut out = raw.to_vec();
+    } else if raw.len() >= WG_DATA_MIN_LEN + s4
+        && read_le_u32(raw, s4).is_some_and(|v| header_matches(v, awg.h4, awg.h4_max))
+    {
+        let mut out = raw[s4..].to_vec();
         out[0..4].copy_from_slice(&WG_TYPE_DATA.to_le_bytes());
         Some(out)
     } else {
@@ -134,10 +268,27 @@ pub fn deobfuscate_wg_packet(raw: &[u8], awg: &AmneziaWgConfig) -> Option<Vec<u8
     }
 }
 
-/// Builds the full sequence of UDP datagrams for an outbound WireGuard packet under AmneziaWG.
-/// Prepends `Jc` random junk datagrams (`Jmin..=Jmax` bytes) before Handshake Initiation packets.
+/// Builds the full sequence of UDP datagrams for an outbound WireGuard packet under AmneziaWG 1.0/2.0/3.1.
+/// Prepends optional `I1..=I5` CPS signature packets and `Jc` random junk datagrams before Handshake Initiation.
 pub fn build_outbound_wire_packets(wg_pkt: &[u8], awg: &AmneziaWgConfig) -> Vec<Vec<u8>> {
-    let mut out = Vec::with_capacity(usize::from(awg.jc) + 1);
+    let mut out = Vec::with_capacity(5 + usize::from(awg.jc) + 1);
+    if read_le_u32(wg_pkt, 0) == Some(WG_TYPE_INIT) {
+        for cps in [
+            awg.i1.as_deref(),
+            awg.i2.as_deref(),
+            awg.i3.as_deref(),
+            awg.i4.as_deref(),
+            awg.i5.as_deref(),
+        ] {
+            if let Some(expr) = cps.map(str::trim).filter(|s| !s.is_empty()) {
+                if let Ok(pkt) = build_awg_cps_packet(expr) {
+                    if !pkt.is_empty() {
+                        out.push(pkt);
+                    }
+                }
+            }
+        }
+    }
     if read_le_u32(wg_pkt, 0) == Some(WG_TYPE_INIT) && awg.jc > 0 && awg.jmax > 0 {
         let mut rng = rand::thread_rng();
         let low = usize::from(awg.jmin.min(awg.jmax));
@@ -453,4 +604,58 @@ fn decode_key_32(b64: &str, label: &str) -> Result<[u8; 32], TransportError> {
         .try_into()
         .map_err(|_| TransportError::InvalidConfig(format!("{label} must be 32 bytes")))?;
     Ok(arr)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn awg_2_3_ranges_s3_s4_and_cps_roundtrip() {
+        let awg = AmneziaWgConfig {
+            jc: 2,
+            jmin: 20,
+            jmax: 40,
+            s1: 12,
+            s2: 18,
+            s3: 9,
+            s4: 7,
+            h1: 1000,
+            h1_max: Some(1010),
+            h2: 2000,
+            h2_max: Some(2010),
+            h3: 3000,
+            h3_max: Some(3010),
+            h4: 4000,
+            h4_max: Some(4010),
+            i1: Some("<b 0xc000000001><rc 4><t><rd 3><r 8>".to_string()),
+            i2: None,
+            i3: None,
+            i4: None,
+            i5: None,
+        };
+        assert!(validate_awg_params(&awg).is_ok());
+
+        // Init packet emits CPS I1 + Jc junk + obfuscated Init.
+        let mut init = vec![0u8; WG_INIT_LEN];
+        init[0..4].copy_from_slice(&WG_TYPE_INIT.to_le_bytes());
+        let wire = build_outbound_wire_packets(&init, &awg);
+        assert_eq!(wire.len(), 1 + 2 + 1);
+        assert_eq!(&wire[0][..5], &[0xc0, 0x00, 0x00, 0x00, 0x01]);
+        assert_eq!(wire[0].len(), 5 + 4 + 4 + 3 + 8);
+        assert_eq!(deobfuscate_wg_packet(&wire[3], &awg), Some(init));
+
+        // Cookie (S3) and Data (S4) roundtrip cleanly within H3/H4 ranges.
+        let mut cookie = vec![0x33u8; WG_COOKIE_LEN];
+        cookie[0..4].copy_from_slice(&WG_TYPE_COOKIE.to_le_bytes());
+        let obf_cookie = obfuscate_wg_packet(&cookie, &awg);
+        assert_eq!(obf_cookie.len(), WG_COOKIE_LEN + 9);
+        assert_eq!(deobfuscate_wg_packet(&obf_cookie, &awg), Some(cookie));
+
+        let mut data = vec![0x44u8; WG_DATA_MIN_LEN + 16];
+        data[0..4].copy_from_slice(&WG_TYPE_DATA.to_le_bytes());
+        let obf_data = obfuscate_wg_packet(&data, &awg);
+        assert_eq!(obf_data.len(), data.len() + 7);
+        assert_eq!(deobfuscate_wg_packet(&obf_data, &awg), Some(data));
+    }
 }

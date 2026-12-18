@@ -4785,6 +4785,9 @@ async fn run_diagnostic_stages(
                                 NodeKind::WssRelay(_)
                                     | NodeKind::XhttpRelay(_)
                                     | NodeKind::XdriveRelay(_)
+                                    | NodeKind::WasmTransport(_)
+                                    | NodeKind::ProxyPool(_)
+                                    | NodeKind::DnsTunnel(_)
                             );
                             let is_proxy = matches!(
                                 n.kind,
@@ -5865,7 +5868,12 @@ async fn run_diagnostic_stages(
                     }
                     let is_relay = matches!(
                         node.kind,
-                        NodeKind::WssRelay(_) | NodeKind::XhttpRelay(_) | NodeKind::XdriveRelay(_)
+                        NodeKind::WssRelay(_)
+                            | NodeKind::XhttpRelay(_)
+                            | NodeKind::XdriveRelay(_)
+                            | NodeKind::WasmTransport(_)
+                            | NodeKind::ProxyPool(_)
+                            | NodeKind::DnsTunnel(_)
                     );
                     let is_proxy = matches!(
                         node.kind,

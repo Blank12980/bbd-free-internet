@@ -1280,6 +1280,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             is NodeKind.XdriveRelay -> k.authTokenRef?.let { ref ->
                 secretsMap[ref]?.takeIf { it.isNotEmpty() }?.let { slots[SecretSlot.WSS_AUTH_TOKEN] = it }
             }
+            is NodeKind.WasmTransport -> k.authTokenRef?.let { ref ->
+                secretsMap[ref]?.takeIf { it.isNotEmpty() }?.let { slots[SecretSlot.WSS_AUTH_TOKEN] = it }
+            }
+            is NodeKind.ProxyPool -> k.authTokenRef?.let { ref ->
+                secretsMap[ref]?.takeIf { it.isNotEmpty() }?.let { slots[SecretSlot.WSS_AUTH_TOKEN] = it }
+            }
+            is NodeKind.DnsTunnel -> {}
             NodeKind.Direct, is NodeKind.LocalCompat -> {}
         }
         val expectedRev = _profile.value.revision
@@ -1547,6 +1554,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                 is NodeKind.WssRelay -> k.authTokenRef != null && k.authTokenRef in missingKeys
                                 is NodeKind.XhttpRelay -> k.authTokenRef != null && k.authTokenRef in missingKeys
                                 is NodeKind.XdriveRelay -> k.authTokenRef != null && k.authTokenRef in missingKeys
+                                is NodeKind.WasmTransport -> k.authTokenRef != null && k.authTokenRef in missingKeys
+                                is NodeKind.ProxyPool -> k.authTokenRef != null && k.authTokenRef in missingKeys
+                                is NodeKind.DnsTunnel -> false
                                 else -> false
                             }
                             val parsed = if (missingForNode) {
@@ -1709,6 +1719,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun setAllowSignedWasmTransports(enabled: Boolean) {
+        _privacyConsents.value = profileRepo.updatePrivacyConsents { it.copy(allowSignedWasmTransports = enabled) }
+        controller.reloadPolicy()
+    }
+
+    fun setAllowExternalProxyScrapers(enabled: Boolean) {
+        _privacyConsents.value = profileRepo.updatePrivacyConsents { it.copy(allowExternalProxyScrapers = enabled) }
+        controller.reloadPolicy()
+    }
+
+    fun setAllowDnsTunneling(enabled: Boolean) {
+        _privacyConsents.value = profileRepo.updatePrivacyConsents { it.copy(allowDnsTunneling = enabled) }
+        controller.reloadPolicy()
+    }
+
     fun setRememberNetworkStrategies(enabled: Boolean) {
         val updated = profileRepo.updatePrivacyConsents { it.copy(rememberNetworkStrategies = enabled) }
         _privacyConsents.value = updated
@@ -1793,6 +1818,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 autoCheckUpdates = false,
                 backgroundAutoTuneProbes = false,
                 allowExternalCfProxyRelay = false,
+                allowSignedWasmTransports = false,
+                allowExternalProxyScrapers = false,
+                allowDnsTunneling = false,
                 rememberNetworkStrategies = false,
                 historyRetention = HistoryRetentionPolicy.SESSION_ONLY,
             )

@@ -308,6 +308,9 @@ fun ConnectionsScreen(
                                 is NodeKind.WssRelay -> k.authTokenRef != null && k.authTokenRef in state.missingSecretRefs
                                 is NodeKind.XhttpRelay -> k.authTokenRef != null && k.authTokenRef in state.missingSecretRefs
                                 is NodeKind.XdriveRelay -> k.authTokenRef != null && k.authTokenRef in state.missingSecretRefs
+                                is NodeKind.WasmTransport -> k.authTokenRef != null && k.authTokenRef in state.missingSecretRefs
+                                is NodeKind.ProxyPool -> k.authTokenRef != null && k.authTokenRef in state.missingSecretRefs
+                                is NodeKind.DnsTunnel -> false
                                 else -> false
                             }
                             if (nodeMissingKey) {
@@ -848,6 +851,8 @@ private fun NodeEditorSheetContent(
         is NodeKind.WssRelay -> k.authTokenRef
         is NodeKind.XhttpRelay -> k.authTokenRef
         is NodeKind.XdriveRelay -> k.authTokenRef
+        is NodeKind.WasmTransport -> k.authTokenRef
+        is NodeKind.ProxyPool -> k.authTokenRef
         else -> null
     }
     val pwStatus = remember(initPwRef) { onGetSecretStatus(initPwRef) }
@@ -878,6 +883,8 @@ private fun NodeEditorSheetContent(
                 is NodeKind.WssRelay -> k.sniOverride.orEmpty()
                 is NodeKind.XhttpRelay -> k.sniOverride.orEmpty()
                 is NodeKind.XdriveRelay -> k.sniOverride.orEmpty()
+                is NodeKind.WasmTransport -> k.sniOverride.orEmpty()
+                is NodeKind.ProxyPool -> k.sniOverride.orEmpty()
                 else -> ""
             },
         )
@@ -891,6 +898,9 @@ private fun NodeEditorSheetContent(
                 is NodeKind.WssRelay -> k.allowIpv6
                 is NodeKind.XhttpRelay -> k.allowIpv6
                 is NodeKind.XdriveRelay -> k.allowIpv6
+                is NodeKind.WasmTransport -> k.allowIpv6
+                is NodeKind.ProxyPool -> k.allowIpv6
+                is NodeKind.DnsTunnel -> k.allowIpv6
                 else -> false
             },
         )
@@ -1615,4 +1625,7 @@ private fun describeNode(node: NodeConfig): String = when (val k = node.kind) {
     is NodeKind.WssRelay -> "WSS Relay · ${k.url}"
     is NodeKind.XhttpRelay -> "XHTTP Relay · ${k.url}"
     is NodeKind.XdriveRelay -> "XDRIVE Relay · ${k.putUrlTemplate}"
+    is NodeKind.WasmTransport -> "W.A.T.E.R. WASM · ${k.upstreamUrl}"
+    is NodeKind.ProxyPool -> "ProxyPool (${k.poolKind.name}) · ${k.sourceUrl}"
+    is NodeKind.DnsTunnel -> "DNS Tunnel (${k.transport.name}) · ${k.domain}"
 }

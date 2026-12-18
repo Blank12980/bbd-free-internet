@@ -580,10 +580,21 @@ sealed class NodeKind {
         val jmax: Int = 70,
         val s1: Int = 0,
         val s2: Int = 0,
+        val s3: Int = 0,
+        val s4: Int = 0,
         val h1: Long = 1L,
+        @SerialName("h1_max") val h1Max: Long? = null,
         val h2: Long = 2L,
+        @SerialName("h2_max") val h2Max: Long? = null,
         val h3: Long = 3L,
+        @SerialName("h3_max") val h3Max: Long? = null,
         val h4: Long = 4L,
+        @SerialName("h4_max") val h4Max: Long? = null,
+        val i1: String? = null,
+        val i2: String? = null,
+        val i3: String? = null,
+        val i4: String? = null,
+        val i5: String? = null,
     ) {
         fun validate(): String? {
             if (jc !in 0..128) return "Jc must be 0..128"
@@ -592,13 +603,25 @@ sealed class NodeKind {
             }
             if (jc > 0 && jmax < 1) return "Jmax must be >= 1 when Jc > 0"
             if (s1 !in 0..1132) return "S1 must be 0..1132"
-            if (s2 !in 0..1188) return "S2 must be 0..1188"
-            if (s1 + 56 == s2) return "S1 + 56 must not equal S2"
-            val headers = listOf(h1, h2, h3, h4)
-            if (headers.any { it !in 1L..4_294_967_295L }) {
-                return "H1-H4 must be between 1 and 4294967295"
+            if (s2 !in 0..1188 || s3 !in 0..1188 || s4 !in 0..1188) {
+                return "S2-S4 must be 0..1188"
             }
-            if (headers.toSet().size != 4) return "H1-H4 must be distinct"
+            if (s1 + 56 == s2) return "S1 + 56 must not equal S2"
+            val ranges = listOf(
+                h1 to (h1Max ?: h1),
+                h2 to (h2Max ?: h2),
+                h3 to (h3Max ?: h3),
+                h4 to (h4Max ?: h4),
+            )
+            if (ranges.any { (lo, hi) -> lo !in 1L..4_294_967_295L || hi !in lo..4_294_967_295L }) {
+                return "H1-H4 ranges must be within 1..4294967295 with max >= min"
+            }
+            val sorted = ranges.sortedBy { it.first }
+            for (i in 0 until sorted.lastIndex) {
+                if (sorted[i + 1].first <= sorted[i].second) {
+                    return "H1-H4 ranges must not overlap"
+                }
+            }
             return null
         }
 
@@ -725,6 +748,73 @@ sealed class NodeKind {
         @SerialName("slot_count") val slotCount: Int = 8,
         @SerialName("max_chunk_bytes") val maxChunkBytes: Int = 12_288,
         @SerialName("poll_interval_ms") val pollIntervalMs: Int = 150,
+    ) : NodeKind()
+
+    @Serializable
+    enum class ProxyPoolKind {
+        @SerialName("proxy_ip")
+        PROXY_IP,
+
+        @SerialName("edge_tunnel")
+        EDGE_TUNNEL,
+
+        @SerialName("http_proxy_list")
+        HTTP_PROXY_LIST,
+    }
+
+    @Serializable
+    enum class DnsTunnelTransport {
+        @SerialName("doh")
+        DOH,
+
+        @SerialName("dot")
+        DOT,
+
+        @SerialName("udp")
+        UDP,
+    }
+
+    @Serializable
+    @SerialName("wasm_transport")
+    data class WasmTransport(
+        @SerialName("upstream_url") val upstreamUrl: String,
+        @SerialName("module_base64") val moduleBase64: String,
+        @SerialName("signature_hex") val signatureHex: String,
+        @SerialName("trusted_signer_pubkeys_hex") val trustedSignerPubkeysHex: List<String> = emptyList(),
+        @SerialName("sni_override") val sniOverride: String? = null,
+        @SerialName("auth_token_ref") val authTokenRef: String? = null,
+        @SerialName("desync_mode") val desyncMode: TcpDesyncMode = TcpDesyncMode.AUTO,
+        @SerialName("allow_ipv6") val allowIpv6: Boolean = false,
+        @SerialName("max_memory_bytes") val maxMemoryBytes: Int = 4 * 1024 * 1024,
+        @SerialName("fuel_per_call") val fuelPerCall: Long = 1_000_000L,
+    ) : NodeKind()
+
+    @Serializable
+    @SerialName("proxy_pool")
+    data class ProxyPool(
+        @SerialName("source_url") val sourceUrl: String,
+        @SerialName("pool_kind") val poolKind: ProxyPoolKind = ProxyPoolKind.PROXY_IP,
+        @SerialName("worker_url") val workerUrl: String? = null,
+        @SerialName("sni_override") val sniOverride: String? = null,
+        @SerialName("auth_token_ref") val authTokenRef: String? = null,
+        @SerialName("desync_mode") val desyncMode: TcpDesyncMode = TcpDesyncMode.AUTO,
+        @SerialName("allow_ipv6") val allowIpv6: Boolean = false,
+        @SerialName("refresh_interval_secs") val refreshIntervalSecs: Int = 1800,
+        @SerialName("max_entries") val maxEntries: Int = 64,
+    ) : NodeKind()
+
+    @Serializable
+    @SerialName("dns_tunnel")
+    data class DnsTunnel(
+        val domain: String,
+        val resolver: String,
+        val transport: DnsTunnelTransport = DnsTunnelTransport.DOH,
+        @SerialName("server_pubkey_hex") val serverPubkeyHex: String,
+        @SerialName("max_label_bytes") val maxLabelBytes: Int = 63,
+        @SerialName("max_qname_bytes") val maxQnameBytes: Int = 220,
+        @SerialName("poll_interval_ms") val pollIntervalMs: Int = 120,
+        @SerialName("desync_mode") val desyncMode: TcpDesyncMode = TcpDesyncMode.AUTO,
+        @SerialName("allow_ipv6") val allowIpv6: Boolean = false,
     ) : NodeKind()
 
     fun isExternalTunnel(): Boolean = this !is Direct && this !is LocalCompat

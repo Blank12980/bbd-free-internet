@@ -571,6 +571,9 @@ impl SessionState {
                         | NodeKind::WssRelay(_)
                         | NodeKind::XhttpRelay(_)
                         | NodeKind::XdriveRelay(_)
+                        | NodeKind::WasmTransport(_)
+                        | NodeKind::ProxyPool(_)
+                        | NodeKind::DnsTunnel(_)
                 )
         })
     }
@@ -1640,6 +1643,9 @@ impl SessionState {
                     | NodeKind::WssRelay(_)
                     | NodeKind::XhttpRelay(_)
                     | NodeKind::XdriveRelay(_)
+                    | NodeKind::WasmTransport(_)
+                    | NodeKind::ProxyPool(_)
+                    | NodeKind::DnsTunnel(_)
             ) {
                 self.tunnel_up_bytes = self.tunnel_up_bytes.saturating_add(init_len);
             } else {
@@ -2218,6 +2224,90 @@ impl SessionState {
                             &dst_sa.ip().to_string(),
                             dst_sa.port(),
                             token,
+                            &tls,
+                            &compat,
+                            attempt_timeout,
+                            Arc::clone(&protector),
+                        )
+                        .await
+                        .map(|s| UpstreamConn::Dyn(Box::new(s)))
+                    }
+                    NodeKind::WasmTransport(wt) => {
+                        let token = wt
+                            .auth_token_ref
+                            .as_deref()
+                            .and_then(|r| secrets.get(r))
+                            .map(|v| v.expose());
+                        let tls = TlsClientProfile {
+                            classical_curves_only: false,
+                            extra_roots_pem: extra_roots.clone(),
+                            ..TlsClientProfile::default()
+                        };
+                        let compat = LocalCompatProfile {
+                            desync_mode: wt.desync_mode,
+                            ..LocalCompatProfile::default()
+                        };
+                        bootfi_transport::connect_wasm_transport_with_options(
+                            wt,
+                            &dst_sa.ip().to_string(),
+                            dst_sa.port(),
+                            token,
+                            &tls,
+                            &compat,
+                            None,
+                            None,
+                            true,
+                            true,
+                            attempt_timeout,
+                            protector.as_ref(),
+                        )
+                        .await
+                        .map(|(s, _)| UpstreamConn::Dyn(Box::new(s)))
+                    }
+                    NodeKind::ProxyPool(pp) => {
+                        let token = pp
+                            .auth_token_ref
+                            .as_deref()
+                            .and_then(|r| secrets.get(r))
+                            .map(|v| v.expose());
+                        let tls = TlsClientProfile {
+                            classical_curves_only: false,
+                            extra_roots_pem: extra_roots.clone(),
+                            ..TlsClientProfile::default()
+                        };
+                        let compat = LocalCompatProfile {
+                            desync_mode: pp.desync_mode,
+                            ..LocalCompatProfile::default()
+                        };
+                        bootfi_transport::connect_proxy_pool_with_options(
+                            pp,
+                            &dst_sa.ip().to_string(),
+                            dst_sa.port(),
+                            token,
+                            &tls,
+                            &compat,
+                            None,
+                            None,
+                            attempt_timeout,
+                            protector.as_ref(),
+                        )
+                        .await
+                        .map(|(s, _)| UpstreamConn::Dyn(Box::new(s)))
+                    }
+                    NodeKind::DnsTunnel(dt) => {
+                        let tls = TlsClientProfile {
+                            classical_curves_only: false,
+                            extra_roots_pem: extra_roots.clone(),
+                            ..TlsClientProfile::default()
+                        };
+                        let compat = LocalCompatProfile {
+                            desync_mode: dt.desync_mode,
+                            ..LocalCompatProfile::default()
+                        };
+                        bootfi_transport::connect_dns_tunnel(
+                            dt,
+                            &dst_sa.ip().to_string(),
+                            dst_sa.port(),
                             &tls,
                             &compat,
                             attempt_timeout,
@@ -3223,6 +3313,114 @@ async fn connect_external_or_direct(
                 outer_strat,
                 true,
                 true,
+                attempt_timeout,
+                Arc::clone(protector),
+            )
+            .await?;
+            Ok(Box::new(s))
+        }
+        NodeKind::WasmTransport(wt) => {
+            let token = wt
+                .auth_token_ref
+                .as_deref()
+                .and_then(|r| secrets.get(r))
+                .map(|v| v.expose());
+            let tls = TlsClientProfile {
+                classical_curves_only: false,
+                extra_roots_pem: extra_roots.to_vec(),
+                ..TlsClientProfile::default()
+            };
+            let effective_outer_mode = stacked
+                .outer_desync
+                .filter(|&m| m != TcpDesyncMode::Auto)
+                .unwrap_or(wt.desync_mode);
+            let outer_strat = (effective_outer_mode != TcpDesyncMode::Auto)
+                .then(|| resolve_strategy(effective_outer_mode, None));
+            let compat = LocalCompatProfile {
+                desync_mode: effective_outer_mode,
+                ..LocalCompatProfile::default()
+            };
+            let (t_host, t_port) = match target {
+                ProxyTarget::Domain { host, port } => (host.clone(), *port),
+                ProxyTarget::SocketAddr(sa) => (sa.ip().to_string(), sa.port()),
+            };
+            let (s, _meta) = bootfi_transport::connect_wasm_transport_with_options(
+                wt,
+                &t_host,
+                t_port,
+                token,
+                &tls,
+                &compat,
+                stacked.edge_override,
+                outer_strat,
+                true,
+                true,
+                attempt_timeout,
+                protector.as_ref(),
+            )
+            .await?;
+            Ok(Box::new(s))
+        }
+        NodeKind::ProxyPool(pp) => {
+            let token = pp
+                .auth_token_ref
+                .as_deref()
+                .and_then(|r| secrets.get(r))
+                .map(|v| v.expose());
+            let tls = TlsClientProfile {
+                classical_curves_only: false,
+                extra_roots_pem: extra_roots.to_vec(),
+                ..TlsClientProfile::default()
+            };
+            let effective_outer_mode = stacked
+                .outer_desync
+                .filter(|&m| m != TcpDesyncMode::Auto)
+                .unwrap_or(pp.desync_mode);
+            let outer_strat = (effective_outer_mode != TcpDesyncMode::Auto)
+                .then(|| resolve_strategy(effective_outer_mode, None));
+            let compat = LocalCompatProfile {
+                desync_mode: effective_outer_mode,
+                ..LocalCompatProfile::default()
+            };
+            let (t_host, t_port) = match target {
+                ProxyTarget::Domain { host, port } => (host.clone(), *port),
+                ProxyTarget::SocketAddr(sa) => (sa.ip().to_string(), sa.port()),
+            };
+            let (s, _meta) = bootfi_transport::connect_proxy_pool_with_options(
+                pp,
+                &t_host,
+                t_port,
+                token,
+                &tls,
+                &compat,
+                stacked.edge_override,
+                outer_strat,
+                attempt_timeout,
+                protector.as_ref(),
+            )
+            .await?;
+            Ok(Box::new(s))
+        }
+        NodeKind::DnsTunnel(dt) => {
+            let tls = TlsClientProfile {
+                classical_curves_only: false,
+                extra_roots_pem: extra_roots.to_vec(),
+                ..TlsClientProfile::default()
+            };
+            let compat = LocalCompatProfile {
+                desync_mode: dt.desync_mode,
+                ..LocalCompatProfile::default()
+            };
+            let (t_host, t_port) = match target {
+                ProxyTarget::Domain { host, port } => (host.clone(), *port),
+                ProxyTarget::SocketAddr(sa) => (sa.ip().to_string(), sa.port()),
+            };
+            let s = bootfi_transport::connect_dns_tunnel(
+                dt,
+                &t_host,
+                t_port,
+                &tls,
+                &compat,
                 attempt_timeout,
                 Arc::clone(protector),
             )
@@ -4259,7 +4457,10 @@ async fn resolve_dns_over_node_checked(
             )
             .await
         }
-        NodeKind::XdriveRelay(_) => DnsResolutionOutcome {
+        NodeKind::XdriveRelay(_)
+        | NodeKind::WasmTransport(_)
+        | NodeKind::ProxyPool(_)
+        | NodeKind::DnsTunnel(_) => DnsResolutionOutcome {
             result: Err(TransportError::UdpUnsupported),
             transport: default_transport,
             provider_label: default_label,
@@ -6921,6 +7122,15 @@ async fn run_session_loop(
                                     .auth_token_ref
                                     .as_deref()
                                     .is_some_and(|r| changed_secrets.contains(r)),
+                                NodeKind::WasmTransport(wt) => wt
+                                    .auth_token_ref
+                                    .as_deref()
+                                    .is_some_and(|r| changed_secrets.contains(r)),
+                                NodeKind::ProxyPool(pp) => pp
+                                    .auth_token_ref
+                                    .as_deref()
+                                    .is_some_and(|r| changed_secrets.contains(r)),
+                                NodeKind::DnsTunnel(_) => false,
                                 NodeKind::Direct | NodeKind::LocalCompat(_) => false,
                             };
                             if uses_changed_secret {

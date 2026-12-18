@@ -271,6 +271,45 @@ class ProfileCommandExecutor(
                 }
                 node.copy(kind = k.copy(authTokenRef = nextRef))
             }
+            is NodeKind.WasmTransport -> {
+                val oldRef = (existingNode?.kind as? NodeKind.WasmTransport)?.authTokenRef
+                val newTok = newSecrets[SecretSlot.WSS_AUTH_TOKEN]?.takeIf { it.isNotBlank() }
+                val nextRef = when {
+                    SecretSlot.WSS_AUTH_TOKEN in clearSecrets -> {
+                        oldRef?.let { replacedRefs += it }
+                        null
+                    }
+                    newTok != null -> {
+                        val fresh = secretStore.generateOpaqueRef("${node.id}_wasm_tok")
+                        stagedRefs += fresh
+                        stagedValues[fresh] = newTok
+                        oldRef?.let { replacedRefs += it }
+                        fresh
+                    }
+                    else -> k.authTokenRef
+                }
+                node.copy(kind = k.copy(authTokenRef = nextRef))
+            }
+            is NodeKind.ProxyPool -> {
+                val oldRef = (existingNode?.kind as? NodeKind.ProxyPool)?.authTokenRef
+                val newTok = newSecrets[SecretSlot.WSS_AUTH_TOKEN]?.takeIf { it.isNotBlank() }
+                val nextRef = when {
+                    SecretSlot.WSS_AUTH_TOKEN in clearSecrets -> {
+                        oldRef?.let { replacedRefs += it }
+                        null
+                    }
+                    newTok != null -> {
+                        val fresh = secretStore.generateOpaqueRef("${node.id}_pool_tok")
+                        stagedRefs += fresh
+                        stagedValues[fresh] = newTok
+                        oldRef?.let { replacedRefs += it }
+                        fresh
+                    }
+                    else -> k.authTokenRef
+                }
+                node.copy(kind = k.copy(authTokenRef = nextRef))
+            }
+            is NodeKind.DnsTunnel -> node
             NodeKind.Direct, is NodeKind.LocalCompat -> node
         }
 
@@ -388,6 +427,9 @@ class ProfileCommandExecutor(
             is NodeKind.WssRelay -> k.authTokenRef?.let { ref -> parsed.secrets[ref]?.let { slots[SecretSlot.WSS_AUTH_TOKEN] = it } }
             is NodeKind.XhttpRelay -> k.authTokenRef?.let { ref -> parsed.secrets[ref]?.let { slots[SecretSlot.WSS_AUTH_TOKEN] = it } }
             is NodeKind.XdriveRelay -> k.authTokenRef?.let { ref -> parsed.secrets[ref]?.let { slots[SecretSlot.WSS_AUTH_TOKEN] = it } }
+            is NodeKind.WasmTransport -> k.authTokenRef?.let { ref -> parsed.secrets[ref]?.let { slots[SecretSlot.WSS_AUTH_TOKEN] = it } }
+            is NodeKind.ProxyPool -> k.authTokenRef?.let { ref -> parsed.secrets[ref]?.let { slots[SecretSlot.WSS_AUTH_TOKEN] = it } }
+            is NodeKind.DnsTunnel -> {}
             NodeKind.Direct, is NodeKind.LocalCompat -> {}
         }
         upsertNode(parsed.node, newSecrets = slots, expectedRevision = expectedRevision)

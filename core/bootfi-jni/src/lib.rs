@@ -22,9 +22,10 @@ use bootfi_transport::{
     is_cloudflare_discord_eligible_host, is_google_gfe_eligible_host,
     is_same_whatsapp_blocked_prefix, is_whatsapp_chat_host, is_whatsapp_mmx_eligible_host,
     parse_telegram_ws_relay_url, prioritize_distinct_prefix_ips, probe_cf_proxy_for_dc,
-    probe_telegram_ws_e2e_over_stream, probe_tls_body_20kb, probe_tls_http_l7, probe_wss_relay,
-    probe_xdrive_relay, probe_xhttp_relay, resolve_dns_doh_with_desync_fallback,
-    resolve_sni_override_mode, resolve_strategy, run_availability_diagnostics_with_progress,
+    probe_dns_tunnel, probe_proxy_pool, probe_telegram_ws_e2e_over_stream, probe_tls_body_20kb,
+    probe_tls_http_l7, probe_wasm_transport, probe_wss_relay, probe_xdrive_relay,
+    probe_xhttp_relay, resolve_dns_doh_with_desync_fallback, resolve_sni_override_mode,
+    resolve_strategy, run_availability_diagnostics_with_progress,
     run_availability_diagnostics_with_secrets, socks5_connect, socks5_udp_associate, strategy_name,
     strategy_tcp_mss, strategy_tcp_window_clamp, whatsapp_chat_fallback_addrs,
     DesyncFirstWriteStream, DesyncStrategy, DiagProgressSink, L7ProbeSpec, MaybeDesyncStream,
@@ -2146,6 +2147,72 @@ async fn probe_node_async(
                     ipv6: xd.allow_ipv6,
                     encrypted: true,
                     remote_dns: false,
+                    failure_class: None,
+                    error: None,
+                    service_checks: Vec::new(),
+                },
+                Err(e) => ProbeNodeResponse::err(true, Some(e.failure_class()), e.to_string()),
+            }
+        }
+        NodeKind::WasmTransport(wt) => {
+            let token = wt
+                .auth_token_ref
+                .as_deref()
+                .and_then(|r| secrets.get(r))
+                .map(|v| v.expose());
+            let tls = TlsClientProfile::default();
+            match probe_wasm_transport(wt, token, &tls, timeout, protector.as_ref()).await {
+                Ok(rtt_ms) => ProbeNodeResponse {
+                    ok: true,
+                    rtt_ms: Some(rtt_ms),
+                    tcp: true,
+                    udp: false,
+                    ipv4: true,
+                    ipv6: wt.allow_ipv6,
+                    encrypted: true,
+                    remote_dns: true,
+                    failure_class: None,
+                    error: None,
+                    service_checks: Vec::new(),
+                },
+                Err(e) => ProbeNodeResponse::err(true, Some(e.failure_class()), e.to_string()),
+            }
+        }
+        NodeKind::ProxyPool(pp) => {
+            let token = pp
+                .auth_token_ref
+                .as_deref()
+                .and_then(|r| secrets.get(r))
+                .map(|v| v.expose());
+            match probe_proxy_pool(pp, token, timeout, protector.as_ref()).await {
+                Ok(rtt_ms) => ProbeNodeResponse {
+                    ok: true,
+                    rtt_ms: Some(rtt_ms),
+                    tcp: true,
+                    udp: false,
+                    ipv4: true,
+                    ipv6: pp.allow_ipv6,
+                    encrypted: !matches!(pp.pool_kind, bootfi_model::ProxyPoolKind::HttpProxyList),
+                    remote_dns: true,
+                    failure_class: None,
+                    error: None,
+                    service_checks: Vec::new(),
+                },
+                Err(e) => ProbeNodeResponse::err(true, Some(e.failure_class()), e.to_string()),
+            }
+        }
+        NodeKind::DnsTunnel(dt) => {
+            let tls = TlsClientProfile::default();
+            match probe_dns_tunnel(dt, &tls, timeout, Arc::clone(&protector)).await {
+                Ok(rtt_ms) => ProbeNodeResponse {
+                    ok: true,
+                    rtt_ms: Some(rtt_ms),
+                    tcp: true,
+                    udp: false,
+                    ipv4: true,
+                    ipv6: dt.allow_ipv6,
+                    encrypted: true,
+                    remote_dns: true,
                     failure_class: None,
                     error: None,
                     service_checks: Vec::new(),

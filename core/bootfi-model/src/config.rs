@@ -629,6 +629,9 @@ pub enum NodeKind {
     WssRelay(WssRelayConfig),
     XhttpRelay(XhttpRelayConfig),
     XdriveRelay(XdriveRelayConfig),
+    WasmTransport(WasmTransportConfig),
+    ProxyPool(ProxyPoolConfig),
+    DnsTunnel(DnsTunnelConfig),
 }
 
 impl NodeKind {
@@ -852,7 +855,9 @@ impl Default for LocalCompatProfile {
     }
 }
 
-/// AmneziaWG (AWG 1.0) UDP obfuscation parameters layered around WireGuard framing.
+/// AmneziaWG (AWG 1.0 / 2.0 / 3.1) UDP obfuscation parameters layered around WireGuard framing.
+/// Optional `s3`/`s4`, `h*_max` header ranges, and `i1..=i5` CPS pre-handshake signatures default
+/// to empty/zero so existing AWG 1.0 configs remain 100% backward compatible.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AmneziaWgConfig {
     pub jc: u16,
@@ -860,10 +865,32 @@ pub struct AmneziaWgConfig {
     pub jmax: u16,
     pub s1: u16,
     pub s2: u16,
+    #[serde(default)]
+    pub s3: u16,
+    #[serde(default)]
+    pub s4: u16,
     pub h1: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub h1_max: Option<u32>,
     pub h2: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub h2_max: Option<u32>,
     pub h3: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub h3_max: Option<u32>,
     pub h4: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub h4_max: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub i1: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub i2: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub i3: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub i4: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub i5: Option<String>,
 }
 
 /// WireGuard node configuration (keys stored out-of-band via `SecretBundle`).
@@ -1016,6 +1043,144 @@ pub struct XdriveRelayConfig {
     pub max_chunk_bytes: u32,
     #[serde(default = "default_xdrive_poll_interval_ms")]
     pub poll_interval_ms: u32,
+}
+
+pub const DEFAULT_WASM_MAX_MEMORY_BYTES: u32 = 4 * 1024 * 1024;
+pub const DEFAULT_WASM_FUEL_PER_CALL: u64 = 1_000_000;
+pub const MAX_WASM_MODULE_BYTES: usize = 2 * 1024 * 1024;
+
+fn default_wasm_max_memory_bytes() -> u32 {
+    DEFAULT_WASM_MAX_MEMORY_BYTES
+}
+
+fn default_wasm_fuel_per_call() -> u64 {
+    DEFAULT_WASM_FUEL_PER_CALL
+}
+
+/// Ed25519-signed sandboxed WebAssembly transport node (`W.A.T.E.R.` pattern on `wasmi`).
+/// Requires explicit `allowSignedWasmTransports` consent; unsigned/untrusted modules are rejected.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WasmTransportConfig {
+    /// Upstream `wss://` or `https://` endpoint carrying the transformed stream.
+    pub upstream_url: String,
+    /// Inline base64-encoded `.wasm` binary (<= 2 MiB) signed with an Ed25519 key in `trusted_signer_pubkeys_hex`.
+    pub module_base64: String,
+    /// Detached 64-byte Ed25519 signature (128 hex chars) over the raw `.wasm` bytes.
+    pub signature_hex: String,
+    /// Pinned 32-byte Ed25519 signer public keys (64 hex chars each).
+    pub trusted_signer_pubkeys_hex: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sni_override: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_token_ref: Option<SecretRef>,
+    #[serde(default)]
+    pub desync_mode: TcpDesyncMode,
+    #[serde(default)]
+    pub allow_ipv6: bool,
+    #[serde(default = "default_wasm_max_memory_bytes")]
+    pub max_memory_bytes: u32,
+    #[serde(default = "default_wasm_fuel_per_call")]
+    pub fuel_per_call: u64,
+}
+
+/// Format/mode for user-configured external proxy/edge pool sources.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProxyPoolKind {
+    /// Plain `ip[:port]` or `host[:port]` ProxyIP list for EdgeTunnel-style clean-edge failover.
+    #[default]
+    ProxyIp,
+    /// `EdgeTunnel` WSS worker URL parameterized with rotated `proxyip=IP:PORT`.
+    EdgeTunnel,
+    /// Generic HTTP CONNECT proxy list (`ip:port` or `host:port`) fetched over HTTPS.
+    HttpProxyList,
+}
+
+pub const DEFAULT_PROXY_POOL_REFRESH_SECS: u32 = 1800;
+pub const DEFAULT_PROXY_POOL_MAX_ENTRIES: u16 = 64;
+
+fn default_proxy_pool_refresh_secs() -> u32 {
+    DEFAULT_PROXY_POOL_REFRESH_SECS
+}
+
+fn default_proxy_pool_max_entries() -> u16 {
+    DEFAULT_PROXY_POOL_MAX_ENTRIES
+}
+
+/// Opt-in HTTPS `ProxyIP` / `EdgeTunnel` / HTTP proxy pool node.
+/// Requires explicit `allowExternalProxyScrapers` consent; private/LAN IPs are always rejected.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProxyPoolConfig {
+    /// HTTPS URL serving a newline/CSV/JSON list of public `ip[:port]` or `host[:port]` entries.
+    pub source_url: String,
+    #[serde(default)]
+    pub pool_kind: ProxyPoolKind,
+    /// Required for `EdgeTunnel` / `ProxyIp` WSS relaying: `wss://` or `https://` worker endpoint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sni_override: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_token_ref: Option<SecretRef>,
+    #[serde(default)]
+    pub desync_mode: TcpDesyncMode,
+    #[serde(default)]
+    pub allow_ipv6: bool,
+    #[serde(default = "default_proxy_pool_refresh_secs")]
+    pub refresh_interval_secs: u32,
+    #[serde(default = "default_proxy_pool_max_entries")]
+    pub max_entries: u16,
+}
+
+/// Carrier protocol for non-root encrypted DNS tunneling (`dnstt` / `XDNS` pattern).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DnsTunnelTransport {
+    #[default]
+    Doh,
+    Dot,
+    Udp,
+}
+
+pub const DEFAULT_DNS_TUNNEL_MAX_LABEL_BYTES: u8 = 63;
+pub const DEFAULT_DNS_TUNNEL_MAX_QNAME_BYTES: u8 = 220;
+pub const DEFAULT_DNS_TUNNEL_POLL_INTERVAL_MS: u32 = 120;
+
+fn default_dns_tunnel_max_label_bytes() -> u8 {
+    DEFAULT_DNS_TUNNEL_MAX_LABEL_BYTES
+}
+
+fn default_dns_tunnel_max_qname_bytes() -> u8 {
+    DEFAULT_DNS_TUNNEL_MAX_QNAME_BYTES
+}
+
+fn default_dns_tunnel_poll_interval_ms() -> u32 {
+    DEFAULT_DNS_TUNNEL_POLL_INTERVAL_MS
+}
+
+/// Opt-in encrypted non-root DNS tunnel node (base32 TXT framing + X25519/ChaCha20-Poly1305).
+/// Zero raw IP-spoofing; strictly separated from BootFI's clean-DNS resolver and gated by
+/// `allowDnsTunneling` consent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DnsTunnelConfig {
+    /// Authoritative zone domain delegated to the tunnel server (e.g. `t.example.com`).
+    pub domain: String,
+    /// DoH `https://...` URL (for `Doh`) or `ip:port` / `host:port` address (for `Dot`/`Udp`).
+    pub resolver: String,
+    #[serde(default)]
+    pub transport: DnsTunnelTransport,
+    /// 32-byte X25519 public key (64 hex chars) authenticating and encrypting tunnel frames.
+    pub server_pubkey_hex: String,
+    #[serde(default = "default_dns_tunnel_max_label_bytes")]
+    pub max_label_bytes: u8,
+    #[serde(default = "default_dns_tunnel_max_qname_bytes")]
+    pub max_qname_bytes: u8,
+    #[serde(default = "default_dns_tunnel_poll_interval_ms")]
+    pub poll_interval_ms: u32,
+    #[serde(default)]
+    pub desync_mode: TcpDesyncMode,
+    #[serde(default)]
+    pub allow_ipv6: bool,
 }
 
 /// Backup DoH / fallback policy for encrypted DNS (`B06`, `D5`).

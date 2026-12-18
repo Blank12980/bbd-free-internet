@@ -265,6 +265,9 @@ object DiagnosticReportBuilder {
         is NodeKind.WssRelay -> "wss_relay"
         is NodeKind.XhttpRelay -> "xhttp_relay"
         is NodeKind.XdriveRelay -> "xdrive_relay"
+        is NodeKind.WasmTransport -> "wasm_transport"
+        is NodeKind.ProxyPool -> "proxy_pool"
+        is NodeKind.DnsTunnel -> "dns_tunnel"
     }
 
     private fun classifyNodeIdPrefix(nodeId: String): String = when {
@@ -274,6 +277,9 @@ object DiagnosticReportBuilder {
         nodeId.startsWith("wg") -> "wireguard"
         nodeId.startsWith("xhttp") -> "xhttp_relay"
         nodeId.startsWith("xdrive") -> "xdrive_relay"
+        nodeId.startsWith("wasm") || nodeId.startsWith("water") -> "wasm_transport"
+        nodeId.startsWith("pool") || nodeId.startsWith("edge") -> "proxy_pool"
+        nodeId.startsWith("dnst") -> "dns_tunnel"
         nodeId.startsWith("wss") || nodeId.startsWith("relay") -> "wss_relay"
         nodeId.startsWith("socks") -> "socks5"
         nodeId.startsWith("https") -> "https_proxy"

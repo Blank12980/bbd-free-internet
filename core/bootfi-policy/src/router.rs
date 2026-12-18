@@ -107,6 +107,33 @@ impl NodeRuntime {
                 encrypted_to_node: true,
                 remote_dns: false,
             },
+            NodeKind::WasmTransport(wt) => CapabilitySet {
+                tcp: true,
+                udp: false,
+                ipv4: true,
+                ipv6: wt.allow_ipv6,
+                encrypted_to_node: true,
+                remote_dns: true,
+            },
+            NodeKind::ProxyPool(pp) => CapabilitySet {
+                tcp: true,
+                udp: false,
+                ipv4: true,
+                ipv6: pp.allow_ipv6,
+                encrypted_to_node: !matches!(
+                    pp.pool_kind,
+                    bootfi_model::ProxyPoolKind::HttpProxyList
+                ),
+                remote_dns: true,
+            },
+            NodeKind::DnsTunnel(dt) => CapabilitySet {
+                tcp: true,
+                udp: false,
+                ipv4: true,
+                ipv6: dt.allow_ipv6,
+                encrypted_to_node: true,
+                remote_dns: true,
+            },
         };
         Self {
             is_direct: matches!(cfg.kind, NodeKind::Direct),

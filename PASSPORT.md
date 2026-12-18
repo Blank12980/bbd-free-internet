@@ -4,7 +4,7 @@
 
 | Слой | Технологии и версии | Примечания |
 | --- | --- | --- |
-| Rust-ядро | Rust (edition 2021, MSRV `1.82`, проверено `1.96.0`) | `tokio 1.x`, `smoltcp 0.12`, `boringtun 0.7`, `rustls 0.23` (`ring`), `jni 0.21` |
+| Rust-ядро | Rust (edition 2021, MSRV `1.82`, проверено `1.96.0`) | `tokio 1.x`, `smoltcp 0.12`, `boringtun 0.7`, `rustls 0.23` (`ring`), `wasmi 0.42`, `jni 0.21` |
 | Android-приложение | Kotlin `2.1.0`, Jetpack Compose (BOM `2024.10.01`), Material 3 | `org.bootfi.android`, `minSdk 29`, `targetSdk 35`, `compileSdk 35` |
 | Инструменты сборки | Cargo workspace, Gradle `8.13`, AGP `8.7.3`, NDK `27.2.12479018` | Требуется JDK 17/21 (`JAVA_HOME`) |
 | Целевые ABI | `arm64-v8a`, `x86_64`, `armeabi-v7a` | 64-битные цели линкуются с `-Wl,-z,max-page-size=16384` (страницы 16 KB) |

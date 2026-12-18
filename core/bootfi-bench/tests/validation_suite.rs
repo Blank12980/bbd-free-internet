@@ -568,10 +568,21 @@ async fn amneziawg_mandatory_tunnel_session_e2e_zero_direct_leak() {
         jmax: 72,
         s1: 28,
         s2: 52,
+        s3: 0,
+        s4: 0,
         h1: 111_111,
+        h1_max: None,
         h2: 222_222,
+        h2_max: None,
         h3: 333_333,
+        h3_max: None,
         h4: 3_444_444_444,
+        h4_max: None,
+        i1: None,
+        i2: None,
+        i3: None,
+        i4: None,
+        i5: None,
     };
 
     let client_priv = StaticSecret::from([51u8; 32]);

@@ -4,6 +4,19 @@
 
 ## [Unreleased]
 
+## [1.3.0] - 2026-12-19
+
+### Добавлено
+- **Обновлённая модель безопасности расширенных транспортов (`PrivacyConsentState`, `ProfileSanitizer`):**
+  - Добавлены 3 локальных opt-in согласия (по умолчанию `false`, не входят в JSON профиля, сбрасываются при `revokeAllOptionalConsents`): `allowSignedWasmTransports`, `allowExternalProxyScrapers`, `allowDnsTunneling`. При выключенных согласиях `ProfileSanitizer.applyConsentMask` отключает узлы `WasmTransport`/`ProxyPool`/`DnsTunnel` только в runtime без изменения профиля на диске.
+- **`W.A.T.E.R.`-рантайм подписанных `.wasm` транспортов (`wasmi 0.42.1`, `ring` Ed25519):**
+  - Новый модуль `core/bootfi-transport/src/wasm_transport.rs` и `NodeKind::WasmTransport`: обязательная проверка отсоединяемой 64-байтной подписи Ed25519 по pinned-ключам, zero-import песочница без WASI/FS/сети/часов, лимиты памяти (`<= 16 MiB`) и `fuel_per_call`.
+- **`AmneziaWG 2.0/3.1` и пулы `ProxyIP` / `EdgeTunnel`:**
+  - В `AmneziaWgConfig` (`bootfi-model`, `wireguard.rs`, `BootfiModels.kt`) добавлены backward-compatible поля `s3`, `s4`, диапазоны заголовков `h1_max..=h4_max` и CPS-сигнатуры `i1..=i5` (`<b 0x...>`, `<t>`, `<r N>`, `<rc N>`, `<rd N>`).
+  - Новый модуль `core/bootfi-transport/src/proxy_pool.rs` и `NodeKind::ProxyPool` для opt-in HTTPS-списков `ProxyIP` / `EdgeTunnel` / `HttpProxyList` с фильтрацией приватных IP и ограничением `256 KiB` / `512` записей (без недокументированного реверса/скрапинга Opera Proxy).
+- **Шифрованный non-root DNS-туннель (`dnstt`/`XDNS`-совместимый, без IP-spoofing):**
+  - Новый модуль `core/bootfi-transport/src/dns_tunnel.rs` и `NodeKind::DnsTunnel`: `X25519` + `SHA-256` KDF + `ChaCha20-Poly1305` AEAD поверх RFC 4648 lowercase base32 `IN TXT` запросов (`<= 63` Б метка, `<= 253` Б QNAME) по DoH/DoT/UDP, полностью изолированный от чистого DNS `v1.0.2`.
+
 ## [1.2.0] - 2026-12-19
 
 ### Добавлено

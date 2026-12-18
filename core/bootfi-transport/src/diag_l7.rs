@@ -5,6 +5,7 @@ use crate::diagnostics::{evaluate_http_body_probe_completion, probe_tls_body_20k
 use crate::dns::{
     build_dns_query, extract_dns_answers, resolve_dns_doh, resolve_dns_via_smart_provider,
 };
+use crate::dns_tunnel::connect_dns_tunnel;
 use crate::error::TransportError;
 use crate::local_compat::{
     strategy_name, strategy_tcp_mss, strategy_tcp_window_clamp, strategy_to_desync_mode,
@@ -14,8 +15,10 @@ use crate::proxy::{
     http_connect, http_connect_with_compat, https_connect, https_connect_with_desync,
     socks5_connect, ProxyAuth, ProxyTarget,
 };
+use crate::proxy_pool::connect_proxy_pool_with_options;
 use crate::socket::{connect_tcp_protected_with_opts, SharedProtector, SocketProtector};
 use crate::tls::{connect_tls_stream, TlsClientProfile};
+use crate::wasm_transport::connect_wasm_transport_with_options;
 use crate::wss_relay::{connect_wss_tcp_relay_with_options, AsyncIoStream};
 use crate::xdrive::connect_xdrive_relay_with_options;
 use crate::xhttp::connect_xhttp_relay_with_options;
@@ -1196,6 +1199,115 @@ pub async fn probe_target_via_external_node_layered(
                         .used_edge_override
                         .then_some(meta.connected_addr.port()),
                     used_cf_edge: meta.used_cf_clean_edge,
+                })
+            } else {
+                Err(classify_inner_l7_err(&l7))
+            }
+        }
+        NodeKind::WasmTransport(wt) => {
+            let tok = wt
+                .auth_token_ref
+                .as_ref()
+                .and_then(|r| secrets.get(r))
+                .map(|v| v.expose().to_string());
+            let (stream, meta) = connect_wasm_transport_with_options(
+                wt,
+                target_host,
+                target_port,
+                tok.as_deref(),
+                &tls,
+                compat,
+                edge_override,
+                outer_desync_hint,
+                allow_cf_edge_discovery,
+                allow_outer_desync_cascade,
+                timeout,
+                protector.as_ref(),
+            )
+            .await
+            .map_err(classify_outer_transport_err)?;
+            let mut inner_tls = connect_tls_stream(stream, target_host, &tls, timeout)
+                .await
+                .map_err(|e| ExternalProbeError::InnerOther(e.to_string()))?;
+            let l7 = probe_tls_http_l7(&mut inner_tls, target_host, l7_spec, timeout).await;
+            if l7.ok {
+                Ok(ExternalProbeSuccess {
+                    rtt_ms: started.elapsed().as_millis() as u32,
+                    used_relay: true,
+                    used_outer_desync: meta.used_outer_desync,
+                    used_edge_ip: meta.used_edge_override.then_some(meta.connected_addr.ip()),
+                    used_edge_port: meta
+                        .used_edge_override
+                        .then_some(meta.connected_addr.port()),
+                    used_cf_edge: meta.used_cf_clean_edge,
+                })
+            } else {
+                Err(classify_inner_l7_err(&l7))
+            }
+        }
+        NodeKind::ProxyPool(pp) => {
+            let tok = pp
+                .auth_token_ref
+                .as_ref()
+                .and_then(|r| secrets.get(r))
+                .map(|v| v.expose().to_string());
+            let (stream, meta) = connect_proxy_pool_with_options(
+                pp,
+                target_host,
+                target_port,
+                tok.as_deref(),
+                &tls,
+                compat,
+                edge_override,
+                outer_desync_hint,
+                timeout,
+                protector.as_ref(),
+            )
+            .await
+            .map_err(classify_outer_transport_err)?;
+            let mut inner_tls = connect_tls_stream(stream, target_host, &tls, timeout)
+                .await
+                .map_err(|e| ExternalProbeError::InnerOther(e.to_string()))?;
+            let l7 = probe_tls_http_l7(&mut inner_tls, target_host, l7_spec, timeout).await;
+            if l7.ok {
+                Ok(ExternalProbeSuccess {
+                    rtt_ms: started.elapsed().as_millis() as u32,
+                    used_relay: true,
+                    used_outer_desync: meta.used_outer_desync,
+                    used_edge_ip: meta.used_edge_override.then_some(meta.connected_addr.ip()),
+                    used_edge_port: meta
+                        .used_edge_override
+                        .then_some(meta.connected_addr.port()),
+                    used_cf_edge: meta.used_cf_clean_edge,
+                })
+            } else {
+                Err(classify_inner_l7_err(&l7))
+            }
+        }
+        NodeKind::DnsTunnel(dt) => {
+            let stream = connect_dns_tunnel(
+                dt,
+                target_host,
+                target_port,
+                &tls,
+                compat,
+                timeout,
+                Arc::clone(&protector),
+            )
+            .await
+            .map_err(classify_outer_transport_err)?;
+            let mut inner_tls = connect_tls_stream(stream, target_host, &tls, timeout)
+                .await
+                .map_err(|e| ExternalProbeError::InnerOther(e.to_string()))?;
+            let l7 = probe_tls_http_l7(&mut inner_tls, target_host, l7_spec, timeout).await;
+            if l7.ok {
+                Ok(ExternalProbeSuccess {
+                    rtt_ms: started.elapsed().as_millis() as u32,
+                    used_relay: true,
+                    used_outer_desync: None,
+                    used_edge_ip: None,
+                    used_edge_port: None,
+                    used_cf_edge: false,
                 })
             } else {
                 Err(classify_inner_l7_err(&l7))

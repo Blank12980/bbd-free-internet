@@ -33,6 +33,7 @@ import org.bootfi.android.model.AvailabilityDiagSummaryDto
 import org.bootfi.android.model.BlockRootCause
 import org.bootfi.android.model.CaptivePortalPolicy
 import org.bootfi.android.model.DiagProgressEventDto
+import org.bootfi.android.model.PrivacyConsentState
 import org.bootfi.android.model.DnsConfig
 import org.bootfi.android.model.DomainStrategyMethod
 import org.bootfi.android.model.KillSwitchMode
@@ -1635,5 +1636,89 @@ class BootfiUnitTests {
             val decodedMode = BootfiJson.decodeFromString(TcpDesyncMode.serializer(), encodedMode)
             assertEquals(mode, decodedMode)
         }
+    }
+
+    @Test
+    fun awg2AndAdvancedNodeKindsRespectConsentMaskAndRoundTrip() {
+        val validAwg = NodeKind.AmneziaWgConfig(
+            jc = 2,
+            jmin = 20,
+            jmax = 40,
+            s1 = 10,
+            s2 = 20,
+            s3 = 6,
+            s4 = 4,
+            h1 = 1000L,
+            h1Max = 1050L,
+            h2 = 2000L,
+            h2Max = 2050L,
+            h3 = 3000L,
+            h3Max = 3050L,
+            h4 = 4000L,
+            h4Max = 4050L,
+            i1 = "<b 0xc000000001><r 8>",
+        )
+        assertNull(validAwg.validate())
+        assertNotNull(validAwg.copy(h2 = 1040L).validate())
+
+        val prof = ProfileConfig(
+            nodes = listOf(
+                NodeConfig(
+                    id = "wasm-1",
+                    name = "WASM",
+                    enabled = true,
+                    priority = 10,
+                    kind = NodeKind.WasmTransport(
+                        upstreamUrl = "wss://water.example.com/ws",
+                        moduleBase64 = "AGFzbQEAAAA=",
+                        signatureHex = "aa".repeat(64),
+                        trustedSignerPubkeysHex = listOf("bb".repeat(32)),
+                    ),
+                ),
+                NodeConfig(
+                    id = "pool-1",
+                    name = "Pool",
+                    enabled = true,
+                    priority = 11,
+                    kind = NodeKind.ProxyPool(
+                        sourceUrl = "https://pool.example.com/list.txt",
+                        poolKind = NodeKind.ProxyPoolKind.EDGE_TUNNEL,
+                        workerUrl = "wss://worker.example.com/ws",
+                    ),
+                ),
+                NodeConfig(
+                    id = "dnst-1",
+                    name = "DNS Tunnel",
+                    enabled = true,
+                    priority = 12,
+                    kind = NodeKind.DnsTunnel(
+                        domain = "t.example.com",
+                        resolver = "https://dns.quad9.net/dns-query",
+                        transport = NodeKind.DnsTunnelTransport.DOH,
+                        serverPubkeyHex = "cc".repeat(32),
+                    ),
+                ),
+            ),
+        )
+        val round = BootfiJson.decodeFromString(
+            ProfileConfig.serializer(),
+            BootfiJson.encodeToString(ProfileConfig.serializer(), prof),
+        )
+        assertEquals(prof, round)
+
+        // Default consents keep all three disabled at runtime without mutating stored profile.
+        val maskedDefault = ProfileSanitizer.applyConsentMask(prof, PrivacyConsentState())
+        assertTrue(maskedDefault.nodes.none { it.enabled })
+        assertTrue(prof.nodes.all { it.enabled })
+
+        val granted = ProfileSanitizer.applyConsentMask(
+            prof,
+            PrivacyConsentState(
+                allowSignedWasmTransports = true,
+                allowExternalProxyScrapers = true,
+                allowDnsTunneling = true,
+            ),
+        )
+        assertTrue(granted.nodes.all { it.enabled })
     }
 }

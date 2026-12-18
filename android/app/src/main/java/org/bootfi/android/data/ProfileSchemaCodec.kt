@@ -132,6 +132,19 @@ object ProfileSchemaCodec {
                 } else {
                     node
                 }
+                is NodeKind.WasmTransport -> if (!k.authTokenRef.isNullOrBlank()) {
+                    nodesNeedingKeys += node.id
+                    node.copy(kind = k.copy(authTokenRef = newUnboundRef(node.id, "tok")))
+                } else {
+                    node
+                }
+                is NodeKind.ProxyPool -> if (!k.authTokenRef.isNullOrBlank()) {
+                    nodesNeedingKeys += node.id
+                    node.copy(kind = k.copy(authTokenRef = newUnboundRef(node.id, "tok")))
+                } else {
+                    node
+                }
+                is NodeKind.DnsTunnel -> node
                 NodeKind.Direct, is NodeKind.LocalCompat -> node
             }
         }

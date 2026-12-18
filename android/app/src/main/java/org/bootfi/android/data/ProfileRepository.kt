@@ -78,6 +78,27 @@ object ProfileSanitizer {
         if (next.smartDnsCatalog.isNotEmpty()) {
             next = next.copy(smartDnsCatalog = emptyList())
         }
+        val needsConsentNodeMask = next.nodes.any { node ->
+            node.enabled && when (node.kind) {
+                is NodeKind.WasmTransport -> !consents.allowSignedWasmTransports
+                is NodeKind.ProxyPool -> !consents.allowExternalProxyScrapers
+                is NodeKind.DnsTunnel -> !consents.allowDnsTunneling
+                else -> false
+            }
+        }
+        if (needsConsentNodeMask) {
+            next = next.copy(
+                nodes = next.nodes.map { node ->
+                    val disable = when (node.kind) {
+                        is NodeKind.WasmTransport -> !consents.allowSignedWasmTransports
+                        is NodeKind.ProxyPool -> !consents.allowExternalProxyScrapers
+                        is NodeKind.DnsTunnel -> !consents.allowDnsTunneling
+                        else -> false
+                    }
+                    if (disable && node.enabled) node.copy(enabled = false) else node
+                },
+            )
+        }
         return next
     }
 
@@ -95,6 +116,9 @@ object ProfileSanitizer {
                 is NodeKind.WssRelay -> k.authTokenRef?.let { refs += it }
                 is NodeKind.XhttpRelay -> k.authTokenRef?.let { refs += it }
                 is NodeKind.XdriveRelay -> k.authTokenRef?.let { refs += it }
+                is NodeKind.WasmTransport -> k.authTokenRef?.let { refs += it }
+                is NodeKind.ProxyPool -> k.authTokenRef?.let { refs += it }
+                is NodeKind.DnsTunnel -> {}
                 NodeKind.Direct, is NodeKind.LocalCompat -> {}
             }
         }
@@ -948,6 +972,9 @@ class ProfileRepository(
         val policyChanged = updatedRaw.autoCheckUpdates != current.autoCheckUpdates ||
             updatedRaw.backgroundAutoTuneProbes != current.backgroundAutoTuneProbes ||
             updatedRaw.allowExternalCfProxyRelay != current.allowExternalCfProxyRelay ||
+            updatedRaw.allowSignedWasmTransports != current.allowSignedWasmTransports ||
+            updatedRaw.allowExternalProxyScrapers != current.allowExternalProxyScrapers ||
+            updatedRaw.allowDnsTunneling != current.allowDnsTunneling ||
             updatedRaw.rememberNetworkStrategies != current.rememberNetworkStrategies ||
             updatedRaw.historyRetention != current.historyRetention
         val finalState = if (policyChanged && updatedRaw.consentRevision == current.consentRevision) {

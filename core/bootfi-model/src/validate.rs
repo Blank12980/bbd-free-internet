@@ -264,6 +264,20 @@ pub fn validate_profile(profile: &ProfileConfig, own_package_name: &str) -> Vali
                             message: "AmneziaWG S2 must be between 0 and 1188".to_string(),
                         });
                     }
+                    if awg.s3 > 1188 {
+                        errors.push(ValidationError {
+                            path: format!("{prefix}.obfuscation.s3"),
+                            code: ValidationCode::InvalidObfuscation,
+                            message: "AmneziaWG S3 must be between 0 and 1188".to_string(),
+                        });
+                    }
+                    if awg.s4 > 1188 {
+                        errors.push(ValidationError {
+                            path: format!("{prefix}.obfuscation.s4"),
+                            code: ValidationCode::InvalidObfuscation,
+                            message: "AmneziaWG S4 must be between 0 and 1188".to_string(),
+                        });
+                    }
                     if awg.s1.saturating_add(56) == awg.s2 {
                         errors.push(ValidationError {
                             path: format!("{prefix}.obfuscation.s2"),
@@ -273,21 +287,44 @@ pub fn validate_profile(profile: &ProfileConfig, own_package_name: &str) -> Vali
                                     .to_string(),
                         });
                     }
-                    let headers = [awg.h1, awg.h2, awg.h3, awg.h4];
-                    if headers.contains(&0) {
+                    let ranges = [
+                        (awg.h1, awg.h1_max.unwrap_or(awg.h1)),
+                        (awg.h2, awg.h2_max.unwrap_or(awg.h2)),
+                        (awg.h3, awg.h3_max.unwrap_or(awg.h3)),
+                        (awg.h4, awg.h4_max.unwrap_or(awg.h4)),
+                    ];
+                    if ranges.iter().any(|&(lo, hi)| lo == 0 || hi < lo) {
                         errors.push(ValidationError {
                             path: format!("{prefix}.obfuscation.h1"),
                             code: ValidationCode::InvalidObfuscation,
-                            message: "AmneziaWG H1–H4 magic headers must be non-zero".to_string(),
+                            message:
+                                "AmneziaWG H1–H4 values/ranges must be non-zero with max >= min"
+                                    .to_string(),
+                        });
+                    } else if has_overlapping_u32_ranges(&ranges) {
+                        errors.push(ValidationError {
+                            path: format!("{prefix}.obfuscation.h1"),
+                            code: ValidationCode::InvalidObfuscation,
+                            message: "AmneziaWG H1–H4 magic header ranges must not overlap"
+                                .to_string(),
                         });
                     }
-                    let unique_headers: BTreeSet<u32> = headers.into_iter().collect();
-                    if unique_headers.len() != 4 {
-                        errors.push(ValidationError {
-                            path: format!("{prefix}.obfuscation.h1"),
-                            code: ValidationCode::InvalidObfuscation,
-                            message: "AmneziaWG H1–H4 magic headers must be distinct".to_string(),
-                        });
+                    for (idx, cps) in [
+                        (1usize, awg.i1.as_deref()),
+                        (2, awg.i2.as_deref()),
+                        (3, awg.i3.as_deref()),
+                        (4, awg.i4.as_deref()),
+                        (5, awg.i5.as_deref()),
+                    ] {
+                        if let Some(expr) = cps.map(str::trim).filter(|s| !s.is_empty()) {
+                            if !is_valid_awg_cps_expr(expr) {
+                                errors.push(ValidationError {
+                                    path: format!("{prefix}.obfuscation.i{idx}"),
+                                    code: ValidationCode::InvalidObfuscation,
+                                    message: format!("Invalid AmneziaWG CPS expression in I{idx}"),
+                                });
+                            }
+                        }
                     }
                 }
             }
@@ -447,6 +484,164 @@ pub fn validate_profile(profile: &ProfileConfig, own_package_name: &str) -> Vali
                         path: format!("{prefix}.poll_interval_ms"),
                         code: ValidationCode::InvalidAddress,
                         message: "XDRIVE poll_interval_ms must be between 50 and 5000".to_string(),
+                    });
+                }
+            }
+            NodeKind::WasmTransport(wt) => {
+                if !is_valid_wss_relay_url(&wt.upstream_url) {
+                    errors.push(ValidationError {
+                        path: format!("{prefix}.upstream_url"),
+                        code: ValidationCode::InvalidAddress,
+                        message: "WASM upstream_url must be a valid wss:// or https:// URL"
+                            .to_string(),
+                    });
+                }
+                if wt.module_base64.trim().is_empty()
+                    || wt.module_base64.len() > (crate::config::MAX_WASM_MODULE_BYTES * 4) / 3 + 16
+                {
+                    errors.push(ValidationError {
+                        path: format!("{prefix}.module_base64"),
+                        code: ValidationCode::InvalidObfuscation,
+                        message: "WASM module_base64 must be non-empty and <= 2 MiB decoded"
+                            .to_string(),
+                    });
+                }
+                if !is_hex_len(wt.signature_hex.trim(), 128) {
+                    errors.push(ValidationError {
+                        path: format!("{prefix}.signature_hex"),
+                        code: ValidationCode::InvalidObfuscation,
+                        message: "WASM signature_hex must be 128 hex chars (64-byte Ed25519)"
+                            .to_string(),
+                    });
+                }
+                if wt.trusted_signer_pubkeys_hex.is_empty()
+                    || !wt
+                        .trusted_signer_pubkeys_hex
+                        .iter()
+                        .all(|k| is_hex_len(k.trim(), 64))
+                {
+                    errors.push(ValidationError {
+                        path: format!("{prefix}.trusted_signer_pubkeys_hex"),
+                        code: ValidationCode::InvalidObfuscation,
+                        message: "At least one pinned 64-hex Ed25519 signer public key is required"
+                            .to_string(),
+                    });
+                }
+                if !(65_536..=16_777_216).contains(&wt.max_memory_bytes) {
+                    errors.push(ValidationError {
+                        path: format!("{prefix}.max_memory_bytes"),
+                        code: ValidationCode::InvalidObfuscation,
+                        message: "WASM max_memory_bytes must be between 65536 and 16777216"
+                            .to_string(),
+                    });
+                }
+                if !(10_000..=50_000_000).contains(&wt.fuel_per_call) {
+                    errors.push(ValidationError {
+                        path: format!("{prefix}.fuel_per_call"),
+                        code: ValidationCode::InvalidObfuscation,
+                        message: "WASM fuel_per_call must be between 10000 and 50000000"
+                            .to_string(),
+                    });
+                }
+            }
+            NodeKind::ProxyPool(pp) => {
+                if !is_valid_https_url(&pp.source_url) {
+                    errors.push(ValidationError {
+                        path: format!("{prefix}.source_url"),
+                        code: ValidationCode::InvalidAddress,
+                        message: "ProxyPool source_url must be a valid https:// URL".to_string(),
+                    });
+                }
+                if let Some(wu) = pp
+                    .worker_url
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    if !is_valid_wss_relay_url(wu) {
+                        errors.push(ValidationError {
+                            path: format!("{prefix}.worker_url"),
+                            code: ValidationCode::InvalidAddress,
+                            message: "ProxyPool worker_url must be a valid wss:// or https:// URL"
+                                .to_string(),
+                        });
+                    }
+                } else if !matches!(pp.pool_kind, crate::config::ProxyPoolKind::HttpProxyList) {
+                    errors.push(ValidationError {
+                        path: format!("{prefix}.worker_url"),
+                        code: ValidationCode::InvalidAddress,
+                        message:
+                            "ProxyPool ProxyIp/EdgeTunnel requires a wss:// or https:// worker_url"
+                                .to_string(),
+                    });
+                }
+                if !(1..=512).contains(&pp.max_entries) {
+                    errors.push(ValidationError {
+                        path: format!("{prefix}.max_entries"),
+                        code: ValidationCode::InvalidAddress,
+                        message: "ProxyPool max_entries must be between 1 and 512".to_string(),
+                    });
+                }
+                if !(60..=86_400).contains(&pp.refresh_interval_secs) {
+                    errors.push(ValidationError {
+                        path: format!("{prefix}.refresh_interval_secs"),
+                        code: ValidationCode::InvalidAddress,
+                        message: "ProxyPool refresh_interval_secs must be between 60 and 86400"
+                            .to_string(),
+                    });
+                }
+            }
+            NodeKind::DnsTunnel(dt) => {
+                if !is_valid_dns_zone(&dt.domain) {
+                    errors.push(ValidationError {
+                        path: format!("{prefix}.domain"),
+                        code: ValidationCode::InvalidAddress,
+                        message: "DnsTunnel domain must be a valid authoritative DNS zone"
+                            .to_string(),
+                    });
+                }
+                let resolver_ok = match dt.transport {
+                    crate::config::DnsTunnelTransport::Doh => is_valid_https_url(&dt.resolver),
+                    crate::config::DnsTunnelTransport::Dot
+                    | crate::config::DnsTunnelTransport::Udp => is_valid_host_port(&dt.resolver),
+                };
+                if !resolver_ok {
+                    errors.push(ValidationError {
+                        path: format!("{prefix}.resolver"),
+                        code: ValidationCode::InvalidAddress,
+                        message: "DnsTunnel resolver must be an https:// DoH URL or host:port"
+                            .to_string(),
+                    });
+                }
+                if !is_hex_len(dt.server_pubkey_hex.trim(), 64) {
+                    errors.push(ValidationError {
+                        path: format!("{prefix}.server_pubkey_hex"),
+                        code: ValidationCode::InvalidObfuscation,
+                        message:
+                            "DnsTunnel server_pubkey_hex must be 64 hex chars (32-byte X25519)"
+                                .to_string(),
+                    });
+                }
+                if !(16..=63).contains(&dt.max_label_bytes) {
+                    errors.push(ValidationError {
+                        path: format!("{prefix}.max_label_bytes"),
+                        code: ValidationCode::InvalidObfuscation,
+                        message: "DnsTunnel max_label_bytes must be between 16 and 63".to_string(),
+                    });
+                }
+                if !(64..=253).contains(&dt.max_qname_bytes) {
+                    errors.push(ValidationError {
+                        path: format!("{prefix}.max_qname_bytes"),
+                        code: ValidationCode::InvalidObfuscation,
+                        message: "DnsTunnel max_qname_bytes must be between 64 and 253".to_string(),
+                    });
+                }
+                if !(50..=5000).contains(&dt.poll_interval_ms) {
+                    errors.push(ValidationError {
+                        path: format!("{prefix}.poll_interval_ms"),
+                        code: ValidationCode::InvalidObfuscation,
+                        message: "DnsTunnel poll_interval_ms must be between 50 and 5000"
+                            .to_string(),
                     });
                 }
             }
@@ -734,6 +929,108 @@ fn validate_dns_config(dns: &DnsConfig, prefix: &str, errors: &mut Vec<Validatio
         }
         DnsConfig::SystemTunnel => {}
     }
+}
+
+fn is_hex_len(s: &str, expected_len: usize) -> bool {
+    s.len() == expected_len && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn has_overlapping_u32_ranges(ranges: &[(u32, u32)]) -> bool {
+    let mut sorted = ranges.to_vec();
+    sorted.sort_unstable();
+    sorted.windows(2).any(|w| w[1].0 <= w[0].1)
+}
+
+fn is_valid_awg_cps_expr(expr: &str) -> bool {
+    let mut rest = expr.trim();
+    if rest.is_empty() || rest.len() > 2048 {
+        return false;
+    }
+    let mut saw_tag = false;
+    while !rest.is_empty() {
+        let Some(after_lt) = rest.strip_prefix('<') else {
+            return false;
+        };
+        let Some(gt) = after_lt.find('>') else {
+            return false;
+        };
+        let tag = after_lt[..gt].trim();
+        rest = after_lt[gt + 1..].trim_start();
+        saw_tag = true;
+        if tag == "t" {
+            continue;
+        }
+        if let Some(hex_raw) = tag.strip_prefix("b ") {
+            let h = hex_raw.trim();
+            let h = h
+                .strip_prefix("0x")
+                .or_else(|| h.strip_prefix("0X"))
+                .unwrap_or(h);
+            if h.is_empty() || h.len() % 2 != 0 || !h.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return false;
+            }
+            continue;
+        }
+        if let Some(n_raw) = tag
+            .strip_prefix("rc ")
+            .or_else(|| tag.strip_prefix("rd "))
+            .or_else(|| tag.strip_prefix("r "))
+        {
+            if n_raw
+                .trim()
+                .parse::<usize>()
+                .ok()
+                .is_none_or(|n| n == 0 || n > 1000)
+            {
+                return false;
+            }
+            continue;
+        }
+        return false;
+    }
+    saw_tag
+}
+
+fn is_valid_dns_zone(raw: &str) -> bool {
+    let trimmed = raw.trim().trim_end_matches('.').to_ascii_lowercase();
+    if trimmed.is_empty() || trimmed.len() > 180 || !trimmed.contains('.') {
+        return false;
+    }
+    trimmed.split('.').all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    })
+}
+
+fn is_valid_host_port(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.bytes().any(|b| b.is_ascii_whitespace() || b < 0x20) {
+        return false;
+    }
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        let Some((ip, tail)) = rest.split_once(']') else {
+            return false;
+        };
+        if ip.parse::<IpAddr>().is_err() {
+            return false;
+        }
+        return tail
+            .strip_prefix(':')
+            .and_then(|p| p.parse::<u16>().ok())
+            .is_some_and(|p| p > 0);
+    }
+    let Some((host, port_str)) = trimmed.rsplit_once(':') else {
+        return false;
+    };
+    !host.is_empty()
+        && !host.contains(':')
+        && (host.contains('.') || host.parse::<IpAddr>().is_ok())
+        && port_str.parse::<u16>().is_ok_and(|p| p > 0)
 }
 
 fn is_valid_https_url(raw: &str) -> bool {

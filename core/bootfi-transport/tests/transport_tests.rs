@@ -365,10 +365,21 @@ fn amneziawg_packet_obfuscation_roundtrip_and_junk_rejection() {
         jmax: 64,
         s1: 24,
         s2: 48,
+        s3: 0,
+        s4: 0,
         h1: 1_234_567_891,
+        h1_max: None,
         h2: 2_345_678_912,
+        h2_max: None,
         h3: 3_456_789_123,
+        h3_max: None,
         h4: 4_000_000_007,
+        h4_max: None,
+        i1: None,
+        i2: None,
+        i3: None,
+        i4: None,
+        i5: None,
     };
 
     // Type 1: Handshake Initiation (148 -> 148 + S1)
@@ -435,10 +446,21 @@ async fn amneziawg_two_peers_obfuscated_handshake_wire_signature_and_mismatch_re
         jmax: 80,
         s1: 24,
         s2: 48,
+        s3: 0,
+        s4: 0,
         h1: 100_001,
+        h1_max: None,
         h2: 200_002,
+        h2_max: None,
         h3: 300_003,
+        h3_max: None,
         h4: 3_900_000_004,
+        h4_max: None,
+        i1: None,
+        i2: None,
+        i3: None,
+        i4: None,
+        i5: None,
     };
 
     // Part 1: Capture raw wire datagrams emitted by AWG client against a passive observer socket.

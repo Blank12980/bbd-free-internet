@@ -160,10 +160,21 @@ fn validate_amneziawg_obfuscation_constraints() {
         jmax: 70,
         s1: 30,
         s2: 45,
+        s3: 0,
+        s4: 0,
         h1: 101_010,
+        h1_max: None,
         h2: 202_020,
+        h2_max: None,
         h3: 303_030,
+        h3_max: None,
         h4: 404_040,
+        h4_max: None,
+        i1: None,
+        i2: None,
+        i3: None,
+        i4: None,
+        i5: None,
     };
     let mut profile = ProfileConfig::default();
     let mut wg = sample_wg_node("awg1");
@@ -852,5 +863,107 @@ fn validate_xhttp_and_xdrive_relays_and_turn3_desync_modes(
         let back: TcpDesyncMode = serde_json::from_str(expected)?;
         assert_eq!(back, mode);
     }
+    Ok(())
+}
+
+#[test]
+fn validate_awg2_wasm_proxypool_and_dnstunnel_configs() -> Result<(), Box<dyn std::error::Error>> {
+    // AWG 2.0/3.1 overlapping header range must be rejected; valid range + CPS passes.
+    let mut prof = ProfileConfig::default();
+    let mut wg = sample_wg_node("awg2");
+    if let NodeKind::WireGuard(ref mut inner) = wg.kind {
+        inner.obfuscation = Some(AmneziaWgConfig {
+            jc: 2,
+            jmin: 20,
+            jmax: 40,
+            s1: 12,
+            s2: 18,
+            s3: 6,
+            s4: 4,
+            h1: 1000,
+            h1_max: Some(1050),
+            h2: 2000,
+            h2_max: Some(2050),
+            h3: 3000,
+            h3_max: Some(3050),
+            h4: 4000,
+            h4_max: Some(4050),
+            i1: Some("<b 0xc000000001><rc 4><t><r 8>".to_string()),
+            i2: None,
+            i3: None,
+            i4: None,
+            i5: None,
+        });
+    }
+    prof.nodes.push(wg);
+    assert!(validate_profile(&prof, "org.bootfi.android").valid);
+
+    if let NodeKind::WireGuard(ref mut inner) = prof.nodes[1].kind {
+        if let Some(ref mut awg) = inner.obfuscation {
+            awg.h2 = 1040; // overlaps H1 1000..=1050
+            awg.i1 = Some("<bad>".to_string());
+        }
+    }
+    let bad_awg = validate_profile(&prof, "org.bootfi.android");
+    assert!(!bad_awg.valid);
+    assert!(bad_awg.errors.len() >= 2);
+
+    // WasmTransport, ProxyPool, DnsTunnel validation.
+    let mut ext = ProfileConfig::default();
+    ext.nodes.push(NodeConfig {
+        id: "wasm_1".to_string(),
+        name: "WATER Signed".to_string(),
+        enabled: true,
+        priority: 14,
+        kind: NodeKind::WasmTransport(WasmTransportConfig {
+            upstream_url: "wss://water.example.com/ws".to_string(),
+            module_base64: "AGFzbQEAAAA=".to_string(),
+            signature_hex: "aa".repeat(64),
+            trusted_signer_pubkeys_hex: vec!["bb".repeat(32)],
+            sni_override: None,
+            auth_token_ref: None,
+            desync_mode: TcpDesyncMode::Auto,
+            allow_ipv6: false,
+            max_memory_bytes: DEFAULT_WASM_MAX_MEMORY_BYTES,
+            fuel_per_call: DEFAULT_WASM_FUEL_PER_CALL,
+        }),
+    });
+    ext.nodes.push(NodeConfig {
+        id: "pool_1".to_string(),
+        name: "EdgeTunnel Pool".to_string(),
+        enabled: true,
+        priority: 15,
+        kind: NodeKind::ProxyPool(ProxyPoolConfig {
+            source_url: "https://pool.example.com/proxyips.txt".to_string(),
+            pool_kind: ProxyPoolKind::EdgeTunnel,
+            worker_url: Some("wss://worker.example.com/ws".to_string()),
+            sni_override: None,
+            auth_token_ref: None,
+            desync_mode: TcpDesyncMode::Auto,
+            allow_ipv6: false,
+            refresh_interval_secs: DEFAULT_PROXY_POOL_REFRESH_SECS,
+            max_entries: DEFAULT_PROXY_POOL_MAX_ENTRIES,
+        }),
+    });
+    ext.nodes.push(NodeConfig {
+        id: "dnst_1".to_string(),
+        name: "DNS Tunnel".to_string(),
+        enabled: true,
+        priority: 16,
+        kind: NodeKind::DnsTunnel(DnsTunnelConfig {
+            domain: "t.example.com".to_string(),
+            resolver: "https://dns.quad9.net/dns-query".to_string(),
+            transport: DnsTunnelTransport::Doh,
+            server_pubkey_hex: "cc".repeat(32),
+            max_label_bytes: DEFAULT_DNS_TUNNEL_MAX_LABEL_BYTES,
+            max_qname_bytes: DEFAULT_DNS_TUNNEL_MAX_QNAME_BYTES,
+            poll_interval_ms: DEFAULT_DNS_TUNNEL_POLL_INTERVAL_MS,
+            desync_mode: TcpDesyncMode::Auto,
+            allow_ipv6: false,
+        }),
+    });
+    assert!(validate_profile(&ext, "org.bootfi.android").valid);
+    let round: ProfileConfig = serde_json::from_str(&serde_json::to_string(&ext)?)?;
+    assert_eq!(round, ext);
     Ok(())
 }
