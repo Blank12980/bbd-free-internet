@@ -28,6 +28,7 @@ data class SchedulerState(
     val operationFinishedMonoMs: Long = 0L,
     val nextRetryAllowedMonoMs: Long = 0L,
     val partialSuppressUntilMonoMs: Long = 0L,
+    val consecutivePartialCount: Int = 0,
     val retriesInWindow: Int = 0,
     val windowStartedMonoMs: Long = 0L,
     val retryReason: RetryReason? = null,
@@ -49,6 +50,8 @@ sealed interface SchedulerEvent {
         val isManualMode: Boolean,
         val isOneShotManual: Boolean = false,
         val isMetered: Boolean = false,
+        val externalCooldownUntilMonoMs: Long = 0L,
+        val initialPartialStreak: Int = 0,
     ) : SchedulerEvent
 
     data class DegradedObserved(
@@ -121,6 +124,12 @@ object AutoTuneScheduler {
     const val PARTIAL_SUPPRESS_MS = 10L * 60_000L
     const val DEGRADATION_FAILURE_THRESHOLD = 6
 
+    fun partialSuppressDurationMs(consecutivePartialCount: Int): Long = when {
+        consecutivePartialCount <= 1 -> PARTIAL_SUPPRESS_MS
+        consecutivePartialCount == 2 -> PARTIAL_SUPPRESS_MS * 2L
+        else -> PARTIAL_SUPPRESS_MS * 3L
+    }
+
     fun reduce(
         state: SchedulerState,
         event: SchedulerEvent,
@@ -151,28 +160,40 @@ object AutoTuneScheduler {
                 return stop(if (signal.isManualMode) AutoTunePhase.MANUAL_OVERRIDE else AutoTunePhase.IDLE, ctx)
             }
             val current = if (sameContext) initial else stop(AutoTunePhase.IDLE, ctx)
-            if (current.activeOperationId != null) return current
+            val seeded = if (!sameContext && !manual && signal.externalCooldownUntilMonoMs > now) {
+                current.copy(
+                    partialSuppressUntilMonoMs = signal.externalCooldownUntilMonoMs,
+                    nextRetryAllowedMonoMs = maxOf(current.nextRetryAllowedMonoMs, signal.externalCooldownUntilMonoMs),
+                    consecutivePartialCount = signal.initialPartialStreak.coerceAtLeast(1),
+                )
+            } else {
+                current
+            }
+            if (seeded.activeOperationId != null) return seeded
             if (!manual && (budget.batterySaverActive || (signal.isMetered && !budget.meteredAllowed))) {
-                if (current.retryScheduled && !fromTimer) effects += SchedulerEffect.CancelRetryTimer
-                return current.copy(phase = AutoTunePhase.IDLE, retryReason = null)
+                if (seeded.retryScheduled && !fromTimer) effects += SchedulerEffect.CancelRetryTimer
+                return seeded.copy(phase = AutoTunePhase.IDLE, retryReason = null)
             }
-            val degraded = current.degradedFailureStreak >= DEGRADATION_FAILURE_THRESHOLD
-            if (!manual && signal.hasFreshCache && !degraded && !current.retryScheduled && current.retriesInWindow == 0) {
-                return current.copy(phase = AutoTunePhase.RESTORED_CACHE)
+            val degraded = seeded.degradedFailureStreak >= DEGRADATION_FAILURE_THRESHOLD
+            if (!manual && !degraded && !fromTimer && now < seeded.partialSuppressUntilMonoMs) {
+                return seeded.copy(phase = AutoTunePhase.PARTIAL, retryReason = null)
             }
-            if (!manual && current.retriesInWindow > budget.maxRetriesPerWindow &&
-                now - current.windowStartedMonoMs < budget.windowMs
-            ) return current
+            if (!manual && signal.hasFreshCache && !degraded && !seeded.retryScheduled && seeded.retriesInWindow == 0) {
+                return seeded.copy(phase = AutoTunePhase.RESTORED_CACHE)
+            }
+            if (!manual && seeded.retriesInWindow > budget.maxRetriesPerWindow &&
+                now - seeded.windowStartedMonoMs < budget.windowMs
+            ) return seeded
 
-            if (!manual && now < current.nextRetryAllowedMonoMs) {
-                if (current.retryScheduled && !fromTimer) return current
-                val reason = current.retryReason ?: if (degraded) RetryReason.DEGRADATION else RetryReason.EVALUATION
-                effects += SchedulerEffect.ScheduleRetryTimer(current.nextRetryAllowedMonoMs - now, current.nextRetryAllowedMonoMs)
-                return current.copy(phase = AutoTunePhase.DEGRADED_RETRY, retryReason = reason)
+            if (!manual && now < seeded.nextRetryAllowedMonoMs) {
+                if (seeded.retryScheduled && !fromTimer) return seeded
+                val reason = seeded.retryReason ?: if (degraded) RetryReason.DEGRADATION else RetryReason.EVALUATION
+                effects += SchedulerEffect.ScheduleRetryTimer(seeded.nextRetryAllowedMonoMs - now, seeded.nextRetryAllowedMonoMs)
+                return seeded.copy(phase = AutoTunePhase.DEGRADED_RETRY, retryReason = reason)
             }
-            if (current.retryScheduled && !fromTimer) effects += SchedulerEffect.CancelRetryTimer
+            if (seeded.retryScheduled && !fromTimer) effects += SchedulerEffect.CancelRetryTimer
             effects += SchedulerEffect.LaunchProbe(nextOperationId, ctx, manual, requireFullSearch = manual || degraded)
-            return current.copy(
+            return seeded.copy(
                 phase = AutoTunePhase.PROBING,
                 activeOperationId = nextOperationId,
                 lastOperationId = nextOperationId,
@@ -269,15 +290,73 @@ object AutoTuneScheduler {
         }
 
         val partial = event.effectiveBlockedCount > 0
-        val suppressUntil = if (partial && !manual) now + PARTIAL_SUPPRESS_MS else 0L
+        val nextPartialCount = if (partial) state.consecutivePartialCount + 1 else 0
+        val suppressUntil = if (partial) now + partialSuppressDurationMs(nextPartialCount) else 0L
         effects += SchedulerEffect.PublishOutcome(event.operationId, event.context, partial)
         return finished.copy(
             phase = if (partial) AutoTunePhase.PARTIAL else AutoTunePhase.APPLIED,
-            nextRetryAllowedMonoMs = if (manual) 0L else maxOf(earliest, now + event.minSuccessCooldownMs, suppressUntil),
+            nextRetryAllowedMonoMs = when {
+                partial -> maxOf(earliest, now + event.minSuccessCooldownMs, suppressUntil)
+                manual -> 0L
+                else -> maxOf(earliest, now + event.minSuccessCooldownMs)
+            },
             partialSuppressUntilMonoMs = suppressUntil,
+            consecutivePartialCount = nextPartialCount,
             retriesInWindow = 0,
             windowStartedMonoMs = 0,
             degradedFailureStreak = 0,
         )
+    }
+}
+
+/** Process-scoped partial-unblocking cooldown registry surviving VPN restarts and network generation bumps. */
+internal class NetworkPartialCooldownRegistry {
+    data class Key(
+        val networkKey: String,
+        val profileId: String,
+        val userRevision: Long,
+        val consentRevision: Long,
+    )
+
+    data class Entry(
+        val suppressUntilMonoMs: Long,
+        val consecutivePartialCount: Int,
+        val blockedCategories: Set<String>,
+    )
+
+    private val entries = mutableMapOf<Key, Entry>()
+
+    @Synchronized
+    fun recordPartial(
+        key: Key,
+        suppressUntilMonoMs: Long,
+        consecutivePartialCount: Int,
+        blockedCategories: Set<String>,
+    ) {
+        entries[key] = Entry(
+            suppressUntilMonoMs = suppressUntilMonoMs,
+            consecutivePartialCount = consecutivePartialCount.coerceAtLeast(1),
+            blockedCategories = blockedCategories.map { it.substringBefore('.').lowercase() }.toSet(),
+        )
+    }
+
+    @Synchronized
+    fun activeEntry(key: Key, nowMonoMs: Long): Entry? {
+        val entry = entries[key] ?: return null
+        if (nowMonoMs >= entry.suppressUntilMonoMs) {
+            entries.remove(key)
+            return null
+        }
+        return entry
+    }
+
+    @Synchronized
+    fun clear(key: Key) {
+        entries.remove(key)
+    }
+
+    @Synchronized
+    fun clearAll() {
+        entries.clear()
     }
 }

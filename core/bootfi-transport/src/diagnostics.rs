@@ -1,7 +1,14 @@
+use crate::cloudflare_edge::{
+    discover_reachable_cloudflare_edge, is_cloudflare_discord_eligible_host,
+    CLOUDFLARE_ALT_HTTPS_PORTS,
+};
 use crate::diag_l7::{
     parse_desync_strategy_name, probe_target_via_external_node, probe_tls_http_l7, L7ProbeSpec,
 };
-use crate::dns::{build_dns_query, extract_dns_answers, resolve_dns_doh};
+use crate::dns::{
+    build_dns_query, extract_dns_answers, resolve_dns_doh, resolve_dns_doh_desync,
+    resolve_dns_doh_with_desync_fallback,
+};
 use crate::error::TransportError;
 use crate::google_gfe::{discover_reachable_google_gfe_ip, is_google_gfe_eligible_host};
 use crate::local_compat::{
@@ -19,8 +26,8 @@ use crate::telegram_ws::{
 };
 use crate::tls::{connect_tls_stream, TlsClientProfile};
 use crate::whatsapp_vip::{
-    discover_reachable_whatsapp_vip_ip, is_same_whatsapp_blocked_prefix,
-    is_whatsapp_mmx_eligible_host, prioritize_distinct_prefix_ips,
+    discover_reachable_whatsapp_vip_ip, is_same_whatsapp_blocked_prefix, is_whatsapp_chat_host,
+    is_whatsapp_mmx_eligible_host, prioritize_distinct_prefix_ips, whatsapp_chat_fallback_addrs,
 };
 use bootfi_model::{
     is_private_or_lan_ip, AvailabilityDiagMode, AvailabilityDiagReport, AvailabilityDiagRequest,
@@ -454,7 +461,7 @@ struct DohEndpoint {
     path: &'static str,
 }
 
-const DOH_ENDPOINTS: &[DohEndpoint] = &[
+const PRIMARY_DOH_ENDPOINTS: &[DohEndpoint] = &[
     DohEndpoint {
         ip: [9, 9, 9, 9],
         label: "9.9.9.9",
@@ -481,6 +488,33 @@ const DOH_ENDPOINTS: &[DohEndpoint] = &[
     },
 ];
 
+const SECONDARY_DOH_ENDPOINTS: &[DohEndpoint] = &[
+    DohEndpoint {
+        ip: [194, 242, 2, 2],
+        label: "194.242.2.2",
+        host: "dns.mullvad.net",
+        path: "/dns-query",
+    },
+    DohEndpoint {
+        ip: [208, 67, 222, 222],
+        label: "208.67.222.222",
+        host: "dns.opendns.com",
+        path: "/dns-query",
+    },
+    DohEndpoint {
+        ip: [149, 112, 112, 112],
+        label: "149.112.112.112",
+        host: "dns.quad9.net",
+        path: "/dns-query",
+    },
+    DohEndpoint {
+        ip: [94, 140, 15, 15],
+        label: "94.140.15.15",
+        host: "unfiltered.adguard-dns.com",
+        path: "/dns-query",
+    },
+];
+
 #[derive(Clone)]
 struct WorkingDoh {
     addr: SocketAddr,
@@ -488,6 +522,7 @@ struct WorkingDoh {
     path: &'static str,
     label: &'static str,
     rtt_ms: u32,
+    use_desync: bool,
 }
 
 /// Parses an HTTP/80 response header prefix and detects ISP DPI block redirects.
@@ -659,18 +694,36 @@ where
     }
 }
 
+fn doh_desync_compat() -> LocalCompatProfile {
+    LocalCompatProfile {
+        tcp_split_pos: Some(2),
+        tls_record_split: true,
+        ..Default::default()
+    }
+}
+
 async fn probe_doh_endpoint(
     ep: DohEndpoint,
     timeout: Duration,
+    use_desync: bool,
     protector: &dyn SocketProtector,
 ) -> Option<WorkingDoh> {
     let query = build_dns_query(0x5a01, "example.com", 1).ok()?;
     let tls = TlsClientProfile::default();
     let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::from(ep.ip)), 443);
     let started = Instant::now();
-    let resp = resolve_dns_doh(addr, ep.host, ep.path, &query, &tls, timeout, protector)
+    let resp = if use_desync {
+        let compat = doh_desync_compat();
+        resolve_dns_doh_desync(
+            addr, ep.host, ep.path, &query, &tls, &compat, timeout, protector,
+        )
         .await
-        .ok()?;
+        .ok()?
+    } else {
+        resolve_dns_doh(addr, ep.host, ep.path, &query, &tls, timeout, protector)
+            .await
+            .ok()?
+    };
     let (ips, _) = extract_dns_answers(&resp)?;
     if !ips.iter().any(|ip| !is_private_or_lan_ip(*ip)) {
         return None;
@@ -681,7 +734,30 @@ async fn probe_doh_endpoint(
         path: ep.path,
         label: ep.label,
         rtt_ms: started.elapsed().as_millis() as u32,
+        use_desync,
     })
+}
+
+async fn probe_doh_batch(
+    endpoints: &'static [DohEndpoint],
+    timeout: Duration,
+    use_desync: bool,
+    protector: &SharedProtector,
+) -> Vec<WorkingDoh> {
+    let mut set = JoinSet::new();
+    for &ep in endpoints {
+        let prot_c = Arc::clone(protector);
+        set.spawn(
+            async move { probe_doh_endpoint(ep, timeout, use_desync, prot_c.as_ref()).await },
+        );
+    }
+    let mut out = Vec::with_capacity(endpoints.len());
+    while let Some(joined) = set.join_next().await {
+        if let Ok(Some(hit)) = joined {
+            out.push(hit);
+        }
+    }
+    out
 }
 
 async fn resolve_via_doh_ips(
@@ -693,7 +769,7 @@ async fn resolve_via_doh_ips(
     let started = Instant::now();
     let tls = TlsClientProfile::default();
     let mut set = JoinSet::new();
-    for doh in doh_list.iter().take(3) {
+    for doh in doh_list.iter().take(4) {
         for qtype in [1u16, 28u16] {
             let id = rand::random();
             let expected_host = host.trim_end_matches('.').to_ascii_lowercase();
@@ -707,7 +783,7 @@ async fn resolve_via_doh_ips(
             let prot_c = Arc::clone(protector);
             set.spawn(async move {
                 let mut ips_out = Vec::with_capacity(4);
-                if let Ok(resp) = resolve_dns_doh(
+                if let Ok(resp) = resolve_dns_doh_with_desync_fallback(
                     addr,
                     doh_host,
                     doh_path,
@@ -773,7 +849,7 @@ async fn discover_binding(
         for _ in 0..2 {
             let id = rand::random();
             let query = build_dns_query(id, &name, 65).ok()?;
-            let response = resolve_dns_doh(
+            let response = resolve_dns_doh_with_desync_fallback(
                 doh.addr,
                 doh.host,
                 doh.path,
@@ -1915,25 +1991,22 @@ async fn probe_telegram_cf_proxy_direct(
     let hit =
         probe_cf_proxy_for_dc_filtered(dc_id, compat, &tls_profile, timeout, protector, skip_ws80)
             .await?;
-    let strat_label = if hit.use_tls {
-        match hit.strategy {
-            Some(s) => format!("cf_ws443+{}", strategy_name(s)),
-            None => "cf_ws443".to_string(),
-        }
-    } else {
-        match hit.strategy {
-            Some(s) => format!("cf_ws80+{}", strategy_name(s)),
-            None => "cf_ws80".to_string(),
-        }
+    let strat_label = match hit.strategy {
+        Some(s) => format!("cf_ws{}+{}", hit.port, strategy_name(s)),
+        None => format!("cf_ws{}", hit.port),
     };
-    let transport_tag = if hit.use_tls { "WSS/443" } else { "WS/80" };
+    let transport_tag = if hit.use_tls {
+        format!("WSS/{}", hit.port)
+    } else {
+        format!("WS/{}", hit.port)
+    };
     Some(DirectStageOutcome {
         report: ServiceTargetReport {
             id: spec.id.to_string(),
             category: spec.category.to_string(),
             label: spec.label.to_string(),
             host: hit.host.clone(),
-            port: if hit.use_tls { 443 } else { 80 },
+            port: hit.port,
             status: ServiceCheckStatus::OkWithDesync,
             resolved_ip: Some(hit.edge_ip.to_string()),
             dns_ms: None,
@@ -1968,7 +2041,7 @@ async fn probe_telegram_cf_proxy_direct(
         needs_desync: false,
         needs_geo_ip_bypass: false,
         combo_desync: None,
-        port_override: Some(if hit.use_tls { 443 } else { 80 }),
+        port_override: Some(hit.port),
         ws_request_path: None,
         ws_target_hdr: None,
     })
@@ -2589,6 +2662,9 @@ async fn probe_target_direct_stage(
 
     let mut used_gfe_fallback = false;
     let mut used_wa_vip_fallback = false;
+    let mut used_cf_edge_fallback = false;
+    let mut used_wa_chat_fallback = false;
+    let mut selected_port_override: Option<u16> = None;
     if tcp_connected.is_none() && spec.port == 443 {
         let doh_tuples: Vec<(SocketAddr, &str, &str)> =
             doh_list.iter().map(|d| (d.addr, d.host, d.path)).collect();
@@ -2652,6 +2728,56 @@ async fn probe_target_direct_stage(
                     }
                 }
             }
+        } else if is_cloudflare_discord_eligible_host(&spec.host) {
+            let cf_edges = discover_reachable_cloudflare_edge(
+                Some(first_ip),
+                &CLOUDFLARE_ALT_HTTPS_PORTS,
+                tcp_timeout,
+                Arc::clone(&protector),
+            )
+            .await;
+            for edge in cf_edges.into_iter().take(3) {
+                let permit = sem.acquire().await.ok();
+                let tcp_started = Instant::now();
+                let tcp_res =
+                    connect_tcp_protected(edge, tcp_timeout, protector.as_ref(), true).await;
+                drop(permit);
+                match tcp_res {
+                    Ok(s) => {
+                        used_cf_edge_fallback = true;
+                        selected_port_override = (edge.port() != spec.port).then_some(edge.port());
+                        tcp_connected =
+                            Some((edge.ip(), s, tcp_started.elapsed().as_millis() as u32));
+                        break;
+                    }
+                    Err(e) => {
+                        last_tcp_err = Some(e);
+                    }
+                }
+            }
+        } else if is_whatsapp_chat_host(&spec.host) {
+            for addr in whatsapp_chat_fallback_addrs(first_ip, spec.port)
+                .into_iter()
+                .take(4)
+            {
+                let permit = sem.acquire().await.ok();
+                let tcp_started = Instant::now();
+                let tcp_res =
+                    connect_tcp_protected(addr, tcp_timeout, protector.as_ref(), true).await;
+                drop(permit);
+                match tcp_res {
+                    Ok(s) => {
+                        used_wa_chat_fallback = true;
+                        selected_port_override = (addr.port() != spec.port).then_some(addr.port());
+                        tcp_connected =
+                            Some((addr.ip(), s, tcp_started.elapsed().as_millis() as u32));
+                        break;
+                    }
+                    Err(e) => {
+                        last_tcp_err = Some(e);
+                    }
+                }
+            }
         }
     }
 
@@ -2661,10 +2787,12 @@ async fn probe_target_direct_stage(
         && !compat.block_quic_443
         && spec.port == 443
         && supports_quic;
+    let probe_quic_on_tcp_block =
+        is_full && spec.is_tls && spec.check_quic && spec.port == 443 && supports_quic;
     let (ip, ip_str, tcp_stream, tcp_rtt_ms) = match tcp_connected {
         Some((cand_ip, s, rtt)) => (cand_ip, cand_ip.to_string(), s, Some(rtt)),
         None => {
-            let quic_probes = if probe_quic && base_internet_ok {
+            let quic_probes = if probe_quic_on_tcp_block && base_internet_ok {
                 crate::quic_probe::compare(&spec.host, first_ip, protector.as_ref()).await
             } else {
                 Vec::new()
@@ -2884,7 +3012,12 @@ async fn probe_target_direct_stage(
         )
     };
     let backup = async {
-        if mode == AvailabilityDiagMode::VerifyOnly || used_gfe_fallback || used_wa_vip_fallback {
+        if mode == AvailabilityDiagMode::VerifyOnly
+            || used_gfe_fallback
+            || used_wa_vip_fallback
+            || used_cf_edge_fallback
+            || used_wa_chat_fallback
+        {
             return None;
         }
         let next = resolved_ips
@@ -2970,7 +3103,7 @@ async fn probe_target_direct_stage(
                 category: spec.category.clone(),
                 label: spec.label.clone(),
                 host: spec.host.clone(),
-                port: spec.port,
+                port: selected_port_override.unwrap_or(spec.port),
                 status: ServiceCheckStatus::OkDirect,
                 resolved_ip: Some(ip_str),
                 dns_ms,
@@ -2991,6 +3124,18 @@ async fn probe_target_direct_stage(
                     format!("GFE IP fallback OK ({ip})")
                 } else if used_wa_vip_fallback {
                     format!("WhatsApp VIP fallback OK ({ip})")
+                } else if used_cf_edge_fallback {
+                    format!(
+                        "CF edge fallback OK ({}:{})",
+                        ip,
+                        selected_port_override.unwrap_or(spec.port)
+                    )
+                } else if used_wa_chat_fallback {
+                    format!(
+                        "WhatsApp chat fallback OK ({}:{})",
+                        ip,
+                        selected_port_override.unwrap_or(spec.port)
+                    )
                 } else {
                     "Direct TLS + L7 OK".to_string()
                 }),
@@ -3008,7 +3153,7 @@ async fn probe_target_direct_stage(
             needs_desync: false,
             needs_geo_ip_bypass: false,
             combo_desync: None,
-            port_override: None,
+            port_override: selected_port_override,
             ws_request_path: None,
             ws_target_hdr: None,
         };
@@ -3173,7 +3318,7 @@ async fn probe_target_direct_stage(
             category: spec.category.clone(),
             label: spec.label.clone(),
             host: spec.host.clone(),
-            port: spec.port,
+            port: selected_port_override.unwrap_or(spec.port),
             status,
             resolved_ip: Some(ip_str),
             dns_ms,
@@ -3205,7 +3350,7 @@ async fn probe_target_direct_stage(
         needs_desync: true,
         needs_geo_ip_bypass: false,
         combo_desync: None,
-        port_override: None,
+        port_override: selected_port_override,
         ws_request_path: None,
         ws_target_hdr: None,
     }
@@ -3895,18 +4040,33 @@ async fn run_diagnostic_stages(
         Some("Checking protected DoH and base link"),
     );
 
-    // Stage 1: probe 4 DoH resolvers concurrently (< 1.6s)
-    let (d0, d1, d2, d3) = tokio::join!(
-        probe_doh_endpoint(DOH_ENDPOINTS[0], phase1_timeout, protector.as_ref()),
-        probe_doh_endpoint(DOH_ENDPOINTS[1], phase1_timeout, protector.as_ref()),
-        probe_doh_endpoint(DOH_ENDPOINTS[2], phase1_timeout, protector.as_ref()),
-        probe_doh_endpoint(DOH_ENDPOINTS[3], phase1_timeout, protector.as_ref()),
-    );
-    let mut working_doh: Vec<WorkingDoh> = [d0, d1, d2, d3].into_iter().flatten().collect();
-    working_doh.sort_by_key(|d| d.rtt_ms);
+    // Stage 1: probe primary DoH resolvers concurrently, falling back to secondary ASNs + TLS-desynced DoH.
+    let mut working_doh =
+        probe_doh_batch(PRIMARY_DOH_ENDPOINTS, phase1_timeout, false, &protector).await;
+    if working_doh.len() < 2 {
+        let secondary =
+            probe_doh_batch(SECONDARY_DOH_ENDPOINTS, phase1_timeout, false, &protector).await;
+        let primary_desync =
+            probe_doh_batch(PRIMARY_DOH_ENDPOINTS, phase1_timeout, true, &protector).await;
+        for candidate in secondary.into_iter().chain(primary_desync) {
+            if !working_doh
+                .iter()
+                .any(|existing| existing.addr == candidate.addr)
+            {
+                working_doh.push(candidate);
+            }
+        }
+    }
+    working_doh.sort_by_key(|d| (d.use_desync, d.rtt_ms));
     let working_doh_labels: Vec<String> = working_doh
         .iter()
-        .map(|d| format!("{} ({} ms)", d.label, d.rtt_ms))
+        .map(|d| {
+            if d.use_desync {
+                format!("{}+desync ({} ms)", d.label, d.rtt_ms)
+            } else {
+                format!("{} ({} ms)", d.label, d.rtt_ms)
+            }
+        })
         .collect();
 
     if cancel.load(Ordering::Relaxed) {
@@ -4851,6 +5011,56 @@ async fn run_diagnostic_stages(
                     .await
                     {
                         found_alt = Some((vip, s, tcp_started.elapsed().as_millis() as u32));
+                    }
+                }
+            } else if found_alt.is_none() && is_google_gfe_eligible_host(&spec.host) {
+                if let Some(blocked_ip) = out.resolved_ip {
+                    if let Some(gfe_ip) = discover_reachable_google_gfe_ip(
+                        blocked_ip,
+                        spec.port,
+                        &doh_tuples,
+                        Duration::from_millis(1600),
+                        Arc::clone(&protector),
+                    )
+                    .await
+                    {
+                        let tcp_started = Instant::now();
+                        if let Ok(s) = connect_tcp_protected(
+                            SocketAddr::new(gfe_ip, spec.port),
+                            Duration::from_millis(1400),
+                            protector.as_ref(),
+                            true,
+                        )
+                        .await
+                        {
+                            found_alt = Some((gfe_ip, s, tcp_started.elapsed().as_millis() as u32));
+                        }
+                    }
+                }
+            } else if found_alt.is_none() && is_cloudflare_discord_eligible_host(&spec.host) {
+                let cf_edges = discover_reachable_cloudflare_edge(
+                    out.resolved_ip,
+                    &CLOUDFLARE_ALT_HTTPS_PORTS,
+                    Duration::from_millis(1200),
+                    Arc::clone(&protector),
+                )
+                .await;
+                for edge in cf_edges.into_iter().take(2) {
+                    let tcp_started = Instant::now();
+                    if let Ok(s) = connect_tcp_protected(
+                        edge,
+                        Duration::from_millis(1400),
+                        protector.as_ref(),
+                        true,
+                    )
+                    .await
+                    {
+                        if edge.port() != spec.port {
+                            out.port_override = Some(edge.port());
+                            out.report.port = edge.port();
+                        }
+                        found_alt = Some((edge.ip(), s, tcp_started.elapsed().as_millis() as u32));
+                        break;
                     }
                 }
             }

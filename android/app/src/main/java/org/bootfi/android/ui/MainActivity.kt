@@ -793,6 +793,7 @@ fun BootfiAppRoot(
                                     onRestoreCaptiveBlock = vm::restoreCaptiveBlockPolicy,
                                     onRevertAutoTuneOverride = vm::revertAutoTuneOverride,
                                     onPromoteAutoTuneOverride = vm::promoteAutoTuneOverrideToProfile,
+                                    onEnableCfProxyAndRetune = vm::enableCfProxyAndRetune,
                                 )
                                 BootfiTab.PROFILES -> ProfilesScreen(
                                     state = state,

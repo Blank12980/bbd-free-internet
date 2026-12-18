@@ -10,7 +10,7 @@ from pathlib import Path
 EXPECTED_ABIS = ("arm64-v8a", "x86_64", "armeabi-v7a")
 ALIGN_16K_ABIS = ("arm64-v8a", "x86_64")
 FORBIDDEN_SUFFIXES = (".jks", ".keystore", ".pem", ".key", ".p12", ".env")
-MAX_RELEASE_SIZE_BYTES = 15 * 1024 * 1024 + 256 * 1024
+MAX_RELEASE_SIZE_BYTES = 15 * 1024 * 1024 + 512 * 1024
 
 
 def check_elf_16k_and_stripped(

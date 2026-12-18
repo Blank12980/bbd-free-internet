@@ -6,11 +6,11 @@ use crate::ip_parse::{
 use crate::netstack::TcpUserspaceStack;
 use crate::tun_io::TunHandle;
 use bootfi_model::{
-    AppOwner, CaptivePortalPolicy, DecisionAction, DecisionReason, DiagnosticSnapshot,
-    DnsBackupEndpoint, DnsConfig, DnsFallbackMode, DnsRuntimeStatus, DomainDnsPolicy,
-    DomainRouteAction, DomainStrategyMethod, EngineEvent, EngineEventKind, EventRingBuffer,
-    FailureClass, FlowKey, IpFamily, LanPolicy, LocalCompatProfile, NetworkGeneration,
-    NetworkState, NodeConfig, NodeHealthState, NodeId, NodeKind, PolicyVersion,
+    is_private_or_lan_ip, AppOwner, CaptivePortalPolicy, DecisionAction, DecisionReason,
+    DiagnosticSnapshot, DnsBackupEndpoint, DnsConfig, DnsFallbackMode, DnsRuntimeStatus,
+    DomainDnsPolicy, DomainRouteAction, DomainStrategyMethod, EngineEvent, EngineEventKind,
+    EventRingBuffer, FailureClass, FlowKey, IpFamily, LanPolicy, LocalCompatProfile,
+    NetworkGeneration, NetworkState, NodeConfig, NodeHealthState, NodeId, NodeKind, PolicyVersion,
     PreviewRouteRequest, PreviewRouteResponse, ProfileConfig, QualityProfile, RulePrecedenceMode,
     SecretBundle, ServiceRuntimeHealth, SessionId, TcpDesyncMode, TransportProto,
 };
@@ -24,18 +24,20 @@ use bootfi_transport::{
     connect_tcp_protected, connect_tcp_protected_with_opts, connect_wss_tcp_relay,
     dns_response_rcode, extract_dns_answers, extract_dns_min_ttl, extract_tls_sni_host,
     global_cf_proxy_pool, has_dns_rebinding_answer, http_connect, https_connect,
-    is_google_gfe_eligible_host, is_quic_443_datagram, is_telegram_dc_ip,
-    is_whatsapp_mmx_eligible_host, parse_and_patch_mtproto_init, parse_dns_question,
-    resolve_dns_doh, resolve_dns_doh_desync, resolve_dns_doh_over_stream, resolve_dns_dot,
-    resolve_dns_dot_over_stream, resolve_dns_tcp_over_stream, resolve_dns_udp,
-    resolve_sni_override_mode, resolve_strategy, restore_tcp_window_clamp, send_udp_with_compat,
-    socks5_connect, socks5_udp_associate, strategy_name, strategy_tcp_mss,
-    strategy_tcp_window_clamp, telegram_dc_mtproto_fallback_addrs, telegram_ip_to_dc,
-    tls_client_hello_expected_len, write_tcp_initial_with_compat, write_tcp_initial_with_strategy,
-    CfFailureKind, DesyncStrategy, DesyncStrategyCache, DnsCacheKey, GoogleGfeFallbackCache,
-    IsolatedDnsCache, MtprotoAbridgedSplitter, ProxyAuth, ProxyTarget, SharedProtector,
-    TelegramWsEvent, TelegramWsFailCache, TelegramWsStream, TlsClientProfile, TransportError,
-    WhatsappVipFallbackCache, WireGuardTunnel, WsRouteWinner, AUTO_CHAIN, WIN_CLAMP_RESTORE_BYTES,
+    is_cloudflare_discord_eligible_host, is_google_gfe_eligible_host, is_quic_443_datagram,
+    is_telegram_dc_ip, is_whatsapp_chat_host, is_whatsapp_mmx_eligible_host,
+    parse_and_patch_mtproto_init, parse_dns_question, resolve_dns_doh, resolve_dns_doh_desync,
+    resolve_dns_doh_over_stream, resolve_dns_dot, resolve_dns_dot_over_stream,
+    resolve_dns_tcp_over_stream, resolve_dns_udp, resolve_sni_override_mode, resolve_strategy,
+    restore_tcp_window_clamp, send_udp_with_compat, socks5_connect, socks5_udp_associate,
+    strategy_name, strategy_tcp_mss, strategy_tcp_window_clamp, telegram_dc_mtproto_fallback_addrs,
+    telegram_ip_to_dc, tls_client_hello_expected_len, whatsapp_chat_fallback_addrs,
+    write_tcp_initial_with_compat, write_tcp_initial_with_strategy, CfFailureKind,
+    CloudflareEdgeFallbackCache, DesyncStrategy, DesyncStrategyCache, DnsCacheKey,
+    GoogleGfeFallbackCache, IsolatedDnsCache, MtprotoAbridgedSplitter, ProxyAuth, ProxyTarget,
+    SharedProtector, TelegramWsEvent, TelegramWsFailCache, TelegramWsStream, TlsClientProfile,
+    TransportError, WhatsappVipFallbackCache, WireGuardTunnel, WsRouteWinner, AUTO_CHAIN,
+    CLOUDFLARE_ALT_HTTPS_PORTS, WIN_CLAMP_RESTORE_BYTES,
 };
 use parking_lot::Mutex;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -48,6 +50,7 @@ use std::time::{Duration, Instant};
 struct RuntimeVipFailover {
     gfe: GoogleGfeFallbackCache,
     wa: WhatsappVipFallbackCache,
+    cf: CloudflareEdgeFallbackCache,
 }
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -4570,6 +4573,17 @@ async fn connect_tcp_with_fallbacks_inner(
     let wa_eligible = !gfe_eligible
         && dst_sa.port() == gfe_trigger_port
         && sni_host.is_some_and(is_whatsapp_mmx_eligible_host);
+    let cf_eligible = !gfe_eligible
+        && !wa_eligible
+        && !is_private_or_lan_ip(dst_sa.ip())
+        && dst_sa.port() == gfe_trigger_port
+        && sni_host.is_some_and(is_cloudflare_discord_eligible_host);
+    let wa_chat_eligible = !gfe_eligible
+        && !wa_eligible
+        && !cf_eligible
+        && !is_private_or_lan_ip(dst_sa.ip())
+        && dst_sa.port() == 443
+        && sni_host.is_some_and(is_whatsapp_chat_host);
     if gfe_eligible {
         if let Some(cached_ip) = gfe_cache.gfe.cached_ip(ngen, dst_sa.ip()) {
             let cached_timeout = attempt_timeout.min(Duration::from_millis(1500));
@@ -4604,9 +4618,31 @@ async fn connect_tcp_with_fallbacks_inner(
                 Err(_) => gfe_cache.wa.invalidate_vip_ip(ngen, cached_ip),
             }
         }
+    } else if cf_eligible {
+        for edge in gfe_cache
+            .cf
+            .cached_for_blocked(Some(dst_sa.ip()))
+            .into_iter()
+            .take(2)
+        {
+            let cached_timeout = attempt_timeout.min(Duration::from_millis(1400));
+            match connect_tcp_protected_with_opts(
+                edge,
+                cached_timeout,
+                protector.as_ref(),
+                true,
+                tcp_mss,
+                tcp_window_clamp,
+            )
+            .await
+            {
+                Ok(s) => return Ok(s),
+                Err(_) => gfe_cache.cf.invalidate(edge),
+            }
+        }
     }
 
-    let first_timeout = if gfe_eligible || wa_eligible {
+    let first_timeout = if gfe_eligible || wa_eligible || cf_eligible || wa_chat_eligible {
         attempt_timeout.min(Duration::from_millis(1200))
     } else {
         attempt_timeout
@@ -4654,6 +4690,52 @@ async fn connect_tcp_with_fallbacks_inner(
                     .await
                 {
                     return Ok(stream);
+                }
+            } else if cf_eligible {
+                let edges = gfe_cache
+                    .cf
+                    .get_or_discover(
+                        Some(dst_sa.ip()),
+                        &CLOUDFLARE_ALT_HTTPS_PORTS,
+                        attempt_timeout.min(Duration::from_millis(1600)),
+                        Arc::clone(protector),
+                    )
+                    .await;
+                let cf_timeout = attempt_timeout.min(Duration::from_millis(1600));
+                for edge in edges.into_iter().take(3) {
+                    if let Ok(s) = connect_tcp_protected_with_opts(
+                        edge,
+                        cf_timeout,
+                        protector.as_ref(),
+                        true,
+                        tcp_mss,
+                        tcp_window_clamp,
+                    )
+                    .await
+                    {
+                        gfe_cache.cf.record_success(Some(dst_sa.ip()), edge);
+                        return Ok(s);
+                    }
+                    gfe_cache.cf.invalidate(edge);
+                }
+            } else if wa_chat_eligible {
+                let alt_timeout = attempt_timeout.min(Duration::from_millis(1600));
+                for alt_sa in whatsapp_chat_fallback_addrs(dst_sa.ip(), dst_sa.port())
+                    .into_iter()
+                    .take(4)
+                {
+                    if let Ok(s) = connect_tcp_protected_with_opts(
+                        alt_sa,
+                        alt_timeout,
+                        protector.as_ref(),
+                        true,
+                        tcp_mss,
+                        tcp_window_clamp,
+                    )
+                    .await
+                    {
+                        return Ok(s);
+                    }
                 }
             }
             if is_tg_dc {
@@ -5055,8 +5137,7 @@ async fn continue_local_compat_tcp_with_initial(
                         _ => None,
                     };
                     let winner_label = match &winner {
-                        WsRouteWinner::CfProxy { use_tls: false, .. } => "cf_ws80".to_string(),
-                        WsRouteWinner::CfProxy { use_tls: true, .. } => "cf_ws443".to_string(),
+                        WsRouteWinner::CfProxy { port, .. } => format!("cf_ws{port}"),
                         WsRouteWinner::CustomRelay { .. } => "ws_relay".to_string(),
                         WsRouteWinner::Direct { .. } => "ws_direct".to_string(),
                     };
@@ -8235,5 +8316,14 @@ mod tests {
             health.get("whatsapp").map(|w| w.consecutive_failures),
             Some(1)
         );
+    }
+
+    #[test]
+    fn runtime_vip_failover_stores_cf_clean_edges() {
+        let failover = RuntimeVipFailover::default();
+        let blocked = IpAddr::V4(Ipv4Addr::new(104, 16, 12, 5));
+        let clean = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 67, 0, 1)), 8443);
+        failover.cf.record_success(Some(blocked), clean);
+        assert_eq!(failover.cf.cached_for_blocked(Some(blocked)), vec![clean]);
     }
 }

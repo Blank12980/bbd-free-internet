@@ -1,6 +1,7 @@
 package org.bootfi.android
 
 import org.bootfi.android.data.BootfiDefaultPresets
+import org.bootfi.android.data.BootfiErrorTranslator
 import org.bootfi.android.data.LearnedNetworkStrategy
 import org.bootfi.android.model.AutoTunePhase
 import org.bootfi.android.model.AvailabilityDiagMode
@@ -19,6 +20,7 @@ import org.bootfi.android.service.AutoTuneProbe
 import org.bootfi.android.service.AutoTuneResult
 import org.bootfi.android.service.AutoTuneScheduler
 import org.bootfi.android.service.AutonomousStrategyPlanner
+import org.bootfi.android.service.NetworkPartialCooldownRegistry
 import org.bootfi.android.service.ProbeOutcome
 import org.bootfi.android.service.SchedulerBudget
 import org.bootfi.android.service.SchedulerEffect
@@ -409,5 +411,132 @@ class AutoTuneResilienceTests {
         val result = AutoTuneResult.from(full, full.mode)
         assertEquals(ProbeOutcome.PARTIAL, result.outcome)
         assertNull(result.learn(profile, learned, 800))
+    }
+
+    @Test
+    fun knownBlockedCategoriesAreExcludedFromDegradationStreaksWhileHealthyDegradationTriggers() {
+        val health = AutoTuneHealth()
+        health.setKnownBlocked(context, setOf("telegram", "discord"))
+        val blockedFailures = mapOf(
+            "telegram" to ServiceRuntimeHealthDto(failureCount = 10, lastFailedStrategy = "raw_oob"),
+            "discord.gateway" to ServiceRuntimeHealthDto(failureCount = 8, lastFailedStrategy = "split"),
+        )
+        val firstObs = health.observe(context, blockedFailures, 1_000L)
+        assertEquals(0, firstObs.schedulerFailures)
+        assertTrue(firstObs.degradedCategories.isEmpty())
+
+        // A previously healthy service failing MUST still accumulate failures toward retune.
+        val healthyServiceFailure = blockedFailures + (
+            "youtube" to ServiceRuntimeHealthDto(failureCount = 6, lastFailedStrategy = "split")
+            )
+        val secondObs = health.observe(context, healthyServiceFailure, 2_000L)
+        assertEquals(AutoTuneScheduler.DEGRADATION_FAILURE_THRESHOLD, secondObs.schedulerFailures)
+        assertTrue("youtube" in secondObs.degradedCategories)
+    }
+
+    @Test
+    fun partialCooldownBacksOffProgressivelyAndAppliesToManualPartialRuns() {
+        val firstCompleted = AutoTuneScheduler.reduce(
+            probing,
+            SchedulerEvent.ProbeCompleted(requireNotNull(probing.activeOperationId), context, true, 1, false),
+            1_000L,
+        ).first
+        assertEquals(AutoTunePhase.PARTIAL, firstCompleted.phase)
+        assertEquals(1, firstCompleted.consecutivePartialCount)
+        assertEquals(1_000L + 10L * 60_000L, firstCompleted.partialSuppressUntilMonoMs)
+
+        // Evaluating again inside cooldown must stay PARTIAL with zero LaunchProbe.
+        val (suppressed, suppressedEffects) = AutoTuneScheduler.reduce(
+            firstCompleted,
+            start.copy(reason = "periodic"),
+            50_000L,
+        )
+        assertEquals(AutoTunePhase.PARTIAL, suppressed.phase)
+        assertTrue(suppressedEffects.isEmpty())
+
+        // Manual re-run inside cooldown is allowed, and if it is still partial, cooldown doubles to 20 min.
+        val manualLaunch = AutoTuneScheduler.reduce(
+            suppressed,
+            start.copy(isOneShotManual = true),
+            60_000L,
+        ).first
+        val secondCompleted = AutoTuneScheduler.reduce(
+            manualLaunch,
+            SchedulerEvent.ProbeCompleted(requireNotNull(manualLaunch.activeOperationId), context, true, 2, false),
+            70_000L,
+        ).first
+        assertEquals(AutoTunePhase.PARTIAL, secondCompleted.phase)
+        assertEquals(2, secondCompleted.consecutivePartialCount)
+        assertEquals(70_000L + 20L * 60_000L, secondCompleted.partialSuppressUntilMonoMs)
+
+        // Background signal right after manual partial must also be suppressed.
+        val (afterManualBg, afterManualEffects) = AutoTuneScheduler.reduce(
+            secondCompleted,
+            start.copy(reason = "post_manual"),
+            80_000L,
+        )
+        assertEquals(AutoTunePhase.PARTIAL, afterManualBg.phase)
+        assertTrue(afterManualEffects.isEmpty())
+
+        // Third partial caps backoff at 30 minutes.
+        val thirdLaunch = AutoTuneScheduler.reduce(
+            afterManualBg,
+            start.copy(isOneShotManual = true),
+            90_000L,
+        ).first
+        val thirdCompleted = AutoTuneScheduler.reduce(
+            thirdLaunch,
+            SchedulerEvent.ProbeCompleted(requireNotNull(thirdLaunch.activeOperationId), context, true, 1, false),
+            100_000L,
+        ).first
+        assertEquals(3, thirdCompleted.consecutivePartialCount)
+        assertEquals(100_000L + 30L * 60_000L, thirdCompleted.partialSuppressUntilMonoMs)
+    }
+
+    @Test
+    fun partialCooldownRegistrySurvivesSessionRestartAndResetsOnPolicyRevisionChange() {
+        val registry = NetworkPartialCooldownRegistry()
+        val key = NetworkPartialCooldownRegistry.Key("cellular|dns", "p", userRevision = 3L, consentRevision = 4L)
+        registry.recordPartial(key, suppressUntilMonoMs = 700_000L, consecutivePartialCount = 2, blockedCategories = setOf("telegram"))
+
+        val active = registry.activeEntry(key, nowMonoMs = 100_000L)
+        assertEquals(2, active?.consecutivePartialCount)
+
+        // Restarted VPN / new networkGeneration seeds external cooldown when context changes.
+        val restartedCtx = context.copy(sessionId = 99L, networkGeneration = 15L)
+        val (seeded, seededEffects) = AutoTuneScheduler.reduce(
+            SchedulerState(),
+            start.copy(
+                context = restartedCtx,
+                hasFreshCache = true,
+                externalCooldownUntilMonoMs = active!!.suppressUntilMonoMs,
+                initialPartialStreak = active.consecutivePartialCount,
+            ),
+            100_000L,
+        )
+        assertEquals(AutoTunePhase.PARTIAL, seeded.phase)
+        assertTrue(seededEffects.isEmpty())
+
+        // Policy or consent revision change misses the registry key so user opt-ins retune immediately.
+        assertNull(
+            registry.activeEntry(
+                key.copy(consentRevision = 5L),
+                nowMonoMs = 100_000L,
+            ),
+        )
+        assertNull(
+            registry.activeEntry(
+                key.copy(userRevision = 4L),
+                nowMonoMs = 100_000L,
+            ),
+        )
+    }
+
+    @Test
+    fun carrierForeignIpRestrictedTranslatesHonestlyInEnAndRu() {
+        val en = BootfiErrorTranslator.translateError("carrier_foreign_ip_restricted", isRussian = false)
+        val ru = BootfiErrorTranslator.translateError("carrier_foreign_ip_restricted", isRussian = true)
+        assertTrue(en.contains("allowlist", ignoreCase = true))
+        assertTrue(ru.contains("белых списков", ignoreCase = true))
     }
 }

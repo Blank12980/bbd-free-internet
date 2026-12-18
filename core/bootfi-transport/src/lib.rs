@@ -1,5 +1,6 @@
 //! Outbound transport adapters for BootFI (protected sockets, TLS, local compat, proxies, WireGuard, DNS).
 
+pub mod cloudflare_edge;
 pub mod diag_l7;
 pub mod diagnostics;
 pub mod dns;
@@ -19,6 +20,7 @@ pub mod whatsapp_vip;
 pub mod wireguard;
 pub mod wss_relay;
 
+pub use cloudflare_edge::*;
 pub use diag_l7::*;
 pub use diagnostics::*;
 pub use dns::*;

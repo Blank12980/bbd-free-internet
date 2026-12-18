@@ -735,6 +735,49 @@ pub async fn resolve_dns_doh_desync(
     resolve_dns_doh_over_stream(desync, host_header, path, query, tls_profile, timeout).await
 }
 
+/// Resolves a raw DNS wire query via DoH, automatically retrying with TLS ClientHello split desync if plain DoH fails.
+pub async fn resolve_dns_doh_with_desync_fallback(
+    server: SocketAddr,
+    host_header: &str,
+    path: &str,
+    query: &[u8],
+    tls_profile: &TlsClientProfile,
+    timeout: Duration,
+    protector: &dyn SocketProtector,
+) -> Result<Vec<u8>, TransportError> {
+    match resolve_dns_doh(
+        server,
+        host_header,
+        path,
+        query,
+        tls_profile,
+        timeout,
+        protector,
+    )
+    .await
+    {
+        Ok(resp) => Ok(resp),
+        Err(_) => {
+            let compat = LocalCompatProfile {
+                tcp_split_pos: Some(2),
+                tls_record_split: true,
+                ..Default::default()
+            };
+            resolve_dns_doh_desync(
+                server,
+                host_header,
+                path,
+                query,
+                tls_profile,
+                &compat,
+                timeout,
+                protector,
+            )
+            .await
+        }
+    }
+}
+
 /// Resolves a raw DNS wire query over DoT while applying local TLS ClientHello desync on connect.
 pub async fn resolve_dns_dot_desync(
     server: SocketAddr,

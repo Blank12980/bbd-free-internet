@@ -8,6 +8,7 @@ internal class AutoTuneHealth {
     private var previous = emptyMap<String, ServiceRuntimeHealthDto>()
     private val streaks = mutableMapOf<String, Int>()
     private val penalties = mutableMapOf<String, LinkedHashMap<String, Long>>()
+    private var knownBlocked: Set<String> = emptySet()
 
     private fun align(current: AutoTuneContextFingerprint) {
         if (context == current) return
@@ -15,6 +16,16 @@ internal class AutoTuneHealth {
         previous = emptyMap()
         streaks.clear()
         penalties.clear()
+        knownBlocked = emptySet()
+    }
+
+    fun setKnownBlocked(current: AutoTuneContextFingerprint, categories: Set<String>) {
+        align(current)
+        knownBlocked = categories.map { it.substringBefore('.').lowercase() }.toSet()
+        if (knownBlocked.isNotEmpty()) {
+            streaks.keys.removeAll { it.substringBefore('.').lowercase() in knownBlocked }
+            penalties.keys.removeAll { it.substringBefore('.').lowercase() in knownBlocked }
+        }
     }
 
     fun observe(
@@ -32,11 +43,19 @@ internal class AutoTuneHealth {
             ) streaks.remove(category)
         }
         previous = health
+        val recoveredBases = delta.recoveredCategories
+            .map { it.substringBefore('.').lowercase() }
+            .toSet()
+        if (recoveredBases.isNotEmpty() && knownBlocked.isNotEmpty()) {
+            knownBlocked = knownBlocked - recoveredBases
+        }
         for (category in delta.recoveredCategories) {
             streaks.remove(category)
             penalties.remove(category)
         }
         for ((category, failures) in delta.failuresByCategory) {
+            val baseCategory = category.substringBefore('.').lowercase()
+            if (baseCategory in knownBlocked) continue
             val limit = AutoTuneScheduler.DEGRADATION_FAILURE_THRESHOLD
             streaks[category] = ((streaks[category] ?: 0) + failures.coerceAtMost(limit)).coerceAtMost(limit)
             if (category.endsWith(".voice")) continue
@@ -52,10 +71,16 @@ internal class AutoTuneHealth {
         // Voice transport quality is handled by the UDP route selector. A TLS sweep
         // cannot establish whether an encrypted call is healthy.
         val active = streaks.keys.map { it.substringBefore('.') }.toSet()
+        val degraded = delta.degradedCategories
+            .map { it.substringBefore('.') }
+            .filter { it.lowercase() !in knownBlocked }
+            .toSet()
         return delta.copy(
-            degradedCategories = delta.degradedCategories.map { it.substringBefore('.') }.toSet(),
+            degradedCategories = degraded,
             recoveredCategories = delta.recoveredCategories.map { it.substringBefore('.') }.toSet() - active,
-            schedulerFailures = streaks.filterKeys { !it.endsWith(".voice") }.values.maxOrNull() ?: 0,
+            schedulerFailures = streaks.filterKeys {
+                !it.endsWith(".voice") && it.substringBefore('.').lowercase() !in knownBlocked
+            }.values.maxOrNull() ?: 0,
         )
     }
 

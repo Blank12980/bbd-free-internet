@@ -8,6 +8,7 @@ import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.Uri
 import android.os.CancellationSignal
+import android.os.SystemClock
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.Dispatchers
@@ -122,7 +123,9 @@ import org.bootfi.android.nativebridge.NativeCallbacks
 import org.bootfi.android.nativebridge.NativeEngine
 import org.bootfi.android.service.AutonomousStrategyPlanner
 import org.bootfi.android.service.BootfiVpnService
+import org.bootfi.android.service.AutoTuneScheduler
 import org.bootfi.android.service.NetworkMonitor
+import org.bootfi.android.service.NetworkPartialCooldownRegistry
 import org.bootfi.android.service.ServiceController
 import org.bootfi.android.service.ServiceSnapshot
 import org.bootfi.android.service.VpnRunState
@@ -1668,6 +1671,22 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun enableCfProxyAndRetune() {
+        val updated = profileRepo.updatePrivacyConsents { it.copy(allowExternalCfProxyRelay = true) }
+        _privacyConsents.value = updated
+        profileRepo.clearLearnedNetworkStrategies()
+        knowledgeStore.clearAll()
+        BootfiVpnService.partialCooldownRegistry.clearAll()
+        _learnedNetworksCount.value = 0
+        controller.reloadPolicy()
+        if (BootfiVpnService.globalState.value.sessionId != null &&
+            _strategyControlMode.value == StrategyControlMode.AUTONOMOUS
+        ) {
+            controller.syncStrategyControlMode()
+        }
+        triggerAutoTuneNow()
+    }
+
     fun setAllowExternalCfProxyRelay(enabled: Boolean) {
         val updated = profileRepo.updatePrivacyConsents { it.copy(allowExternalCfProxyRelay = enabled) }
         _privacyConsents.value = updated
@@ -2651,6 +2670,31 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         currentNetworkGeneration = BootfiVpnService.globalState.value.networkState.generation,
                     ).runtimeProfile
                     val effBlocked = AutonomousStrategyPlanner.effectiveBlockedCount(parsed)
+                    if (netKey != null) {
+                        val cooldownKey = NetworkPartialCooldownRegistry.Key(
+                            netKey,
+                            _profile.value.profileId,
+                            _profile.value.revision,
+                            consentsNow.consentRevision,
+                        )
+                        if (effBlocked > 0) {
+                            val nowMono = SystemClock.elapsedRealtime()
+                            val prevStreak = BootfiVpnService.partialCooldownRegistry
+                                .activeEntry(cooldownKey, nowMono)
+                                ?.consecutivePartialCount
+                                ?: 0
+                            val nextStreak = prevStreak + 1
+                            val suppressUntil = nowMono + AutoTuneScheduler.partialSuppressDurationMs(nextStreak)
+                            BootfiVpnService.partialCooldownRegistry.recordPartial(
+                                cooldownKey,
+                                suppressUntil,
+                                nextStreak,
+                                AutonomousStrategyPlanner.blockedCategoriesFromReport(parsed),
+                            )
+                        } else {
+                            BootfiVpnService.partialCooldownRegistry.clear(cooldownKey)
+                        }
+                    }
                     _localAutoTuneOverride.value = AutoTuneSnapshot(
                         controlMode = _strategyControlMode.value,
                         phase = if (effBlocked == 0) AutoTunePhase.APPLIED else AutoTunePhase.PARTIAL,

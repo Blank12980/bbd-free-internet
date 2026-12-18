@@ -112,6 +112,7 @@ fun HomeScreen(
     onRestoreCaptiveBlock: () -> Unit,
     onRevertAutoTuneOverride: () -> Unit = {},
     onPromoteAutoTuneOverride: () -> Unit = {},
+    onEnableCfProxyAndRetune: () -> Unit = {},
 ) {
     val colors = LocalBootfiColors.current
     val context = LocalContext.current
@@ -373,6 +374,7 @@ fun HomeScreen(
                         onNavigateProfiles = onNavigateProfiles,
                         onRevertAutoTuneOverride = onRevertAutoTuneOverride,
                         onPromoteAutoTuneOverride = onPromoteAutoTuneOverride,
+                        onEnableCfProxyAndRetune = onEnableCfProxyAndRetune,
                     )
 
                     val trafficShare = TrafficShareCalculator.compute(state.service.diagnostics)
@@ -585,6 +587,7 @@ private fun HomeAutoTuneSection(
     onNavigateProfiles: () -> Unit,
     onRevertAutoTuneOverride: () -> Unit,
     onPromoteAutoTuneOverride: () -> Unit,
+    onEnableCfProxyAndRetune: () -> Unit,
 ) {
     val colors = LocalBootfiColors.current
     val auto = state.service.autoTune
@@ -605,6 +608,17 @@ private fun HomeAutoTuneSection(
         ?: primaryCompat?.desyncMode
         ?: TcpDesyncMode.AUTO).name
 
+    val services: List<AutoTuneServiceBadge> = if (auto.services.isNotEmpty()) {
+        auto.services
+    } else {
+        AutonomousStrategyPlanner.buildServiceBadges(
+            report = state.availabilityDiagReport,
+            learned = null,
+            profile = state.profile,
+        )
+    }
+    val allServicesIpBlocked = services.isNotEmpty() && services.all { it.status == "ip_block" }
+
     val isProbingNow = auto.phase == AutoTunePhase.PROBING || state.availabilityDiagRunning != null
     val effectivePhase = when {
         isManual -> AutoTunePhase.MANUAL_OVERRIDE
@@ -615,7 +629,11 @@ private fun HomeAutoTuneSection(
         AutoTunePhase.MANUAL_OVERRIDE -> stringResource(R.string.autotune_badge_manual) to SemanticTone.WARNING
         AutoTunePhase.PROBING -> stringResource(R.string.autotune_badge_probing) to SemanticTone.DIRECT
         AutoTunePhase.APPLIED, AutoTunePhase.RESTORED_CACHE -> stringResource(R.string.autotune_badge_auto) to SemanticTone.PROTECTED
-        AutoTunePhase.PARTIAL -> stringResource(R.string.autotune_badge_partial) to SemanticTone.WARNING
+        AutoTunePhase.PARTIAL -> if (allServicesIpBlocked) {
+            stringResource(R.string.autotune_badge_ip_block) to SemanticTone.BLOCKED
+        } else {
+            stringResource(R.string.autotune_badge_partial) to SemanticTone.WARNING
+        }
         AutoTunePhase.DEGRADED_RETRY -> stringResource(R.string.autotune_badge_retry) to SemanticTone.WARNING
         AutoTunePhase.OFFLINE -> stringResource(R.string.autotune_badge_offline) to SemanticTone.BLOCKED
         else -> stringResource(R.string.autotune_badge_auto) to SemanticTone.NEUTRAL
@@ -624,7 +642,11 @@ private fun HomeAutoTuneSection(
         AutoTunePhase.MANUAL_OVERRIDE -> stringResource(R.string.autotune_phase_manual)
         AutoTunePhase.PROBING -> stringResource(R.string.autotune_phase_probing_fmt, transportLabel)
         AutoTunePhase.APPLIED -> stringResource(R.string.autotune_phase_applied_fmt, transportLabel, activeStrategyName)
-        AutoTunePhase.PARTIAL -> stringResource(R.string.autotune_phase_partial_fmt, transportLabel, activeStrategyName)
+        AutoTunePhase.PARTIAL -> if (allServicesIpBlocked) {
+            stringResource(R.string.autotune_phase_ip_block_fmt, transportLabel)
+        } else {
+            stringResource(R.string.autotune_phase_partial_fmt, transportLabel, activeStrategyName)
+        }
         AutoTunePhase.RESTORED_CACHE -> stringResource(R.string.autotune_phase_cached_fmt, transportLabel, activeStrategyName)
         AutoTunePhase.DEGRADED_RETRY -> stringResource(R.string.autotune_phase_degraded_fmt, transportLabel)
         AutoTunePhase.OFFLINE -> stringResource(R.string.autotune_phase_offline)
@@ -638,16 +660,6 @@ private fun HomeAutoTuneSection(
         } else {
             stringResource(R.string.autotune_phase_idle, transportLabel)
         }
-    }
-
-    val services: List<AutoTuneServiceBadge> = if (auto.services.isNotEmpty()) {
-        auto.services
-    } else {
-        AutonomousStrategyPlanner.buildServiceBadges(
-            report = state.availabilityDiagReport,
-            learned = null,
-            profile = state.profile,
-        )
     }
 
     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -919,16 +931,30 @@ private fun HomeAutoTuneSection(
             }
         }
 
-        if (!isProbingNow &&
+        if (!isProbingNow && allServicesIpBlocked) {
+            val canOneTapCf = !state.privacyConsents.allowExternalCfProxyRelay
+            QuietAlertStrip(
+                title = stringResource(R.string.home_all_ip_block_title),
+                body = stringResource(R.string.home_all_ip_block_body),
+                tone = SemanticTone.BLOCKED,
+                actionLabel = stringResource(
+                    if (canOneTapCf) R.string.home_cf_proxy_enable_action else R.string.home_tg_ip_block_action,
+                ),
+                onAction = if (canOneTapCf) onEnableCfProxyAndRetune else onNavigateNetworkSettings,
+            )
+        } else if (!isProbingNow &&
             services.any { it.category == "telegram" && it.status == "ip_block" } &&
             primaryCompat?.telegramWsRelayUrl.isNullOrBlank()
         ) {
+            val canOneTapCf = !state.privacyConsents.allowExternalCfProxyRelay
             QuietAlertStrip(
-                title = stringResource(R.string.home_tg_ip_block_title),
-                body = stringResource(R.string.home_tg_ip_block_body),
+                title = stringResource(if (canOneTapCf) R.string.home_tg_cf_proxy_title else R.string.home_tg_ip_block_title),
+                body = stringResource(if (canOneTapCf) R.string.home_tg_cf_proxy_body else R.string.home_tg_ip_block_body),
                 tone = SemanticTone.WARNING,
-                actionLabel = stringResource(R.string.home_tg_ip_block_action),
-                onAction = onNavigateNetworkSettings,
+                actionLabel = stringResource(
+                    if (canOneTapCf) R.string.home_cf_proxy_enable_action else R.string.home_tg_ip_block_action,
+                ),
+                onAction = if (canOneTapCf) onEnableCfProxyAndRetune else onNavigateNetworkSettings,
             )
         }
 

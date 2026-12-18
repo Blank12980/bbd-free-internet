@@ -829,4 +829,31 @@ object AutonomousStrategyPlanner {
         -> false
         else -> true
     }
+
+    internal fun blockedCategoriesFromStatuses(statuses: Map<String, String>): Set<String> =
+        statuses.mapNotNull { (category, status) ->
+            val normCat = category.substringBefore('.').lowercase()
+            val normStatus = status.trim().lowercase()
+            val isBlocked = normStatus in setOf(
+                "ip_block",
+                "dpi_tls",
+                "dpi_16k",
+                "dns_block",
+                "mitm",
+                "geo_block",
+                "waf_block",
+                "both_block",
+                "offline",
+            )
+            if (isBlocked && normCat.isNotBlank()) normCat else null
+        }.toSet()
+
+    internal fun blockedCategoriesFromReport(report: AvailabilityDiagReportDto): Set<String> =
+        report.targets
+            .filter { it.category.isNotBlank() }
+            .groupBy { it.category.substringBefore('.').lowercase() }
+            .mapNotNull { (category, targets) ->
+                val best = pickBestTargetForCategory(category, targets)
+                if (best != null && isBlockedStatus(best.status)) category else null
+            }.toSet()
 }

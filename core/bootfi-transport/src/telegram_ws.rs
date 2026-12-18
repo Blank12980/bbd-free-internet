@@ -1,3 +1,7 @@
+use crate::cloudflare_edge::{
+    discover_reachable_cloudflare_edge_with_ref, CLOUDFLARE_ALT_HTTPS_PORTS,
+    CLOUDFLARE_ALT_HTTP_PORTS, CLOUDFLARE_EDGE_POOL,
+};
 use crate::dns::{build_dns_query, extract_dns_answers, resolve_dns_doh};
 use crate::error::TransportError;
 use crate::local_compat::{
@@ -627,6 +631,7 @@ pub enum WsRouteWinner {
     CfProxy {
         domain: String,
         edge_ip: IpAddr,
+        port: u16,
         use_tls: bool,
         strategy: Option<DesyncStrategy>,
     },
@@ -2223,12 +2228,13 @@ pub fn global_cf_proxy_pool() -> &'static CfProxyPool {
     GLOBAL_CF_PROXY_POOL.get_or_init(CfProxyPool::new)
 }
 
-/// Result of a live Cloudflare Proxy reachability probe (`WS/80` or split-SNI `WSS/443`).
+/// Result of a live Cloudflare Proxy reachability probe (`WS/80` alt ports or split-SNI `WSS/443`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CfProxyProbeHit {
     pub domain: String,
     pub host: String,
     pub edge_ip: IpAddr,
+    pub port: u16,
     pub use_tls: bool,
     pub strategy: Option<DesyncStrategy>,
     pub rtt_ms: u32,
@@ -2242,7 +2248,7 @@ async fn resolve_cf_proxy_edges(
     tls_profile: &TlsClientProfile,
     protector: &dyn SocketProtector,
 ) -> Vec<IpAddr> {
-    let mut ips = Vec::with_capacity(6);
+    let mut ips = Vec::with_capacity(8);
     if is_manual {
         let doh = resolve_ws_fallback_doh_ips(
             &[host_header.to_string(), base_domain.to_string()],
@@ -2256,9 +2262,14 @@ async fn resolve_cf_proxy_edges(
             }
         }
     }
-    let total = CLOUDFLARE_ANYCAST_EDGE_IPS.len();
-    for step in 0..3 {
-        let edge = CLOUDFLARE_ANYCAST_EDGE_IPS[(edge_offset + step) % total];
+    let total = CLOUDFLARE_EDGE_POOL.len();
+    for step in 0..4 {
+        let edge = CLOUDFLARE_EDGE_POOL[(edge_offset * 3 + step) % total];
+        if !ips.contains(&edge) {
+            ips.push(edge);
+        }
+    }
+    for &edge in &CLOUDFLARE_ANYCAST_EDGE_IPS {
         if !ips.contains(&edge) {
             ips.push(edge);
         }
@@ -2266,7 +2277,37 @@ async fn resolve_cf_proxy_edges(
     ips
 }
 
-/// Probes available Cloudflare Proxy domains (`WS/80` fast path first when enabled, followed by
+async fn map_cf_edge_targets(
+    targets: &[(String, String, IpAddr)],
+    ports: &[u16],
+    default_port: u16,
+    protector: &dyn SocketProtector,
+) -> Vec<(String, String, IpAddr, u16)> {
+    let clean = discover_reachable_cloudflare_edge_with_ref(
+        None,
+        ports,
+        Duration::from_millis(850),
+        protector,
+    )
+    .await;
+    if clean.is_empty() {
+        targets
+            .iter()
+            .map(|(d, h, ip)| (d.clone(), h.clone(), *ip, default_port))
+            .collect()
+    } else {
+        targets
+            .iter()
+            .enumerate()
+            .map(|(i, (d, h, _))| {
+                let edge = clean[i % clean.len()];
+                (d.clone(), h.clone(), edge.ip(), edge.port())
+            })
+            .collect()
+    }
+}
+
+/// Probes available Cloudflare Proxy domains (`WS/80` alt ports first when enabled, followed by
 /// HTTP-split `WS/80` and split-SNI `WSS/443`), verifying BOTH WebSocket 101 AND MTProto `resPQ`
 /// round-trip before declaring success.
 pub async fn probe_cf_proxy_for_dc(
@@ -2315,20 +2356,19 @@ pub async fn probe_cf_proxy_for_dc_filtered(
         return None;
     }
 
-    // Phase 1: Fast concurrent WS/80 probes (and optional HTTP Host split fallback) returning only
-    // after both 101 Upgrade AND MTProto resPQ pass.
+    // Phase 1: Clean-edge discovery across official HTTP proxy ports (80, 8080, 8880, 2052, 2082, 2086, 2095),
+    // verifying both WebSocket 101 Upgrade AND MTProto resPQ round-trip.
     if compat.telegram_cf_proxy_ws80 && !skip_ws80 {
-        for use_http_split in [false, true] {
-            let strat = if use_http_split {
-                Some(DesyncStrategy::RawSplitSni)
-            } else {
-                None
-            };
-            let probe_one = |target: Option<(String, String, IpAddr)>| async move {
-                let (domain, host, edge_ip) = target?;
+        let http_targets =
+            map_cf_edge_targets(&targets, &CLOUDFLARE_ALT_HTTP_PORTS, 80, protector).await;
+
+        for strat in [None, Some(DesyncStrategy::RawSplitSni)] {
+            let probe_one = |target: Option<(String, String, IpAddr, u16)>| async move {
+                let (domain, host, edge_ip, port) = target?;
                 let started = Instant::now();
                 let res = match TelegramWsStream::connect_cf_proxy_single(
                     edge_ip,
+                    port,
                     &domain,
                     &host,
                     false,
@@ -2347,22 +2387,24 @@ pub async fn probe_cf_proxy_for_dc_filtered(
                     domain,
                     host,
                     edge_ip,
+                    port,
                     res,
                     started.elapsed().as_millis() as u32,
                 ))
             };
 
             let (r0, r1, r2) = tokio::join!(
-                probe_one(targets.first().cloned()),
-                probe_one(targets.get(1).cloned()),
-                probe_one(targets.get(2).cloned()),
+                probe_one(http_targets.first().cloned()),
+                probe_one(http_targets.get(1).cloned()),
+                probe_one(http_targets.get(2).cloned()),
             );
             if let Some(hit) = [r0, r1, r2].into_iter().flatten().find_map(
-                |(domain, host, edge_ip, res, rtt_ms)| {
+                |(domain, host, edge_ip, port, res, rtt_ms)| {
                     res.ok().map(|_| CfProxyProbeHit {
                         domain,
                         host,
                         edge_ip,
+                        port,
                         use_tls: false,
                         strategy: strat,
                         rtt_ms,
@@ -2375,17 +2417,22 @@ pub async fn probe_cf_proxy_for_dc_filtered(
         }
     }
 
-    // Phase 2: Split-SNI WSS/443 (SNI = base_domain, HTTP Host = kws{dc}.{base_domain}) with classical TLS + desync + MTProto resPQ.
+    // Phase 2: Split-SNI WSS across clean edges and official HTTPS proxy ports (443, 8443, 2053, 2083, 2087, 2096).
+    let https_slice = &targets[..targets.len().min(2)];
+    let https_targets =
+        map_cf_edge_targets(https_slice, &CLOUDFLARE_ALT_HTTPS_PORTS, 443, protector).await;
+
     for strat_opt in [
         None,
         Some(DesyncStrategy::Split1OobSni),
         Some(DesyncStrategy::RawOobSni),
         Some(DesyncStrategy::RawSplitSni),
     ] {
-        for (domain, host, edge_ip) in targets.iter().take(2) {
+        for (domain, host, edge_ip, port) in &https_targets {
             let started = Instant::now();
             match TelegramWsStream::connect_cf_proxy_single(
                 *edge_ip,
+                *port,
                 domain,
                 host,
                 true,
@@ -2408,6 +2455,7 @@ pub async fn probe_cf_proxy_for_dc_filtered(
                             domain: domain.clone(),
                             host: host.clone(),
                             edge_ip: *edge_ip,
+                            port: *port,
                             use_tls: true,
                             strategy: strat_opt,
                             rtt_ms,
@@ -2442,11 +2490,17 @@ pub fn cloudflare_relay_edge_fallbacks(host: &str, resolved_ips: &[IpAddr]) -> V
     if !is_cf_host {
         return Vec::new();
     }
-    CLOUDFLARE_ANYCAST_EDGE_IPS
+    let mut out =
+        Vec::with_capacity(CLOUDFLARE_ANYCAST_EDGE_IPS.len() + CLOUDFLARE_EDGE_POOL.len());
+    for &ip in CLOUDFLARE_ANYCAST_EDGE_IPS
         .iter()
-        .copied()
-        .filter(|ip| !resolved_ips.contains(ip))
-        .collect()
+        .chain(CLOUDFLARE_EDGE_POOL.iter())
+    {
+        if !resolved_ips.contains(&ip) && !out.contains(&ip) {
+            out.push(ip);
+        }
+    }
+    out
 }
 
 /// Builds ordered same-DC MTProto fallback endpoints `(ip, port)` when direct IPv4/443 SYNs drop:
@@ -2593,6 +2647,7 @@ impl TelegramWsStream {
     #[allow(clippy::too_many_arguments)]
     async fn connect_cf_proxy_single(
         edge_ip: IpAddr,
+        port: u16,
         base_domain: &str,
         host_header: &str,
         use_tls: bool,
@@ -2602,7 +2657,6 @@ impl TelegramWsStream {
         timeout: Duration,
         protector: &dyn SocketProtector,
     ) -> Result<Self, TransportError> {
-        let port = if use_tls { 443 } else { 80 };
         let target = SocketAddr::new(edge_ip, port);
         let mss = strat_opt.and_then(|s| strategy_tcp_mss(s, compat));
         let win_clamp = strat_opt.and_then(strategy_tcp_window_clamp);
@@ -2738,14 +2792,24 @@ impl TelegramWsStream {
             }
         }
 
-        // Phase 1: Try plain WS/80 across all candidates first, then HTTP Host split, so one
-        // rate-limited domain never stalls on TLS/443 before trying WS/80 on the next domain.
+        // Phase 1: Try plain WS/80 (and official CF HTTP alt ports via clean-edge discovery)
+        // across all candidates first, then HTTP Host split/OOB, so one rate-limited domain
+        // never stalls on TLS/443 before trying WS on the next clean edge.
         let mut hard_failed: Vec<(String, CfFailureKind)> = Vec::new();
         if compat.telegram_cf_proxy_ws80 {
-            for (domain, host, edge_ip) in &resolved_candidates {
+            let http_candidates = map_cf_edge_targets(
+                &resolved_candidates,
+                &CLOUDFLARE_ALT_HTTP_PORTS,
+                80,
+                protector,
+            )
+            .await;
+
+            for (domain, host, edge_ip, port) in &http_candidates {
                 let started = Instant::now();
                 match Self::connect_cf_proxy_single(
                     *edge_ip,
+                    *port,
                     domain,
                     host,
                     false,
@@ -2764,6 +2828,7 @@ impl TelegramWsStream {
                             WsRouteWinner::CfProxy {
                                 domain: domain.clone(),
                                 edge_ip: *edge_ip,
+                                port: *port,
                                 use_tls: false,
                                 strategy: None,
                             },
@@ -2786,40 +2851,52 @@ impl TelegramWsStream {
             }
 
             if use_desync {
-                for (domain, host, edge_ip) in resolved_candidates.iter().take(2) {
-                    if hard_failed.iter().any(|(d, _)| d == domain) {
-                        continue;
-                    }
-                    let started = Instant::now();
-                    if let Ok(ws) = Self::connect_cf_proxy_single(
-                        *edge_ip,
-                        domain,
-                        host,
-                        false,
-                        Some(DesyncStrategy::RawSplitSni),
-                        compat,
-                        tls_profile,
-                        per_try,
-                        protector,
-                    )
-                    .await
-                    {
-                        pool.record_success(dc_id, domain, started.elapsed().as_millis() as u32);
-                        return Ok((
-                            ws,
-                            WsRouteWinner::CfProxy {
-                                domain: domain.clone(),
-                                edge_ip: *edge_ip,
-                                use_tls: false,
-                                strategy: Some(DesyncStrategy::RawSplitSni),
-                            },
-                        ));
+                for strat in [DesyncStrategy::RawSplitSni, DesyncStrategy::RawOobSni] {
+                    for (domain, host, edge_ip, port) in http_candidates.iter().take(2) {
+                        if hard_failed.iter().any(|(d, _)| d == domain) {
+                            continue;
+                        }
+                        let started = Instant::now();
+                        if let Ok(ws) = Self::connect_cf_proxy_single(
+                            *edge_ip,
+                            *port,
+                            domain,
+                            host,
+                            false,
+                            Some(strat),
+                            compat,
+                            tls_profile,
+                            per_try,
+                            protector,
+                        )
+                        .await
+                        {
+                            pool.record_success(
+                                dc_id,
+                                domain,
+                                started.elapsed().as_millis() as u32,
+                            );
+                            return Ok((
+                                ws,
+                                WsRouteWinner::CfProxy {
+                                    domain: domain.clone(),
+                                    edge_ip: *edge_ip,
+                                    port: *port,
+                                    use_tls: false,
+                                    strategy: Some(strat),
+                                },
+                            ));
+                        }
                     }
                 }
             }
         }
 
-        // Phase 2: Split-SNI WSS/443 (verified cert against base_domain, classical curves + desync)
+        // Phase 2: Split-SNI WSS across clean edges and official HTTPS proxy ports (verified cert against base_domain)
+        let https_slice = &resolved_candidates[..resolved_candidates.len().min(2)];
+        let https_candidates =
+            map_cf_edge_targets(https_slice, &CLOUDFLARE_ALT_HTTPS_PORTS, 443, protector).await;
+
         let tls_strats: Vec<Option<DesyncStrategy>> = if use_desync {
             vec![
                 None,
@@ -2830,16 +2907,17 @@ impl TelegramWsStream {
         } else {
             vec![None]
         };
-        for (domain, host, edge_ip) in resolved_candidates.iter().take(2) {
-            if hard_failed.iter().any(|(d, _)| d == domain) {
+        for (domain, host, edge_ip, port) in https_candidates {
+            if hard_failed.iter().any(|(d, _)| d == &domain) {
                 continue;
             }
             for &strat_opt in &tls_strats {
                 let started = Instant::now();
                 match Self::connect_cf_proxy_single(
-                    *edge_ip,
-                    domain,
-                    host,
+                    edge_ip,
+                    port,
+                    &domain,
+                    &host,
                     true,
                     strat_opt,
                     compat,
@@ -2850,12 +2928,13 @@ impl TelegramWsStream {
                 .await
                 {
                     Ok(ws) => {
-                        pool.record_success(dc_id, domain, started.elapsed().as_millis() as u32);
+                        pool.record_success(dc_id, &domain, started.elapsed().as_millis() as u32);
                         return Ok((
                             ws,
                             WsRouteWinner::CfProxy {
-                                domain: domain.clone(),
-                                edge_ip: *edge_ip,
+                                domain,
+                                edge_ip,
+                                port,
                                 use_tls: true,
                                 strategy: strat_opt,
                             },
@@ -2870,7 +2949,7 @@ impl TelegramWsStream {
                     }
                 }
             }
-            pool.record_failure(dc_id, domain, classify_cf_failure(&last_err));
+            pool.record_failure(dc_id, &domain, classify_cf_failure(&last_err));
         }
 
         Err(last_err)
@@ -2959,6 +3038,7 @@ impl TelegramWsStream {
             Some(WsRouteWinner::CfProxy {
                 domain,
                 edge_ip,
+                port,
                 use_tls,
                 strategy,
             }) if compat.telegram_cf_proxy_enabled => {
@@ -2967,6 +3047,7 @@ impl TelegramWsStream {
                     let started = Instant::now();
                     match Self::connect_cf_proxy_single(
                         *edge_ip,
+                        *port,
                         domain,
                         &host,
                         *use_tls,
@@ -2989,6 +3070,7 @@ impl TelegramWsStream {
                                 WsRouteWinner::CfProxy {
                                     domain: domain.clone(),
                                     edge_ip: *edge_ip,
+                                    port: *port,
                                     use_tls: *use_tls,
                                     strategy: *strategy,
                                 },
@@ -3078,6 +3160,27 @@ impl TelegramWsStream {
                 check_ip(gateway_ips.get(3).copied()),
             );
             let mut reachable_gws: Vec<IpAddr> = [p0, p1, p2, p3].into_iter().flatten().collect();
+
+            // Second wave: remaining static direct gateway subnets + carrier-independent IPv6 gateway.
+            if reachable_gws.is_empty() {
+                let mut wave2: Vec<IpAddr> = gateway_ips.iter().skip(4).copied().take(3).collect();
+                if dst_ip.is_ipv4() {
+                    if let Some(v6_gw) = builtin_ipv6_gateway(dc_id) {
+                        if !wave2.contains(&v6_gw) {
+                            wave2.push(v6_gw);
+                        }
+                    }
+                }
+                if !wave2.is_empty() {
+                    let (w0, w1, w2, w3) = tokio::join!(
+                        check_ip(wave2.first().copied()),
+                        check_ip(wave2.get(1).copied()),
+                        check_ip(wave2.get(2).copied()),
+                        check_ip(wave2.get(3).copied()),
+                    );
+                    reachable_gws.extend([w0, w1, w2, w3].into_iter().flatten());
+                }
+            }
 
             // Protected DoH edge-IP fallback ONLY if all static direct gateway IPs were unreachable.
             if reachable_gws.is_empty() {
@@ -3606,6 +3709,7 @@ mod tests {
         let cf_win = WsRouteWinner::CfProxy {
             domain: "pclead.co.uk".to_string(),
             edge_ip: IpAddr::V4(Ipv4Addr::new(162, 159, 136, 232)),
+            port: 80,
             use_tls: false,
             strategy: None,
         };

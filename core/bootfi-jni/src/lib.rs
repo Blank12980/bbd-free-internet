@@ -17,17 +17,19 @@ use bootfi_model::{
 use bootfi_transport::{
     build_dns_query, build_ws_relay_request_path, candidate_gateway_ips_with_overrides,
     cloudflare_relay_edge_fallbacks, connect_tcp_protected, connect_tcp_protected_with_opts,
-    connect_tls_stream, discover_reachable_google_gfe_ip, discover_reachable_whatsapp_vip_ip,
-    extract_dns_answers, http_connect, https_connect, is_google_gfe_eligible_host,
-    is_same_whatsapp_blocked_prefix, is_whatsapp_mmx_eligible_host, parse_telegram_ws_relay_url,
-    prioritize_distinct_prefix_ips, probe_cf_proxy_for_dc, probe_telegram_ws_e2e_over_stream,
-    probe_tls_body_20kb, probe_tls_http_l7, probe_wss_relay, resolve_dns_doh,
-    resolve_sni_override_mode, resolve_strategy, run_availability_diagnostics_with_progress,
-    run_availability_diagnostics_with_secrets, socks5_connect, socks5_udp_associate, strategy_name,
-    strategy_tcp_mss, strategy_tcp_window_clamp, DesyncFirstWriteStream, DesyncStrategy,
-    DiagProgressSink, L7ProbeSpec, MaybeDesyncStream, ProxyAuth, ProxyTarget, SharedProtector,
-    SocketProtector, TelegramWsStream, TlsClientProfile, TransportError, WireGuardTunnel,
-    WAVE1_STRATEGIES, WAVE2_STRATEGIES,
+    connect_tls_stream, discover_reachable_cloudflare_edge, discover_reachable_google_gfe_ip,
+    discover_reachable_whatsapp_vip_ip, extract_dns_answers, http_connect, https_connect,
+    is_cloudflare_discord_eligible_host, is_google_gfe_eligible_host,
+    is_same_whatsapp_blocked_prefix, is_whatsapp_chat_host, is_whatsapp_mmx_eligible_host,
+    parse_telegram_ws_relay_url, prioritize_distinct_prefix_ips, probe_cf_proxy_for_dc,
+    probe_telegram_ws_e2e_over_stream, probe_tls_body_20kb, probe_tls_http_l7, probe_wss_relay,
+    resolve_dns_doh_with_desync_fallback, resolve_sni_override_mode, resolve_strategy,
+    run_availability_diagnostics_with_progress, run_availability_diagnostics_with_secrets,
+    socks5_connect, socks5_udp_associate, strategy_name, strategy_tcp_mss,
+    strategy_tcp_window_clamp, whatsapp_chat_fallback_addrs, DesyncFirstWriteStream,
+    DesyncStrategy, DiagProgressSink, L7ProbeSpec, MaybeDesyncStream, ProxyAuth, ProxyTarget,
+    SharedProtector, SocketProtector, TelegramWsStream, TlsClientProfile, TransportError,
+    WireGuardTunnel, CLOUDFLARE_ALT_HTTPS_PORTS, WAVE1_STRATEGIES, WAVE2_STRATEGIES,
 };
 use jni::objects::{GlobalRef, JClass, JObject, JString, JValue};
 use jni::sys::{jboolean, jint, jlong, JNI_FALSE, JNI_TRUE};
@@ -911,7 +913,7 @@ async fn query_doh_endpoints_concurrently(
             let prot_c = Arc::clone(protector);
             set.spawn(async move {
                 let mut ips_out = Vec::with_capacity(4);
-                if let Ok(resp) = resolve_dns_doh(
+                if let Ok(resp) = resolve_dns_doh_with_desync_fallback(
                     sa,
                     doh_host,
                     "/dns-query",
@@ -955,19 +957,37 @@ async fn resolve_host_ips_protected_doh(
     if let Ok(ip) = host.parse::<IpAddr>() {
         return vec![ip];
     }
-    const PRIMARY_DOH: [([u8; 4], &str); 3] = [
+    const PRIMARY_DOH: [([u8; 4], &str); 4] = [
+        ([9, 9, 9, 9], "dns.quad9.net"),
         ([1, 1, 1, 1], "one.one.one.one"),
         ([8, 8, 8, 8], "dns.google"),
         ([94, 140, 14, 140], "unfiltered.adguard-dns.com"),
     ];
-    const FALLBACK_DOH: [([u8; 4], &str); 1] = [([9, 9, 9, 9], "dns.quad9.net")];
+    const SECONDARY_DOH: [([u8; 4], &str); 4] = [
+        ([194, 242, 2, 2], "dns.mullvad.net"),
+        ([208, 67, 222, 222], "dns.opendns.com"),
+        ([149, 112, 112, 112], "dns.quad9.net"),
+        ([94, 140, 15, 15], "unfiltered.adguard-dns.com"),
+    ];
     let timeout = Duration::from_millis(1200);
     let mut out =
         query_doh_endpoints_concurrently(host, &PRIMARY_DOH, tls_profile, timeout, protector).await;
     if out.is_empty() {
         out =
-            query_doh_endpoints_concurrently(host, &FALLBACK_DOH, tls_profile, timeout, protector)
+            query_doh_endpoints_concurrently(host, &SECONDARY_DOH, tls_profile, timeout, protector)
                 .await;
+    }
+    if out.is_empty() {
+        if let Ok(Ok(addrs)) =
+            tokio::time::timeout(timeout, tokio::net::lookup_host((host, 443))).await
+        {
+            for sa in addrs {
+                let ip = sa.ip();
+                if !is_private_or_lan_ip(ip) && !out.contains(&ip) {
+                    out.push(ip);
+                }
+            }
+        }
     }
     prioritize_distinct_prefix_ips(out, &[], 6)
 }
@@ -1050,8 +1070,10 @@ async fn test_single_compat_service_attempt(
     Ok(started.elapsed().as_millis() as u32)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_compat_strategy_wave(
     ip: IpAddr,
+    port: u16,
     host: &str,
     compat: &LocalCompatProfile,
     check_body: bool,
@@ -1069,7 +1091,7 @@ async fn run_compat_strategy_wave(
             let res = test_single_compat_service_attempt(
                 CompatServiceProbeTarget {
                     ip,
-                    port: 443,
+                    port,
                     host: host_c,
                     compat: compat_c,
                     strategy: Some(strat),
@@ -1292,18 +1314,15 @@ async fn probe_compat_service(
             )
             .await
             {
-                let strat_label = if hit.use_tls {
-                    match hit.strategy {
-                        Some(s) => format!("cf_ws443+{}", strategy_name(s)),
-                        None => "cf_ws443".to_string(),
-                    }
-                } else {
-                    match hit.strategy {
-                        Some(s) => format!("cf_ws80+{}", strategy_name(s)),
-                        None => "cf_ws80".to_string(),
-                    }
+                let strat_label = match hit.strategy {
+                    Some(s) => format!("cf_ws{}+{}", hit.port, strategy_name(s)),
+                    None => format!("cf_ws{}", hit.port),
                 };
-                let transport_tag = if hit.use_tls { "WSS/443" } else { "WS/80" };
+                let transport_tag = if hit.use_tls {
+                    format!("WSS/{}", hit.port)
+                } else {
+                    format!("WS/{}", hit.port)
+                };
                 return NodeServiceCheck {
                     service: service.to_string(),
                     host: hit.host,
@@ -1340,6 +1359,7 @@ async fn probe_compat_service(
     }
 
     let mut reachable_ip = race_tcp_443(&ips, Duration::from_millis(1500), &protector).await;
+    let mut probe_port: u16 = 443;
     let mut used_gfe_fallback = false;
     let mut used_wa_vip_fallback = false;
     if reachable_ip.is_none() {
@@ -1367,6 +1387,38 @@ async fn probe_compat_service(
             if reachable_ip.is_some() {
                 used_wa_vip_fallback = true;
             }
+        } else if is_cloudflare_discord_eligible_host(host) {
+            let cf_edges = discover_reachable_cloudflare_edge(
+                Some(ips[0]),
+                &CLOUDFLARE_ALT_HTTPS_PORTS,
+                Duration::from_millis(1500),
+                Arc::clone(&protector),
+            )
+            .await;
+            if let Some(edge) = cf_edges.first().copied() {
+                reachable_ip = Some(edge.ip());
+                probe_port = edge.port();
+            }
+        } else if is_whatsapp_chat_host(host) {
+            for addr in whatsapp_chat_fallback_addrs(ips[0], 443)
+                .into_iter()
+                .take(4)
+            {
+                if connect_tcp_protected(
+                    addr,
+                    Duration::from_millis(1400),
+                    protector.as_ref(),
+                    true,
+                )
+                .await
+                .is_ok()
+                {
+                    reachable_ip = Some(addr.ip());
+                    probe_port = addr.port();
+                    used_wa_vip_fallback = true;
+                    break;
+                }
+            }
         }
     }
     let ip = reachable_ip.unwrap_or(ips[0]);
@@ -1375,6 +1427,7 @@ async fn probe_compat_service(
         service,
         host,
         ip,
+        probe_port,
         check_body,
         effective_mode,
         used_gfe_fallback,
@@ -1398,6 +1451,7 @@ async fn probe_compat_service(
         .filter(|&cand| !is_same_whatsapp_blocked_prefix(cand, ip))
         .collect();
     let mut alt_used_wa_vip = false;
+    let mut alt_port = 443u16;
     let mut alt_ip = race_tcp_443(&alt_ips, Duration::from_millis(1500), &protector).await;
     if alt_ip.is_none() && is_whatsapp_mmx_eligible_host(host) {
         alt_ip = discover_reachable_whatsapp_vip_ip(
@@ -1411,12 +1465,25 @@ async fn probe_compat_service(
         if alt_ip.is_some() {
             alt_used_wa_vip = true;
         }
+    } else if alt_ip.is_none() && is_cloudflare_discord_eligible_host(host) {
+        let cf_edges = discover_reachable_cloudflare_edge(
+            Some(ip),
+            &CLOUDFLARE_ALT_HTTPS_PORTS,
+            Duration::from_millis(1500),
+            Arc::clone(&protector),
+        )
+        .await;
+        if let Some(edge) = cf_edges.first().copied() {
+            alt_ip = Some(edge.ip());
+            alt_port = edge.port();
+        }
     }
     if let Some(cand_ip) = alt_ip {
         if let Ok(check) = probe_compat_service_on_ip(
             service,
             host,
             cand_ip,
+            alt_port,
             check_body,
             effective_mode,
             false,
@@ -1479,6 +1546,7 @@ async fn probe_compat_service_on_ip(
     service: &str,
     host: &str,
     ip: IpAddr,
+    port: u16,
     check_body: bool,
     effective_mode: TcpDesyncMode,
     used_gfe_fallback: bool,
@@ -1491,7 +1559,7 @@ async fn probe_compat_service_on_ip(
         if let Ok(rtt) = test_single_compat_service_attempt(
             CompatServiceProbeTarget {
                 ip,
-                port: 443,
+                port,
                 host: host.to_string(),
                 compat: compat.clone(),
                 strategy: None,
@@ -1516,9 +1584,11 @@ async fn probe_compat_service_on_ip(
                     "direct".to_string()
                 }),
                 detail: Some(if used_gfe_fallback {
-                    format!("GFE fallback OK ({ip})")
+                    format!("GFE fallback OK ({ip}:{port})")
                 } else if used_wa_vip_fallback {
-                    format!("WhatsApp VIP fallback OK ({ip})")
+                    format!("WhatsApp VIP fallback OK ({ip}:{port})")
+                } else if port != 443 {
+                    format!("Alt port OK ({ip}:{port})")
                 } else {
                     "Direct TLS OK".to_string()
                 }),
@@ -1527,6 +1597,7 @@ async fn probe_compat_service_on_ip(
 
         if let Ok((strat, rtt)) = run_compat_strategy_wave(
             ip,
+            port,
             host,
             compat,
             check_body,
@@ -1548,6 +1619,7 @@ async fn probe_compat_service_on_ip(
 
         run_compat_strategy_wave(
             ip,
+            port,
             host,
             compat,
             check_body,
@@ -1569,7 +1641,7 @@ async fn probe_compat_service_on_ip(
         let explicit_err = match test_single_compat_service_attempt(
             CompatServiceProbeTarget {
                 ip,
-                port: 443,
+                port,
                 host: host.to_string(),
                 compat: compat.clone(),
                 strategy: Some(explicit_strat),
@@ -1596,7 +1668,7 @@ async fn probe_compat_service_on_ip(
         if let Ok(rtt) = test_single_compat_service_attempt(
             CompatServiceProbeTarget {
                 ip,
-                port: 443,
+                port,
                 host: host.to_string(),
                 compat: compat.clone(),
                 strategy: None,
@@ -1632,8 +1704,35 @@ async fn probe_node_async(
 
     match &node.kind {
         NodeKind::Direct => {
-            match connect_tcp_protected(probe_target_v4, timeout, protector.as_ref(), true).await {
-                Ok(_) => ProbeNodeResponse {
+            const FOREIGN_PROBES: [SocketAddr; 4] = [
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::new(9, 9, 9, 9)), 443),
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)), 443),
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 443),
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::new(194, 242, 2, 2)), 443),
+            ];
+            let mut set = tokio::task::JoinSet::new();
+            for addr in FOREIGN_PROBES {
+                let prot_c = Arc::clone(&protector);
+                set.spawn(async move {
+                    connect_tcp_protected(addr, timeout, prot_c.as_ref(), true).await
+                });
+            }
+            let mut any_ok = false;
+            let mut last_err: Option<TransportError> = None;
+            while let Some(joined) = set.join_next().await {
+                if let Ok(res) = joined {
+                    match res {
+                        Ok(_) => {
+                            any_ok = true;
+                            set.abort_all();
+                            break;
+                        }
+                        Err(e) => last_err = Some(e),
+                    }
+                }
+            }
+            if any_ok {
+                ProbeNodeResponse {
                     ok: true,
                     rtt_ms: Some(started.elapsed().as_millis() as u32),
                     tcp: true,
@@ -1645,8 +1744,33 @@ async fn probe_node_async(
                     failure_class: None,
                     error: None,
                     service_checks: Vec::new(),
-                },
-                Err(e) => ProbeNodeResponse::err(false, Some(e.failure_class()), e.to_string()),
+                }
+            } else {
+                let domestic_addr =
+                    SocketAddr::new(IpAddr::V4(Ipv4Addr::new(77, 88, 55, 242)), 443);
+                if connect_tcp_protected(
+                    domestic_addr,
+                    Duration::from_secs(2),
+                    protector.as_ref(),
+                    true,
+                )
+                .await
+                .is_ok()
+                {
+                    ProbeNodeResponse::err(
+                        false,
+                        Some(FailureClass::Network),
+                        "carrier_foreign_ip_restricted".to_string(),
+                    )
+                } else if let Some(e) = last_err {
+                    ProbeNodeResponse::err(false, Some(e.failure_class()), e.to_string())
+                } else {
+                    ProbeNodeResponse::err(
+                        false,
+                        Some(FailureClass::Network),
+                        "Direct egress timed out".to_string(),
+                    )
+                }
             }
         }
         NodeKind::LocalCompat(compat) => {

@@ -4,6 +4,23 @@
 
 ## [Unreleased]
 
+## [1.1.1] - 2026-12-18
+
+### Добавлено
+- **Обход мобильных IP-блокировок без стороннего VPN и прокси (`cloudflare_edge.rs`, `google_gfe.rs`, `whatsapp_vip.rs`, `telegram_ws.rs`, `diagnostics.rs`, `session.rs`, `bootfi-jni`):**
+  - Добавлен модуль `cloudflare_edge` (`CLOUDFLARE_EDGE_POOL` из 32 чистых Anycast IPv4/IPv6 префиксов, `CloudflareEdgeFallbackCache`) и поддержка официальных альтернативных HTTP/HTTPS портов Cloudflare (`80`, `8080`, `8880`, `2052`, `2082`, `2086`, `2095` для `cf_ws{port}` и `443`, `8443`, `2053`, `2083`, `2087`, `2096` для Telegram и Cloudflare-fronted Discord).
+  - Усилен DoH-резолвинг в диагностике, GFE/WhatsApp VIP и JNI: добавлены вторичные независимые ASN (`194.242.2.2`, `208.67.222.222`, `149.112.112.112`, `94.140.15.15`) и автоматический TLS-desync fallback (`resolve_dns_doh_desync`), а для GFE (`STATIC_GFE_FALLBACK_IPS`) и WhatsApp MMX (`STATIC_WA_MMX_FALLBACK_IPS`) добавлены статические резервные пулы с сохранением IPv6 и fallback чата (`is_whatsapp_chat_host`) на порт `5222`.
+  - В `NodeKind::Direct` (`bootfi-jni`) проверка разделена на гонку зарубежных ASN (`9.9.9.9`, `8.8.8.8`, `1.1.1.1`, `194.242.2.2`) и контрольный отечественный IP (`77.88.55.242:443`) с кодом `carrier_foreign_ip_restricted` при мобильной фильтрации по «белым спискам».
+  - На главном экране (`HomeScreen.kt`) добавлены честный индикатор `IP-блок` при блокировке всех сервисов и 1-тап кнопка `Включить CF Proxy (WS/80)` (`enableCfProxyAndRetune`) без изменения значения согласия по умолчанию.
+
+### Изменено
+- Лимит размера универсального Release APK для трёх ABI обновлён с 15,25 до 15,5 МиБ (`16 252 928` байт). Все проверки подписи, 16 КБ выравнивания, очистки отладочных символов и состава APK сохранены.
+
+### Исправлено
+- **Повторный автоподбор без задержки при частичной разблокировке (`AutoTuneHealth.kt`, `AutoTuneScheduler.kt`, `AutoTunePlanner.kt`, `BootfiVpnService.kt`, `MainViewModel.kt`):**
+  - Введён прогрессивный cooldown частичного доступа `10 → 20 → 30 минут` (в том числе после ручных прогонов и для периодического монитора), сохраняемый в `NetworkPartialCooldownRegistry` через перезапуски VPN и смены `networkGeneration`.
+  - Категории с подтверждённой внешней блокировкой (`setKnownBlocked`) больше не накапливают runtime-штрафы `schedulerFailures`, не провоцируя бесконечные циклы автоподбора, при этом внезапная деградация ранее здорового сервиса по-прежнему инициирует переподбор.
+
 ## [1.1.0] - 2026-12-18
 
 ### Добавлено

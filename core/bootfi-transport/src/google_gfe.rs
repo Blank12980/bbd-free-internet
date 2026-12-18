@@ -1,4 +1,4 @@
-use crate::dns::{build_dns_query, extract_dns_answers, resolve_dns_doh};
+use crate::dns::{build_dns_query, extract_dns_answers, resolve_dns_doh_with_desync_fallback};
 use crate::error::TransportError;
 use crate::socket::{
     connect_tcp_protected, connect_tcp_protected_with_opts, SharedProtector, SocketProtector,
@@ -7,19 +7,49 @@ use crate::tls::TlsClientProfile;
 use bootfi_model::is_private_or_lan_ip;
 use parking_lot::Mutex;
 use std::collections::{HashMap, HashSet};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::net::TcpStream;
 use tokio::task::JoinSet;
 
-const DEFAULT_GFE_DOH: [([u8; 4], &str, &str); 3] = [
+const DEFAULT_GFE_DOH: [([u8; 4], &str, &str); 5] = [
+    ([9, 9, 9, 9], "dns.quad9.net", "/dns-query"),
+    (
+        [94, 140, 14, 140],
+        "unfiltered.adguard-dns.com",
+        "/dns-query",
+    ),
+    ([194, 242, 2, 2], "dns.mullvad.net", "/dns-query"),
     ([1, 1, 1, 1], "one.one.one.one", "/dns-query"),
     ([8, 8, 8, 8], "dns.google", "/dns-query"),
-    ([9, 9, 9, 9], "dns.quad9.net", "/dns-query"),
 ];
 
-const GFE_SEED_HOSTS: [&str; 3] = ["googleapis.com", "www.youtube.com", "youtube.com"];
+const GFE_SEED_HOSTS: [&str; 5] = [
+    "googleapis.com",
+    "www.youtube.com",
+    "youtube.com",
+    "i.ytimg.com",
+    "yt3.ggpht.com",
+];
+
+/// Static multi-`/20` + IPv6 Google Front End fallback VIPs used when mobile carriers block all DoH.
+pub const STATIC_GFE_FALLBACK_IPS: [IpAddr; 10] = [
+    IpAddr::V4(Ipv4Addr::new(142, 250, 74, 142)),
+    IpAddr::V4(Ipv4Addr::new(142, 250, 185, 78)),
+    IpAddr::V4(Ipv4Addr::new(142, 251, 32, 46)),
+    IpAddr::V4(Ipv4Addr::new(172, 217, 16, 46)),
+    IpAddr::V4(Ipv4Addr::new(216, 58, 208, 110)),
+    IpAddr::V4(Ipv4Addr::new(142, 250, 23, 147)),
+    IpAddr::V4(Ipv4Addr::new(173, 194, 222, 100)),
+    IpAddr::V4(Ipv4Addr::new(142, 250, 150, 100)),
+    IpAddr::V6(Ipv6Addr::new(
+        0x2a00, 0x1450, 0x4001, 0x0800, 0, 0, 0, 0x200e,
+    )),
+    IpAddr::V6(Ipv6Addr::new(
+        0x2a00, 0x1450, 0x4010, 0x0c00, 0, 0, 0, 0x0064,
+    )),
+];
 const MAX_PREFIX_CACHE_ENTRIES: usize = 64;
 const PREFIX_CACHE_TTL: Duration = Duration::from_secs(300);
 const POOL_CACHE_TTL: Duration = Duration::from_secs(60);
@@ -79,7 +109,7 @@ async fn query_doh_ips_for_host(
             let Ok(query) = build_dns_query(0x7c19, host, qtype) else {
                 continue;
             };
-            if let Ok(resp) = resolve_dns_doh(
+            if let Ok(resp) = resolve_dns_doh_with_desync_fallback(
                 *doh_sa, doh_host, doh_path, &query, &tls, timeout, protector,
             )
             .await
@@ -100,7 +130,14 @@ async fn query_doh_ips_for_host(
     out
 }
 
-fn prioritize_gfe_candidates(raw_ips: Vec<IpAddr>, blocked_ip: Option<IpAddr>) -> Vec<IpAddr> {
+fn prioritize_gfe_candidates(
+    raw_ips: Vec<IpAddr>,
+    blocked_ip: Option<IpAddr>,
+    max_ips: usize,
+) -> Vec<IpAddr> {
+    if max_ips == 0 {
+        return Vec::new();
+    }
     let mut v4_unique_prefix = Vec::new();
     let mut v4_extra = Vec::new();
     let mut v6 = Vec::new();
@@ -132,6 +169,15 @@ fn prioritize_gfe_candidates(raw_ips: Vec<IpAddr>, blocked_ip: Option<IpAddr>) -
     ordered.extend(v4_unique_prefix);
     ordered.extend(v4_extra);
     ordered.extend(v6);
+    // Keep IPv4-first ordering while preserving at least one IPv6 candidate before truncating.
+    if max_ips >= 2 && ordered.len() > max_ips {
+        if let Some(i) = ordered.iter().position(IpAddr::is_ipv6) {
+            if i >= max_ips {
+                ordered[1..=i].rotate_right(1);
+            }
+        }
+    }
+    ordered.truncate(max_ips);
     ordered
 }
 
@@ -178,7 +224,12 @@ async fn resolve_gfe_pool(
             }
         }
     }
-    prioritize_gfe_candidates(merged, None)
+    for ip in STATIC_GFE_FALLBACK_IPS {
+        if !merged.contains(&ip) {
+            merged.push(ip);
+        }
+    }
+    prioritize_gfe_candidates(merged, None, 16)
 }
 
 /// Discovers a reachable alternative Google Front End IP (excluding `blocked_ip`'s `/20` or `/48`)
@@ -191,10 +242,7 @@ pub async fn discover_reachable_google_gfe_ip(
     protector: SharedProtector,
 ) -> Option<IpAddr> {
     let pool = resolve_gfe_pool(doh_endpoints, timeout, &protector).await;
-    let candidates: Vec<IpAddr> = prioritize_gfe_candidates(pool, Some(blocked_ip))
-        .into_iter()
-        .take(6)
-        .collect();
+    let candidates: Vec<IpAddr> = prioritize_gfe_candidates(pool, Some(blocked_ip), 8);
     if candidates.is_empty() {
         return None;
     }
@@ -362,10 +410,7 @@ impl GoogleGfeFallbackCache {
         }
 
         let pool = self.resolve_pool_cached(net_gen, timeout, &protector).await;
-        let candidates: Vec<IpAddr> = prioritize_gfe_candidates(pool, Some(blocked_ip))
-            .into_iter()
-            .take(4)
-            .collect();
+        let candidates: Vec<IpAddr> = prioritize_gfe_candidates(pool, Some(blocked_ip), 6);
         if candidates.is_empty() {
             return Err(TransportError::Protocol(
                 "No alternate Google GFE candidates available".to_string(),
@@ -515,5 +560,38 @@ mod tests {
         drop(stream);
         assert!(accept_task.await?.is_ok());
         Ok(())
+    }
+
+    #[test]
+    fn prioritize_gfe_candidates_keeps_ipv6_under_truncation() {
+        let mut raw = vec![
+            IpAddr::V4(Ipv4Addr::new(142, 250, 74, 142)),
+            IpAddr::V4(Ipv4Addr::new(142, 250, 185, 78)),
+            IpAddr::V4(Ipv4Addr::new(142, 251, 32, 46)),
+            IpAddr::V4(Ipv4Addr::new(172, 217, 16, 46)),
+            IpAddr::V4(Ipv4Addr::new(216, 58, 208, 110)),
+            IpAddr::V4(Ipv4Addr::new(142, 250, 23, 147)),
+            IpAddr::V4(Ipv4Addr::new(173, 194, 222, 100)),
+        ];
+        let v6 = IpAddr::V6(Ipv6Addr::new(
+            0x2a00, 0x1450, 0x4001, 0x0800, 0, 0, 0, 0x200e,
+        ));
+        raw.push(v6);
+
+        let selected = prioritize_gfe_candidates(raw, None, 6);
+        assert_eq!(selected.len(), 6);
+        assert!(selected.contains(&v6));
+    }
+
+    #[test]
+    fn static_gfe_fallback_ips_cover_multiple_prefixes() {
+        let filtered = prioritize_gfe_candidates(
+            STATIC_GFE_FALLBACK_IPS.to_vec(),
+            Some(IpAddr::V4(Ipv4Addr::new(142, 250, 74, 1))),
+            8,
+        );
+        assert!(!filtered.is_empty());
+        assert!(filtered.iter().any(IpAddr::is_ipv6));
+        assert!(filtered.iter().any(IpAddr::is_ipv4));
     }
 }

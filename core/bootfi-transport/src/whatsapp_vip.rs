@@ -1,24 +1,26 @@
-use crate::dns::{build_dns_query, extract_dns_answers, resolve_dns_doh};
+use crate::dns::{build_dns_query, extract_dns_answers, resolve_dns_doh_with_desync_fallback};
 use crate::error::TransportError;
 use crate::socket::{connect_tcp_protected, connect_tcp_protected_with_opts, SharedProtector};
 use crate::tls::TlsClientProfile;
 use bootfi_model::is_private_or_lan_ip;
 use parking_lot::Mutex;
 use std::collections::{HashMap, HashSet};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::net::TcpStream;
 use tokio::task::JoinSet;
 
-const DEFAULT_WA_DOH: [([u8; 4], &str, &str); 3] = [
-    ([1, 1, 1, 1], "one.one.one.one", "/dns-query"),
-    ([8, 8, 8, 8], "dns.google", "/dns-query"),
+const DEFAULT_WA_DOH: [([u8; 4], &str, &str); 5] = [
+    ([9, 9, 9, 9], "dns.quad9.net", "/dns-query"),
     (
         [94, 140, 14, 140],
         "unfiltered.adguard-dns.com",
         "/dns-query",
     ),
+    ([194, 242, 2, 2], "dns.mullvad.net", "/dns-query"),
+    ([1, 1, 1, 1], "one.one.one.one", "/dns-query"),
+    ([8, 8, 8, 8], "dns.google", "/dns-query"),
 ];
 
 const WA_MMX_SEED_HOSTS: [&str; 4] = [
@@ -26,6 +28,16 @@ const WA_MMX_SEED_HOSTS: [&str; 4] = [
     "www.whatsapp.com",
     "web.whatsapp.com",
     "mmg.whatsapp.net",
+];
+
+/// Static Meta/WhatsApp VIP pool across multiple `/16` IPv4 prefixes and IPv6 when DoH is blocked.
+pub const STATIC_WA_MMX_FALLBACK_IPS: [IpAddr; 6] = [
+    IpAddr::V4(Ipv4Addr::new(57, 144, 65, 32)),
+    IpAddr::V4(Ipv4Addr::new(57, 144, 245, 32)),
+    IpAddr::V4(Ipv4Addr::new(157, 240, 0, 60)),
+    IpAddr::V4(Ipv4Addr::new(157, 240, 205, 60)),
+    IpAddr::V4(Ipv4Addr::new(31, 13, 72, 52)),
+    IpAddr::V6(Ipv6Addr::new(0x2a03, 0x2880, 0xf277, 0x01cd, 0, 0, 0, 1)),
 ];
 
 const MAX_PREFIX_CACHE_ENTRIES: usize = 64;
@@ -62,6 +74,51 @@ pub fn is_whatsapp_mmx_eligible_host(host: &str) -> bool {
             | "whatsapp.com"
             | "whatsapp.net"
     )
+}
+
+/// Returns true when `host` is a WhatsApp chat signaling host (`e1..e16.whatsapp.net`,
+/// `g.whatsapp.net`, or `chat.cdn.whatsapp.net`) that supports Jabber/Noise fallback on port `5222`.
+pub fn is_whatsapp_chat_host(host: &str) -> bool {
+    let norm = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    if norm == "g.whatsapp.net" || norm == "chat.cdn.whatsapp.net" {
+        return true;
+    }
+    if let Some(sub) = norm.strip_suffix(".whatsapp.net") {
+        if let Some(num) = sub.strip_prefix('e') {
+            return !num.is_empty() && num.bytes().all(|b| b.is_ascii_digit());
+        }
+    }
+    false
+}
+
+/// Returns ordered fallback socket addresses for WhatsApp chat hosts, prioritizing port `5222`
+/// on `target_ip` (when `current_port != 5222`) followed by alternate-`/16` VIPs on ports `5222`/`443`.
+pub fn whatsapp_chat_fallback_addrs(target_ip: IpAddr, current_port: u16) -> Vec<SocketAddr> {
+    let mut addrs = Vec::with_capacity(10);
+    if current_port != 5222 && !is_private_or_lan_ip(target_ip) {
+        addrs.push(SocketAddr::new(target_ip, 5222));
+    }
+    for &ip in &STATIC_WA_MMX_FALLBACK_IPS {
+        if is_same_whatsapp_blocked_prefix(ip, target_ip) {
+            continue;
+        }
+        let port = if current_port == 443 { 5222 } else { 443 };
+        let candidate = SocketAddr::new(ip, port);
+        if !addrs.contains(&candidate) {
+            addrs.push(candidate);
+        }
+    }
+    for &ip in &STATIC_WA_MMX_FALLBACK_IPS {
+        if is_same_whatsapp_blocked_prefix(ip, target_ip) {
+            continue;
+        }
+        let alt_port = if current_port == 443 { 443 } else { 5222 };
+        let candidate = SocketAddr::new(ip, alt_port);
+        if !addrs.contains(&candidate) {
+            addrs.push(candidate);
+        }
+    }
+    addrs
 }
 
 /// Returns true when two IP addresses fall in the same IPv4 `/16` or IPv6 `/48` prefix.
@@ -148,7 +205,7 @@ async fn resolve_whatsapp_vip_pool(
     } else {
         doh_endpoints
             .iter()
-            .take(3)
+            .take(5)
             .map(|(sa, h, p)| (*sa, (*h).to_string(), (*p).to_string()))
             .collect()
     };
@@ -157,7 +214,8 @@ async fn resolve_whatsapp_vip_pool(
     let tls = TlsClientProfile::default();
     let mut set = JoinSet::new();
 
-    for (doh_sa, doh_host, doh_path) in doh_list {
+    for (doh_sa, doh_host, doh_path) in &doh_list {
+        let doh_sa = *doh_sa;
         for seed in WA_MMX_SEED_HOSTS {
             for qtype in [1u16, 28u16] {
                 let Ok(query) = build_dns_query(0x7d29, seed, qtype) else {
@@ -169,7 +227,7 @@ async fn resolve_whatsapp_vip_pool(
                 let prot_c = Arc::clone(protector);
                 set.spawn(async move {
                     let mut out = Vec::with_capacity(4);
-                    if let Ok(resp) = resolve_dns_doh(
+                    if let Ok(resp) = resolve_dns_doh_with_desync_fallback(
                         doh_sa,
                         &doh_host_c,
                         &doh_path_c,
@@ -202,6 +260,11 @@ async fn resolve_whatsapp_vip_pool(
                     merged.push(ip);
                 }
             }
+        }
+    }
+    for ip in STATIC_WA_MMX_FALLBACK_IPS {
+        if !merged.contains(&ip) {
+            merged.push(ip);
         }
     }
     prioritize_distinct_prefix_ips(merged, &[], 12)
@@ -568,5 +631,23 @@ mod tests {
         drop(stream);
         assert!(accept_task.await?.is_ok());
         Ok(())
+    }
+
+    #[test]
+    fn whatsapp_chat_host_filter_and_fallback_addrs_work() {
+        assert!(is_whatsapp_chat_host("e1.whatsapp.net"));
+        assert!(is_whatsapp_chat_host("e16.whatsapp.net."));
+        assert!(is_whatsapp_chat_host("g.whatsapp.net"));
+        assert!(is_whatsapp_chat_host("chat.cdn.whatsapp.net"));
+        assert!(!is_whatsapp_chat_host("mmx-ds.cdn.whatsapp.net"));
+        assert!(!is_whatsapp_chat_host("web.whatsapp.com"));
+        assert!(!is_whatsapp_chat_host("eabc.whatsapp.net"));
+
+        let blocked = IpAddr::V4(Ipv4Addr::new(157, 240, 0, 60));
+        let addrs = whatsapp_chat_fallback_addrs(blocked, 443);
+        assert_eq!(addrs[0], SocketAddr::new(blocked, 5222));
+        assert!(addrs
+            .iter()
+            .any(|a| !is_same_whatsapp_blocked_prefix(a.ip(), blocked)));
     }
 }

@@ -33,6 +33,8 @@ object BootfiErrorTranslator {
         }
         if (!isRussian) {
             return when {
+                text == "carrier_foreign_ip_restricted" ->
+                    "Carrier blocks foreign IPs (domestic network reachable; allowlist mode detected)"
                 text == "all_services_blocked" -> "All target services are unreachable"
                 text.startsWith("partial:") -> {
                     val ratio = text.removePrefix("partial:").trim()
@@ -44,6 +46,8 @@ object BootfiErrorTranslator {
 
         // Exact & structured error codes from Rust JNI / Updater / Parsers / VpnService
         return when {
+            text == "carrier_foreign_ip_restricted" ->
+                "Мобильный оператор блокирует зарубежные IP (внутренняя сеть доступна — режим «белых списков»)"
             text == "cancelled" -> "Поиск остановлен пользователем"
             text == "all_services_blocked" -> "Все целевые сервисы заблокированы сетью"
             text.startsWith("partial:") -> {

@@ -456,6 +456,8 @@
     <string name="autotune_action_stop">Stop search</string>
     <string name="autotune_badge_partial">Partial</string>
     <string name="autotune_phase_partial_fmt">Partial bypass (%1$s · %2$s)</string>
+    <string name="autotune_badge_ip_block">IP block</string>
+    <string name="autotune_phase_ip_block_fmt">IP-level restriction (%1$s)</string>
     <string name="autotune_stage_doh">Stage 1/4 · Protected DoH &amp; base link</string>
     <string name="autotune_stage_direct">Stage 2/4 · Direct TCP/TLS &amp; WS check</string>
     <string name="autotune_stage_wave1">Stage 3/4 · Core strategies (Wave 1)</string>
@@ -485,6 +487,11 @@
     <string name="home_tg_ip_block_title">Carrier blocked Telegram IPs (ip_block)</string>
     <string name="home_tg_ip_block_body">Your mobile operator drops direct Telegram subnets on L3. Set up a free 1-minute Cloudflare Worker in Telegram WS Relay so Telegram rides the working Cloudflare path.</string>
     <string name="home_tg_ip_block_action">Set up Relay</string>
+    <string name="home_all_ip_block_title">Mobile carrier is filtering foreign IPs (ip_block)</string>
+    <string name="home_all_ip_block_body">Direct foreign IP subnets are dropped on L3. Enable CF Proxy (WS/80) in 1 tap to reach Telegram via open Cloudflare clean edges, or use an external node in Connections if your carrier is in strict allowlist mode.</string>
+    <string name="home_tg_cf_proxy_title">Carrier blocked direct Telegram IPs</string>
+    <string name="home_tg_cf_proxy_body">Enable built-in Cloudflare Proxy (WS/80 &amp; alt ports) in 1 tap so Telegram connects through reachable Cloudflare Anycast edges.</string>
+    <string name="home_cf_proxy_enable_action">Enable CF Proxy (WS/80)</string>
     <string name="net_tg_cf_proxy_title">Cloudflare Proxy (Telegram)</string>
     <string name="net_tg_cf_proxy_enable">Automatic Cloudflare Proxy pool</string>
     <string name="net_tg_cf_proxy_enable_sub">Zero-config Telegram fallback through Cloudflare Anycast when the mobile carrier blocks Telegram IP subnets</string>

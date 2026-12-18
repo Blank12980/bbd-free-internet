@@ -1044,6 +1044,19 @@ class BootfiVpnService : VpnService() {
                 }
                 val netKey = NetworkStrategyKey.fromNetworkState(net.transport, net.dnsServers)
                 val nowMs = System.currentTimeMillis()
+                val nowMono = SystemClock.elapsedRealtime()
+                val profile = loadNormalizedReadyProfile()
+                val suppressedByRegistry = netKey != null && profile != null &&
+                    partialCooldownRegistry.activeEntry(
+                        NetworkPartialCooldownRegistry.Key(netKey, profile.profileId, profile.revision, consents.consentRevision),
+                        nowMono,
+                    ) != null
+                val suppressedByScheduler = synchronized(schedulerLock) {
+                    nowMono < schedulerState.partialSuppressUntilMonoMs
+                }
+                if (suppressedByRegistry || suppressedByScheduler) {
+                    continue
+                }
                 val learned = loadLearnedForNetwork(netKey, consents, nowMs)
                 val needsRecovery = synchronized(schedulerLock) {
                     !schedulerState.retryScheduled && (schedulerState.retriesInWindow > 0 ||
@@ -1447,6 +1460,15 @@ class BootfiVpnService : VpnService() {
             AutonomousStrategyPlanner.coversActiveServices(learned, profile)
         val isManualMode = controlMode == StrategyControlMode.MANUAL
         val context = buildAutoTuneContext(profile, consents, net)
+        val cooldownKey = netKey?.let {
+            NetworkPartialCooldownRegistry.Key(it, profile.profileId, profile.revision, consents.consentRevision)
+        }
+        val activeCooldown = cooldownKey?.let { partialCooldownRegistry.activeEntry(it, SystemClock.elapsedRealtime()) }
+        val knownBlocked = activeCooldown?.blockedCategories.orEmpty() +
+            AutonomousStrategyPlanner.blockedCategoriesFromStatuses(learned?.serviceStatuses.orEmpty())
+        synchronized(runtimeHealthLock) {
+            runtimeHealth.setKnownBlocked(context, knownBlocked)
+        }
         val event = SchedulerEvent.SignalEvaluate(
             reason = if (forceProbe) "manual_force_probe" else "evaluate",
             context = context,
@@ -1457,6 +1479,8 @@ class BootfiVpnService : VpnService() {
             isManualMode = isManualMode,
             isOneShotManual = forceProbe,
             isMetered = net.isMetered,
+            externalCooldownUntilMonoMs = activeCooldown?.suppressUntilMonoMs ?: 0L,
+            initialPartialStreak = activeCooldown?.consecutivePartialCount ?: 0,
         )
 
         val (nextState, _) = dispatchScheduler(event)
@@ -1553,7 +1577,31 @@ class BootfiVpnService : VpnService() {
                 if (effects.any { it is SchedulerEffect.DropStaleResult } || mySeq != autoTuneSeq.get()) return@launch
 
                 val publish = effects.any { it is SchedulerEffect.PublishOutcome }
-                if (publish) synchronized(runtimeHealthLock) { runtimeHealth.onApplied(launch.context) }
+                if (publish) {
+                    val blockedCats = AutonomousStrategyPlanner.blockedCategoriesFromReport(result.report)
+                    synchronized(runtimeHealthLock) {
+                        runtimeHealth.onApplied(launch.context)
+                        runtimeHealth.setKnownBlocked(launch.context, blockedCats)
+                    }
+                    if (netKey != null) {
+                        val cooldownKey = NetworkPartialCooldownRegistry.Key(
+                            netKey,
+                            profile.profileId,
+                            profile.revision,
+                            consents.consentRevision,
+                        )
+                        if (nextState.phase == AutoTunePhase.PARTIAL && nextState.partialSuppressUntilMonoMs > 0L) {
+                            partialCooldownRegistry.recordPartial(
+                                cooldownKey,
+                                nextState.partialSuppressUntilMonoMs,
+                                nextState.consecutivePartialCount,
+                                blockedCats,
+                            )
+                        } else if (nextState.phase == AutoTunePhase.APPLIED) {
+                            partialCooldownRegistry.clear(cooldownKey)
+                        }
+                    }
+                }
                 if (publish && updated != null) {
                     if (netKey != null) saveLearnedStrategy(netKey, updated, consents.rememberNetworkStrategies)
                     val newAddressOrder = updated.preferredAddresses != currentAutoOverlay?.preferredAddresses.orEmpty()
@@ -2003,6 +2051,7 @@ class BootfiVpnService : VpnService() {
         private const val NOTIFICATION_ID = 1001
 
         private val uiSubscriberCount = AtomicInteger(0)
+        internal val partialCooldownRegistry = NetworkPartialCooldownRegistry()
 
         fun registerUiSubscriber() {
             uiSubscriberCount.incrementAndGet()

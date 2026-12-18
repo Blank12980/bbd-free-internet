@@ -456,6 +456,8 @@
     <string name="autotune_action_stop">Остановить</string>
     <string name="autotune_badge_partial">Частично</string>
     <string name="autotune_phase_partial_fmt">Частичный доступ (%1$s · %2$s)</string>
+    <string name="autotune_badge_ip_block">IP-блок</string>
+    <string name="autotune_phase_ip_block_fmt">Блокировка по IP (%1$s)</string>
     <string name="autotune_stage_doh">Этап 1/4 · Защищённый DoH и канал</string>
     <string name="autotune_stage_direct">Этап 2/4 · Прямая проверка TCP/TLS и WS</string>
     <string name="autotune_stage_wave1">Этап 3/4 · Базовые стратегии (Волна 1)</string>
@@ -485,6 +487,11 @@
     <string name="home_tg_ip_block_title">Оператор заблокировал IP Telegram (ip_block)</string>
     <string name="home_tg_ip_block_body">Мобильная сеть отбрасывает прямые подсети Telegram на уровне L3. Настройте бесплатный Cloudflare Worker за 1 минуту — трафик пойдёт через доступный канал Cloudflare.</string>
     <string name="home_tg_ip_block_action">Настроить Relay</string>
+    <string name="home_all_ip_block_title">Оператор фильтрует зарубежные IP (ip_block)</string>
+    <string name="home_all_ip_block_body">Прямые зарубежные подсети не отвечают на уровне L3. Включите CF Proxy (WS/80) в один тап, чтобы Telegram работал через чистые edge-IP Cloudflare, либо выберите внешний узел во вкладке «Узлы», если оператор включил жёсткие белые списки.</string>
+    <string name="home_tg_cf_proxy_title">Оператор блокирует прямые IP Telegram</string>
+    <string name="home_tg_cf_proxy_body">Включите встроенный Cloudflare Proxy (WS/80 и альт. порты) в один тап — Telegram пойдёт через доступные чистые IP Cloudflare.</string>
+    <string name="home_cf_proxy_enable_action">Включить CF Proxy (WS/80)</string>
     <string name="net_tg_cf_proxy_title">Cloudflare Proxy (Telegram)</string>
     <string name="net_tg_cf_proxy_enable">Автоматический пул Cloudflare Proxy</string>
     <string name="net_tg_cf_proxy_enable_sub">Резервный маршрут для Telegram через Cloudflare Anycast без настройки при блокировке подсетей Telegram оператором</string>
