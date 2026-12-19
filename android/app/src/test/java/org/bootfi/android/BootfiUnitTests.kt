@@ -1721,4 +1721,219 @@ class BootfiUnitTests {
         )
         assertTrue(granted.nodes.all { it.enabled })
     }
+
+    @Test
+    fun configParsers_importsAmneziaWg31RangesAndCpsAndRejectsOverlaps() {
+        val conf = """
+            [Interface]
+            PrivateKey = AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+            Address = 10.10.0.2/32
+            MTU = 1280
+            Jc = 5
+            Jmin = 40
+            Jmax = 80
+            S1 = 30
+            S2 = 45
+            S3 = 12
+            S4 = 8
+            H1 = 1000-1999
+            H2 = 2000-2999
+            H3 = 3000-3999
+            H4 = 4000-4999
+            I1 = <b 0xc0ffee> <t> <r 8>
+            I2 = <rc 4><rd 2>
+
+            [Peer]
+            PublicKey = BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=
+            Endpoint = vpn.example.com:51820
+            AllowedIPs = 0.0.0.0/0
+        """.trimIndent()
+        val parsed = ConfigParsers.parseWireGuardConf(conf).getOrThrow()
+        val wg = parsed.node.kind as NodeKind.WireGuard
+        val awg = requireNotNull(wg.obfuscation)
+        assertEquals(12, awg.s3)
+        assertEquals(8, awg.s4)
+        assertEquals(1000L, awg.h1)
+        assertEquals(1999L, awg.h1Max)
+        assertEquals(4000L, awg.h4)
+        assertEquals(4999L, awg.h4Max)
+        assertEquals("<b 0xc0ffee> <t> <r 8>", awg.i1)
+        assertEquals("<rc 4><rd 2>", awg.i2)
+        assertNull(awg.i3)
+
+        val overlapConf = conf.replace("H2 = 2000-2999", "H2 = 1500-2999")
+        assertTrue(ConfigParsers.parseWireGuardConf(overlapConf).isFailure)
+    }
+
+    @Test
+    fun configParsers_importsVlessRealityAndXhttpAndPreservesLegacyCanonicalJson() {
+        val realityUri =
+            "vless://01020304-0506-0708-090a-0b0c0d0e0f10@203.0.113.5:443?security=reality&pbk=QkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkI&sid=aabbccdd&fp=firefox&sni=cover.example.com&sni_push_out=1&type=xhttp&mode=stream-one&path=%2Fx&host=cdn.example.com#MyReality"
+        val parsed = ConfigParsers.parseProxyUri(realityUri).getOrThrow()
+        val vless = parsed.node.kind as NodeKind.Vless
+        assertEquals("203.0.113.5", vless.host)
+        assertEquals(443, vless.port)
+        assertEquals(NodeKind.VlessTransport.XHTTP, vless.transport)
+        assertEquals(NodeKind.XhttpMode.STREAM_ONE, vless.xhttpMode)
+        assertEquals(NodeKind.TlsFingerprintPreset.FIREFOX, vless.fingerprint)
+        assertTrue(vless.sniPushOut)
+        assertEquals("aabbccdd", vless.realityShortIdHex)
+        assertEquals("cover.example.com", vless.sni)
+        assertEquals("/x", vless.path)
+        assertEquals("cdn.example.com", vless.hostHeader)
+        assertEquals("01020304-0506-0708-090a-0b0c0d0e0f10", parsed.secrets[vless.uuidRef])
+        assertEquals("MyReality", parsed.node.name)
+
+        // Legacy canonical JSON must omit newly added default fields on existing NodeKind types.
+        val wssJson = BootfiJson.encodeToString(
+            NodeKind.serializer(),
+            NodeKind.WssRelay(url = "wss://relay.example.com/ws"),
+        )
+        assertFalse(wssJson.contains("backup_urls"))
+        val xhttpJson = BootfiJson.encodeToString(
+            NodeKind.serializer(),
+            NodeKind.XhttpRelay(url = "https://x.example.com/up"),
+        )
+        assertFalse(xhttpJson.contains("backup_urls"))
+        assertFalse(xhttpJson.contains("http2"))
+        assertFalse(xhttpJson.contains("h2_header_fragmentation"))
+        val poolJson = BootfiJson.encodeToString(
+            NodeKind.serializer(),
+            NodeKind.ProxyPool(sourceUrl = "https://pool.example.com/list.txt"),
+        )
+        assertFalse(poolJson.contains("vless_uuid_ref"))
+
+        // Full Vless round-trip.
+        val round = BootfiJson.decodeFromString(
+            NodeKind.serializer(),
+            BootfiJson.encodeToString(NodeKind.serializer(), vless),
+        )
+        assertEquals(vless, round)
+    }
+
+    @Test
+    fun configParsers_importsWave3Hy2TrustTunnelAndAnyTlsAndRoundTripsWarp() {
+        val hy2 = ConfigParsers.parseProxyUri(
+            "hy2://secret@198.51.100.7:443?sni=edge.example.com&obfs=salamander&obfs-password=salpw&mport=20000-20099&pinsha256=" +
+                "aa".repeat(32) + "#Hy2Node",
+        ).getOrThrow()
+        val hy2k = hy2.node.kind as NodeKind.Hysteria2
+        assertEquals("198.51.100.7", hy2k.host)
+        assertEquals("20000-20099", hy2k.portHopping)
+        assertEquals("secret", hy2.secrets[hy2k.passwordRef])
+        assertEquals("salpw", hy2.secrets[requireNotNull(hy2k.salamanderPasswordRef)])
+        assertEquals(hy2k, BootfiJson.decodeFromString(NodeKind.serializer(), BootfiJson.encodeToString(NodeKind.serializer(), hy2k)))
+
+        val tt = ConfigParsers.parseProxyUri("tt://alice:pass@198.51.100.8:443?proto=http3&sni=tt.example.com#TT").getOrThrow()
+        val ttk = tt.node.kind as NodeKind.TrustTunnel
+        assertEquals(NodeKind.TrustTunnelProtocol.HTTP3, ttk.protocol)
+        assertEquals("alice", ttk.username)
+        assertEquals("pass", tt.secrets[requireNotNull(ttk.passwordRef)])
+
+        val at = ConfigParsers.parseProxyUri("anytls://atpw@198.51.100.9:443?sni=at.example.com&padding=0%3D30-60#AT").getOrThrow()
+        val atk = at.node.kind as NodeKind.AnyTls
+        assertEquals("atpw", at.secrets[atk.passwordRef])
+        assertEquals("0=30-60", atk.paddingScheme)
+
+        val warp = NodeKind.Warp(
+            mode = NodeKind.WarpMode.MASQUE_H3,
+            endpointHost = "162.159.192.1",
+            endpointPort = 443,
+            localIpv4 = "172.16.0.2/32",
+        )
+        assertEquals(warp, BootfiJson.decodeFromString(NodeKind.serializer(), BootfiJson.encodeToString(NodeKind.serializer(), warp)))
+    }
+
+    @Test
+    fun configParsers_importsTurnAndPreservesWave4LegacyCanonicalJson() {
+        val turn = ConfigParsers.parseProxyUri("turns://u1:pw1@turn.example.com:5349?peer=203.0.113.5:51820#MyTURN").getOrThrow()
+        val tk = turn.node.kind as NodeKind.TurnRelay
+        assertEquals(NodeKind.TurnTransport.TLS, tk.transport)
+        assertEquals(5349, tk.port)
+        assertEquals("u1", tk.username)
+        assertEquals("pw1", turn.secrets[tk.passwordRef])
+
+        val legacyXdrive = BootfiJson.encodeToString(
+            NodeKind.serializer(),
+            NodeKind.XdriveRelay(
+                putUrlTemplate = "https://s.example.com/up/{slot}",
+                getUrlTemplate = "https://s.example.com/dn/{slot}",
+            ),
+        )
+        assertFalse(legacyXdrive.contains("storage_mode"))
+        assertFalse(legacyXdrive.contains("s3_region"))
+        assertFalse(legacyXdrive.contains("server_pubkey_hex"))
+
+        val legacyDnst = BootfiJson.encodeToString(
+            NodeKind.serializer(),
+            NodeKind.DnsTunnel(
+                domain = "t.example.com",
+                resolver = "https://1.1.1.1/dns-query",
+                serverPubkeyHex = "cc".repeat(32),
+            ),
+        )
+        assertFalse(legacyDnst.contains("resolvers"))
+        assertFalse(legacyDnst.contains("record_type"))
+        assertFalse(legacyDnst.contains("protocol"))
+
+        val sfu = NodeKind.WebRtcSfu(
+            signalingUrl = "wss://sfu.example.com/rtc",
+            mode = NodeKind.WebRtcSfuMode.LIVE_KIT_WS,
+            peerPubkeyHex = "dd".repeat(32),
+            framePacingMs = 20,
+        )
+        assertEquals(sfu, BootfiJson.decodeFromString(NodeKind.serializer(), BootfiJson.encodeToString(NodeKind.serializer(), sfu)))
+    }
+
+    @Test
+    fun wave5_signedBootstrapUrNetworkAndWasmAbiMode() {
+        val validSig = "ab".repeat(64)
+        val validKey = "cd".repeat(32)
+        val otherKey = "ef".repeat(32)
+        assertFalse(
+            org.bootfi.android.data.SignedBootstrapVerifier.verify("", validSig, listOf(validKey)) { _, _, _ -> true },
+        )
+        assertFalse(
+            org.bootfi.android.data.SignedBootstrapVerifier.verify("ok", "zz".repeat(64), listOf(validKey)) { _, _, _ -> true },
+        )
+        assertFalse(
+            org.bootfi.android.data.SignedBootstrapVerifier.verify("ok", "ab".repeat(32), listOf(validKey)) { _, _, _ -> true },
+        )
+        assertFalse(
+            org.bootfi.android.data.SignedBootstrapVerifier.verify("ok", validSig, listOf("short")) { _, _, _ -> true },
+        )
+        assertTrue(
+            org.bootfi.android.data.SignedBootstrapVerifier.verify("ok", validSig, listOf(otherKey, validKey)) { _, _, pk ->
+                pk == validKey
+            },
+        )
+        assertFalse(
+            org.bootfi.android.data.SignedBootstrapVerifier.verify("ok", validSig, listOf(otherKey)) { _, _, pk ->
+                pk == validKey
+            },
+        )
+
+        assertEquals(
+            org.bootfi.android.data.UrNetworkBridge.Availability.DisabledByConsent,
+            org.bootfi.android.data.UrNetworkBridge.probeAvailability(consentEnabled = false),
+        )
+        assertEquals(
+            org.bootfi.android.data.UrNetworkBridge.Availability.NotBundled,
+            org.bootfi.android.data.UrNetworkBridge.probeAvailability(consentEnabled = true),
+        )
+
+        val defaultWasm = NodeKind.WasmTransport(
+            upstreamUrl = "wss://water.example.com/ws",
+            moduleBase64 = "AGFzbQEAAAA=",
+            signatureHex = "aa".repeat(64),
+            trustedSignerPubkeysHex = listOf("bb".repeat(32)),
+        )
+        val defaultJson = BootfiJson.encodeToString(NodeKind.serializer(), defaultWasm)
+        assertFalse(defaultJson.contains("abi_mode"))
+
+        val waterV1 = defaultWasm.copy(abiMode = NodeKind.WasmAbiMode.WATER_V1)
+        val waterJson = BootfiJson.encodeToString(NodeKind.serializer(), waterV1)
+        assertTrue(waterJson.contains("\"abi_mode\":\"water_v1\""))
+        assertEquals(waterV1, BootfiJson.decodeFromString(NodeKind.serializer(), waterJson))
+    }
 }

@@ -24,6 +24,8 @@ data class PrivacyConsentState(
     val allowSignedWasmTransports: Boolean = false,
     val allowExternalProxyScrapers: Boolean = false,
     val allowDnsTunneling: Boolean = false,
+    val allowUnifiedPushBootstrap: Boolean = false,
+    val allowExternalUrnetworkSdk: Boolean = false,
     val rememberNetworkStrategies: Boolean = false,
     val historyRetention: HistoryRetentionPolicy = HistoryRetentionPolicy.SESSION_ONLY,
     val consentRevision: Long = 1L,
@@ -37,5 +39,7 @@ data class PrivacyConsentState(
             allowExternalCfProxyRelay ||
             allowSignedWasmTransports ||
             allowExternalProxyScrapers ||
-            allowDnsTunneling
+            allowDnsTunneling ||
+            allowUnifiedPushBootstrap ||
+            allowExternalUrnetworkSdk
 }

@@ -518,6 +518,7 @@ struct SessionState {
     desync_cache: Arc<DesyncStrategyCache>,
     tg_ws_cache: Arc<TelegramWsFailCache>,
     gfe_cache: Arc<RuntimeVipFailover>,
+    proxy_pool_caches: Arc<Mutex<HashMap<NodeId, Arc<bootfi_transport::ProxyIpPoolCache>>>>,
     storm_sampler: IngressStormSampler<DecisionReason>,
     events: EventRingBuffer,
     blocked_flows: u64,
@@ -540,6 +541,14 @@ struct SessionState {
     clock: Arc<dyn Clock>,
     telemetry_tx: mpsc::Sender<TelemetryMsg>,
     tun_out_tx: mpsc::Sender<Vec<u8>>,
+}
+
+fn node_as_wg_config(kind: &NodeKind) -> Option<bootfi_model::WireGuardConfig> {
+    match kind {
+        NodeKind::WireGuard(wg) => Some(wg.clone()),
+        NodeKind::Warp(w) => w.as_wireguard_config(),
+        _ => None,
+    }
 }
 
 impl SessionState {
@@ -574,6 +583,13 @@ impl SessionState {
                         | NodeKind::WasmTransport(_)
                         | NodeKind::ProxyPool(_)
                         | NodeKind::DnsTunnel(_)
+                        | NodeKind::Vless(_)
+                        | NodeKind::Hysteria2(_)
+                        | NodeKind::Warp(_)
+                        | NodeKind::TrustTunnel(_)
+                        | NodeKind::AnyTls(_)
+                        | NodeKind::TurnRelay(_)
+                        | NodeKind::WebRtcSfu(_)
                 )
         })
     }
@@ -918,7 +934,7 @@ impl SessionState {
         // 4a-bis. Intercept TCP DNS queries on port 53 (both TUN sinks and explicit non-WG DNS IPs).
         if flow_key.is_dns_port()
             && flow_key.proto == TransportProto::Tcp
-            && (ctx.is_tun_dns || !matches!(node_cfg.kind, NodeKind::WireGuard(_)))
+            && (ctx.is_tun_dns || node_as_wg_config(&node_cfg.kind).is_none())
         {
             let Some((to_up_rx, from_up_tx)) =
                 self.netstack.open_flow(flow_key.clone(), node_id.clone())
@@ -999,7 +1015,7 @@ impl SessionState {
         let effective_node_id = effective_node_cfg.id.clone();
 
         // 4b. WireGuard IP-tunnel fast path (bypasses smoltcp TCP reassembly).
-        if let NodeKind::WireGuard(_) = &effective_node_cfg.kind {
+        if node_as_wg_config(&effective_node_cfg.kind).is_some() {
             if self.wg_flows.len() >= self.max_flows {
                 self.evict_stale_wg_flows(now_ms);
             }
@@ -1104,7 +1120,7 @@ impl SessionState {
         }
         for (cid, eff_fam) in ordered_candidates.into_iter().take(2) {
             if let Some(cfg) = self.node_by_id(&cid).cloned() {
-                if !matches!(cfg.kind, NodeKind::WireGuard(_))
+                if node_as_wg_config(&cfg.kind).is_none()
                     && !candidate_configs.iter().any(|(c, _)| c.id == cfg.id)
                 {
                     candidate_configs.push((cfg, eff_fam));
@@ -1158,7 +1174,7 @@ impl SessionState {
         if self.wg_tunnels.contains_key(&node.id) {
             return Ok(());
         }
-        let NodeKind::WireGuard(ref wg_cfg) = node.kind else {
+        let Some(wg_cfg) = node_as_wg_config(&node.kind) else {
             return Err(DecisionReason::MandatoryNodeUnavailable);
         };
         let endpoint = resolve_host_port(
@@ -1171,8 +1187,9 @@ impl SessionState {
         .await
         .ok_or(DecisionReason::MandatoryNodeUnavailable)?;
 
-        let tunnel = WireGuardTunnel::new(wg_cfg, &self.secrets, endpoint, self.protector.as_ref())
-            .map_err(|_| DecisionReason::MandatoryNodeUnavailable)?;
+        let tunnel =
+            WireGuardTunnel::new(&wg_cfg, &self.secrets, endpoint, self.protector.as_ref())
+                .map_err(|_| DecisionReason::MandatoryNodeUnavailable)?;
 
         let tun_arc = Arc::new(tunnel);
         let _ = tun_arc.send_handshake_initiation().await;
@@ -1336,7 +1353,7 @@ impl SessionState {
         }
 
         // WireGuard DNS traverses inside the encrypted WireGuard tunnel directly.
-        if let NodeKind::WireGuard(_) = &eff_node.kind {
+        if node_as_wg_config(&eff_node.kind).is_some() {
             if self.ensure_wg_tunnel(&eff_node).await.is_err() {
                 if let Some(err_pkt) = build_dns_error_response(&query, 2) {
                     self.send_udp_reply_to_tun(dns_dst, client_src, &err_pkt);
@@ -1646,6 +1663,13 @@ impl SessionState {
                     | NodeKind::WasmTransport(_)
                     | NodeKind::ProxyPool(_)
                     | NodeKind::DnsTunnel(_)
+                    | NodeKind::Vless(_)
+                    | NodeKind::Hysteria2(_)
+                    | NodeKind::Warp(_)
+                    | NodeKind::TrustTunnel(_)
+                    | NodeKind::AnyTls(_)
+                    | NodeKind::TurnRelay(_)
+                    | NodeKind::WebRtcSfu(_)
             ) {
                 self.tunnel_up_bytes = self.tunnel_up_bytes.saturating_add(init_len);
             } else {
@@ -1730,6 +1754,259 @@ impl SessionState {
                             }
                         }
                     }
+                }
+                NodeKind::TurnRelay(tr) => {
+                    let result = async {
+                        let pw = secrets
+                            .get(&tr.password_ref)
+                            .ok_or_else(|| TransportError::Auth("Missing TURN password".into()))?
+                            .expose();
+                        let alloc = bootfi_transport::allocate_turn_udp(
+                            tr,
+                            pw,
+                            outbound_dst_sa,
+                            timeout,
+                            protector.as_ref(),
+                        )
+                        .await?;
+                        let idle = Duration::from_secs(30);
+                        loop {
+                            tokio::select! {
+                                data = rx.recv() => {
+                                    let Some(data) = data else { break };
+                                    alloc.send_channel(&data).await?;
+                                    up_bytes = up_bytes.saturating_add(data.len() as u64);
+                                }
+                                result = alloc.recv_channel(idle) => {
+                                    let Ok(data) = result else { break };
+                                    timing.observe(start.elapsed().as_millis() as u32);
+                                    let packet = match (tun_dst_sa, client_src) {
+                                        (SocketAddr::V4(s), SocketAddr::V4(d)) => try_build_ipv4_udp_packet(s, d, &data),
+                                        (SocketAddr::V6(s), SocketAddr::V6(d)) => try_build_ipv6_udp_packet(s, d, &data),
+                                        _ => None,
+                                    };
+                                    if let Some(packet) = packet {
+                                        down_bytes = down_bytes.saturating_add(data.len() as u64);
+                                        if !matches!(tokio::time::timeout(timeout, tun_out.send(packet)).await, Ok(Ok(()))) { break; }
+                                    }
+                                }
+                            }
+                        }
+                        Ok::<_, TransportError>(())
+                    }
+                    .await;
+                    failure = result.err().map(|err| err.failure_class());
+                }
+                NodeKind::Hysteria2(h2) if h2.udp_enabled => {
+                    let result = async {
+                        let pw = secrets
+                            .get(&h2.password_ref)
+                            .ok_or_else(|| TransportError::Auth("Missing Hysteria2 password".into()))?
+                            .expose();
+                        let sal = h2
+                            .salamander_password_ref
+                            .as_deref()
+                            .and_then(|r| secrets.get(r))
+                            .map(|s| s.expose());
+                        let tls = bootfi_transport::TlsClientProfile {
+                            extra_roots_pem: roots.to_vec(),
+                            ..bootfi_transport::TlsClientProfile::default()
+                        };
+                        let tunnel = bootfi_transport::connect_hysteria2_udp(
+                            h2,
+                            pw,
+                            sal,
+                            &ProxyTarget::SocketAddr(outbound_dst_sa),
+                            &tls,
+                            timeout,
+                            protector.as_ref(),
+                        )
+                        .await?;
+                        let idle = Duration::from_secs(30);
+                        loop {
+                            tokio::select! {
+                                data = rx.recv() => {
+                                    let Some(data) = data else { break };
+                                    tunnel.send(&data)?;
+                                    up_bytes = up_bytes.saturating_add(data.len() as u64);
+                                }
+                                result = tokio::time::timeout(idle, tunnel.recv()) => {
+                                    let Ok(result) = result else { break };
+                                    let data = result?;
+                                    timing.observe(start.elapsed().as_millis() as u32);
+                                    let packet = match (tun_dst_sa, client_src) {
+                                        (SocketAddr::V4(s), SocketAddr::V4(d)) => try_build_ipv4_udp_packet(s, d, &data),
+                                        (SocketAddr::V6(s), SocketAddr::V6(d)) => try_build_ipv6_udp_packet(s, d, &data),
+                                        _ => None,
+                                    };
+                                    if let Some(packet) = packet {
+                                        down_bytes = down_bytes.saturating_add(data.len() as u64);
+                                        if !matches!(tokio::time::timeout(timeout, tun_out.send(packet)).await, Ok(Ok(()))) { break; }
+                                    }
+                                }
+                            }
+                        }
+                        Ok::<_, TransportError>(())
+                    }
+                    .await;
+                    failure = result.err().map(|err| err.failure_class());
+                }
+                NodeKind::AnyTls(at) if at.udp_enabled => {
+                    let result = async {
+                        let pw = secrets
+                            .get(&at.password_ref)
+                            .ok_or_else(|| TransportError::Auth("Missing AnyTLS password".into()))?
+                            .expose();
+                        let tls = bootfi_transport::TlsClientProfile {
+                            extra_roots_pem: roots.to_vec(),
+                            ..bootfi_transport::TlsClientProfile::default()
+                        };
+                        let mut tunnel = bootfi_transport::connect_anytls_udp(
+                            at,
+                            pw,
+                            &ProxyTarget::SocketAddr(outbound_dst_sa),
+                            &tls,
+                            timeout,
+                            protector.as_ref(),
+                        )
+                        .await?;
+                        let idle = Duration::from_secs(30);
+                        loop {
+                            tokio::select! {
+                                data = rx.recv() => {
+                                    let Some(data) = data else { break };
+                                    tunnel.send(&data).await?;
+                                    up_bytes = up_bytes.saturating_add(data.len() as u64);
+                                }
+                                result = tokio::time::timeout(idle, tunnel.recv()) => {
+                                    let Ok(result) = result else { break };
+                                    let data = result?;
+                                    timing.observe(start.elapsed().as_millis() as u32);
+                                    let packet = match (tun_dst_sa, client_src) {
+                                        (SocketAddr::V4(s), SocketAddr::V4(d)) => try_build_ipv4_udp_packet(s, d, &data),
+                                        (SocketAddr::V6(s), SocketAddr::V6(d)) => try_build_ipv6_udp_packet(s, d, &data),
+                                        _ => None,
+                                    };
+                                    if let Some(packet) = packet {
+                                        down_bytes = down_bytes.saturating_add(data.len() as u64);
+                                        if !matches!(tokio::time::timeout(timeout, tun_out.send(packet)).await, Ok(Ok(()))) { break; }
+                                    }
+                                }
+                            }
+                        }
+                        Ok::<_, TransportError>(())
+                    }
+                    .await;
+                    failure = result.err().map(|err| err.failure_class());
+                }
+                NodeKind::Warp(w)
+                    if w.udp_enabled && w.mode == bootfi_model::WarpMode::MasqueH3 =>
+                {
+                    let result = async {
+                        let ep = resolve_host_port(
+                            &w.endpoint_host,
+                            w.endpoint_port,
+                            w.allow_ipv6,
+                            false,
+                            timeout,
+                        )
+                        .await
+                        .ok_or_else(|| TransportError::Protocol("WARP endpoint unavailable".into()))?;
+                        let tls = bootfi_transport::TlsClientProfile {
+                            extra_roots_pem: roots.to_vec(),
+                            ..bootfi_transport::TlsClientProfile::default()
+                        };
+                        let mut tunnel = bootfi_transport::masque::connect_udp_h3(
+                            ep,
+                            &w.endpoint_host,
+                            outbound_dst_sa,
+                            None,
+                            &tls,
+                            timeout,
+                            protector.as_ref(),
+                        )
+                        .await?;
+                        let idle = Duration::from_secs(30);
+                        loop {
+                            tokio::select! {
+                                data = rx.recv() => {
+                                    let Some(data) = data else { break };
+                                    tunnel.send(&data).await?;
+                                    up_bytes = up_bytes.saturating_add(data.len() as u64);
+                                }
+                                result = tokio::time::timeout(idle, tunnel.recv()) => {
+                                    let Ok(result) = result else { break };
+                                    let data = result?;
+                                    timing.observe(start.elapsed().as_millis() as u32);
+                                    let packet = match (tun_dst_sa, client_src) {
+                                        (SocketAddr::V4(s), SocketAddr::V4(d)) => try_build_ipv4_udp_packet(s, d, &data),
+                                        (SocketAddr::V6(s), SocketAddr::V6(d)) => try_build_ipv6_udp_packet(s, d, &data),
+                                        _ => None,
+                                    };
+                                    if let Some(packet) = packet {
+                                        down_bytes = down_bytes.saturating_add(data.len() as u64);
+                                        if !matches!(tokio::time::timeout(timeout, tun_out.send(packet)).await, Ok(Ok(()))) { break; }
+                                    }
+                                }
+                            }
+                        }
+                        Ok::<_, TransportError>(())
+                    }
+                    .await;
+                    failure = result.err().map(|err| err.failure_class());
+                }
+                NodeKind::Vless(v) if v.udp_enabled => {
+                    let result = async {
+                        let uuid = secrets
+                            .get(&v.uuid_ref)
+                            .ok_or_else(|| TransportError::Auth("Missing VLESS UUID secret".into()))?
+                            .expose();
+                        let tls = bootfi_transport::TlsClientProfile {
+                            extra_roots_pem: roots.to_vec(),
+                            ..bootfi_transport::TlsClientProfile::default()
+                        };
+                        let compat = LocalCompatProfile {
+                            desync_mode: v.desync_mode,
+                            ..LocalCompatProfile::default()
+                        };
+                        let mut tunnel = bootfi_transport::connect_vless_udp(
+                            v,
+                            uuid,
+                            &ProxyTarget::SocketAddr(outbound_dst_sa),
+                            &compat,
+                            &tls,
+                            timeout,
+                            Arc::clone(&protector),
+                        )
+                        .await?;
+                        let idle = Duration::from_secs(30);
+                        loop {
+                            tokio::select! {
+                                data = rx.recv() => {
+                                    let Some(data) = data else { break };
+                                    tunnel.send(&data).await?;
+                                    up_bytes = up_bytes.saturating_add(data.len() as u64);
+                                }
+                                result = tokio::time::timeout(idle, tunnel.recv()) => {
+                                    let Ok(result) = result else { break };
+                                    let data = result?;
+                                    timing.observe(start.elapsed().as_millis() as u32);
+                                    let packet = match (tun_dst_sa, client_src) {
+                                        (SocketAddr::V4(s), SocketAddr::V4(d)) => try_build_ipv4_udp_packet(s, d, &data),
+                                        (SocketAddr::V6(s), SocketAddr::V6(d)) => try_build_ipv6_udp_packet(s, d, &data),
+                                        _ => None,
+                                    };
+                                    if let Some(packet) = packet {
+                                        down_bytes = down_bytes.saturating_add(data.len() as u64);
+                                        if !matches!(tokio::time::timeout(timeout, tun_out.send(packet)).await, Ok(Ok(()))) { break; }
+                                    }
+                                }
+                            }
+                        }
+                        Ok::<_, TransportError>(())
+                    }
+                    .await;
+                    failure = result.err().map(|err| err.failure_class());
                 }
                 NodeKind::HttpsProxy(proxy) if proxy.connect_udp => {
                     let result = async {
@@ -1933,6 +2210,7 @@ impl SessionState {
         let desync_cache = Arc::clone(&self.desync_cache);
         let tg_ws_cache = Arc::clone(&self.tg_ws_cache);
         let gfe_cache = Arc::clone(&self.gfe_cache);
+        let proxy_pool_caches = Arc::clone(&self.proxy_pool_caches);
         let sid = self.session_id;
         let ngen = self.network.generation;
         let pver = self.policy_version;
@@ -2279,7 +2557,14 @@ impl SessionState {
                             desync_mode: pp.desync_mode,
                             ..LocalCompatProfile::default()
                         };
-                        bootfi_transport::connect_proxy_pool_with_options(
+                        let pool_cache = {
+                            let mut map = proxy_pool_caches.lock();
+                            Arc::clone(map.entry(node.id.clone()).or_insert_with(|| {
+                                Arc::new(bootfi_transport::ProxyIpPoolCache::default())
+                            }))
+                        };
+                        bootfi_transport::connect_proxy_pool_cached_with_options(
+                            pool_cache.as_ref(),
                             pp,
                             &dst_sa.ip().to_string(),
                             dst_sa.port(),
@@ -2289,7 +2574,7 @@ impl SessionState {
                             None,
                             None,
                             attempt_timeout,
-                            protector.as_ref(),
+                            Arc::clone(&protector),
                         )
                         .await
                         .map(|(s, _)| UpstreamConn::Dyn(Box::new(s)))
@@ -2316,7 +2601,137 @@ impl SessionState {
                         .await
                         .map(|s| UpstreamConn::Dyn(Box::new(s)))
                     }
-                    NodeKind::WireGuard(_) => Err(TransportError::node_unavailable_stub()),
+                    NodeKind::Vless(v) => {
+                        let uuid_str = secrets
+                            .get(&v.uuid_ref)
+                            .map(|s| s.expose())
+                            .unwrap_or_default();
+                        let tls = TlsClientProfile {
+                            classical_curves_only: false,
+                            extra_roots_pem: extra_roots.clone(),
+                            ..TlsClientProfile::default()
+                        };
+                        let compat = LocalCompatProfile {
+                            desync_mode: v.desync_mode,
+                            ..LocalCompatProfile::default()
+                        };
+                        let target = ProxyTarget::SocketAddr(dst_sa);
+                        bootfi_transport::connect_vless_stream(
+                            v,
+                            uuid_str,
+                            bootfi_transport::VlessCmd::Tcp,
+                            &target,
+                            None,
+                            &compat,
+                            &tls,
+                            attempt_timeout,
+                            Arc::clone(&protector),
+                        )
+                        .await
+                        .map(|(s, _)| UpstreamConn::Dyn(Box::new(s)))
+                    }
+                    NodeKind::Hysteria2(h2) => {
+                        let pw = secrets
+                            .get(&h2.password_ref)
+                            .map(|s| s.expose())
+                            .unwrap_or_default();
+                        let sal = h2
+                            .salamander_password_ref
+                            .as_deref()
+                            .and_then(|r| secrets.get(r))
+                            .map(|s| s.expose());
+                        let tls = TlsClientProfile {
+                            classical_curves_only: false,
+                            extra_roots_pem: extra_roots.clone(),
+                            ..TlsClientProfile::default()
+                        };
+                        let target = ProxyTarget::SocketAddr(dst_sa);
+                        bootfi_transport::connect_hysteria2_tcp(
+                            h2,
+                            pw,
+                            sal,
+                            &target,
+                            &tls,
+                            attempt_timeout,
+                            protector.as_ref(),
+                        )
+                        .await
+                        .map(|s| UpstreamConn::Dyn(Box::new(s)))
+                    }
+                    NodeKind::TrustTunnel(tt) => {
+                        let pw = tt
+                            .password_ref
+                            .as_deref()
+                            .and_then(|r| secrets.get(r))
+                            .map(|s| s.expose());
+                        let tls = TlsClientProfile {
+                            classical_curves_only: false,
+                            extra_roots_pem: extra_roots.clone(),
+                            ..TlsClientProfile::default()
+                        };
+                        let target = ProxyTarget::SocketAddr(dst_sa);
+                        bootfi_transport::connect_trusttunnel(
+                            tt,
+                            pw,
+                            &target,
+                            &tls,
+                            attempt_timeout,
+                            protector.as_ref(),
+                        )
+                        .await
+                        .map(|s| UpstreamConn::Dyn(Box::new(s)))
+                    }
+                    NodeKind::AnyTls(at) => {
+                        let pw = secrets
+                            .get(&at.password_ref)
+                            .map(|s| s.expose())
+                            .unwrap_or_default();
+                        let tls = TlsClientProfile {
+                            classical_curves_only: false,
+                            extra_roots_pem: extra_roots.clone(),
+                            ..TlsClientProfile::default()
+                        };
+                        let target = ProxyTarget::SocketAddr(dst_sa);
+                        bootfi_transport::connect_anytls_tcp(
+                            at,
+                            pw,
+                            &target,
+                            &tls,
+                            attempt_timeout,
+                            protector.as_ref(),
+                        )
+                        .await
+                        .map(|s| UpstreamConn::Dyn(Box::new(s)))
+                    }
+                    NodeKind::WebRtcSfu(sfu) => {
+                        let tok = sfu
+                            .auth_token_ref
+                            .as_deref()
+                            .and_then(|r| secrets.get(r))
+                            .map(|s| s.expose());
+                        let tls = TlsClientProfile {
+                            classical_curves_only: false,
+                            extra_roots_pem: extra_roots.clone(),
+                            ..TlsClientProfile::default()
+                        };
+                        let compat = LocalCompatProfile::default();
+                        let h = dst_sa.ip().to_string();
+                        bootfi_transport::connect_webrtc_sfu(
+                            sfu,
+                            tok,
+                            &h,
+                            dst_sa.port(),
+                            &tls,
+                            &compat,
+                            attempt_timeout,
+                            protector.as_ref(),
+                        )
+                        .await
+                        .map(|s| UpstreamConn::Dyn(Box::new(s)))
+                    }
+                    NodeKind::TurnRelay(_) | NodeKind::Warp(_) | NodeKind::WireGuard(_) => {
+                        Err(TransportError::node_unavailable_stub())
+                    }
                 };
 
                 match conn_res {
@@ -2769,7 +3184,7 @@ impl SessionState {
                         profile.nodes.iter().find(|n| n.id == nid && n.enabled)
                     {
                         let proxy_target = match extracted_domain.as_deref() {
-                            Some(dom) if !matches!(bound_node.kind, NodeKind::WireGuard(_)) => {
+                            Some(dom) if node_as_wg_config(&bound_node.kind).is_none() => {
                                 ProxyTarget::Domain {
                                     host: dom.to_string(),
                                     port: flow_key.dst_port,
@@ -2887,7 +3302,10 @@ impl SessionState {
                     Some(dom)
                         if !matches!(
                             cand.kind,
-                            NodeKind::Direct | NodeKind::LocalCompat(_) | NodeKind::WireGuard(_)
+                            NodeKind::Direct
+                                | NodeKind::LocalCompat(_)
+                                | NodeKind::WireGuard(_)
+                                | NodeKind::Warp(_)
                         ) =>
                     {
                         ProxyTarget::Domain {
@@ -3396,7 +3814,7 @@ async fn connect_external_or_direct(
                 stacked.edge_override,
                 outer_strat,
                 attempt_timeout,
-                protector.as_ref(),
+                Arc::clone(protector),
             )
             .await?;
             Ok(Box::new(s))
@@ -3427,7 +3845,154 @@ async fn connect_external_or_direct(
             .await?;
             Ok(Box::new(s))
         }
-        NodeKind::WireGuard(_) => Err(TransportError::node_unavailable_stub()),
+        NodeKind::Vless(v) => {
+            let uuid = secrets
+                .get(&v.uuid_ref)
+                .ok_or_else(|| TransportError::Auth("Missing VLESS UUID secret".into()))?
+                .expose();
+            let tls = TlsClientProfile {
+                classical_curves_only: false,
+                extra_roots_pem: extra_roots.to_vec(),
+                ..TlsClientProfile::default()
+            };
+            let effective_outer_mode = stacked
+                .outer_desync
+                .filter(|&m| m != TcpDesyncMode::Auto)
+                .unwrap_or(v.desync_mode);
+            let compat = LocalCompatProfile {
+                desync_mode: effective_outer_mode,
+                ..LocalCompatProfile::default()
+            };
+            let (s, _meta) = bootfi_transport::connect_vless_stream(
+                v,
+                uuid,
+                bootfi_transport::VlessCmd::Tcp,
+                target,
+                stacked.edge_override,
+                &compat,
+                &tls,
+                attempt_timeout,
+                Arc::clone(protector),
+            )
+            .await?;
+            Ok(Box::new(s))
+        }
+        NodeKind::Hysteria2(h2) => {
+            let pw = secrets
+                .get(&h2.password_ref)
+                .ok_or_else(|| TransportError::Auth("Missing Hysteria2 password".into()))?
+                .expose();
+            let sal = h2
+                .salamander_password_ref
+                .as_deref()
+                .and_then(|r| secrets.get(r))
+                .map(|s| s.expose());
+            let tls = TlsClientProfile {
+                classical_curves_only: false,
+                extra_roots_pem: extra_roots.to_vec(),
+                ..TlsClientProfile::default()
+            };
+            let s = bootfi_transport::connect_hysteria2_tcp(
+                h2,
+                pw,
+                sal,
+                target,
+                &tls,
+                attempt_timeout,
+                protector.as_ref(),
+            )
+            .await?;
+            Ok(Box::new(s))
+        }
+        NodeKind::TrustTunnel(tt) => {
+            let pw = tt
+                .password_ref
+                .as_deref()
+                .and_then(|r| secrets.get(r))
+                .map(|s| s.expose());
+            let tls = TlsClientProfile {
+                classical_curves_only: false,
+                extra_roots_pem: extra_roots.to_vec(),
+                ..TlsClientProfile::default()
+            };
+            let s = bootfi_transport::connect_trusttunnel(
+                tt,
+                pw,
+                target,
+                &tls,
+                attempt_timeout,
+                protector.as_ref(),
+            )
+            .await?;
+            Ok(Box::new(s))
+        }
+        NodeKind::AnyTls(at) => {
+            let pw = secrets
+                .get(&at.password_ref)
+                .ok_or_else(|| TransportError::Auth("Missing AnyTLS password".into()))?
+                .expose();
+            let tls = TlsClientProfile {
+                classical_curves_only: false,
+                extra_roots_pem: extra_roots.to_vec(),
+                ..TlsClientProfile::default()
+            };
+            let s = bootfi_transport::connect_anytls_tcp(
+                at,
+                pw,
+                target,
+                &tls,
+                attempt_timeout,
+                protector.as_ref(),
+            )
+            .await?;
+            Ok(Box::new(s))
+        }
+        NodeKind::WebRtcSfu(sfu) => {
+            let tok = sfu
+                .auth_token_ref
+                .as_deref()
+                .and_then(|r| secrets.get(r))
+                .map(|s| s.expose());
+            let tls = TlsClientProfile {
+                classical_curves_only: false,
+                extra_roots_pem: extra_roots.to_vec(),
+                ..TlsClientProfile::default()
+            };
+            let compat = LocalCompatProfile::default();
+            let (t_host, t_port) = match target {
+                ProxyTarget::Domain { host, port } => (host.as_str(), *port),
+                ProxyTarget::SocketAddr(sa) => {
+                    let h = sa.ip().to_string();
+                    let s = bootfi_transport::connect_webrtc_sfu(
+                        sfu,
+                        tok,
+                        &h,
+                        sa.port(),
+                        &tls,
+                        &compat,
+                        attempt_timeout,
+                        protector.as_ref(),
+                    )
+                    .await?;
+                    return Ok(Box::new(s));
+                }
+            };
+            let s = bootfi_transport::connect_webrtc_sfu(
+                sfu,
+                tok,
+                t_host,
+                t_port,
+                &tls,
+                &compat,
+                attempt_timeout,
+                protector.as_ref(),
+            )
+            .await?;
+            Ok(Box::new(s))
+        }
+        NodeKind::TurnRelay(_) | NodeKind::Warp(_) | NodeKind::WireGuard(_) => {
+            Err(TransportError::node_unavailable_stub())
+        }
     }
 }
 
@@ -4457,7 +5022,126 @@ async fn resolve_dns_over_node_checked(
             )
             .await
         }
-        NodeKind::XdriveRelay(_)
+        NodeKind::Vless(v) => {
+            let Some(uuid) = secrets.get(&v.uuid_ref).map(|s| s.expose()) else {
+                return DnsResolutionOutcome {
+                    result: Err(TransportError::Auth("Missing VLESS UUID secret".into())),
+                    transport: default_transport,
+                    provider_label: default_label,
+                    using_fallback: false,
+                    fallback_reason: None,
+                };
+            };
+            let compat = LocalCompatProfile {
+                desync_mode: v.desync_mode,
+                ..LocalCompatProfile::default()
+            };
+            resolve_dns_plan_via_proxy(
+                ProxyDnsTransport::Vless {
+                    cfg: v,
+                    uuid,
+                    relay_tls: &tls,
+                    compat,
+                    protector: Arc::clone(&protector),
+                },
+                dns_cfg,
+                query,
+                fallback_dns,
+                &tls,
+                timeout,
+                live_epoch,
+                expected_epoch,
+                prot_ref,
+            )
+            .await
+        }
+        NodeKind::Hysteria2(h2) => {
+            let Some(pw) = secrets.get(&h2.password_ref).map(|s| s.expose()) else {
+                return DnsResolutionOutcome {
+                    result: Err(TransportError::Auth("Missing Hysteria2 password".into())),
+                    transport: default_transport,
+                    provider_label: default_label,
+                    using_fallback: false,
+                    fallback_reason: None,
+                };
+            };
+            let sal = h2
+                .salamander_password_ref
+                .as_deref()
+                .and_then(|r| secrets.get(r))
+                .map(|s| s.expose());
+            resolve_dns_plan_via_proxy(
+                ProxyDnsTransport::Hysteria2 {
+                    cfg: h2,
+                    password: pw,
+                    salamander_password: sal,
+                    relay_tls: &tls,
+                },
+                dns_cfg,
+                query,
+                fallback_dns,
+                &tls,
+                timeout,
+                live_epoch,
+                expected_epoch,
+                prot_ref,
+            )
+            .await
+        }
+        NodeKind::TrustTunnel(tt) => {
+            let pw = tt
+                .password_ref
+                .as_deref()
+                .and_then(|r| secrets.get(r))
+                .map(|s| s.expose());
+            resolve_dns_plan_via_proxy(
+                ProxyDnsTransport::TrustTunnel {
+                    cfg: tt,
+                    password: pw,
+                    relay_tls: &tls,
+                },
+                dns_cfg,
+                query,
+                fallback_dns,
+                &tls,
+                timeout,
+                live_epoch,
+                expected_epoch,
+                prot_ref,
+            )
+            .await
+        }
+        NodeKind::AnyTls(at) => {
+            let Some(pw) = secrets.get(&at.password_ref).map(|s| s.expose()) else {
+                return DnsResolutionOutcome {
+                    result: Err(TransportError::Auth("Missing AnyTLS password".into())),
+                    transport: default_transport,
+                    provider_label: default_label,
+                    using_fallback: false,
+                    fallback_reason: None,
+                };
+            };
+            resolve_dns_plan_via_proxy(
+                ProxyDnsTransport::AnyTls {
+                    cfg: at,
+                    password: pw,
+                    relay_tls: &tls,
+                },
+                dns_cfg,
+                query,
+                fallback_dns,
+                &tls,
+                timeout,
+                live_epoch,
+                expected_epoch,
+                prot_ref,
+            )
+            .await
+        }
+        NodeKind::TurnRelay(_)
+        | NodeKind::WebRtcSfu(_)
+        | NodeKind::Warp(_)
+        | NodeKind::XdriveRelay(_)
         | NodeKind::WasmTransport(_)
         | NodeKind::ProxyPool(_)
         | NodeKind::DnsTunnel(_) => DnsResolutionOutcome {
@@ -4531,13 +5215,42 @@ enum ProxyDnsTransport<'a> {
         compat: LocalCompatProfile,
         protector: SharedProtector,
     },
+    Vless {
+        cfg: &'a bootfi_model::VlessConfig,
+        uuid: &'a str,
+        relay_tls: &'a TlsClientProfile,
+        compat: LocalCompatProfile,
+        protector: SharedProtector,
+    },
+    Hysteria2 {
+        cfg: &'a bootfi_model::Hysteria2Config,
+        password: &'a str,
+        salamander_password: Option<&'a str>,
+        relay_tls: &'a TlsClientProfile,
+    },
+    TrustTunnel {
+        cfg: &'a bootfi_model::TrustTunnelConfig,
+        password: Option<&'a str>,
+        relay_tls: &'a TlsClientProfile,
+    },
+    AnyTls {
+        cfg: &'a bootfi_model::AnyTlsConfig,
+        password: &'a str,
+        relay_tls: &'a TlsClientProfile,
+    },
 }
 
 impl ProxyDnsTransport<'_> {
     fn remote_dns(&self) -> bool {
         match self {
             Self::Socks5 { remote_dns, .. } => *remote_dns,
-            Self::HttpConnect { .. } | Self::WssRelay { .. } | Self::XhttpRelay { .. } => true,
+            Self::HttpConnect { .. }
+            | Self::WssRelay { .. }
+            | Self::XhttpRelay { .. }
+            | Self::Vless { .. }
+            | Self::Hysteria2 { .. }
+            | Self::TrustTunnel { .. }
+            | Self::AnyTls { .. } => true,
         }
     }
 
@@ -4636,6 +5349,67 @@ impl ProxyDnsTransport<'_> {
                     compat,
                     timeout,
                     Arc::clone(protector),
+                )
+                .await?;
+                Ok(Box::new(s))
+            }
+            Self::Vless {
+                cfg,
+                uuid,
+                relay_tls,
+                compat,
+                protector,
+            } => {
+                let (s, _) = bootfi_transport::connect_vless_stream(
+                    cfg,
+                    uuid,
+                    bootfi_transport::VlessCmd::Tcp,
+                    target,
+                    None,
+                    compat,
+                    relay_tls,
+                    timeout,
+                    Arc::clone(protector),
+                )
+                .await?;
+                Ok(Box::new(s))
+            }
+            Self::Hysteria2 {
+                cfg,
+                password,
+                salamander_password,
+                relay_tls,
+            } => {
+                let s = bootfi_transport::connect_hysteria2_tcp(
+                    cfg,
+                    password,
+                    *salamander_password,
+                    target,
+                    relay_tls,
+                    timeout,
+                    protector,
+                )
+                .await?;
+                Ok(Box::new(s))
+            }
+            Self::TrustTunnel {
+                cfg,
+                password,
+                relay_tls,
+            } => {
+                let s = bootfi_transport::connect_trusttunnel(
+                    cfg, *password, target, relay_tls, timeout, protector,
+                )
+                .await?;
+                Ok(Box::new(s))
+            }
+            Self::AnyTls {
+                cfg,
+                password,
+                relay_tls,
+            } => {
+                let s = bootfi_transport::connect_anytls_tcp(
+                    cfg, password, target, relay_tls, timeout, protector,
                 )
                 .await?;
                 Ok(Box::new(s))
@@ -5874,10 +6648,22 @@ async fn continue_local_compat_tcp_with_initial(
         }
         if attempt_plan.len() > 2 {
             let tail = &mut attempt_plan[1..];
-            tail.sort_by_key(|(_, strat_opt)| {
-                strat_opt
-                    .map(|s| desync_cache.family_failure_score(ngen, s))
-                    .unwrap_or(u32::MAX)
+            tail.sort_by(|a, b| {
+                let fa =
+                    a.1.map(|s| desync_cache.family_failure_score(ngen, s))
+                        .unwrap_or(u32::MAX);
+                let fb =
+                    b.1.map(|s| desync_cache.family_failure_score(ngen, s))
+                        .unwrap_or(u32::MAX);
+                fa.cmp(&fb).then_with(|| {
+                    let ua =
+                        a.1.map(|s| desync_cache.ucb1_family_score(ngen, s))
+                            .unwrap_or(f64::NEG_INFINITY);
+                    let ub =
+                        b.1.map(|s| desync_cache.ucb1_family_score(ngen, s))
+                            .unwrap_or(f64::NEG_INFINITY);
+                    ub.total_cmp(&ua)
+                })
             });
         }
         if prefer_direct {
@@ -7007,6 +7793,7 @@ async fn run_session_loop(
         desync_cache: Arc::new(DesyncStrategyCache::default()),
         tg_ws_cache: Arc::new(TelegramWsFailCache::default()),
         gfe_cache: Arc::new(RuntimeVipFailover::default()),
+        proxy_pool_caches: Arc::new(Mutex::new(HashMap::new())),
         storm_sampler: IngressStormSampler::new(),
         events: EventRingBuffer::new(128),
         blocked_flows: 0,
@@ -7071,6 +7858,7 @@ async fn run_session_loop(
                         state.doh_cache.clear();
                         state.domain_ip_cache.clear();
                         state.desync_cache.clear();
+                        state.proxy_pool_caches.lock().clear();
 
                         // Identify changed/disabled nodes and apps whose effective rule changed.
                         let still_enabled: HashSet<NodeId> = state
@@ -7131,6 +7919,28 @@ async fn run_session_loop(
                                     .as_deref()
                                     .is_some_and(|r| changed_secrets.contains(r)),
                                 NodeKind::DnsTunnel(_) => false,
+                                NodeKind::Vless(v) => changed_secrets.contains(&v.uuid_ref),
+                                NodeKind::Hysteria2(h2) => {
+                                    changed_secrets.contains(&h2.password_ref)
+                                        || h2
+                                            .salamander_password_ref
+                                            .as_deref()
+                                            .is_some_and(|r| changed_secrets.contains(r))
+                                }
+                                NodeKind::Warp(w) => w
+                                    .private_key_ref
+                                    .as_deref()
+                                    .is_some_and(|r| changed_secrets.contains(r)),
+                                NodeKind::TrustTunnel(tt) => tt
+                                    .password_ref
+                                    .as_deref()
+                                    .is_some_and(|r| changed_secrets.contains(r)),
+                                NodeKind::AnyTls(at) => changed_secrets.contains(&at.password_ref),
+                                NodeKind::TurnRelay(tr) => changed_secrets.contains(&tr.password_ref),
+                                NodeKind::WebRtcSfu(sfu) => sfu
+                                    .auth_token_ref
+                                    .as_deref()
+                                    .is_some_and(|r| changed_secrets.contains(r)),
                                 NodeKind::Direct | NodeKind::LocalCompat(_) => false,
                             };
                             if uses_changed_secret {
@@ -7220,6 +8030,7 @@ async fn run_session_loop(
                         state.desync_cache.clear();
                         state.tg_ws_cache.clear();
                         state.service_health.clear();
+                        state.proxy_pool_caches.lock().clear();
                         // Tear down WireGuard sockets/flows so endpoints re-resolve & rebind to new link.
                         for (_, entry) in state.wg_tunnels.drain() {
                             entry.shutdown();
@@ -8077,6 +8888,7 @@ mod tests {
             desync_cache: Arc::new(DesyncStrategyCache::default()),
             tg_ws_cache: Arc::new(TelegramWsFailCache::default()),
             gfe_cache: Arc::new(RuntimeVipFailover::default()),
+            proxy_pool_caches: Arc::new(Mutex::new(HashMap::new())),
             storm_sampler: IngressStormSampler::new(),
             events: EventRingBuffer::new(16),
             blocked_flows: 0,
@@ -8141,6 +8953,7 @@ mod tests {
             priority: 10,
             kind: NodeKind::WssRelay(WssRelayConfig {
                 url: "wss://relay.example.com/tunnel".to_string(),
+                backup_urls: Vec::new(),
                 auth_token_ref: None,
                 sni_override: None,
                 allow_ipv6: false,

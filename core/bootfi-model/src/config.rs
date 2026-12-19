@@ -632,12 +632,27 @@ pub enum NodeKind {
     WasmTransport(WasmTransportConfig),
     ProxyPool(ProxyPoolConfig),
     DnsTunnel(DnsTunnelConfig),
+    Vless(VlessConfig),
+    #[serde(rename = "hysteria2")]
+    Hysteria2(Hysteria2Config),
+    Warp(WarpConfig),
+    TrustTunnel(TrustTunnelConfig),
+    AnyTls(AnyTlsConfig),
+    TurnRelay(TurnRelayConfig),
+    WebRtcSfu(WebRtcSfuConfig),
 }
 
 impl NodeKind {
     /// Returns true if this path provides an encrypted tunnel to an external trusted node.
     pub fn is_protected_tunnel(&self) -> bool {
-        matches!(self, Self::WireGuard(_))
+        match self {
+            Self::WireGuard(_) | Self::Hysteria2(_) | Self::Warp(_) | Self::AnyTls(_) => true,
+            Self::TrustTunnel(_) => true,
+            Self::Vless(v) => v.tls || v.reality_public_key_b64.is_some(),
+            Self::TurnRelay(t) => matches!(t.transport, TurnTransport::Tls),
+            Self::WebRtcSfu(s) => s.peer_pubkey_hex.is_some(),
+            _ => false,
+        }
     }
 
     /// Returns true if this path relays traffic through a configured external node (proxy or tunnel).
@@ -957,6 +972,8 @@ pub struct HttpsProxyConfig {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WssRelayConfig {
     pub url: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub backup_urls: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sni_override: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -965,6 +982,240 @@ pub struct WssRelayConfig {
     pub desync_mode: TcpDesyncMode,
     #[serde(default)]
     pub allow_ipv6: bool,
+}
+
+/// TLS ClientHello fingerprint preset for pure-Rust TLS 1.3 / REALITY impersonation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TlsFingerprintPreset {
+    #[default]
+    Default,
+    Firefox,
+    #[serde(rename = "okhttp")]
+    OkHttp,
+    Chrome,
+}
+
+/// Underlying carrier transport for `VLESS` nodes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VlessTransport {
+    #[default]
+    Tcp,
+    Ws,
+    Xhttp,
+}
+
+/// `XHTTP` (`SplitHTTP`) framing mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum XhttpMode {
+    #[default]
+    PacketUp,
+    StreamOne,
+}
+
+/// Native `VLESS` v0 client node supporting `TCP`/`REALITY`, `WS` (EdgeTunnel/CFnew), and `XHTTP` (HTTP/2).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VlessConfig {
+    pub host: String,
+    pub port: u16,
+    pub uuid_ref: SecretRef,
+    #[serde(default)]
+    pub transport: VlessTransport,
+    #[serde(default)]
+    pub xhttp_mode: XhttpMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_header: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub download_url: Option<String>,
+    #[serde(default = "default_true")]
+    pub tls: bool,
+    #[serde(default)]
+    pub sni: String,
+    #[serde(default)]
+    pub fingerprint: TlsFingerprintPreset,
+    #[serde(default)]
+    pub sni_push_out: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reality_public_key_b64: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reality_short_id_hex: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flow: Option<String>,
+    #[serde(default)]
+    pub desync_mode: TcpDesyncMode,
+    #[serde(default = "default_xhttp_xmux_max_connections")]
+    pub xmux_max_connections: u8,
+    #[serde(default = "default_xhttp_xmux_max_requests")]
+    pub xmux_max_requests: u32,
+    #[serde(default)]
+    pub allow_ipv6: bool,
+    #[serde(default = "default_true")]
+    pub udp_enabled: bool,
+}
+
+/// Hysteria2 (HTTP/3 QUIC + optional Salamander BLAKE2b obfuscation + port hopping) node config.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Hysteria2Config {
+    pub host: String,
+    pub port: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port_hopping: Option<String>,
+    pub password_ref: SecretRef,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub salamander_password_ref: Option<SecretRef>,
+    #[serde(default)]
+    pub sni: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pin_sha256_hex: Option<String>,
+    #[serde(default)]
+    pub insecure: bool,
+    #[serde(default)]
+    pub up_mbps: u32,
+    #[serde(default)]
+    pub down_mbps: u32,
+    #[serde(default)]
+    pub allow_ipv6: bool,
+    #[serde(default = "default_true")]
+    pub udp_enabled: bool,
+}
+
+/// Cloudflare WARP tunnel carrier mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WarpMode {
+    #[default]
+    WireGuardAwg,
+    #[serde(rename = "masque_h3")]
+    MasqueH3,
+}
+
+/// Cloudflare WARP / MASQUE (HTTP/3) node config supporting anonymous registration and chaining.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WarpConfig {
+    #[serde(default)]
+    pub mode: WarpMode,
+    pub endpoint_host: String,
+    pub endpoint_port: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub private_key_ref: Option<SecretRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_public_key_b64: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_id_b64: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_ipv4: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_ipv6: Option<String>,
+    #[serde(default = "default_warp_mtu")]
+    pub mtu: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub obfuscation: Option<AmneziaWgConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chain_node_id: Option<NodeId>,
+    #[serde(default)]
+    pub allow_ipv6: bool,
+    #[serde(default = "default_true")]
+    pub udp_enabled: bool,
+}
+
+fn default_warp_mtu() -> u16 {
+    1280
+}
+
+impl WarpConfig {
+    /// Converts a `WarpMode::WireGuardAwg` node into a `WireGuardConfig` when credentials are present.
+    pub fn as_wireguard_config(&self) -> Option<WireGuardConfig> {
+        if self.mode != WarpMode::WireGuardAwg {
+            return None;
+        }
+        let private_key_ref = self.private_key_ref.clone()?;
+        let peer_public_key_b64 = self.peer_public_key_b64.clone()?;
+        if private_key_ref.trim().is_empty() || peer_public_key_b64.trim().is_empty() {
+            return None;
+        }
+        Some(WireGuardConfig {
+            endpoint_host: self.endpoint_host.clone(),
+            endpoint_port: self.endpoint_port,
+            local_ipv4: self.local_ipv4.clone(),
+            local_ipv6: self.local_ipv6.clone(),
+            peer_public_key_b64,
+            private_key_ref,
+            preshared_key_ref: None,
+            allowed_ips: vec!["0.0.0.0/0".to_string(), "::/0".to_string()],
+            keepalive_secs: Some(25),
+            mtu: self.mtu,
+            obfuscation: self.obfuscation.clone(),
+        })
+    }
+}
+
+/// AdGuard TrustTunnel protocol selection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TrustTunnelProtocol {
+    #[default]
+    Auto,
+    #[serde(rename = "http3")]
+    Http3,
+    #[serde(rename = "http2")]
+    Http2,
+}
+
+/// TrustTunnel (HTTP/3 & HTTP/2 `CONNECT` + UDP-over-HTTP) node config.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrustTunnelConfig {
+    pub host: String,
+    pub port: u16,
+    #[serde(default)]
+    pub sni: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub password_ref: Option<SecretRef>,
+    #[serde(default)]
+    pub protocol: TrustTunnelProtocol,
+    #[serde(default)]
+    pub allow_ipv6: bool,
+    #[serde(default = "default_true")]
+    pub udp_enabled: bool,
+}
+
+/// AnyTLS v2 session-multiplexed TLS proxy node config.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AnyTlsConfig {
+    pub host: String,
+    pub port: u16,
+    #[serde(default)]
+    pub sni: String,
+    pub password_ref: SecretRef,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub padding_scheme: Option<String>,
+    #[serde(default = "default_anytls_check_secs")]
+    pub idle_session_check_interval_secs: u32,
+    #[serde(default = "default_anytls_timeout_secs")]
+    pub idle_session_timeout_secs: u32,
+    #[serde(default = "default_anytls_min_idle")]
+    pub min_idle_session: u8,
+    #[serde(default)]
+    pub allow_ipv6: bool,
+    #[serde(default = "default_true")]
+    pub udp_enabled: bool,
+}
+
+fn default_anytls_check_secs() -> u32 {
+    30
+}
+
+fn default_anytls_timeout_secs() -> u32 {
+    30
+}
+
+fn default_anytls_min_idle() -> u8 {
+    1
 }
 
 pub const DEFAULT_XHTTP_MAX_PACKET_UP_BYTES: u32 = 12_288;
@@ -988,6 +1239,8 @@ fn default_xhttp_xmux_max_requests() -> u32 {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct XhttpRelayConfig {
     pub url: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub backup_urls: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub download_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1004,6 +1257,10 @@ pub struct XhttpRelayConfig {
     pub xmux_max_connections: u8,
     #[serde(default = "default_xhttp_xmux_max_requests")]
     pub xmux_max_requests: u32,
+    #[serde(default)]
+    pub http2: bool,
+    #[serde(default)]
+    pub h2_header_fragmentation: bool,
 }
 
 pub const DEFAULT_XDRIVE_SLOT_COUNT: u8 = 8;
@@ -1020,6 +1277,16 @@ fn default_xdrive_max_chunk_bytes() -> u32 {
 
 fn default_xdrive_poll_interval_ms() -> u32 {
     DEFAULT_XDRIVE_POLL_INTERVAL_MS
+}
+
+/// Storage backend mode for `XDRIVE` object-storage relays.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum XdriveStorageMode {
+    #[default]
+    RawTemplate,
+    #[serde(rename = "s3_sigv4")]
+    S3SigV4,
 }
 
 /// Addressless HTTP/object-storage ring-buffer slot relay (`XDRIVE` pattern).
@@ -1043,6 +1310,17 @@ pub struct XdriveRelayConfig {
     pub max_chunk_bytes: u32,
     #[serde(default = "default_xdrive_poll_interval_ms")]
     pub poll_interval_ms: u32,
+    #[serde(default)]
+    pub storage_mode: XdriveStorageMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub s3_region: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub s3_access_key_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub s3_secret_key_ref: Option<SecretRef>,
+    /// Optional 32-byte X25519 public key (64 hex chars) enabling inner E2E `ChaCha20-Poly1305`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_pubkey_hex: Option<String>,
 }
 
 pub const DEFAULT_WASM_MAX_MEMORY_BYTES: u32 = 4 * 1024 * 1024;
@@ -1057,11 +1335,23 @@ fn default_wasm_fuel_per_call() -> u64 {
     DEFAULT_WASM_FUEL_PER_CALL
 }
 
+/// Execution ABI mode for signed `W.A.T.E.R.` WebAssembly transport modules.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WasmAbiMode {
+    /// Zero-import byte-stream transformer (`water_transform_outbound`/`water_transform_inbound`).
+    #[default]
+    ByteFilter,
+    /// Capability-restricted `W.A.T.E.R.` v1 dialer allowing only the 5 `water.*` host imports
+    /// locked to the validated non-private `upstream_url`.
+    WaterV1,
+}
+
 /// Ed25519-signed sandboxed WebAssembly transport node (`W.A.T.E.R.` pattern on `wasmi`).
 /// Requires explicit `allowSignedWasmTransports` consent; unsigned/untrusted modules are rejected.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WasmTransportConfig {
-    /// Upstream `wss://` or `https://` endpoint carrying the transformed stream.
+    /// Upstream `wss://`, `https://`, or `tcp://` endpoint carrying the transformed stream.
     pub upstream_url: String,
     /// Inline base64-encoded `.wasm` binary (<= 2 MiB) signed with an Ed25519 key in `trusted_signer_pubkeys_hex`.
     pub module_base64: String,
@@ -1069,6 +1359,8 @@ pub struct WasmTransportConfig {
     pub signature_hex: String,
     /// Pinned 32-byte Ed25519 signer public keys (64 hex chars each).
     pub trusted_signer_pubkeys_hex: Vec<String>,
+    #[serde(default)]
+    pub abi_mode: WasmAbiMode,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sni_override: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1094,6 +1386,8 @@ pub enum ProxyPoolKind {
     EdgeTunnel,
     /// Generic HTTP CONNECT proxy list (`ip:port` or `host:port`) fetched over HTTPS.
     HttpProxyList,
+    /// Plain-text or Base64 subscription URI list (`vless://`, `hy2://`, `anytls://`, `tt://`, `socks5://`, `https://`).
+    SubscriptionUriList,
 }
 
 pub const DEFAULT_PROXY_POOL_REFRESH_SECS: u32 = 1800;
@@ -1107,7 +1401,7 @@ fn default_proxy_pool_max_entries() -> u16 {
     DEFAULT_PROXY_POOL_MAX_ENTRIES
 }
 
-/// Opt-in HTTPS `ProxyIP` / `EdgeTunnel` / HTTP proxy pool node.
+/// Opt-in HTTPS `ProxyIP` / `EdgeTunnel` / HTTP proxy pool / Subscription node.
 /// Requires explicit `allowExternalProxyScrapers` consent; private/LAN IPs are always rejected.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProxyPoolConfig {
@@ -1115,9 +1409,12 @@ pub struct ProxyPoolConfig {
     pub source_url: String,
     #[serde(default)]
     pub pool_kind: ProxyPoolKind,
-    /// Required for `EdgeTunnel` / `ProxyIp` WSS relaying: `wss://` or `https://` worker endpoint.
+    /// Required for `EdgeTunnel` / `ProxyIp` WSS/VLESS relaying: `wss://` or `https://` worker endpoint.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worker_url: Option<String>,
+    /// Optional VLESS UUID secret reference enabling native `VLESS-over-WS` for `EdgeTunnel` workers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vless_uuid_ref: Option<SecretRef>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sni_override: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1140,6 +1437,80 @@ pub enum DnsTunnelTransport {
     Doh,
     Dot,
     Udp,
+    Tcp,
+}
+
+/// DNS record type used to carry tunnel downlink payloads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DnsTunnelRecordType {
+    #[default]
+    Txt,
+    #[serde(rename = "https_svc")]
+    HttpsSvc,
+    Aaaa,
+}
+
+/// Framing protocol mode for DNS tunnels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DnsTunnelProtocol {
+    #[default]
+    BootfiArq,
+    DnsttCompat,
+}
+
+/// Transport protocol for RFC 5766/8656 TURN relay nodes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TurnTransport {
+    #[default]
+    Udp,
+    Tcp,
+    Tls,
+}
+
+/// Pure-Rust RFC 5389/5766/8656 TURN relay node config.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnRelayConfig {
+    pub host: String,
+    pub port: u16,
+    #[serde(default)]
+    pub transport: TurnTransport,
+    #[serde(default)]
+    pub sni: String,
+    pub username: String,
+    pub password_ref: SecretRef,
+    pub peer_addr: String,
+    #[serde(default)]
+    pub allow_ipv6: bool,
+}
+
+/// Signaling mode for WebRTC-style SFU DataChannel relay nodes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WebRtcSfuMode {
+    #[default]
+    LiveKitWs,
+    GenericWebSocket,
+}
+
+/// Pure-Rust WebRTC-style SFU DataChannel relay node config.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebRtcSfuConfig {
+    pub signaling_url: String,
+    #[serde(default)]
+    pub mode: WebRtcSfuMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sni_override: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_token_ref: Option<SecretRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_pubkey_hex: Option<String>,
+    #[serde(default)]
+    pub frame_pacing_ms: u32,
+    #[serde(default)]
+    pub allow_ipv6: bool,
 }
 
 pub const DEFAULT_DNS_TUNNEL_MAX_LABEL_BYTES: u8 = 63;
@@ -1181,6 +1552,13 @@ pub struct DnsTunnelConfig {
     pub desync_mode: TcpDesyncMode,
     #[serde(default)]
     pub allow_ipv6: bool,
+    /// Optional multi-resolver pool rotated on timeout/loss.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub resolvers: Vec<String>,
+    #[serde(default)]
+    pub record_type: DnsTunnelRecordType,
+    #[serde(default)]
+    pub protocol: DnsTunnelProtocol,
 }
 
 /// Backup DoH / fallback policy for encrypted DNS (`B06`, `D5`).

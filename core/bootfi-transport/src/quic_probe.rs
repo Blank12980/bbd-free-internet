@@ -28,6 +28,78 @@ fn crypto_frame(data: &[u8]) -> Vec<u8> {
     out
 }
 
+/// Splits a TLS ClientHello into two out-of-order QUIC CRYPTO frames `(second_high_offset, first_zero_offset)`.
+pub fn build_ooo_crypto_initial_frames(hello: &[u8]) -> (Vec<u8>, Vec<u8>) {
+    let mid = (hello.len() / 2).max(1).min(hello.len());
+    let mut first = vec![6, 0];
+    put(&mut first, mid as u32);
+    first.extend_from_slice(&hello[..mid]);
+
+    let mut second = vec![6];
+    put(&mut second, mid as u32);
+    put(&mut second, (hello.len() - mid) as u32);
+    second.extend_from_slice(&hello[mid..]);
+    (second, first)
+}
+
+/// Sends a QUIC Initial ClientHello split into two out-of-order CRYPTO frames over a protected
+/// UDP socket and reports whether the peer replies to the reordered handshake probe.
+pub async fn probe_quic_ooo_crypto(
+    host: &str,
+    ip: IpAddr,
+    version: Version,
+    protector: &dyn SocketProtector,
+) -> bool {
+    let attempt = async {
+        let bind = if ip.is_ipv4() {
+            SocketAddr::from(([0; 4], 0))
+        } else {
+            SocketAddr::from(([0; 16], 0))
+        };
+        let sock = bind_udp_protected(bind, protector).ok()?;
+        sock.connect(SocketAddr::new(ip, 443)).await.ok()?;
+        let original: [u8; 8] = rand::random();
+        let local: [u8; 8] = rand::random();
+        let mut params = vec![
+            4, 4, 0x80, 1, 0, 0, 5, 4, 0x80, 0, 0x80, 0, 7, 2, 0x60, 0, 9, 1, 3, 12, 0, 15, 8,
+        ];
+        params.extend_from_slice(&local);
+        let config = build_tls_client_config(&TlsClientProfile::default()).ok()?;
+        let mut conn = ClientConnection::new_with_alpn(
+            config,
+            version,
+            host.to_owned().try_into().ok()?,
+            params,
+            vec![b"h3".to_vec()],
+        )
+        .ok()?;
+        let mut hello = Vec::new();
+        if conn.write_hs(&mut hello).is_some() || hello.len() < 4 {
+            return None;
+        }
+        let keys = initial_keys(&original, version, Side::Client)?;
+        let (second_crypto, first_crypto) = build_ooo_crypto_initial_frames(&hello);
+        let hdr = Header {
+            src: &local,
+            dst: &original,
+            version,
+            level: Level::Initial,
+        };
+        let pkt_hi = hdr.seal(&keys.local, 0, second_crypto)?;
+        let pkt_lo = hdr.seal(&keys.local, 1, first_crypto)?;
+        sock.send(&pkt_hi).await.ok()?;
+        tokio::time::sleep(Duration::from_millis(12)).await;
+        sock.send(&pkt_lo).await.ok()?;
+        let mut buf = [0u8; 2048];
+        let n = sock.recv(&mut buf).await.ok()?;
+        Some(n > 0)
+    };
+    matches!(
+        tokio::time::timeout(Duration::from_millis(1200), attempt).await,
+        Ok(Some(true))
+    )
+}
+
 // RFC 9114 and 9204. No dynamic table, no cookies or credentials, one HEAD / on stream 0.
 fn head(host: &str) -> Option<Vec<u8>> {
     if host.len() > 253 || !host.is_ascii() {
@@ -274,10 +346,13 @@ pub(super) async fn compare(
     ip: IpAddr,
     protector: &dyn SocketProtector,
 ) -> Vec<QuicEvidence> {
-    let (v1, v2) = tokio::join!(
+    let (mut v1, v2) = tokio::join!(
         probe(host, ip, Version::V1, protector),
         probe(host, ip, Version::V2, protector)
     );
+    if v1.verified_ms.is_none() && !v1.udp_reply {
+        v1.ooo_crypto_ok = Some(probe_quic_ooo_crypto(host, ip, Version::V1, protector).await);
+    }
     vec![v1, v2]
 }
 
@@ -327,5 +402,17 @@ mod tests {
         assert_eq!(status(&[1, 3, 0, 0, 0xd9]), Some(200));
         assert_eq!(status(&[1, 3, 0, 0, 0xdc]), Some(503));
         assert_eq!(status(&[1, 4, 0, 0, 0xd9]), None);
+    }
+
+    #[test]
+    fn ooo_crypto_frames_reassemble_identically() -> Result<(), Box<dyn std::error::Error>> {
+        let hello = b"TLS13_CLIENT_HELLO_PAYLOAD_EXAMPLE_ORG_0123456789";
+        let (second, first) = build_ooo_crypto_initial_frames(hello);
+        let mut frags = Fragments::default();
+        frags.parse(&second, false).ok_or("parse second failed")?;
+        assert!(frags.contiguous().is_empty());
+        frags.parse(&first, false).ok_or("parse first failed")?;
+        assert_eq!(frags.contiguous(), hello);
+        Ok(())
     }
 }

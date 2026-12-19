@@ -745,10 +745,84 @@ pub(crate) async fn dial_relay_stream(
     }
 }
 
-/// Connects to a serverless WSS-to-TCP relay with optional Layer 1 clean-edge IP/port override
-/// and Layer 2 outer DPI desync override or bounded fallback cascade.
+/// Connects to a serverless WSS-to-TCP relay with optional Layer 1 clean-edge IP/port override,
+/// Layer 2 outer DPI desync override or bounded fallback cascade, and backup URL failover.
 #[allow(clippy::too_many_arguments)]
 pub async fn connect_wss_tcp_relay_with_options(
+    cfg: &WssRelayConfig,
+    target_host: &str,
+    target_port: u16,
+    auth_token: Option<&str>,
+    tls_profile: &TlsClientProfile,
+    compat: &LocalCompatProfile,
+    edge_override: Option<SocketAddr>,
+    outer_desync_override: Option<DesyncStrategy>,
+    allow_cf_edge_discovery: bool,
+    allow_outer_desync_cascade: bool,
+    timeout: Duration,
+    protector: &dyn SocketProtector,
+) -> Result<(WssTcpTunnelStream<BoxedAsyncStream>, RelayConnectMeta), TransportError> {
+    if cfg.backup_urls.is_empty() {
+        return connect_wss_tcp_relay_single(
+            cfg,
+            target_host,
+            target_port,
+            auth_token,
+            tls_profile,
+            compat,
+            edge_override,
+            outer_desync_override,
+            allow_cf_edge_discovery,
+            allow_outer_desync_cascade,
+            timeout,
+            protector,
+        )
+        .await;
+    }
+    let rotator = crate::xhttp::RelayUrlRotator::new(&cfg.url, &cfg.backup_urls);
+    let total = 1 + cfg.backup_urls.len().min(7);
+    let mut last_err = TransportError::Protocol("WSS relay unavailable".to_string());
+    let mut seen = Vec::with_capacity(total);
+    for idx in 0..total {
+        let Some(url) = (if idx == 0 {
+            rotator.current()
+        } else {
+            rotator.advance()
+        }) else {
+            break;
+        };
+        if seen.contains(&url) {
+            break;
+        }
+        seen.push(url.clone());
+        let mut attempt_cfg = cfg.clone();
+        attempt_cfg.url = url;
+        match connect_wss_tcp_relay_single(
+            &attempt_cfg,
+            target_host,
+            target_port,
+            auth_token,
+            tls_profile,
+            compat,
+            if idx == 0 { edge_override } else { None },
+            outer_desync_override,
+            allow_cf_edge_discovery,
+            allow_outer_desync_cascade,
+            timeout,
+            protector,
+        )
+        .await
+        {
+            Ok(ok) => return Ok(ok),
+            Err(e @ (TransportError::Auth(_) | TransportError::TlsCert(_))) => return Err(e),
+            Err(e) => last_err = e,
+        }
+    }
+    Err(last_err)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn connect_wss_tcp_relay_single(
     cfg: &WssRelayConfig,
     target_host: &str,
     target_port: u16,
@@ -1126,6 +1200,7 @@ mod tests {
 
         let cfg = WssRelayConfig {
             url: format!("ws://127.0.0.1:{port}/tunnel"),
+            backup_urls: Vec::new(),
             sni_override: None,
             auth_token_ref: None,
             desync_mode: TcpDesyncMode::Auto,
@@ -1186,6 +1261,7 @@ mod tests {
         });
         let cfg = WssRelayConfig {
             url: format!("ws://127.0.0.1:{port}/tunnel"),
+            backup_urls: Vec::new(),
             sni_override: None,
             auth_token_ref: None,
             desync_mode: TcpDesyncMode::Auto,

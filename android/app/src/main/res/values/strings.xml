@@ -647,6 +647,16 @@
     <string name="privacy_toggle_bg_probes">Background Auto-Tune DPI probes</string>
     <string name="privacy_toggle_cf_relay">External CF Proxy relay (LocalCompat)</string>
     <string name="privacy_cf_relay_active_fmt">Active LocalCompat CF relay nodes in profile: %1$d</string>
+    <string name="privacy_toggle_wasm">Signed W.A.T.E.R. transports (.wasm)</string>
+    <string name="privacy_toggle_wasm_sub">Ed25519-pinned sandboxed modules with restricted upstream socket access</string>
+    <string name="privacy_toggle_proxy_pools">External ProxyIP / Subscription pools</string>
+    <string name="privacy_toggle_proxy_pools_sub">Bounded HTTPS lists (third-party relays may see destination metadata)</string>
+    <string name="privacy_toggle_dns_tunnel">Encrypted DNS tunneling (dnstt / ARQ)</string>
+    <string name="privacy_toggle_dns_tunnel_sub">Emergency low-bandwidth fallback separated from clean DNS</string>
+    <string name="privacy_toggle_unified_push">CenPush bootstrap via UnifiedPush (FOSS)</string>
+    <string name="privacy_toggle_unified_push_sub">Receive Ed25519-signed bridge drafts without Google Play Services</string>
+    <string name="privacy_toggle_urnetwork">Optional URnetwork SDK hook (external AAR)</string>
+    <string name="privacy_toggle_urnetwork_sub">Used only when URnetworkSdk.aar is manually placed in android/app/libs/</string>
     <string name="privacy_manual_only_badge">Manual trigger only</string>
     <string name="privacy_user_dns_badge">Active DNS configuration</string>
     <string name="privacy_diag_notice">Diagnostic reports are generated locally and never uploaded automatically. Already shared copies cannot be revoked remotely.</string>

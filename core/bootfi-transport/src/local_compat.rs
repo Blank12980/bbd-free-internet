@@ -358,6 +358,49 @@ struct StrategyHistory {
     confirmed: bool,
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+struct FamilyArmStats {
+    attempts: u32,
+    successes: u32,
+}
+
+/// Bounded local parameter mutations for adaptive desync retry loops (respects `HandshakePacer`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MutatedDesyncParams {
+    pub split_offset: usize,
+    pub split_delay_ms: u64,
+    pub micro_record_bytes: usize,
+}
+
+/// Deterministic bounded mutator varying split offset, inter-segment delay, and micro-record size.
+#[derive(Debug, Default)]
+pub struct LocalDesyncMutator {
+    step: Mutex<u32>,
+}
+
+impl LocalDesyncMutator {
+    /// Returns the next bounded mutation tuple and the `HandshakePacer` wait required for `host`.
+    pub fn next_mutation(
+        &self,
+        host: &str,
+        pacer: &HandshakePacer,
+        now: std::time::Instant,
+    ) -> (MutatedDesyncParams, Duration) {
+        let mut s = self.step.lock();
+        let idx = *s;
+        *s = s.wrapping_add(1);
+        drop(s);
+
+        let params = MutatedDesyncParams {
+            split_offset: 1 + (idx as usize % 6),
+            split_delay_ms: 4 + ((idx as u64 * 5) % 25),
+            micro_record_bytes: 6 + ((idx as usize * 3) % 19),
+        };
+        let wait = pacer.register_and_delay(host, now);
+        (params, wait)
+    }
+}
+
 /// Remembers working `AUTO_CHAIN` strategy indices per `(network_generation, sni_or_category)`,
 /// `(network_generation, destination_ip)`, and global `(network_generation)` fallback.
 #[derive(Debug, Default)]
@@ -367,6 +410,7 @@ pub struct DesyncStrategyCache {
     net_winners: Mutex<HashMap<u64, usize>>,
     explicit_fallbacks: Mutex<HashMap<(u64, String), Option<DesyncStrategy>>>,
     family_failures: Mutex<HashMap<(u64, StrategyFamily), u32>>,
+    family_arms: Mutex<HashMap<(u64, StrategyFamily), FamilyArmStats>>,
     pacer: HandshakePacer,
 }
 
@@ -531,20 +575,73 @@ impl DesyncStrategyCache {
     /// Records a failure against a strategy family for the given network generation so adaptive
     /// search prioritizes distinct, unfailed evasion families first.
     pub fn record_family_failure(&self, net_gen: u64, strategy: DesyncStrategy) {
-        let mut guard = self.family_failures.lock();
-        if guard.len() >= 128 {
-            guard.clear();
-        }
         let fam = strategy_family(strategy);
-        let cnt = guard.entry((net_gen, fam)).or_insert(0);
-        *cnt = cnt.saturating_add(1);
+        {
+            let mut guard = self.family_failures.lock();
+            if guard.len() >= 128 {
+                guard.clear();
+            }
+            let cnt = guard.entry((net_gen, fam)).or_insert(0);
+            *cnt = cnt.saturating_add(1);
+        }
+        {
+            let mut arms = self.family_arms.lock();
+            if arms.len() >= 128 {
+                arms.clear();
+            }
+            let st = arms.entry((net_gen, fam)).or_default();
+            st.attempts = st.attempts.saturating_add(1);
+        }
     }
 
     /// Resets failure counts for a winning strategy family on this network generation.
     pub fn record_family_success(&self, net_gen: u64, strategy: DesyncStrategy) {
-        self.family_failures
-            .lock()
-            .remove(&(net_gen, strategy_family(strategy)));
+        let fam = strategy_family(strategy);
+        self.family_failures.lock().remove(&(net_gen, fam));
+        let mut arms = self.family_arms.lock();
+        if arms.len() >= 128 {
+            arms.clear();
+        }
+        let st = arms.entry((net_gen, fam)).or_default();
+        st.attempts = st.attempts.saturating_add(1);
+        st.successes = st.successes.saturating_add(1);
+    }
+
+    /// Computes the UCB1 multi-armed bandit score for the family of `strategy` on `net_gen`.
+    /// Untried families return `f64::INFINITY` so exploration covers every family first.
+    pub fn ucb1_family_score(&self, net_gen: u64, strategy: DesyncStrategy) -> f64 {
+        let arms = self.family_arms.lock();
+        let fam = strategy_family(strategy);
+        let Some(st) = arms.get(&(net_gen, fam)) else {
+            return f64::INFINITY;
+        };
+        if st.attempts == 0 {
+            return f64::INFINITY;
+        }
+        let total: u64 = arms
+            .iter()
+            .filter(|((ng, _), _)| *ng == net_gen)
+            .map(|(_, s)| u64::from(s.attempts))
+            .sum();
+        let mean = f64::from(st.successes) / f64::from(st.attempts);
+        let explore = ((2.0 * (total.max(1) as f64).ln()) / f64::from(st.attempts)).sqrt();
+        mean + explore
+    }
+
+    /// Ranks candidate strategies descending by UCB1 family score, preserving original order on ties.
+    pub fn ucb1_rank_families(
+        &self,
+        net_gen: u64,
+        candidates: &[DesyncStrategy],
+    ) -> Vec<DesyncStrategy> {
+        let mut scored: Vec<(f64, usize, DesyncStrategy)> = candidates
+            .iter()
+            .copied()
+            .enumerate()
+            .map(|(i, s)| (self.ucb1_family_score(net_gen, s), i, s))
+            .collect();
+        scored.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        scored.into_iter().map(|(_, _, s)| s).collect()
     }
 
     /// Returns a snapshot of failure counts by family for the given network generation.
@@ -562,6 +659,7 @@ impl DesyncStrategyCache {
         self.net_winners.lock().clear();
         self.explicit_fallbacks.lock().clear();
         self.family_failures.lock().clear();
+        self.family_arms.lock().clear();
         self.pacer.clear();
     }
 }
@@ -4412,5 +4510,47 @@ mod tests {
         );
         cache.record_family_success(1, DesyncStrategy::DisorderEarlyTwoOob);
         assert_eq!(cache.family_failure_score(1, DesyncStrategy::RawOobSni), 0);
+
+        // UCB1 MAB ranks untried families first, then prefers high-success families.
+        let mab = DesyncStrategyCache::default();
+        for _ in 0..8 {
+            mab.record_family_failure(7, DesyncStrategy::RawSplitSni);
+        }
+        for _ in 0..8 {
+            mab.record_family_success(7, DesyncStrategy::TlsRecMicro8);
+        }
+        let ranked = mab.ucb1_rank_families(
+            7,
+            &[
+                DesyncStrategy::RawSplitSni,
+                DesyncStrategy::TlsRecMicro8,
+                DesyncStrategy::EarlyTwoOob,
+            ],
+        );
+        assert_eq!(ranked[0], DesyncStrategy::EarlyTwoOob);
+        assert_eq!(ranked[1], DesyncStrategy::TlsRecMicro8);
+        assert_eq!(ranked[2], DesyncStrategy::RawSplitSni);
+
+        // LocalDesyncMutator produces bounded parameters and respects HandshakePacer.
+        let mutator = LocalDesyncMutator::default();
+        let pacer = HandshakePacer::default();
+        let t0 = std::time::Instant::now();
+        let (p1, w1) = mutator.next_mutation("api.example.com", &pacer, t0);
+        let (p2, w2) = mutator.next_mutation(
+            "api.example.com",
+            &pacer,
+            t0 + std::time::Duration::from_millis(20),
+        );
+        let (p3, w3) = mutator.next_mutation(
+            "api.example.com",
+            &pacer,
+            t0 + std::time::Duration::from_millis(40),
+        );
+        for p in [p1, p2, p3] {
+            assert!((1..=6).contains(&p.split_offset));
+            assert!((4..=28).contains(&p.split_delay_ms));
+            assert!((6..=24).contains(&p.micro_record_bytes));
+        }
+        assert!(w1.is_zero() && w2.is_zero() && w3 >= std::time::Duration::from_millis(300));
     }
 }

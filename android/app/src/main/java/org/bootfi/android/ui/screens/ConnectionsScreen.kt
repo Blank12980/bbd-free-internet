@@ -4,6 +4,15 @@ import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.rememberCoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import org.bootfi.android.nativebridge.NativeCallbacks
+import org.bootfi.android.nativebridge.NativeEngine
+import org.bootfi.android.service.BootfiVpnService
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -93,7 +102,25 @@ import org.bootfi.android.ui.theme.BootfiMonoStyle
 import org.bootfi.android.ui.theme.LocalBootfiColors
 import java.util.UUID
 
-private enum class NewNodeType { WIREGUARD, SOCKS5, HTTPS, HTTP, WSS_RELAY }
+private enum class NewNodeType {
+    WIREGUARD,
+    SOCKS5,
+    HTTPS,
+    HTTP,
+    WSS_RELAY,
+    VLESS,
+    HYSTERIA2,
+    WARP,
+    TRUST_TUNNEL,
+    ANY_TLS,
+    TURN_RELAY,
+    WEBRTC_SFU,
+    XHTTP_RELAY,
+    XDRIVE_RELAY,
+    WASM_TRANSPORT,
+    PROXY_POOL,
+    DNS_TUNNEL,
+}
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
@@ -306,6 +333,13 @@ fun ConnectionsScreen(
                                 is NodeKind.HttpProxy -> k.passwordRef != null && k.passwordRef in state.missingSecretRefs
                                 is NodeKind.HttpsProxy -> k.passwordRef != null && k.passwordRef in state.missingSecretRefs
                                 is NodeKind.WssRelay -> k.authTokenRef != null && k.authTokenRef in state.missingSecretRefs
+                                is NodeKind.Vless -> k.uuidRef in state.missingSecretRefs
+                                is NodeKind.Hysteria2 -> k.passwordRef in state.missingSecretRefs
+                                is NodeKind.Warp -> k.privateKeyRef != null && k.privateKeyRef in state.missingSecretRefs
+                                is NodeKind.TrustTunnel -> k.passwordRef != null && k.passwordRef in state.missingSecretRefs
+                                is NodeKind.AnyTls -> k.passwordRef in state.missingSecretRefs
+                                is NodeKind.TurnRelay -> k.passwordRef in state.missingSecretRefs
+                                is NodeKind.WebRtcSfu -> k.authTokenRef != null && k.authTokenRef in state.missingSecretRefs
                                 is NodeKind.XhttpRelay -> k.authTokenRef != null && k.authTokenRef in state.missingSecretRefs
                                 is NodeKind.XdriveRelay -> k.authTokenRef != null && k.authTokenRef in state.missingSecretRefs
                                 is NodeKind.WasmTransport -> k.authTokenRef != null && k.authTokenRef in state.missingSecretRefs
@@ -788,6 +822,18 @@ private fun NodeEditorSheetContent(
         is NodeKind.HttpsProxy -> NewNodeType.HTTPS
         is NodeKind.HttpProxy -> NewNodeType.HTTP
         is NodeKind.WssRelay -> NewNodeType.WSS_RELAY
+        is NodeKind.Vless -> NewNodeType.VLESS
+        is NodeKind.Hysteria2 -> NewNodeType.HYSTERIA2
+        is NodeKind.Warp -> NewNodeType.WARP
+        is NodeKind.TrustTunnel -> NewNodeType.TRUST_TUNNEL
+        is NodeKind.AnyTls -> NewNodeType.ANY_TLS
+        is NodeKind.TurnRelay -> NewNodeType.TURN_RELAY
+        is NodeKind.WebRtcSfu -> NewNodeType.WEBRTC_SFU
+        is NodeKind.XhttpRelay -> NewNodeType.XHTTP_RELAY
+        is NodeKind.XdriveRelay -> NewNodeType.XDRIVE_RELAY
+        is NodeKind.WasmTransport -> NewNodeType.WASM_TRANSPORT
+        is NodeKind.ProxyPool -> NewNodeType.PROXY_POOL
+        is NodeKind.DnsTunnel -> NewNodeType.DNS_TUNNEL
         else -> NewNodeType.WIREGUARD
     }
     var type by remember { mutableStateOf(initType) }
@@ -833,10 +879,117 @@ private fun NodeEditorSheetContent(
     var awgJmax by remember { mutableStateOf((initAwg?.jmax ?: 70).toString()) }
     var awgS1 by remember { mutableStateOf((initAwg?.s1 ?: 30).toString()) }
     var awgS2 by remember { mutableStateOf((initAwg?.s2 ?: 45).toString()) }
+    var awgS3 by remember { mutableStateOf((initAwg?.s3 ?: 0).toString()) }
+    var awgS4 by remember { mutableStateOf((initAwg?.s4 ?: 0).toString()) }
     var awgH1 by remember { mutableStateOf((initAwg?.h1 ?: 101_010L).toString()) }
+    var awgH1Max by remember { mutableStateOf(initAwg?.h1Max?.toString().orEmpty()) }
     var awgH2 by remember { mutableStateOf((initAwg?.h2 ?: 202_020L).toString()) }
+    var awgH2Max by remember { mutableStateOf(initAwg?.h2Max?.toString().orEmpty()) }
     var awgH3 by remember { mutableStateOf((initAwg?.h3 ?: 303_030L).toString()) }
+    var awgH3Max by remember { mutableStateOf(initAwg?.h3Max?.toString().orEmpty()) }
     var awgH4 by remember { mutableStateOf((initAwg?.h4 ?: 404_040L).toString()) }
+    var awgH4Max by remember { mutableStateOf(initAwg?.h4Max?.toString().orEmpty()) }
+    var awgI1 by remember { mutableStateOf(initAwg?.i1.orEmpty()) }
+    var awgI2 by remember { mutableStateOf(initAwg?.i2.orEmpty()) }
+    var awgI3 by remember { mutableStateOf(initAwg?.i3.orEmpty()) }
+    var awgI4 by remember { mutableStateOf(initAwg?.i4.orEmpty()) }
+    var awgI5 by remember { mutableStateOf(initAwg?.i5.orEmpty()) }
+
+    val initXhttp = initial?.kind as? NodeKind.XhttpRelay
+    var xhttpUrl by remember { mutableStateOf(initXhttp?.url.orEmpty()) }
+    var xhttpDownloadUrl by remember { mutableStateOf(initXhttp?.downloadUrl.orEmpty()) }
+    var xhttpMaxPacketUp by remember { mutableStateOf((initXhttp?.maxPacketUpBytes ?: 12_288).toString()) }
+    var xhttpXmuxConns by remember { mutableStateOf((initXhttp?.xmuxMaxConnections ?: 2).toString()) }
+    var xhttpXmuxReqs by remember { mutableStateOf((initXhttp?.xmuxMaxRequests ?: 600).toString()) }
+
+    val initVless = initial?.kind as? NodeKind.Vless
+    var vlessHost by remember { mutableStateOf(initVless?.host.orEmpty()) }
+    var vlessPort by remember { mutableStateOf((initVless?.port ?: 443).toString()) }
+    var vlessSni by remember { mutableStateOf(initVless?.sni.orEmpty()) }
+    var vlessPbk by remember { mutableStateOf(initVless?.realityPublicKeyB64.orEmpty()) }
+    var vlessSid by remember { mutableStateOf(initVless?.realityShortIdHex.orEmpty()) }
+    var vlessPath by remember { mutableStateOf(initVless?.path.orEmpty()) }
+    var vlessHostHeader by remember { mutableStateOf(initVless?.hostHeader.orEmpty()) }
+    var vlessTransport by remember { mutableStateOf(initVless?.transport ?: NodeKind.VlessTransport.TCP) }
+    var vlessXhttpMode by remember { mutableStateOf(initVless?.xhttpMode ?: NodeKind.XhttpMode.PACKET_UP) }
+    var vlessFp by remember { mutableStateOf(initVless?.fingerprint ?: NodeKind.TlsFingerprintPreset.FIREFOX) }
+    var vlessSniPushOut by remember { mutableStateOf(initVless?.sniPushOut ?: false) }
+    var vlessUdpEnabled by remember { mutableStateOf(initVless?.udpEnabled ?: true) }
+
+    val warpScope = rememberCoroutineScope()
+    var warpRegistering by remember { mutableStateOf(false) }
+    var warpRegStatus by remember { mutableStateOf<String?>(null) }
+
+    val initHy2 = initial?.kind as? NodeKind.Hysteria2
+    var hy2Host by remember { mutableStateOf(initHy2?.host.orEmpty()) }
+    var hy2Port by remember { mutableStateOf((initHy2?.port ?: 443).toString()) }
+    var hy2Sni by remember { mutableStateOf(initHy2?.sni.orEmpty()) }
+    var hy2PortHop by remember { mutableStateOf(initHy2?.portHopping.orEmpty()) }
+    var hy2Pin by remember { mutableStateOf(initHy2?.pinSha256Hex.orEmpty()) }
+    var hy2Salamander by remember { mutableStateOf("") }
+    var hy2Udp by remember { mutableStateOf(initHy2?.udpEnabled ?: true) }
+
+    val initWarp = initial?.kind as? NodeKind.Warp
+    var warpHost by remember { mutableStateOf(initWarp?.endpointHost ?: "162.159.192.1") }
+    var warpPort by remember { mutableStateOf((initWarp?.endpointPort ?: 2408).toString()) }
+    var warpMode by remember { mutableStateOf(initWarp?.mode ?: NodeKind.WarpMode.WIRE_GUARD_AWG) }
+    var warpPeerPub by remember { mutableStateOf(initWarp?.peerPublicKeyB64.orEmpty()) }
+    var warpClientId by remember { mutableStateOf(initWarp?.clientIdB64.orEmpty()) }
+    var warpV4 by remember { mutableStateOf(initWarp?.localIpv4 ?: "172.16.0.2/32") }
+    var warpV6 by remember { mutableStateOf(initWarp?.localIpv6.orEmpty()) }
+
+    val initTt = initial?.kind as? NodeKind.TrustTunnel
+    var ttHost by remember { mutableStateOf(initTt?.host.orEmpty()) }
+    var ttPort by remember { mutableStateOf((initTt?.port ?: 443).toString()) }
+    var ttSni by remember { mutableStateOf(initTt?.sni.orEmpty()) }
+    var ttProto by remember { mutableStateOf(initTt?.protocol ?: NodeKind.TrustTunnelProtocol.AUTO) }
+    var ttUdp by remember { mutableStateOf(initTt?.udpEnabled ?: true) }
+
+    val initAnyTls = initial?.kind as? NodeKind.AnyTls
+    var atHost by remember { mutableStateOf(initAnyTls?.host.orEmpty()) }
+    var atPort by remember { mutableStateOf((initAnyTls?.port ?: 443).toString()) }
+    var atSni by remember { mutableStateOf(initAnyTls?.sni.orEmpty()) }
+    var atPad by remember { mutableStateOf(initAnyTls?.paddingScheme.orEmpty()) }
+    var atUdp by remember { mutableStateOf(initAnyTls?.udpEnabled ?: true) }
+
+    val initTurn = initial?.kind as? NodeKind.TurnRelay
+    var turnHost by remember { mutableStateOf(initTurn?.host.orEmpty()) }
+    var turnPort by remember { mutableStateOf((initTurn?.port ?: 3478).toString()) }
+    var turnPeer by remember { mutableStateOf(initTurn?.peerAddr ?: "203.0.113.1:51820") }
+    var turnSni by remember { mutableStateOf(initTurn?.sni.orEmpty()) }
+    var turnTransport by remember { mutableStateOf(initTurn?.transport ?: NodeKind.TurnTransport.UDP) }
+
+    val initSfu = initial?.kind as? NodeKind.WebRtcSfu
+    var sfuUrl by remember { mutableStateOf(initSfu?.signalingUrl.orEmpty()) }
+    var sfuMode by remember { mutableStateOf(initSfu?.mode ?: NodeKind.WebRtcSfuMode.LIVE_KIT_WS) }
+    var sfuPubkey by remember { mutableStateOf(initSfu?.peerPubkeyHex.orEmpty()) }
+    var sfuPacing by remember { mutableStateOf((initSfu?.framePacingMs ?: 0).toString()) }
+
+    val initXdrive = initial?.kind as? NodeKind.XdriveRelay
+    var xdrivePutTmpl by remember { mutableStateOf(initXdrive?.putUrlTemplate.orEmpty()) }
+    var xdriveGetTmpl by remember { mutableStateOf(initXdrive?.getUrlTemplate.orEmpty()) }
+    var xdriveDelTmpl by remember { mutableStateOf(initXdrive?.deleteUrlTemplate.orEmpty()) }
+    var xdriveSlots by remember { mutableStateOf((initXdrive?.slotCount ?: 8).toString()) }
+    var xdrivePollMs by remember { mutableStateOf((initXdrive?.pollIntervalMs ?: 150).toString()) }
+
+    val initWasm = initial?.kind as? NodeKind.WasmTransport
+    var wasmUpstreamUrl by remember { mutableStateOf(initWasm?.upstreamUrl.orEmpty()) }
+    var wasmModuleB64 by remember { mutableStateOf(initWasm?.moduleBase64.orEmpty()) }
+    var wasmSigHex by remember { mutableStateOf(initWasm?.signatureHex.orEmpty()) }
+    var wasmSignerKeys by remember {
+        mutableStateOf(initWasm?.trustedSignerPubkeysHex?.joinToString(", ").orEmpty())
+    }
+
+    val initPool = initial?.kind as? NodeKind.ProxyPool
+    var poolSourceUrl by remember { mutableStateOf(initPool?.sourceUrl.orEmpty()) }
+    var poolWorkerUrl by remember { mutableStateOf(initPool?.workerUrl.orEmpty()) }
+    var poolKind by remember { mutableStateOf(initPool?.poolKind ?: NodeKind.ProxyPoolKind.PROXY_IP) }
+
+    val initDnsTun = initial?.kind as? NodeKind.DnsTunnel
+    var dnsTunDomain by remember { mutableStateOf(initDnsTun?.domain.orEmpty()) }
+    var dnsTunResolver by remember { mutableStateOf(initDnsTun?.resolver ?: "https://1.1.1.1/dns-query") }
+    var dnsTunPubkeyHex by remember { mutableStateOf(initDnsTun?.serverPubkeyHex.orEmpty()) }
+    var dnsTunTransport by remember { mutableStateOf(initDnsTun?.transport ?: NodeKind.DnsTunnelTransport.DOH) }
 
     val initUser = when (val k = initial?.kind) {
         is NodeKind.Socks5 -> k.username.orEmpty()
@@ -849,6 +1002,13 @@ private fun NodeEditorSheetContent(
         is NodeKind.HttpProxy -> k.passwordRef
         is NodeKind.HttpsProxy -> k.passwordRef
         is NodeKind.WssRelay -> k.authTokenRef
+        is NodeKind.Vless -> k.uuidRef
+        is NodeKind.Hysteria2 -> k.passwordRef
+        is NodeKind.Warp -> k.privateKeyRef
+        is NodeKind.TrustTunnel -> k.passwordRef
+        is NodeKind.AnyTls -> k.passwordRef
+        is NodeKind.TurnRelay -> k.passwordRef
+        is NodeKind.WebRtcSfu -> k.authTokenRef
         is NodeKind.XhttpRelay -> k.authTokenRef
         is NodeKind.XdriveRelay -> k.authTokenRef
         is NodeKind.WasmTransport -> k.authTokenRef
@@ -896,6 +1056,13 @@ private fun NodeEditorSheetContent(
                 is NodeKind.HttpProxy -> k.allowIpv6
                 is NodeKind.HttpsProxy -> k.allowIpv6
                 is NodeKind.WssRelay -> k.allowIpv6
+                is NodeKind.Vless -> k.allowIpv6
+                is NodeKind.Hysteria2 -> k.allowIpv6
+                is NodeKind.Warp -> k.allowIpv6
+                is NodeKind.TrustTunnel -> k.allowIpv6
+                is NodeKind.AnyTls -> k.allowIpv6
+                is NodeKind.TurnRelay -> k.allowIpv6
+                is NodeKind.WebRtcSfu -> k.allowIpv6
                 is NodeKind.XhttpRelay -> k.allowIpv6
                 is NodeKind.XdriveRelay -> k.allowIpv6
                 is NodeKind.WasmTransport -> k.allowIpv6
@@ -957,6 +1124,18 @@ private fun NodeEditorSheetContent(
                         NewNodeType.HTTPS -> "HTTPS"
                         NewNodeType.HTTP -> "HTTP"
                         NewNodeType.WSS_RELAY -> "WSS Relay"
+                        NewNodeType.VLESS -> "VLESS"
+                        NewNodeType.HYSTERIA2 -> "Hysteria2"
+                        NewNodeType.WARP -> "WARP"
+                        NewNodeType.TRUST_TUNNEL -> "TrustTunnel"
+                        NewNodeType.ANY_TLS -> "AnyTLS"
+                        NewNodeType.TURN_RELAY -> "TURN"
+                        NewNodeType.WEBRTC_SFU -> "WebRTC SFU"
+                        NewNodeType.XHTTP_RELAY -> "XHTTP"
+                        NewNodeType.XDRIVE_RELAY -> "XDRIVE"
+                        NewNodeType.WASM_TRANSPORT -> "W.A.T.E.R."
+                        NewNodeType.PROXY_POOL -> "ProxyPool"
+                        NewNodeType.DNS_TUNNEL -> "DNS Tunnel"
                     }
                     QuietChip(
                         label = label,
@@ -968,7 +1147,20 @@ private fun NodeEditorSheetContent(
                                 NewNodeType.SOCKS5 -> "1080"
                                 NewNodeType.HTTPS -> "443"
                                 NewNodeType.HTTP -> "8080"
-                                NewNodeType.WSS_RELAY -> "443"
+                                NewNodeType.WSS_RELAY,
+                                NewNodeType.VLESS,
+                                NewNodeType.HYSTERIA2,
+                                NewNodeType.WARP,
+                                NewNodeType.TRUST_TUNNEL,
+                                NewNodeType.ANY_TLS,
+                                NewNodeType.TURN_RELAY,
+                                NewNodeType.WEBRTC_SFU,
+                                NewNodeType.XHTTP_RELAY,
+                                NewNodeType.XDRIVE_RELAY,
+                                NewNodeType.WASM_TRANSPORT,
+                                NewNodeType.PROXY_POOL,
+                                NewNodeType.DNS_TUNNEL,
+                                -> "443"
                             }
                             validationError = null
                         },
@@ -1005,7 +1197,9 @@ private fun NodeEditorSheetContent(
                 modifier = Modifier.fillMaxWidth(),
                 singleLine = true,
             )
-        } else {
+        } else if (type == NewNodeType.WIREGUARD || type == NewNodeType.SOCKS5 ||
+            type == NewNodeType.HTTPS || type == NewNodeType.HTTP
+        ) {
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 OutlinedTextField(
                     value = host,
@@ -1187,20 +1381,54 @@ private fun NodeEditorSheetContent(
                         modifier = Modifier.weight(1f),
                         singleLine = true,
                     )
-                }
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedTextField(
-                        value = awgH1,
-                        onValueChange = { awgH1 = it },
-                        label = { Text("H1") },
+                        value = awgS3,
+                        onValueChange = { awgS3 = it },
+                        label = { Text("S3") },
                         textStyle = BootfiMonoStyle,
                         modifier = Modifier.weight(1f),
                         singleLine = true,
                     )
                     OutlinedTextField(
+                        value = awgS4,
+                        onValueChange = { awgS4 = it },
+                        label = { Text("S4") },
+                        textStyle = BootfiMonoStyle,
+                        modifier = Modifier.weight(1f),
+                        singleLine = true,
+                    )
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(
+                        value = awgH1,
+                        onValueChange = { awgH1 = it },
+                        label = { Text("H1 min") },
+                        textStyle = BootfiMonoStyle,
+                        modifier = Modifier.weight(1f),
+                        singleLine = true,
+                    )
+                    OutlinedTextField(
+                        value = awgH1Max,
+                        onValueChange = { awgH1Max = it },
+                        label = { Text("H1 max") },
+                        textStyle = BootfiMonoStyle,
+                        modifier = Modifier.weight(1f),
+                        singleLine = true,
+                    )
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(
                         value = awgH2,
                         onValueChange = { awgH2 = it },
-                        label = { Text("H2") },
+                        label = { Text("H2 min") },
+                        textStyle = BootfiMonoStyle,
+                        modifier = Modifier.weight(1f),
+                        singleLine = true,
+                    )
+                    OutlinedTextField(
+                        value = awgH2Max,
+                        onValueChange = { awgH2Max = it },
+                        label = { Text("H2 max") },
                         textStyle = BootfiMonoStyle,
                         modifier = Modifier.weight(1f),
                         singleLine = true,
@@ -1210,20 +1438,79 @@ private fun NodeEditorSheetContent(
                     OutlinedTextField(
                         value = awgH3,
                         onValueChange = { awgH3 = it },
-                        label = { Text("H3") },
+                        label = { Text("H3 min") },
                         textStyle = BootfiMonoStyle,
                         modifier = Modifier.weight(1f),
                         singleLine = true,
                     )
                     OutlinedTextField(
-                        value = awgH4,
-                        onValueChange = { awgH4 = it },
-                        label = { Text("H4") },
+                        value = awgH3Max,
+                        onValueChange = { awgH3Max = it },
+                        label = { Text("H3 max") },
                         textStyle = BootfiMonoStyle,
                         modifier = Modifier.weight(1f),
                         singleLine = true,
                     )
                 }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(
+                        value = awgH4,
+                        onValueChange = { awgH4 = it },
+                        label = { Text("H4 min") },
+                        textStyle = BootfiMonoStyle,
+                        modifier = Modifier.weight(1f),
+                        singleLine = true,
+                    )
+                    OutlinedTextField(
+                        value = awgH4Max,
+                        onValueChange = { awgH4Max = it },
+                        label = { Text("H4 max") },
+                        textStyle = BootfiMonoStyle,
+                        modifier = Modifier.weight(1f),
+                        singleLine = true,
+                    )
+                }
+                OutlinedTextField(
+                    value = awgI1,
+                    onValueChange = { awgI1 = it },
+                    label = { Text("I1 CPS (AWG 2.0/3.1)") },
+                    placeholder = { Text("<b 0x...> <r 16> <t>") },
+                    textStyle = BootfiMonoStyle,
+                    modifier = Modifier.fillMaxWidth(),
+                    singleLine = true,
+                )
+                OutlinedTextField(
+                    value = awgI2,
+                    onValueChange = { awgI2 = it },
+                    label = { Text("I2 CPS") },
+                    textStyle = BootfiMonoStyle,
+                    modifier = Modifier.fillMaxWidth(),
+                    singleLine = true,
+                )
+                OutlinedTextField(
+                    value = awgI3,
+                    onValueChange = { awgI3 = it },
+                    label = { Text("I3 CPS") },
+                    textStyle = BootfiMonoStyle,
+                    modifier = Modifier.fillMaxWidth(),
+                    singleLine = true,
+                )
+                OutlinedTextField(
+                    value = awgI4,
+                    onValueChange = { awgI4 = it },
+                    label = { Text("I4 CPS") },
+                    textStyle = BootfiMonoStyle,
+                    modifier = Modifier.fillMaxWidth(),
+                    singleLine = true,
+                )
+                OutlinedTextField(
+                    value = awgI5,
+                    onValueChange = { awgI5 = it },
+                    label = { Text("I5 CPS") },
+                    textStyle = BootfiMonoStyle,
+                    modifier = Modifier.fillMaxWidth(),
+                    singleLine = true,
+                )
                 TextButton(
                     onClick = {
                         val gen = NodeKind.AmneziaWgConfig.generateRandom()
@@ -1324,6 +1611,448 @@ private fun NodeEditorSheetContent(
                     )
                 }
             }
+        } else if (type == NewNodeType.VLESS) {
+            OutlinedTextField(
+                value = vlessHost,
+                onValueChange = { vlessHost = it },
+                label = { Text("Host / IP") },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth(),
+            )
+            OutlinedTextField(
+                value = vlessPort,
+                onValueChange = { vlessPort = it },
+                label = { Text("Port") },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth(),
+            )
+            val uuidStatusText = when {
+                pwStatus is SecretReadResult.Present -> stringResource(R.string.secret_status_saved)
+                pwStatus is SecretReadResult.TemporarilyUnavailable || pwStatus is SecretReadResult.Corrupted ->
+                    stringResource(R.string.secret_status_unavailable)
+                else -> "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"
+            }
+            OutlinedTextField(
+                value = password,
+                onValueChange = { password = it },
+                label = { Text("UUID (secret)") },
+                supportingText = { Text(uuidStatusText, style = BootfiMonoStyle, color = colors.fgMuted) },
+                textStyle = BootfiMonoStyle,
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth(),
+            )
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                NodeKind.VlessTransport.entries.forEach { tr ->
+                    QuietChip(
+                        label = tr.name,
+                        selected = vlessTransport == tr,
+                        onClick = { vlessTransport = tr },
+                    )
+                }
+            }
+            if (vlessTransport == NodeKind.VlessTransport.XHTTP) {
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    NodeKind.XhttpMode.entries.forEach { m ->
+                        QuietChip(
+                            label = m.name,
+                            selected = vlessXhttpMode == m,
+                            onClick = { vlessXhttpMode = m },
+                        )
+                    }
+                }
+            }
+            OutlinedTextField(
+                value = vlessSni,
+                onValueChange = { vlessSni = it },
+                label = { Text("SNI") },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth(),
+            )
+            OutlinedTextField(
+                value = vlessPbk,
+                onValueChange = { vlessPbk = it },
+                label = { Text("REALITY Public Key (optional base64)") },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth(),
+            )
+            OutlinedTextField(
+                value = vlessSid,
+                onValueChange = { vlessSid = it },
+                label = { Text("REALITY Short ID (optional hex)") },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth(),
+            )
+            if (vlessTransport != NodeKind.VlessTransport.TCP) {
+                OutlinedTextField(
+                    value = vlessPath,
+                    onValueChange = { vlessPath = it },
+                    label = { Text("WS / XHTTP Path") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                OutlinedTextField(
+                    value = vlessHostHeader,
+                    onValueChange = { vlessHostHeader = it },
+                    label = { Text("Host Header (optional)") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                NodeKind.TlsFingerprintPreset.entries.forEach { fp ->
+                    QuietChip(
+                        label = fp.name,
+                        selected = vlessFp == fp,
+                        onClick = { vlessFp = fp },
+                    )
+                }
+            }
+            QuietSwitchRow(
+                title = "SNI Push-Out (>1460B MSS)",
+                checked = vlessSniPushOut,
+                onCheckedChange = { vlessSniPushOut = it },
+            )
+            QuietSwitchRow(
+                title = "UDP relay (voice / DNS)",
+                checked = vlessUdpEnabled,
+                onCheckedChange = { vlessUdpEnabled = it },
+            )
+        } else if (type == NewNodeType.HYSTERIA2) {
+            OutlinedTextField(value = hy2Host, onValueChange = { hy2Host = it }, label = { Text("Host / IP") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+            OutlinedTextField(value = hy2Port, onValueChange = { hy2Port = it }, label = { Text("Port") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+            OutlinedTextField(value = password, onValueChange = { password = it }, label = { Text("Password (secret)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+            OutlinedTextField(value = hy2Salamander, onValueChange = { hy2Salamander = it }, label = { Text("Salamander password (optional)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+            OutlinedTextField(value = hy2PortHop, onValueChange = { hy2PortHop = it }, label = { Text("Port hopping (e.g. 20000-20099)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+            OutlinedTextField(value = hy2Sni, onValueChange = { hy2Sni = it }, label = { Text("SNI") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+            OutlinedTextField(value = hy2Pin, onValueChange = { hy2Pin = it }, label = { Text("Cert SHA-256 Pin (64 hex, optional)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+            QuietSwitchRow(title = "UDP relay (QUIC datagrams)", checked = hy2Udp, onCheckedChange = { hy2Udp = it })
+        } else if (type == NewNodeType.WARP) {
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                NodeKind.WarpMode.entries.forEach { m ->
+                    QuietChip(label = m.name, selected = warpMode == m, onClick = { warpMode = m })
+                }
+            }
+            OutlinedButton(
+                enabled = !warpRegistering,
+                onClick = {
+                    warpRegistering = true
+                    warpRegStatus = "Registering…"
+                    warpScope.launch {
+                        val cb = object : NativeCallbacks {
+                            override fun protectSocket(fd: Int): Boolean = BootfiVpnService.protectSocketIfRunning(fd)
+                            override fun getConnectionOwnerUid(protocol: Int, srcIp: String, srcPort: Int, dstIp: String, dstPort: Int): Int = -1
+                            override fun getPackageForUid(uid: Int): String = ""
+                            override fun onEngineEvent(eventJson: String) {}
+                        }
+                        val raw = runCatching {
+                            withContext(Dispatchers.IO) { NativeEngine.nativeRegisterWarpAccount(cb) }
+                        }.getOrElse { """{"ok":false,"error":"${it.message ?: "failed"}"}""" }
+                        val parsed = runCatching {
+                            val obj = org.bootfi.android.data.BootfiJson.parseToJsonElement(raw).jsonObject
+                            val ok = obj["ok"]?.jsonPrimitive?.content == "true"
+                            if (ok) {
+                                val reg = obj["registration"]?.jsonObject
+                                if (reg != null) {
+                                    password = reg["private_key_b64"]?.jsonPrimitive?.content.orEmpty()
+                                    warpPeerPub = reg["peer_public_key_b64"]?.jsonPrimitive?.content.orEmpty()
+                                    warpClientId = reg["client_id_b64"]?.jsonPrimitive?.content.orEmpty()
+                                    warpV4 = reg["local_ipv4"]?.jsonPrimitive?.content ?: warpV4
+                                    warpV6 = reg["local_ipv6"]?.jsonPrimitive?.content.orEmpty()
+                                    warpHost = reg["endpoint_host"]?.jsonPrimitive?.content ?: warpHost
+                                    warpPort = reg["endpoint_port"]?.jsonPrimitive?.content ?: warpPort
+                                    "Registered WARP account"
+                                } else "Missing registration data"
+                            } else {
+                                obj["error"]?.jsonPrimitive?.content ?: "Registration failed"
+                            }
+                        }.getOrElse { "Invalid response" }
+                        warpRegStatus = parsed
+                        warpRegistering = false
+                    }
+                },
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Text(if (warpRegistering) "Registering WARP…" else "Register free WARP (1-tap)")
+            }
+            warpRegStatus?.let { st ->
+                Text(st, style = MaterialTheme.typography.bodySmall, color = colors.fgMuted)
+            }
+            OutlinedTextField(value = warpHost, onValueChange = { warpHost = it }, label = { Text("Endpoint Host / Anycast IP") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+            OutlinedTextField(value = warpPort, onValueChange = { warpPort = it }, label = { Text("Endpoint Port") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+            OutlinedTextField(value = password, onValueChange = { password = it }, label = { Text("Private Key (base64, optional for MASQUE)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+            OutlinedTextField(value = warpPeerPub, onValueChange = { warpPeerPub = it }, label = { Text("Peer Public Key (base64)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+            OutlinedTextField(value = warpClientId, onValueChange = { warpClientId = it }, label = { Text("Client ID (base64)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+            OutlinedTextField(value = warpV4, onValueChange = { warpV4 = it }, label = { Text("Local IPv4 CIDR") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+            OutlinedTextField(value = warpV6, onValueChange = { warpV6 = it }, label = { Text("Local IPv6 CIDR (optional)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+        } else if (type == NewNodeType.TRUST_TUNNEL) {
+            OutlinedTextField(value = ttHost, onValueChange = { ttHost = it }, label = { Text("Host / IP") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+            OutlinedTextField(value = ttPort, onValueChange = { ttPort = it }, label = { Text("Port") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+            OutlinedTextField(value = ttSni, onValueChange = { ttSni = it }, label = { Text("SNI") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+            OutlinedTextField(value = username, onValueChange = { username = it }, label = { Text("Username (optional)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+            OutlinedTextField(value = password, onValueChange = { password = it }, label = { Text("Password (optional)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                NodeKind.TrustTunnelProtocol.entries.forEach { p ->
+                    QuietChip(label = p.name, selected = ttProto == p, onClick = { ttProto = p })
+                }
+            }
+            QuietSwitchRow(title = "UDP relay", checked = ttUdp, onCheckedChange = { ttUdp = it })
+        } else if (type == NewNodeType.ANY_TLS) {
+            OutlinedTextField(value = atHost, onValueChange = { atHost = it }, label = { Text("Host / IP") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+            OutlinedTextField(value = atPort, onValueChange = { atPort = it }, label = { Text("Port") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+            OutlinedTextField(value = atSni, onValueChange = { atSni = it }, label = { Text("SNI") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+            OutlinedTextField(value = password, onValueChange = { password = it }, label = { Text("Password (secret)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+            OutlinedTextField(value = atPad, onValueChange = { atPad = it }, label = { Text("Padding scheme (optional, e.g. 0=30-60)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+            QuietSwitchRow(title = "UDP relay (UoT)", checked = atUdp, onCheckedChange = { atUdp = it })
+        } else if (type == NewNodeType.TURN_RELAY) {
+            OutlinedTextField(value = turnHost, onValueChange = { turnHost = it }, label = { Text("TURN Host / IP") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+            OutlinedTextField(value = turnPort, onValueChange = { turnPort = it }, label = { Text("Port (3478 / 5349)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+            OutlinedTextField(value = username, onValueChange = { username = it }, label = { Text("Username") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+            OutlinedTextField(value = password, onValueChange = { password = it }, label = { Text("Password (secret)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+            OutlinedTextField(value = turnPeer, onValueChange = { turnPeer = it }, label = { Text("Peer Addr (ip:port)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+            OutlinedTextField(value = turnSni, onValueChange = { turnSni = it }, label = { Text("SNI (for TLS)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                NodeKind.TurnTransport.entries.forEach { tr ->
+                    QuietChip(label = tr.name, selected = turnTransport == tr, onClick = { turnTransport = tr })
+                }
+            }
+        } else if (type == NewNodeType.WEBRTC_SFU) {
+            OutlinedTextField(value = sfuUrl, onValueChange = { sfuUrl = it }, label = { Text("Signaling URL (wss://...)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+            OutlinedTextField(value = password, onValueChange = { password = it }, label = { Text("Auth Token (optional)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+            OutlinedTextField(value = sfuPubkey, onValueChange = { sfuPubkey = it }, label = { Text("Peer X25519 Pubkey (64 hex, optional)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+            OutlinedTextField(value = sfuPacing, onValueChange = { sfuPacing = it }, label = { Text("Frame pacing ms (0 = off)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                NodeKind.WebRtcSfuMode.entries.forEach { m ->
+                    QuietChip(label = m.name, selected = sfuMode == m, onClick = { sfuMode = m })
+                }
+            }
+        } else if (type == NewNodeType.XHTTP_RELAY) {
+            OutlinedTextField(
+                value = xhttpUrl,
+                onValueChange = { xhttpUrl = it },
+                label = { Text("XHTTP URL (https://...)") },
+                textStyle = BootfiMonoStyle,
+                modifier = Modifier.fillMaxWidth(),
+                singleLine = true,
+            )
+            OutlinedTextField(
+                value = xhttpDownloadUrl,
+                onValueChange = { xhttpDownloadUrl = it },
+                label = { Text("Download URL (optional, asymmetric)") },
+                textStyle = BootfiMonoStyle,
+                modifier = Modifier.fillMaxWidth(),
+                singleLine = true,
+            )
+            OutlinedTextField(
+                value = sniOverride,
+                onValueChange = { sniOverride = it },
+                label = { Text(stringResource(R.string.field_sni_override)) },
+                textStyle = BootfiMonoStyle,
+                modifier = Modifier.fillMaxWidth(),
+                singleLine = true,
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedTextField(
+                    value = xhttpMaxPacketUp,
+                    onValueChange = { xhttpMaxPacketUp = it },
+                    label = { Text("Chunk B") },
+                    textStyle = BootfiMonoStyle,
+                    modifier = Modifier.weight(1f),
+                    singleLine = true,
+                )
+                OutlinedTextField(
+                    value = xhttpXmuxConns,
+                    onValueChange = { xhttpXmuxConns = it },
+                    label = { Text("XMUX conn") },
+                    textStyle = BootfiMonoStyle,
+                    modifier = Modifier.weight(1f),
+                    singleLine = true,
+                )
+                OutlinedTextField(
+                    value = xhttpXmuxReqs,
+                    onValueChange = { xhttpXmuxReqs = it },
+                    label = { Text("XMUX reqs") },
+                    textStyle = BootfiMonoStyle,
+                    modifier = Modifier.weight(1f),
+                    singleLine = true,
+                )
+            }
+            OutlinedTextField(
+                value = password,
+                onValueChange = { password = it },
+                label = { Text(stringResource(R.string.field_wss_token_opt)) },
+                textStyle = BootfiMonoStyle,
+                visualTransformation = if (showSecret) VisualTransformation.None else PasswordVisualTransformation(),
+                modifier = Modifier.fillMaxWidth(),
+                singleLine = true,
+            )
+            QuietSwitchRow(
+                title = stringResource(R.string.field_allow_ipv6),
+                checked = allowIpv6,
+                onCheckedChange = { allowIpv6 = it },
+                showDivider = false,
+            )
+        } else if (type == NewNodeType.XDRIVE_RELAY) {
+            OutlinedTextField(
+                value = xdrivePutTmpl,
+                onValueChange = { xdrivePutTmpl = it },
+                label = { Text("PUT URL template ({slot})") },
+                textStyle = BootfiMonoStyle,
+                modifier = Modifier.fillMaxWidth(),
+                singleLine = true,
+            )
+            OutlinedTextField(
+                value = xdriveGetTmpl,
+                onValueChange = { xdriveGetTmpl = it },
+                label = { Text("GET URL template ({slot})") },
+                textStyle = BootfiMonoStyle,
+                modifier = Modifier.fillMaxWidth(),
+                singleLine = true,
+            )
+            OutlinedTextField(
+                value = xdriveDelTmpl,
+                onValueChange = { xdriveDelTmpl = it },
+                label = { Text("DELETE URL template (optional)") },
+                textStyle = BootfiMonoStyle,
+                modifier = Modifier.fillMaxWidth(),
+                singleLine = true,
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedTextField(
+                    value = xdriveSlots,
+                    onValueChange = { xdriveSlots = it },
+                    label = { Text("Slots") },
+                    textStyle = BootfiMonoStyle,
+                    modifier = Modifier.weight(1f),
+                    singleLine = true,
+                )
+                OutlinedTextField(
+                    value = xdrivePollMs,
+                    onValueChange = { xdrivePollMs = it },
+                    label = { Text("Poll ms") },
+                    textStyle = BootfiMonoStyle,
+                    modifier = Modifier.weight(1f),
+                    singleLine = true,
+                )
+            }
+            OutlinedTextField(
+                value = password,
+                onValueChange = { password = it },
+                label = { Text(stringResource(R.string.field_wss_token_opt)) },
+                textStyle = BootfiMonoStyle,
+                visualTransformation = if (showSecret) VisualTransformation.None else PasswordVisualTransformation(),
+                modifier = Modifier.fillMaxWidth(),
+                singleLine = true,
+            )
+        } else if (type == NewNodeType.WASM_TRANSPORT) {
+            OutlinedTextField(
+                value = wasmUpstreamUrl,
+                onValueChange = { wasmUpstreamUrl = it },
+                label = { Text("Upstream URL (wss:// or https://)") },
+                textStyle = BootfiMonoStyle,
+                modifier = Modifier.fillMaxWidth(),
+                singleLine = true,
+            )
+            OutlinedTextField(
+                value = wasmSignerKeys,
+                onValueChange = { wasmSignerKeys = it },
+                label = { Text("Pinned Ed25519 pubkeys (hex, comma-sep)") },
+                textStyle = BootfiMonoStyle,
+                modifier = Modifier.fillMaxWidth(),
+                singleLine = true,
+            )
+            OutlinedTextField(
+                value = wasmSigHex,
+                onValueChange = { wasmSigHex = it },
+                label = { Text("Ed25519 signature (128 hex)") },
+                textStyle = BootfiMonoStyle,
+                modifier = Modifier.fillMaxWidth(),
+                singleLine = true,
+            )
+            OutlinedTextField(
+                value = wasmModuleB64,
+                onValueChange = { wasmModuleB64 = it },
+                label = { Text(".wasm module (base64)") },
+                textStyle = BootfiMonoStyle,
+                modifier = Modifier.fillMaxWidth(),
+                maxLines = 4,
+            )
+        } else if (type == NewNodeType.PROXY_POOL) {
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                NodeKind.ProxyPoolKind.entries.forEach { pk ->
+                    QuietChip(
+                        label = pk.name.lowercase(),
+                        selected = poolKind == pk,
+                        onClick = { poolKind = pk },
+                    )
+                }
+            }
+            OutlinedTextField(
+                value = poolSourceUrl,
+                onValueChange = { poolSourceUrl = it },
+                label = { Text("Source URL (https://...)") },
+                textStyle = BootfiMonoStyle,
+                modifier = Modifier.fillMaxWidth(),
+                singleLine = true,
+            )
+            if (poolKind != NodeKind.ProxyPoolKind.HTTP_PROXY_LIST) {
+                OutlinedTextField(
+                    value = poolWorkerUrl,
+                    onValueChange = { poolWorkerUrl = it },
+                    label = { Text("Worker URL (wss://...)") },
+                    textStyle = BootfiMonoStyle,
+                    modifier = Modifier.fillMaxWidth(),
+                    singleLine = true,
+                )
+            }
+            OutlinedTextField(
+                value = password,
+                onValueChange = { password = it },
+                label = { Text(stringResource(R.string.field_wss_token_opt)) },
+                textStyle = BootfiMonoStyle,
+                visualTransformation = if (showSecret) VisualTransformation.None else PasswordVisualTransformation(),
+                modifier = Modifier.fillMaxWidth(),
+                singleLine = true,
+            )
+        } else if (type == NewNodeType.DNS_TUNNEL) {
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                NodeKind.DnsTunnelTransport.entries.forEach { tr ->
+                    QuietChip(
+                        label = tr.name.lowercase(),
+                        selected = dnsTunTransport == tr,
+                        onClick = { dnsTunTransport = tr },
+                    )
+                }
+            }
+            OutlinedTextField(
+                value = dnsTunDomain,
+                onValueChange = { dnsTunDomain = it },
+                label = { Text("Delegated zone (e.g. t.example.com)") },
+                textStyle = BootfiMonoStyle,
+                modifier = Modifier.fillMaxWidth(),
+                singleLine = true,
+            )
+            OutlinedTextField(
+                value = dnsTunResolver,
+                onValueChange = { dnsTunResolver = it },
+                label = { Text("Resolver (https://... or ip:port)") },
+                textStyle = BootfiMonoStyle,
+                modifier = Modifier.fillMaxWidth(),
+                singleLine = true,
+            )
+            OutlinedTextField(
+                value = dnsTunPubkeyHex,
+                onValueChange = { dnsTunPubkeyHex = it },
+                label = { Text("Server X25519 pubkey (64 hex)") },
+                textStyle = BootfiMonoStyle,
+                modifier = Modifier.fillMaxWidth(),
+                singleLine = true,
+            )
         } else {
             if (type == NewNodeType.HTTPS) {
                 OutlinedTextField(
@@ -1443,6 +2172,267 @@ private fun NodeEditorSheetContent(
                     )
                     return@Button
                 }
+                if (type == NewNodeType.VLESS || type == NewNodeType.HYSTERIA2 || type == NewNodeType.WARP ||
+                    type == NewNodeType.TRUST_TUNNEL || type == NewNodeType.ANY_TLS ||
+                    type == NewNodeType.TURN_RELAY || type == NewNodeType.WEBRTC_SFU ||
+                    type == NewNodeType.XHTTP_RELAY || type == NewNodeType.XDRIVE_RELAY ||
+                    type == NewNodeType.WASM_TRANSPORT || type == NewNodeType.PROXY_POOL ||
+                    type == NewNodeType.DNS_TUNNEL
+                ) {
+                    val id = initial?.id ?: ("node_" + UUID.randomUUID().toString().take(8))
+                    val prioNum = priority.toIntOrNull()?.coerceIn(1, 10_000) ?: 20
+                    val secrets = linkedMapOf<String, String>()
+                    val tokRef = when {
+                        password.isNotBlank() ->
+                            (initPwRef ?: "${id}_tok").also { secrets[it] = password.trim() }
+                        initPwRef != null -> initPwRef
+                        else -> null
+                    }
+                    val kind = when (type) {
+                        NewNodeType.TURN_RELAY -> {
+                            val h = turnHost.trim()
+                            val p = turnPort.toIntOrNull()
+                            val pwRef = tokRef ?: initTurn?.passwordRef
+                            if (h.isEmpty() || p == null || p !in 1..65535 || username.isBlank() || pwRef.isNullOrBlank()) {
+                                validationError = "TURN requires host, port, username, and password"
+                                return@Button
+                            }
+                            NodeKind.TurnRelay(
+                                host = h,
+                                port = p,
+                                transport = turnTransport,
+                                sni = turnSni.trim().ifEmpty { h },
+                                username = username.trim(),
+                                passwordRef = pwRef,
+                                peerAddr = turnPeer.trim().ifEmpty { "203.0.113.1:51820" },
+                                allowIpv6 = allowIpv6,
+                            )
+                        }
+                        NewNodeType.WEBRTC_SFU -> {
+                            val u = sfuUrl.trim()
+                            if (!(u.startsWith("wss://") || u.startsWith("https://"))) {
+                                validationError = "WebRTC SFU requires wss:// or https:// signaling URL"
+                                return@Button
+                            }
+                            NodeKind.WebRtcSfu(
+                                signalingUrl = u,
+                                mode = sfuMode,
+                                sniOverride = sniOverride.trim().ifEmpty { null },
+                                authTokenRef = tokRef,
+                                peerPubkeyHex = sfuPubkey.trim().ifEmpty { null },
+                                framePacingMs = sfuPacing.toIntOrNull()?.coerceIn(0, 500) ?: 0,
+                                allowIpv6 = allowIpv6,
+                            )
+                        }
+                        NewNodeType.HYSTERIA2 -> {
+                            val h = hy2Host.trim()
+                            val p = hy2Port.toIntOrNull()
+                            val pwRef = tokRef ?: initHy2?.passwordRef
+                            if (h.isEmpty() || p == null || p !in 1..65535 || pwRef.isNullOrBlank()) {
+                                validationError = "Hysteria2 requires host, valid port, and password"
+                                return@Button
+                            }
+                            val salRef = if (hy2Salamander.isNotBlank()) "${id}_sal" else initHy2?.salamanderPasswordRef
+                            if (hy2Salamander.isNotBlank() && salRef != null) secrets[salRef] = hy2Salamander.trim()
+                            NodeKind.Hysteria2(
+                                host = h,
+                                port = p,
+                                portHopping = hy2PortHop.trim().ifEmpty { null },
+                                passwordRef = pwRef,
+                                salamanderPasswordRef = salRef,
+                                sni = hy2Sni.trim().ifEmpty { h },
+                                pinSha256Hex = hy2Pin.trim().ifEmpty { null },
+                                allowIpv6 = allowIpv6,
+                                udpEnabled = hy2Udp,
+                            )
+                        }
+                        NewNodeType.WARP -> {
+                            val h = warpHost.trim()
+                            val p = warpPort.toIntOrNull()
+                            if (h.isEmpty() || p == null || p !in 1..65535) {
+                                validationError = "WARP requires endpoint host and valid port"
+                                return@Button
+                            }
+                            val privRef = if (password.isNotBlank()) "${id}_priv" else initWarp?.privateKeyRef
+                            if (password.isNotBlank() && privRef != null) secrets[privRef] = password.trim()
+                            NodeKind.Warp(
+                                mode = warpMode,
+                                endpointHost = h,
+                                endpointPort = p,
+                                privateKeyRef = privRef,
+                                peerPublicKeyB64 = warpPeerPub.trim().ifEmpty { null },
+                                clientIdB64 = warpClientId.trim().ifEmpty { null },
+                                localIpv4 = warpV4.trim().ifEmpty { null },
+                                localIpv6 = warpV6.trim().ifEmpty { null },
+                                allowIpv6 = allowIpv6,
+                                udpEnabled = true,
+                            )
+                        }
+                        NewNodeType.TRUST_TUNNEL -> {
+                            val h = ttHost.trim()
+                            val p = ttPort.toIntOrNull()
+                            if (h.isEmpty() || p == null || p !in 1..65535) {
+                                validationError = "TrustTunnel requires host and valid port"
+                                return@Button
+                            }
+                            NodeKind.TrustTunnel(
+                                host = h,
+                                port = p,
+                                sni = ttSni.trim().ifEmpty { h },
+                                username = username.trim().ifEmpty { null },
+                                passwordRef = tokRef,
+                                protocol = ttProto,
+                                allowIpv6 = allowIpv6,
+                                udpEnabled = ttUdp,
+                            )
+                        }
+                        NewNodeType.ANY_TLS -> {
+                            val h = atHost.trim()
+                            val p = atPort.toIntOrNull()
+                            val pwRef = tokRef ?: initAnyTls?.passwordRef
+                            if (h.isEmpty() || p == null || p !in 1..65535 || pwRef.isNullOrBlank()) {
+                                validationError = "AnyTLS requires host, valid port, and password"
+                                return@Button
+                            }
+                            NodeKind.AnyTls(
+                                host = h,
+                                port = p,
+                                sni = atSni.trim().ifEmpty { h },
+                                passwordRef = pwRef,
+                                paddingScheme = atPad.trim().ifEmpty { null },
+                                allowIpv6 = allowIpv6,
+                                udpEnabled = atUdp,
+                            )
+                        }
+                        NewNodeType.VLESS -> {
+                            val h = vlessHost.trim()
+                            val p = vlessPort.toIntOrNull()
+                            val uuidRef = tokRef ?: initVless?.uuidRef
+                            if (h.isEmpty() || p == null || p !in 1..65535 || uuidRef.isNullOrBlank()) {
+                                validationError = "VLESS requires host, valid port, and UUID"
+                                return@Button
+                            }
+                            NodeKind.Vless(
+                                host = h,
+                                port = p,
+                                uuidRef = uuidRef,
+                                transport = vlessTransport,
+                                xhttpMode = vlessXhttpMode,
+                                path = vlessPath.trim().ifEmpty { null },
+                                hostHeader = vlessHostHeader.trim().ifEmpty { null },
+                                tls = true,
+                                sni = vlessSni.trim().ifEmpty { h },
+                                fingerprint = vlessFp,
+                                sniPushOut = vlessSniPushOut,
+                                realityPublicKeyB64 = vlessPbk.trim().ifEmpty { null },
+                                realityShortIdHex = vlessSid.trim().ifEmpty { null },
+                                desyncMode = wssDesyncMode,
+                                allowIpv6 = allowIpv6,
+                                udpEnabled = vlessUdpEnabled,
+                            )
+                        }
+                        NewNodeType.XHTTP_RELAY -> {
+                            val u = xhttpUrl.trim()
+                            if (!u.startsWith("https://", ignoreCase = true)) {
+                                validationError = "XHTTP URL must start with https://"
+                                return@Button
+                            }
+                            NodeKind.XhttpRelay(
+                                url = u,
+                                downloadUrl = xhttpDownloadUrl.trim().ifEmpty { null },
+                                sniOverride = sniOverride.trim().ifEmpty { null },
+                                authTokenRef = tokRef,
+                                desyncMode = wssDesyncMode,
+                                allowIpv6 = allowIpv6,
+                                maxPacketUpBytes = xhttpMaxPacketUp.toIntOrNull()?.coerceIn(1024, 65536) ?: 12_288,
+                                xmuxMaxConnections = xhttpXmuxConns.toIntOrNull()?.coerceIn(1, 8) ?: 2,
+                                xmuxMaxRequests = xhttpXmuxReqs.toIntOrNull()?.coerceIn(10, 10_000) ?: 600,
+                            )
+                        }
+                        NewNodeType.XDRIVE_RELAY -> {
+                            val p = xdrivePutTmpl.trim()
+                            val g = xdriveGetTmpl.trim()
+                            if (!p.startsWith("https://", ignoreCase = true) || !g.startsWith("https://", ignoreCase = true)) {
+                                validationError = "XDRIVE templates must start with https://"
+                                return@Button
+                            }
+                            NodeKind.XdriveRelay(
+                                putUrlTemplate = p,
+                                getUrlTemplate = g,
+                                deleteUrlTemplate = xdriveDelTmpl.trim().ifEmpty { null },
+                                sniOverride = sniOverride.trim().ifEmpty { null },
+                                authTokenRef = tokRef,
+                                desyncMode = wssDesyncMode,
+                                allowIpv6 = allowIpv6,
+                                slotCount = xdriveSlots.toIntOrNull()?.coerceIn(2, 32) ?: 8,
+                                pollIntervalMs = xdrivePollMs.toIntOrNull()?.coerceIn(50, 5000) ?: 150,
+                            )
+                        }
+                        NewNodeType.WASM_TRANSPORT -> {
+                            val up = wasmUpstreamUrl.trim()
+                            val keys = wasmSignerKeys.split(',').map { it.trim() }.filter { it.isNotEmpty() }
+                            if (up.isEmpty() || wasmModuleB64.isBlank() || wasmSigHex.isBlank() || keys.isEmpty()) {
+                                validationError = "W.A.T.E.R. requires upstream URL, module, signature, and pinned signer key"
+                                return@Button
+                            }
+                            NodeKind.WasmTransport(
+                                upstreamUrl = up,
+                                moduleBase64 = wasmModuleB64.trim(),
+                                signatureHex = wasmSigHex.trim(),
+                                trustedSignerPubkeysHex = keys,
+                                sniOverride = sniOverride.trim().ifEmpty { null },
+                                authTokenRef = tokRef,
+                                desyncMode = wssDesyncMode,
+                                allowIpv6 = allowIpv6,
+                            )
+                        }
+                        NewNodeType.PROXY_POOL -> {
+                            val src = poolSourceUrl.trim()
+                            if (!src.startsWith("https://", ignoreCase = true)) {
+                                validationError = "ProxyPool source URL must start with https://"
+                                return@Button
+                            }
+                            NodeKind.ProxyPool(
+                                sourceUrl = src,
+                                poolKind = poolKind,
+                                workerUrl = poolWorkerUrl.trim().ifEmpty { null },
+                                sniOverride = sniOverride.trim().ifEmpty { null },
+                                authTokenRef = tokRef,
+                                desyncMode = wssDesyncMode,
+                                allowIpv6 = allowIpv6,
+                            )
+                        }
+                        else -> {
+                            val dom = dnsTunDomain.trim()
+                            val res = dnsTunResolver.trim()
+                            val pk = dnsTunPubkeyHex.trim()
+                            if (dom.isEmpty() || res.isEmpty() || pk.length != 64) {
+                                validationError = "DNS Tunnel requires domain, resolver, and 64-hex X25519 pubkey"
+                                return@Button
+                            }
+                            NodeKind.DnsTunnel(
+                                domain = dom,
+                                resolver = res,
+                                transport = dnsTunTransport,
+                                serverPubkeyHex = pk,
+                                desyncMode = wssDesyncMode,
+                                allowIpv6 = allowIpv6,
+                            )
+                        }
+                    }
+                    validationError = null
+                    onSave(
+                        NodeConfig(
+                            id = id,
+                            name = name.trim().ifBlank { type.name },
+                            enabled = initial?.enabled ?: true,
+                            priority = prioNum,
+                            kind = kind,
+                        ),
+                        secrets,
+                    )
+                    return@Button
+                }
                 val trimmedHost = host.trim()
                 val portNum = port.toIntOrNull()
                 if (trimmedHost.isEmpty() || portNum == null || portNum !in 1..65535) {
@@ -1459,15 +2449,25 @@ private fun NodeEditorSheetContent(
                     val jmaxVal = awgJmax.trim().toIntOrNull()
                     val s1Val = awgS1.trim().toIntOrNull()
                     val s2Val = awgS2.trim().toIntOrNull()
+                    val s3Val = awgS3.trim().ifEmpty { "0" }.toIntOrNull()
+                    val s4Val = awgS4.trim().ifEmpty { "0" }.toIntOrNull()
                     val h1Val = awgH1.trim().toLongOrNull()
                     val h2Val = awgH2.trim().toLongOrNull()
                     val h3Val = awgH3.trim().toLongOrNull()
                     val h4Val = awgH4.trim().toLongOrNull()
+                    val h1MaxVal = awgH1Max.trim().takeIf { it.isNotEmpty() }?.toLongOrNull()
+                    val h2MaxVal = awgH2Max.trim().takeIf { it.isNotEmpty() }?.toLongOrNull()
+                    val h3MaxVal = awgH3Max.trim().takeIf { it.isNotEmpty() }?.toLongOrNull()
+                    val h4MaxVal = awgH4Max.trim().takeIf { it.isNotEmpty() }?.toLongOrNull()
                     if (jcVal == null || jminVal == null || jmaxVal == null ||
-                        s1Val == null || s2Val == null ||
-                        h1Val == null || h2Val == null || h3Val == null || h4Val == null
+                        s1Val == null || s2Val == null || s3Val == null || s4Val == null ||
+                        h1Val == null || h2Val == null || h3Val == null || h4Val == null ||
+                        (awgH1Max.isNotBlank() && h1MaxVal == null) ||
+                        (awgH2Max.isNotBlank() && h2MaxVal == null) ||
+                        (awgH3Max.isNotBlank() && h3MaxVal == null) ||
+                        (awgH4Max.isNotBlank() && h4MaxVal == null)
                     ) {
-                        validationError = context.getString(R.string.field_err_awg_invalid, "Jc/Jmin/Jmax/S1/S2/H1-H4")
+                        validationError = context.getString(R.string.field_err_awg_invalid, "Jc/Jmin/Jmax/S1-S4/H1-H4")
                         return@Button
                     }
                     val candidate = NodeKind.AmneziaWgConfig(
@@ -1476,10 +2476,21 @@ private fun NodeEditorSheetContent(
                         jmax = jmaxVal,
                         s1 = s1Val,
                         s2 = s2Val,
+                        s3 = s3Val,
+                        s4 = s4Val,
                         h1 = h1Val,
+                        h1Max = h1MaxVal,
                         h2 = h2Val,
+                        h2Max = h2MaxVal,
                         h3 = h3Val,
+                        h3Max = h3MaxVal,
                         h4 = h4Val,
+                        h4Max = h4MaxVal,
+                        i1 = awgI1.trim().takeIf { it.isNotEmpty() },
+                        i2 = awgI2.trim().takeIf { it.isNotEmpty() },
+                        i3 = awgI3.trim().takeIf { it.isNotEmpty() },
+                        i4 = awgI4.trim().takeIf { it.isNotEmpty() },
+                        i5 = awgI5.trim().takeIf { it.isNotEmpty() },
                     )
                     val err = candidate.validate()
                     if (err != null) {
@@ -1576,6 +2587,7 @@ private fun NodeEditorSheetContent(
                         )
                     }
                     NewNodeType.WSS_RELAY -> NodeKind.WssRelay(url = wssUrl.trim())
+                    else -> NodeKind.Direct
                 }
 
                 onSave(
@@ -1613,7 +2625,8 @@ private fun describeNode(node: NodeConfig): String = when (val k = node.kind) {
     is NodeKind.WireGuard -> {
         val awg = k.obfuscation
         if (awg != null) {
-            "AmneziaWG ${k.endpointHost}:${k.endpointPort} · Jc=${awg.jc} S=${awg.s1}/${awg.s2}"
+            val ver = if (awg.s3 > 0 || awg.s4 > 0 || awg.h1Max != null || awg.i1 != null) "3.1" else "1.0"
+            "AmneziaWG $ver ${k.endpointHost}:${k.endpointPort} · Jc=${awg.jc} S=${awg.s1}/${awg.s2}"
         } else {
             "WireGuard ${k.endpointHost}:${k.endpointPort} · ${k.localIpv4 ?: k.localIpv6.orEmpty()}"
         }
@@ -1623,6 +2636,16 @@ private fun describeNode(node: NodeConfig): String = when (val k = node.kind) {
     is NodeKind.HttpProxy -> "HTTP CONNECT ${k.host}:${k.port}"
     is NodeKind.HttpsProxy -> "HTTPS CONNECT ${k.host}:${k.port}" + if (k.connectUdp) " + UDP" else ""
     is NodeKind.WssRelay -> "WSS Relay · ${k.url}"
+    is NodeKind.Vless -> {
+        val sec = if (!k.realityPublicKeyB64.isNullOrBlank()) "REALITY" else if (k.tls) "TLS" else "plain"
+        "VLESS ${k.transport.name}/$sec · ${k.host}:${k.port}"
+    }
+    is NodeKind.Hysteria2 -> "Hysteria2 · ${k.host}:${k.port}" + if (!k.salamanderPasswordRef.isNullOrBlank()) " (Salamander)" else ""
+    is NodeKind.Warp -> "WARP (${k.mode.name}) · ${k.endpointHost}:${k.endpointPort}"
+    is NodeKind.TrustTunnel -> "TrustTunnel (${k.protocol.name}) · ${k.host}:${k.port}"
+    is NodeKind.AnyTls -> "AnyTLS v2 · ${k.host}:${k.port}"
+    is NodeKind.TurnRelay -> "TURN (${k.transport.name}) · ${k.host}:${k.port}"
+    is NodeKind.WebRtcSfu -> "WebRTC SFU (${k.mode.name}) · ${k.signalingUrl}"
     is NodeKind.XhttpRelay -> "XHTTP Relay · ${k.url}"
     is NodeKind.XdriveRelay -> "XDRIVE Relay · ${k.putUrlTemplate}"
     is NodeKind.WasmTransport -> "W.A.T.E.R. WASM · ${k.upstreamUrl}"

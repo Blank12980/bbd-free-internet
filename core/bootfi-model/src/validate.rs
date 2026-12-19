@@ -383,6 +383,216 @@ pub fn validate_profile(profile: &ProfileConfig, own_package_name: &str) -> Vali
                         message: "WSS relay URL must be a valid wss:// or https:// URL".to_string(),
                     });
                 }
+                for (bidx, burl) in wr.backup_urls.iter().enumerate() {
+                    if !is_valid_wss_relay_url(burl) {
+                        errors.push(ValidationError {
+                            path: format!("{prefix}.backup_urls[{bidx}]"),
+                            code: ValidationCode::InvalidAddress,
+                            message: "WSS backup_url must be a valid wss:// or https:// URL"
+                                .to_string(),
+                        });
+                    }
+                }
+            }
+            NodeKind::Vless(v) => {
+                if v.host.trim().is_empty() || v.port == 0 {
+                    errors.push(ValidationError {
+                        path: format!("{prefix}.host"),
+                        code: ValidationCode::InvalidAddress,
+                        message: "VLESS host and non-zero port are required".to_string(),
+                    });
+                }
+                if v.uuid_ref.trim().is_empty() {
+                    errors.push(ValidationError {
+                        path: format!("{prefix}.uuid_ref"),
+                        code: ValidationCode::InvalidKeyFormat,
+                        message: "VLESS uuid_ref is required".to_string(),
+                    });
+                }
+                if let Some(ref pbk) = v.reality_public_key_b64 {
+                    let trimmed = pbk.trim();
+                    if !trimmed.is_empty() {
+                        let decoded = base64::engine::general_purpose::URL_SAFE_NO_PAD
+                            .decode(trimmed)
+                            .or_else(|_| base64::engine::general_purpose::STANDARD.decode(trimmed))
+                            .or_else(|_| {
+                                base64::engine::general_purpose::STANDARD_NO_PAD.decode(trimmed)
+                            });
+                        if !matches!(decoded, Ok(b) if b.len() == 32) {
+                            errors.push(ValidationError {
+                                path: format!("{prefix}.reality_public_key_b64"),
+                                code: ValidationCode::InvalidKeyFormat,
+                                message: "REALITY public key must decode to 32 bytes".to_string(),
+                            });
+                        }
+                    }
+                }
+                if let Some(ref sid) = v.reality_short_id_hex {
+                    let t = sid.trim();
+                    if !t.is_empty()
+                        && (t.len() > 16
+                            || t.len() % 2 != 0
+                            || !t.bytes().all(|b| b.is_ascii_hexdigit()))
+                    {
+                        errors.push(ValidationError {
+                            path: format!("{prefix}.reality_short_id_hex"),
+                            code: ValidationCode::InvalidKeyFormat,
+                            message: "REALITY short_id must be <= 16 even hex characters"
+                                .to_string(),
+                        });
+                    }
+                }
+                if let Some(dl) = v
+                    .download_url
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    if !is_valid_https_url(dl) {
+                        errors.push(ValidationError {
+                            path: format!("{prefix}.download_url"),
+                            code: ValidationCode::InvalidAddress,
+                            message: "VLESS XHTTP download_url must be a valid https:// URL"
+                                .to_string(),
+                        });
+                    }
+                }
+            }
+            NodeKind::Hysteria2(h2) => {
+                if h2.host.trim().is_empty() || h2.port == 0 {
+                    errors.push(ValidationError {
+                        path: prefix.clone(),
+                        code: ValidationCode::InvalidAddress,
+                        message: "Hysteria2 node requires non-empty host and port > 0".to_string(),
+                    });
+                }
+                if h2.password_ref.trim().is_empty() {
+                    errors.push(ValidationError {
+                        path: format!("{prefix}.password_ref"),
+                        code: ValidationCode::EmptyIdentifier,
+                        message: "Hysteria2 requires password_ref".to_string(),
+                    });
+                }
+                if let Some(pin) = h2
+                    .pin_sha256_hex
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let clean: String = pin.chars().filter(|c| *c != ':').collect();
+                    if clean.len() != 64 || !clean.bytes().all(|b| b.is_ascii_hexdigit()) {
+                        errors.push(ValidationError {
+                            path: format!("{prefix}.pin_sha256_hex"),
+                            code: ValidationCode::InvalidKeyFormat,
+                            message: "Hysteria2 pin_sha256_hex must be 64 hex characters"
+                                .to_string(),
+                        });
+                    }
+                }
+                if let Some(hop) = h2
+                    .port_hopping
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let ok = hop.split(',').all(|part| {
+                        let p = part.trim();
+                        if let Some((a, b)) = p.split_once('-') {
+                            matches!(
+                                (a.trim().parse::<u16>(), b.trim().parse::<u16>()),
+                                (Ok(lo), Ok(hi)) if lo > 0 && hi >= lo
+                            )
+                        } else {
+                            matches!(p.parse::<u16>(), Ok(v) if v > 0)
+                        }
+                    });
+                    if !ok {
+                        errors.push(ValidationError {
+                            path: format!("{prefix}.port_hopping"),
+                            code: ValidationCode::InvalidObfuscation,
+                            message: "Hysteria2 port_hopping must be comma-separated ports or lo-hi ranges"
+                                .to_string(),
+                        });
+                    }
+                }
+            }
+            NodeKind::Warp(w) => {
+                if w.endpoint_host.trim().is_empty() || w.endpoint_port == 0 {
+                    errors.push(ValidationError {
+                        path: prefix.clone(),
+                        code: ValidationCode::InvalidAddress,
+                        message: "WARP node requires non-empty endpoint_host and endpoint_port > 0"
+                            .to_string(),
+                    });
+                }
+                if w.mtu < 1280 || w.mtu > 1500 {
+                    errors.push(ValidationError {
+                        path: format!("{prefix}.mtu"),
+                        code: ValidationCode::InvalidMtu,
+                        message: "WARP MTU must be between 1280 and 1500".to_string(),
+                    });
+                }
+                if let Some(obf) = &w.obfuscation {
+                    if obf.jc > 128 || obf.jmin > obf.jmax || obf.jmax > 1280 {
+                        errors.push(ValidationError {
+                            path: format!("{prefix}.obfuscation"),
+                            code: ValidationCode::InvalidObfuscation,
+                            message: "Invalid WARP AmneziaWG junk parameters".to_string(),
+                        });
+                    }
+                }
+            }
+            NodeKind::TrustTunnel(tt) => {
+                if tt.host.trim().is_empty() || tt.port == 0 {
+                    errors.push(ValidationError {
+                        path: prefix.clone(),
+                        code: ValidationCode::InvalidAddress,
+                        message: "TrustTunnel node requires non-empty host and port > 0"
+                            .to_string(),
+                    });
+                }
+            }
+            NodeKind::AnyTls(at) => {
+                if at.host.trim().is_empty() || at.port == 0 {
+                    errors.push(ValidationError {
+                        path: prefix.clone(),
+                        code: ValidationCode::InvalidAddress,
+                        message: "AnyTLS node requires non-empty host and port > 0".to_string(),
+                    });
+                }
+                if at.password_ref.trim().is_empty() {
+                    errors.push(ValidationError {
+                        path: format!("{prefix}.password_ref"),
+                        code: ValidationCode::EmptyIdentifier,
+                        message: "AnyTLS requires password_ref".to_string(),
+                    });
+                }
+            }
+            NodeKind::TurnRelay(tr) => {
+                if tr.host.trim().is_empty() || tr.port == 0 {
+                    errors.push(ValidationError {
+                        path: prefix.clone(),
+                        code: ValidationCode::InvalidAddress,
+                        message: "TURN relay requires non-empty host and port > 0".to_string(),
+                    });
+                }
+                if tr.username.trim().is_empty() || tr.password_ref.trim().is_empty() {
+                    errors.push(ValidationError {
+                        path: format!("{prefix}.username"),
+                        code: ValidationCode::EmptyIdentifier,
+                        message: "TURN relay requires username and password_ref".to_string(),
+                    });
+                }
+            }
+            NodeKind::WebRtcSfu(sfu) => {
+                let u = sfu.signaling_url.trim();
+                if !(u.starts_with("wss://") || u.starts_with("https://")) {
+                    errors.push(ValidationError {
+                        path: format!("{prefix}.signaling_url"),
+                        code: ValidationCode::InvalidAddress,
+                        message: "WebRTC SFU signaling_url must be wss:// or https://".to_string(),
+                    });
+                }
             }
             NodeKind::XhttpRelay(xr) => {
                 if !is_valid_https_url(&xr.url) {
@@ -566,7 +776,11 @@ pub fn validate_profile(profile: &ProfileConfig, own_package_name: &str) -> Vali
                                 .to_string(),
                         });
                     }
-                } else if !matches!(pp.pool_kind, crate::config::ProxyPoolKind::HttpProxyList) {
+                } else if !matches!(
+                    pp.pool_kind,
+                    crate::config::ProxyPoolKind::HttpProxyList
+                        | crate::config::ProxyPoolKind::SubscriptionUriList
+                ) {
                     errors.push(ValidationError {
                         path: format!("{prefix}.worker_url"),
                         code: ValidationCode::InvalidAddress,
@@ -603,7 +817,8 @@ pub fn validate_profile(profile: &ProfileConfig, own_package_name: &str) -> Vali
                 let resolver_ok = match dt.transport {
                     crate::config::DnsTunnelTransport::Doh => is_valid_https_url(&dt.resolver),
                     crate::config::DnsTunnelTransport::Dot
-                    | crate::config::DnsTunnelTransport::Udp => is_valid_host_port(&dt.resolver),
+                    | crate::config::DnsTunnelTransport::Udp
+                    | crate::config::DnsTunnelTransport::Tcp => is_valid_host_port(&dt.resolver),
                 };
                 if !resolver_ok {
                     errors.push(ValidationError {

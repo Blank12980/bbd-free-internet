@@ -72,4 +72,12 @@ object NativeEngine {
     ): String
 
     external fun nativeCancelDiagnostics()
+
+    external fun nativeRegisterWarpAccount(callbacks: NativeCallbacks): String
+
+    external fun nativeVerifySignedBootstrap(
+        payloadUtf8: String,
+        signatureHex: String,
+        pubkeyHex: String,
+    ): Boolean
 }

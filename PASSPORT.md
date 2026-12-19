@@ -4,7 +4,7 @@
 
 | Слой | Технологии и версии | Примечания |
 | --- | --- | --- |
-| Rust-ядро | Rust (edition 2021, MSRV `1.82`, проверено `1.96.0`) | `tokio 1.x`, `smoltcp 0.12`, `boringtun 0.7`, `rustls 0.23` (`ring`), `wasmi 0.42`, `jni 0.21` |
+| Rust-ядро | Rust (edition 2021, MSRV `1.82`, проверено `1.96.0`) | `tokio 1.x`, `smoltcp 0.12`, `boringtun 0.7`, `rustls 0.23` (`ring`), `quinn 0.11`, `h3 0.0.9`, `h3-quinn 0.0.12`, `wasmi 0.42`, `jni 0.21` |
 | Android-приложение | Kotlin `2.1.0`, Jetpack Compose (BOM `2024.10.01`), Material 3 | `org.bootfi.android`, `minSdk 29`, `targetSdk 35`, `compileSdk 35` |
 | Инструменты сборки | Cargo workspace, Gradle `8.13`, AGP `8.7.3`, NDK `27.2.12479018` | Требуется JDK 17/21 (`JAVA_HOME`) |
 | Целевые ABI | `arm64-v8a`, `x86_64`, `armeabi-v7a` | 64-битные цели линкуются с `-Wl,-z,max-page-size=16384` (страницы 16 KB) |
@@ -24,17 +24,17 @@
 ├── core/
 │   ├── bootfi-model/           # Схемы конфигурации, SecretBundle (zeroize), validate_profile, метрики
 │   ├── bootfi-policy/          # Оценка политики, RouteEngine, коалесцирование, blackhole, 2-оконный гистерезис
-│   ├── bootfi-transport/       # Защита сокетов, Conscrypt TLS, local compat, SOCKS5, HTTP(S), WSS/XHTTP/XDRIVE, WireGuard, DNS
+│   ├── bootfi-transport/       # Защита сокетов, Conscrypt TLS, local compat (UCB1 MAB), SOCKS5, HTTP(S), WSS/XHTTP/XDRIVE, VLESS/REALITY, Hysteria2, WARP/MASQUE H3, TrustTunnel, AnyTLS, TURN, WebRTC SFU, WebTunnel, W.A.T.E.R. WASM, WireGuard/AWG, DNS-туннель, bootstrap
 │   ├── bootfi-engine/          # Парсер IP/L4, NAT и контрольные суммы, TunHandle, smoltcp, BootfiSession
-│   ├── bootfi-jni/             # JNI-мост с catch_unwind (`libbootfi_jni.so`) и реальным probing узлов
-│   └── bootfi-bench/           # Изолированные стенд-серверы, observers, матрица S01–S13 и DPI-лаборатория `dpi_lab`
+│   ├── bootfi-jni/             # JNI-мост с catch_unwind (`libbootfi_jni.so`), probing узлов, `nativeRegisterWarpAccount`, `nativeVerifySignedBootstrap`
+│   └── bootfi-bench/           # Изолированные стенд-серверы, observers, матрица S01–S13 и DPI-лаборатория `dpi_lab` (`StrictWhitelist`, `LossyUdpPipe`, stealth-метрики)
 ├── android/
 │   ├── build.gradle.kts        # Корневая конфигурация Gradle
 │   └── app/src/main/java/org/bootfi/android/
 │       ├── nativebridge/       # `NativeEngine`, `NativeCallbacks`
 │       ├── model/              # `@Serializable` DTO и парсеры статусов ядра
-│       ├── data/               # `SecretStore` (AndroidKeyStore), `ProfileRepository`, `EffectiveConfigurationResolver`, `NetworkKnowledgeStore`, `QualityHistoryStore`, `ConfigParsers`, `GitHubUpdater`
-│       ├── service/            # `BootfiVpnService`, `AutoTuneScheduler`, `AutoTuneHealth`, `AutoTuneProbe`, `AutoTunePlanner`, `NetworkMonitor`, `BootfiQuickTileService`, `BootfiBootReceiver`
+│       ├── data/               # `SecretStore` (AndroidKeyStore), `ProfileRepository`, `EffectiveConfigurationResolver`, `NetworkKnowledgeStore`, `QualityHistoryStore`, `ConfigParsers`, `GitHubUpdater`, `SignedBootstrapVerifier`, `UrNetworkBridge`
+│       ├── service/            # `BootfiVpnService`, `AutoTuneScheduler`, `AutoTuneHealth`, `AutoTuneProbe`, `AutoTunePlanner`, `NetworkMonitor`, `BootfiQuickTileService`, `BootfiBootReceiver`, `UnifiedPushReceiver`
 │       └── ui/                 # Тема (4 режима + WCAG solver), компоненты (`ServiceDetailSheet`, `AppearanceSheet`), `MainViewModel`, `MainActivity`, Compose-экраны (`HomeScreen`, `PrivacyCenterScreen`, `SystemScreen`, `DeveloperSection` и др.)
 └── scripts/
     ├── build-native-android.ps1

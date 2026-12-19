@@ -56,6 +56,136 @@ pub struct XdriveFrame {
     pub payload: Vec<u8>,
 }
 
+/// Pure-Rust AWS Signature Version 4 (SigV4) signer using `ring::hmac::HMAC_SHA256` + `sha2::Sha256`.
+/// Returns `(x-amz-content-sha256, x-amz-date, authorization)`.
+#[allow(clippy::too_many_arguments)]
+pub fn sign_s3_sigv4_headers(
+    method: &str,
+    host: &str,
+    canonical_uri: &str,
+    canonical_query: &str,
+    payload: &[u8],
+    region: &str,
+    access_key_id: &str,
+    secret_access_key: &str,
+    amz_date: &str,
+) -> (String, String, String) {
+    use ring::hmac;
+    use sha2::{Digest, Sha256};
+
+    fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
+        let k = hmac::Key::new(hmac::HMAC_SHA256, key);
+        let tag = hmac::sign(&k, data);
+        let mut out = [0u8; 32];
+        out.copy_from_slice(tag.as_ref());
+        out
+    }
+
+    let date_stamp = &amz_date[..amz_date.len().min(8)];
+    let payload_hash = hex::encode(Sha256::digest(payload));
+    let canonical_headers =
+        format!("host:{host}\nx-amz-content-sha256:{payload_hash}\nx-amz-date:{amz_date}\n");
+    let signed_headers = "host;x-amz-content-sha256;x-amz-date";
+    let canonical_request = format!(
+        "{method}\n{canonical_uri}\n{canonical_query}\n{canonical_headers}\n{signed_headers}\n{payload_hash}"
+    );
+    let scope = format!("{date_stamp}/{region}/s3/aws4_request");
+    let req_hash = hex::encode(Sha256::digest(canonical_request.as_bytes()));
+    let string_to_sign = format!("AWS4-HMAC-SHA256\n{amz_date}\n{scope}\n{req_hash}");
+
+    let k_secret = format!("AWS4{secret_access_key}");
+    let k_date = hmac_sha256(k_secret.as_bytes(), date_stamp.as_bytes());
+    let k_region = hmac_sha256(&k_date, region.as_bytes());
+    let k_service = hmac_sha256(&k_region, b"s3");
+    let k_signing = hmac_sha256(&k_service, b"aws4_request");
+    let sig = hex::encode(hmac_sha256(&k_signing, string_to_sign.as_bytes()));
+
+    let authorization = format!(
+        "AWS4-HMAC-SHA256 Credential={access_key_id}/{scope}, SignedHeaders={signed_headers}, Signature={sig}"
+    );
+    (payload_hash, amz_date.to_string(), authorization)
+}
+
+/// Optional inner E2E AEAD seal (`X25519` shared secret -> `SHA-256` key -> `ChaCha20-Poly1305`).
+pub fn seal_xdrive_e2e_payload(
+    peer_pubkey: &[u8; 32],
+    seq: u64,
+    plaintext: &[u8],
+) -> Result<Vec<u8>, TransportError> {
+    use boringtun::x25519::{PublicKey, StaticSecret};
+    use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, CHACHA20_POLY1305};
+    use sha2::{Digest, Sha256};
+
+    let (eph_pub, shared) = {
+        let mut rng = rand::thread_rng();
+        let sk = StaticSecret::random_from_rng(&mut rng);
+        let pk = PublicKey::from(&sk).to_bytes();
+        let sh = sk.diffie_hellman(&PublicKey::from(*peer_pubkey)).to_bytes();
+        (pk, sh)
+    };
+    let mut h = Sha256::new();
+    h.update(b"bootfi-xdrive-e2e-v1");
+    h.update(shared);
+    h.update(seq.to_be_bytes());
+    let key_bytes: [u8; 32] = h.finalize().into();
+    let unbound = UnboundKey::new(&CHACHA20_POLY1305, &key_bytes)
+        .map_err(|_| TransportError::Protocol("XDRIVE E2E key init failed".to_string()))?;
+    let key = LessSafeKey::new(unbound);
+    let mut nonce_b = [0u8; 12];
+    nonce_b[4..12].copy_from_slice(&seq.to_be_bytes());
+    let mut buf = plaintext.to_vec();
+    key.seal_in_place_append_tag(
+        Nonce::assume_unique_for_key(nonce_b),
+        Aad::empty(),
+        &mut buf,
+    )
+    .map_err(|_| TransportError::Protocol("XDRIVE E2E seal failed".to_string()))?;
+    let mut out = Vec::with_capacity(32 + buf.len());
+    out.extend_from_slice(&eph_pub);
+    out.extend_from_slice(&buf);
+    Ok(out)
+}
+
+/// Decodes an inner E2E AEAD payload produced by `seal_xdrive_e2e_payload`.
+pub fn open_xdrive_e2e_payload(
+    server_privkey: &[u8; 32],
+    seq: u64,
+    wire: &[u8],
+) -> Result<Vec<u8>, TransportError> {
+    use boringtun::x25519::{PublicKey, StaticSecret};
+    use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, CHACHA20_POLY1305};
+    use sha2::{Digest, Sha256};
+
+    if wire.len() < 32 + 16 {
+        return Err(TransportError::Protocol(
+            "XDRIVE E2E payload truncated".to_string(),
+        ));
+    }
+    let mut eph_pub = [0u8; 32];
+    eph_pub.copy_from_slice(&wire[..32]);
+    let sk = StaticSecret::from(*server_privkey);
+    let shared = sk.diffie_hellman(&PublicKey::from(eph_pub)).to_bytes();
+    let mut h = Sha256::new();
+    h.update(b"bootfi-xdrive-e2e-v1");
+    h.update(shared);
+    h.update(seq.to_be_bytes());
+    let key_bytes: [u8; 32] = h.finalize().into();
+    let unbound = UnboundKey::new(&CHACHA20_POLY1305, &key_bytes)
+        .map_err(|_| TransportError::Protocol("XDRIVE E2E key init failed".to_string()))?;
+    let key = LessSafeKey::new(unbound);
+    let mut nonce_b = [0u8; 12];
+    nonce_b[4..12].copy_from_slice(&seq.to_be_bytes());
+    let mut buf = wire[32..].to_vec();
+    let plain = key
+        .open_in_place(
+            Nonce::assume_unique_for_key(nonce_b),
+            Aad::empty(),
+            &mut buf,
+        )
+        .map_err(|_| TransportError::Protocol("XDRIVE E2E decrypt failed".to_string()))?;
+    Ok(plain.to_vec())
+}
+
 /// Decodes and bounds-checks a `BXD1` slot frame.
 pub fn decode_xdrive_frame(
     raw: &[u8],
@@ -90,12 +220,23 @@ pub fn decode_xdrive_frame(
     })
 }
 
-/// Expands `{slot}`, `{dir}`, and `{seq}` in an `XDRIVE` URL template and parses the result.
+/// Expands `{slot}`, `{dir}`, `{seq}`, and optional `{sid}` in an `XDRIVE` URL template and parses the result.
 pub fn expand_xdrive_url_template(
     template: &str,
     dir: &str,
     slot: u64,
     seq: u64,
+) -> Result<(ParsedHttpRelayUrl, String), TransportError> {
+    expand_xdrive_url_template_with_sid(template, dir, slot, seq, "0")
+}
+
+/// Same as `expand_xdrive_url_template`, also substituting `{sid}` for multi-session S3 path keys.
+pub fn expand_xdrive_url_template_with_sid(
+    template: &str,
+    dir: &str,
+    slot: u64,
+    seq: u64,
+    sid: &str,
 ) -> Result<(ParsedHttpRelayUrl, String), TransportError> {
     let trimmed = template.trim();
     if !trimmed.contains("{slot}") {
@@ -106,7 +247,8 @@ pub fn expand_xdrive_url_template(
     let expanded = trimmed
         .replace("{slot}", &slot.to_string())
         .replace("{dir}", dir)
-        .replace("{seq}", &seq.to_string());
+        .replace("{seq}", &seq.to_string())
+        .replace("{sid}", sid);
     if expanded.contains('{') || expanded.contains('}') {
         return Err(TransportError::InvalidConfig(
             "XDRIVE URL template contains unsupported placeholder".to_string(),
@@ -1039,6 +1181,11 @@ mod tests {
             slot_count: 3,
             max_chunk_bytes: 1024,
             poll_interval_ms: 50,
+            storage_mode: bootfi_model::XdriveStorageMode::RawTemplate,
+            s3_region: None,
+            s3_access_key_id: None,
+            s3_secret_key_ref: None,
+            server_pubkey_hex: None,
         };
         let mut tunnel = match connect_xdrive_relay(
             &cfg,
@@ -1078,5 +1225,62 @@ mod tests {
         assert_eq!(received, payload);
         assert!(delete_hits.load(Ordering::Relaxed) >= 5);
         srv.abort();
+    }
+
+    #[test]
+    fn xdrive_s3_sigv4_is_deterministic_and_e2e_aead_roundtrips() {
+        let (ph1, d1, auth1) = sign_s3_sigv4_headers(
+            "PUT",
+            "bucket.s3.us-east-1.amazonaws.com",
+            "/slot/0",
+            "",
+            b"hello-s3",
+            "us-east-1",
+            "AKIAIOSFODNN7EXAMPLE",
+            "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+            "20261219T120000Z",
+        );
+        let (ph2, d2, auth2) = sign_s3_sigv4_headers(
+            "PUT",
+            "bucket.s3.us-east-1.amazonaws.com",
+            "/slot/0",
+            "",
+            b"hello-s3",
+            "us-east-1",
+            "AKIAIOSFODNN7EXAMPLE",
+            "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+            "20261219T120000Z",
+        );
+        assert_eq!(ph1, ph2);
+        assert_eq!(d1, d2);
+        assert_eq!(auth1, auth2);
+        assert!(auth1.starts_with(
+            "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20261219/us-east-1/s3/aws4_request"
+        ));
+
+        let srv_sk = [0x42u8; 32];
+        let srv_pk =
+            boringtun::x25519::PublicKey::from(&boringtun::x25519::StaticSecret::from(srv_sk))
+                .to_bytes();
+        let Ok(sealed) = seal_xdrive_e2e_payload(&srv_pk, 7, b"secret-xdrive-chunk") else {
+            panic!("seal failed");
+        };
+        assert_ne!(&sealed[32..], b"secret-xdrive-chunk");
+        match open_xdrive_e2e_payload(&srv_sk, 7, &sealed) {
+            Ok(plain) => assert_eq!(&plain, b"secret-xdrive-chunk"),
+            Err(e) => panic!("open failed: {e}"),
+        }
+        assert!(open_xdrive_e2e_payload(&srv_sk, 8, &sealed).is_err());
+
+        let Ok((_, target)) = expand_xdrive_url_template_with_sid(
+            "https://s3.example.com/{sid}/{dir}/{slot}?s={seq}",
+            "up",
+            3,
+            9,
+            "abc123",
+        ) else {
+            panic!("sid template failed");
+        };
+        assert_eq!(target, "/abc123/up/3?s=9");
     }
 }

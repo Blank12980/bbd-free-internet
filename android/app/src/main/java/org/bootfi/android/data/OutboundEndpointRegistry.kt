@@ -9,6 +9,11 @@ enum class OutboundEndpointCategory {
     NODE_PROBES,
     DNS_RESOLVER,
     CF_PROXY_RELAY,
+    SIGNED_WASM_TRANSPORTS,
+    EXTERNAL_PROXY_POOLS,
+    DNS_TUNNELING,
+    UNIFIED_PUSH_BOOTSTRAP,
+    EXTERNAL_URNETWORK_HOOK,
 }
 
 enum class OutboundConsentMode {
@@ -34,6 +39,11 @@ data class OutboundEndpointEntry(
         OutboundEndpointCategory.NODE_PROBES -> true
         OutboundEndpointCategory.DNS_RESOLVER -> true
         OutboundEndpointCategory.CF_PROXY_RELAY -> consents.allowExternalCfProxyRelay
+        OutboundEndpointCategory.SIGNED_WASM_TRANSPORTS -> consents.allowSignedWasmTransports
+        OutboundEndpointCategory.EXTERNAL_PROXY_POOLS -> consents.allowExternalProxyScrapers
+        OutboundEndpointCategory.DNS_TUNNELING -> consents.allowDnsTunneling
+        OutboundEndpointCategory.UNIFIED_PUSH_BOOTSTRAP -> consents.allowUnifiedPushBootstrap
+        OutboundEndpointCategory.EXTERNAL_URNETWORK_HOOK -> consents.allowExternalUrnetworkSdk
     }
 }
 
@@ -68,8 +78,8 @@ object OutboundEndpointRegistry {
         ),
         OutboundEndpointEntry(
             category = OutboundEndpointCategory.NODE_PROBES,
-            recipient = "Your configured proxy/tunnel servers (WireGuard, AmneziaWG, SOCKS5, HTTP, HTTPS, WSS Relay, LocalCompat)",
-            endpointSummary = "TCP/TLS connect & optional probe to node endpoints",
+            recipient = "Your configured proxy/tunnel servers (WireGuard, AmneziaWG, VLESS, Hysteria2, TrustTunnel, AnyTLS, WARP, TURN, WebRTC SFU, WebTunnel, SOCKS5, HTTP, HTTPS, WSS/XHTTP/XDRIVE Relay, LocalCompat)",
+            endpointSummary = "TCP/TLS/QUIC connect & optional probe to node endpoints",
             purpose = "Verify node reachability and latency when you test nodes or connect",
             dataDisclosed = "Node handshake credentials/headers only to your configured node",
             consentMode = OutboundConsentMode.MANUAL_TRIGGER_ONLY,
@@ -92,6 +102,51 @@ object OutboundEndpointRegistry {
             dataDisclosed = "Traffic routed through the external relay sees destination & relay session metadata",
             consentMode = OutboundConsentMode.OPT_IN_DEFAULT_OFF,
             revocationEffect = "Immediately strips telegramCfProxyEnabled from runtime policy and reloads active VPN engine",
+        ),
+        OutboundEndpointEntry(
+            category = OutboundEndpointCategory.SIGNED_WASM_TRANSPORTS,
+            recipient = "User-configured Ed25519-signed W.A.T.E.R. (.wasm) upstream relay endpoints",
+            endpointSummary = "Sandboxed wasmi transport (strictly pinned Ed25519 + fuel/memory caps)",
+            purpose = "Run signed hot-swappable obfuscation transports without rebuilding the APK",
+            dataDisclosed = "Transformed stream bytes only to the configured node upstream host",
+            consentMode = OutboundConsentMode.OPT_IN_DEFAULT_OFF,
+            revocationEffect = "Immediately disables all WasmTransport nodes in runtime policy",
+        ),
+        OutboundEndpointEntry(
+            category = OutboundEndpointCategory.EXTERNAL_PROXY_POOLS,
+            recipient = "User-configured HTTPS ProxyIP / EdgeTunnel / Subscription URI pool URLs",
+            endpointSummary = "Bounded HTTPS GET (<= 256 KiB, <= 512 entries, private IPs rejected)",
+            purpose = "Fetch rotating clean-edge IPs or proxy subscriptions with local urltest health ranking",
+            dataDisclosed = "Client IP to pool source; tunneled destination metadata visible to chosen third-party proxy",
+            consentMode = OutboundConsentMode.OPT_IN_DEFAULT_OFF,
+            revocationEffect = "Immediately disables all ProxyPool nodes in runtime policy",
+        ),
+        OutboundEndpointEntry(
+            category = OutboundEndpointCategory.DNS_TUNNELING,
+            recipient = "User-configured recursive/DoH/DoT/TCP-53 resolvers and delegated tunnel domain",
+            endpointSummary = "Encrypted X25519 + ChaCha20-Poly1305 DNS ARQ tunnel (no IP spoofing)",
+            purpose = "Emergency low-bandwidth text/bootstrap access through mobile whitelists",
+            dataDisclosed = "Encoded DNS queries under your delegated zone to the chosen resolver",
+            consentMode = OutboundConsentMode.OPT_IN_DEFAULT_OFF,
+            revocationEffect = "Immediately disables all DnsTunnel nodes in runtime policy",
+        ),
+        OutboundEndpointEntry(
+            category = OutboundEndpointCategory.UNIFIED_PUSH_BOOTSTRAP,
+            recipient = "Your chosen FOSS UnifiedPush distributor (e.g., ntfy / NextPush; zero GMS)",
+            endpointSummary = "Local Android broadcast receiver for Ed25519-signed bridge bundles",
+            purpose = "Receive CenPush-style signed bootstrap drafts without rebuilding the app",
+            dataDisclosed = "Push registration endpoint shared only with your chosen distributor",
+            consentMode = OutboundConsentMode.OPT_IN_DEFAULT_OFF,
+            revocationEffect = "Ignores incoming UnifiedPush broadcasts and stages no drafts",
+        ),
+        OutboundEndpointEntry(
+            category = OutboundEndpointCategory.EXTERNAL_URNETWORK_HOOK,
+            recipient = "Optional user-supplied URnetworkSdk.aar (if placed in android/app/libs/)",
+            endpointSummary = "Reflection bridge to local loopback SOCKS5 proxy (not bundled in BootFI)",
+            purpose = "Optional multi-hop residential dVPN hook without embedding Go/MPL binaries",
+            dataDisclosed = "Managed by the external SDK only when explicitly installed and enabled",
+            consentMode = OutboundConsentMode.OPT_IN_DEFAULT_OFF,
+            revocationEffect = "Disconnects and stops invoking the optional URnetwork bridge",
         ),
     )
 }

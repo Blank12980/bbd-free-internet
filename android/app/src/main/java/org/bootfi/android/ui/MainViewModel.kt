@@ -1274,6 +1274,40 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             is NodeKind.WssRelay -> k.authTokenRef?.let { ref ->
                 secretsMap[ref]?.takeIf { it.isNotEmpty() }?.let { slots[SecretSlot.WSS_AUTH_TOKEN] = it }
             }
+            is NodeKind.Vless -> secretsMap[k.uuidRef]?.takeIf { it.isNotEmpty() }?.let {
+                slots[SecretSlot.WSS_AUTH_TOKEN] = it
+            }
+            is NodeKind.Hysteria2 -> {
+                secretsMap[k.passwordRef]?.takeIf { it.isNotEmpty() }?.let {
+                    slots[SecretSlot.PROXY_PASSWORD] = it
+                }
+                k.salamanderPasswordRef?.let { ref ->
+                    secretsMap[ref]?.takeIf { it.isNotEmpty() }?.let {
+                        slots[SecretSlot.WG_PRESHARED_KEY] = it
+                    }
+                }
+            }
+            is NodeKind.Warp -> k.privateKeyRef?.let { ref ->
+                secretsMap[ref]?.takeIf { it.isNotEmpty() }?.let {
+                    slots[SecretSlot.WG_PRIVATE_KEY] = it
+                }
+            }
+            is NodeKind.TrustTunnel -> k.passwordRef?.let { ref ->
+                secretsMap[ref]?.takeIf { it.isNotEmpty() }?.let {
+                    slots[SecretSlot.PROXY_PASSWORD] = it
+                }
+            }
+            is NodeKind.AnyTls -> secretsMap[k.passwordRef]?.takeIf { it.isNotEmpty() }?.let {
+                slots[SecretSlot.PROXY_PASSWORD] = it
+            }
+            is NodeKind.TurnRelay -> secretsMap[k.passwordRef]?.takeIf { it.isNotEmpty() }?.let {
+                slots[SecretSlot.PROXY_PASSWORD] = it
+            }
+            is NodeKind.WebRtcSfu -> k.authTokenRef?.let { ref ->
+                secretsMap[ref]?.takeIf { it.isNotEmpty() }?.let {
+                    slots[SecretSlot.WSS_AUTH_TOKEN] = it
+                }
+            }
             is NodeKind.XhttpRelay -> k.authTokenRef?.let { ref ->
                 secretsMap[ref]?.takeIf { it.isNotEmpty() }?.let { slots[SecretSlot.WSS_AUTH_TOKEN] = it }
             }
@@ -1552,6 +1586,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                 is NodeKind.HttpProxy -> k.passwordRef != null && k.passwordRef in missingKeys
                                 is NodeKind.HttpsProxy -> k.passwordRef != null && k.passwordRef in missingKeys
                                 is NodeKind.WssRelay -> k.authTokenRef != null && k.authTokenRef in missingKeys
+                                is NodeKind.Vless -> k.uuidRef in missingKeys
+                                is NodeKind.Hysteria2 -> k.passwordRef in missingKeys
+                                is NodeKind.Warp -> k.privateKeyRef != null && k.privateKeyRef in missingKeys
+                                is NodeKind.TrustTunnel -> k.passwordRef != null && k.passwordRef in missingKeys
+                                is NodeKind.AnyTls -> k.passwordRef in missingKeys
+                                is NodeKind.TurnRelay -> k.passwordRef in missingKeys
+                                is NodeKind.WebRtcSfu -> k.authTokenRef != null && k.authTokenRef in missingKeys
                                 is NodeKind.XhttpRelay -> k.authTokenRef != null && k.authTokenRef in missingKeys
                                 is NodeKind.XdriveRelay -> k.authTokenRef != null && k.authTokenRef in missingKeys
                                 is NodeKind.WasmTransport -> k.authTokenRef != null && k.authTokenRef in missingKeys
@@ -1734,6 +1775,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         controller.reloadPolicy()
     }
 
+    fun setAllowUnifiedPushBootstrap(enabled: Boolean) {
+        _privacyConsents.value = profileRepo.updatePrivacyConsents { it.copy(allowUnifiedPushBootstrap = enabled) }
+        getApplication<Application>().getSharedPreferences(
+            org.bootfi.android.service.UnifiedPushReceiver.PREFS_NAME,
+            android.content.Context.MODE_PRIVATE,
+        ).edit()
+            .putBoolean(org.bootfi.android.service.UnifiedPushReceiver.KEY_ENABLED, enabled)
+            .apply()
+    }
+
+    fun setAllowExternalUrnetworkSdk(enabled: Boolean) {
+        _privacyConsents.value = profileRepo.updatePrivacyConsents { it.copy(allowExternalUrnetworkSdk = enabled) }
+    }
+
     fun setRememberNetworkStrategies(enabled: Boolean) {
         val updated = profileRepo.updatePrivacyConsents { it.copy(rememberNetworkStrategies = enabled) }
         _privacyConsents.value = updated
@@ -1821,6 +1876,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 allowSignedWasmTransports = false,
                 allowExternalProxyScrapers = false,
                 allowDnsTunneling = false,
+                allowUnifiedPushBootstrap = false,
+                allowExternalUrnetworkSdk = false,
                 rememberNetworkStrategies = false,
                 historyRetention = HistoryRetentionPolicy.SESSION_ONLY,
             )

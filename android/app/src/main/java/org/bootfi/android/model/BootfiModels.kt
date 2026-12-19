@@ -715,6 +715,9 @@ sealed class NodeKind {
     @SerialName("wss_relay")
     data class WssRelay(
         val url: String,
+        @OptIn(ExperimentalSerializationApi::class)
+        @EncodeDefault(EncodeDefault.Mode.NEVER)
+        @SerialName("backup_urls") val backupUrls: List<String> = emptyList(),
         @SerialName("sni_override") val sniOverride: String? = null,
         @SerialName("auth_token_ref") val authTokenRef: String? = null,
         @SerialName("desync_mode") val desyncMode: TcpDesyncMode = TcpDesyncMode.AUTO,
@@ -722,9 +725,157 @@ sealed class NodeKind {
     ) : NodeKind()
 
     @Serializable
+    enum class TlsFingerprintPreset {
+        @SerialName("default")
+        DEFAULT,
+
+        @SerialName("firefox")
+        FIREFOX,
+
+        @SerialName("okhttp")
+        OKHTTP,
+
+        @SerialName("chrome")
+        CHROME,
+    }
+
+    @Serializable
+    enum class VlessTransport {
+        @SerialName("tcp")
+        TCP,
+
+        @SerialName("ws")
+        WS,
+
+        @SerialName("xhttp")
+        XHTTP,
+    }
+
+    @Serializable
+    enum class XhttpMode {
+        @SerialName("packet_up")
+        PACKET_UP,
+
+        @SerialName("stream_one")
+        STREAM_ONE,
+    }
+
+    @Serializable
+    @SerialName("vless")
+    data class Vless(
+        val host: String,
+        val port: Int,
+        @SerialName("uuid_ref") val uuidRef: String,
+        val transport: VlessTransport = VlessTransport.TCP,
+        @SerialName("xhttp_mode") val xhttpMode: XhttpMode = XhttpMode.PACKET_UP,
+        val path: String? = null,
+        @SerialName("host_header") val hostHeader: String? = null,
+        @SerialName("download_url") val downloadUrl: String? = null,
+        val tls: Boolean = true,
+        val sni: String = "",
+        val fingerprint: TlsFingerprintPreset = TlsFingerprintPreset.DEFAULT,
+        @SerialName("sni_push_out") val sniPushOut: Boolean = false,
+        @SerialName("reality_public_key_b64") val realityPublicKeyB64: String? = null,
+        @SerialName("reality_short_id_hex") val realityShortIdHex: String? = null,
+        val flow: String? = null,
+        @SerialName("desync_mode") val desyncMode: TcpDesyncMode = TcpDesyncMode.AUTO,
+        @SerialName("xmux_max_connections") val xmuxMaxConnections: Int = 2,
+        @SerialName("xmux_max_requests") val xmuxMaxRequests: Int = 600,
+        @SerialName("allow_ipv6") val allowIpv6: Boolean = false,
+        @SerialName("udp_enabled") val udpEnabled: Boolean = true,
+    ) : NodeKind()
+
+    @Serializable
+    @SerialName("hysteria2")
+    data class Hysteria2(
+        val host: String,
+        val port: Int,
+        @SerialName("port_hopping") val portHopping: String? = null,
+        @SerialName("password_ref") val passwordRef: String,
+        @SerialName("salamander_password_ref") val salamanderPasswordRef: String? = null,
+        val sni: String = "",
+        @SerialName("pin_sha256_hex") val pinSha256Hex: String? = null,
+        val insecure: Boolean = false,
+        @SerialName("up_mbps") val upMbps: Int = 0,
+        @SerialName("down_mbps") val downMbps: Int = 0,
+        @SerialName("allow_ipv6") val allowIpv6: Boolean = false,
+        @SerialName("udp_enabled") val udpEnabled: Boolean = true,
+    ) : NodeKind()
+
+    @Serializable
+    enum class WarpMode {
+        @SerialName("wire_guard_awg")
+        WIRE_GUARD_AWG,
+
+        @SerialName("masque_h3")
+        MASQUE_H3,
+    }
+
+    @Serializable
+    @SerialName("warp")
+    data class Warp(
+        val mode: WarpMode = WarpMode.WIRE_GUARD_AWG,
+        @SerialName("endpoint_host") val endpointHost: String,
+        @SerialName("endpoint_port") val endpointPort: Int,
+        @SerialName("private_key_ref") val privateKeyRef: String? = null,
+        @SerialName("peer_public_key_b64") val peerPublicKeyB64: String? = null,
+        @SerialName("client_id_b64") val clientIdB64: String? = null,
+        @SerialName("local_ipv4") val localIpv4: String? = null,
+        @SerialName("local_ipv6") val localIpv6: String? = null,
+        val mtu: Int = 1280,
+        val obfuscation: AmneziaWgConfig? = null,
+        @SerialName("chain_node_id") val chainNodeId: String? = null,
+        @SerialName("allow_ipv6") val allowIpv6: Boolean = false,
+        @SerialName("udp_enabled") val udpEnabled: Boolean = true,
+    ) : NodeKind()
+
+    @Serializable
+    enum class TrustTunnelProtocol {
+        @SerialName("auto")
+        AUTO,
+
+        @SerialName("http3")
+        HTTP3,
+
+        @SerialName("http2")
+        HTTP2,
+    }
+
+    @Serializable
+    @SerialName("trust_tunnel")
+    data class TrustTunnel(
+        val host: String,
+        val port: Int,
+        val sni: String = "",
+        val username: String? = null,
+        @SerialName("password_ref") val passwordRef: String? = null,
+        val protocol: TrustTunnelProtocol = TrustTunnelProtocol.AUTO,
+        @SerialName("allow_ipv6") val allowIpv6: Boolean = false,
+        @SerialName("udp_enabled") val udpEnabled: Boolean = true,
+    ) : NodeKind()
+
+    @Serializable
+    @SerialName("any_tls")
+    data class AnyTls(
+        val host: String,
+        val port: Int,
+        val sni: String = "",
+        @SerialName("password_ref") val passwordRef: String,
+        @SerialName("padding_scheme") val paddingScheme: String? = null,
+        @SerialName("idle_session_check_interval_secs") val idleSessionCheckIntervalSecs: Int = 30,
+        @SerialName("idle_session_timeout_secs") val idleSessionTimeoutSecs: Int = 30,
+        @SerialName("min_idle_session") val minIdleSession: Int = 1,
+        @SerialName("allow_ipv6") val allowIpv6: Boolean = false,
+        @SerialName("udp_enabled") val udpEnabled: Boolean = true,
+    ) : NodeKind()
+
+    @Serializable
     @SerialName("xhttp_relay")
     data class XhttpRelay(
         val url: String,
+        @OptIn(ExperimentalSerializationApi::class)
+        @EncodeDefault(EncodeDefault.Mode.NEVER)
+        @SerialName("backup_urls") val backupUrls: List<String> = emptyList(),
         @SerialName("download_url") val downloadUrl: String? = null,
         @SerialName("sni_override") val sniOverride: String? = null,
         @SerialName("auth_token_ref") val authTokenRef: String? = null,
@@ -733,7 +884,22 @@ sealed class NodeKind {
         @SerialName("max_packet_up_bytes") val maxPacketUpBytes: Int = 12_288,
         @SerialName("xmux_max_connections") val xmuxMaxConnections: Int = 2,
         @SerialName("xmux_max_requests") val xmuxMaxRequests: Int = 600,
+        @OptIn(ExperimentalSerializationApi::class)
+        @EncodeDefault(EncodeDefault.Mode.NEVER)
+        val http2: Boolean = false,
+        @OptIn(ExperimentalSerializationApi::class)
+        @EncodeDefault(EncodeDefault.Mode.NEVER)
+        @SerialName("h2_header_fragmentation") val h2HeaderFragmentation: Boolean = false,
     ) : NodeKind()
+
+    @Serializable
+    enum class XdriveStorageMode {
+        @SerialName("raw_template")
+        RAW_TEMPLATE,
+
+        @SerialName("s3_sigv4")
+        S3_SIGV4,
+    }
 
     @Serializable
     @SerialName("xdrive_relay")
@@ -748,6 +914,21 @@ sealed class NodeKind {
         @SerialName("slot_count") val slotCount: Int = 8,
         @SerialName("max_chunk_bytes") val maxChunkBytes: Int = 12_288,
         @SerialName("poll_interval_ms") val pollIntervalMs: Int = 150,
+        @OptIn(ExperimentalSerializationApi::class)
+        @EncodeDefault(EncodeDefault.Mode.NEVER)
+        @SerialName("storage_mode") val storageMode: XdriveStorageMode = XdriveStorageMode.RAW_TEMPLATE,
+        @OptIn(ExperimentalSerializationApi::class)
+        @EncodeDefault(EncodeDefault.Mode.NEVER)
+        @SerialName("s3_region") val s3Region: String? = null,
+        @OptIn(ExperimentalSerializationApi::class)
+        @EncodeDefault(EncodeDefault.Mode.NEVER)
+        @SerialName("s3_access_key_id") val s3AccessKeyId: String? = null,
+        @OptIn(ExperimentalSerializationApi::class)
+        @EncodeDefault(EncodeDefault.Mode.NEVER)
+        @SerialName("s3_secret_key_ref") val s3SecretKeyRef: String? = null,
+        @OptIn(ExperimentalSerializationApi::class)
+        @EncodeDefault(EncodeDefault.Mode.NEVER)
+        @SerialName("server_pubkey_hex") val serverPubkeyHex: String? = null,
     ) : NodeKind()
 
     @Serializable
@@ -760,6 +941,9 @@ sealed class NodeKind {
 
         @SerialName("http_proxy_list")
         HTTP_PROXY_LIST,
+
+        @SerialName("subscription_uri_list")
+        SUBSCRIPTION_URI_LIST,
     }
 
     @Serializable
@@ -772,6 +956,82 @@ sealed class NodeKind {
 
         @SerialName("udp")
         UDP,
+
+        @SerialName("tcp")
+        TCP,
+    }
+
+    @Serializable
+    enum class DnsTunnelRecordType {
+        @SerialName("txt")
+        TXT,
+
+        @SerialName("https_svc")
+        HTTPS_SVC,
+
+        @SerialName("aaaa")
+        AAAA,
+    }
+
+    @Serializable
+    enum class DnsTunnelProtocol {
+        @SerialName("bootfi_arq")
+        BOOTFI_ARQ,
+
+        @SerialName("dnstt_compat")
+        DNSTT_COMPAT,
+    }
+
+    @Serializable
+    enum class TurnTransport {
+        @SerialName("udp")
+        UDP,
+
+        @SerialName("tcp")
+        TCP,
+
+        @SerialName("tls")
+        TLS,
+    }
+
+    @Serializable
+    @SerialName("turn_relay")
+    data class TurnRelay(
+        val host: String,
+        val port: Int,
+        val transport: TurnTransport = TurnTransport.UDP,
+        val sni: String = "",
+        val username: String,
+        @SerialName("password_ref") val passwordRef: String,
+        @SerialName("peer_addr") val peerAddr: String,
+        @SerialName("allow_ipv6") val allowIpv6: Boolean = false,
+    ) : NodeKind()
+
+    @Serializable
+    enum class WebRtcSfuMode {
+        @SerialName("live_kit_ws")
+        LIVE_KIT_WS,
+
+        @SerialName("generic_web_socket")
+        GENERIC_WEB_SOCKET,
+    }
+
+    @Serializable
+    @SerialName("web_rtc_sfu")
+    data class WebRtcSfu(
+        @SerialName("signaling_url") val signalingUrl: String,
+        val mode: WebRtcSfuMode = WebRtcSfuMode.LIVE_KIT_WS,
+        @SerialName("sni_override") val sniOverride: String? = null,
+        @SerialName("auth_token_ref") val authTokenRef: String? = null,
+        @SerialName("peer_pubkey_hex") val peerPubkeyHex: String? = null,
+        @SerialName("frame_pacing_ms") val framePacingMs: Int = 0,
+        @SerialName("allow_ipv6") val allowIpv6: Boolean = false,
+    ) : NodeKind()
+
+    @Serializable
+    enum class WasmAbiMode {
+        @SerialName("byte_filter") BYTE_FILTER,
+        @SerialName("water_v1") WATER_V1,
     }
 
     @Serializable
@@ -781,6 +1041,9 @@ sealed class NodeKind {
         @SerialName("module_base64") val moduleBase64: String,
         @SerialName("signature_hex") val signatureHex: String,
         @SerialName("trusted_signer_pubkeys_hex") val trustedSignerPubkeysHex: List<String> = emptyList(),
+        @OptIn(ExperimentalSerializationApi::class)
+        @EncodeDefault(EncodeDefault.Mode.NEVER)
+        @SerialName("abi_mode") val abiMode: WasmAbiMode = WasmAbiMode.BYTE_FILTER,
         @SerialName("sni_override") val sniOverride: String? = null,
         @SerialName("auth_token_ref") val authTokenRef: String? = null,
         @SerialName("desync_mode") val desyncMode: TcpDesyncMode = TcpDesyncMode.AUTO,
@@ -795,6 +1058,9 @@ sealed class NodeKind {
         @SerialName("source_url") val sourceUrl: String,
         @SerialName("pool_kind") val poolKind: ProxyPoolKind = ProxyPoolKind.PROXY_IP,
         @SerialName("worker_url") val workerUrl: String? = null,
+        @OptIn(ExperimentalSerializationApi::class)
+        @EncodeDefault(EncodeDefault.Mode.NEVER)
+        @SerialName("vless_uuid_ref") val vlessUuidRef: String? = null,
         @SerialName("sni_override") val sniOverride: String? = null,
         @SerialName("auth_token_ref") val authTokenRef: String? = null,
         @SerialName("desync_mode") val desyncMode: TcpDesyncMode = TcpDesyncMode.AUTO,
@@ -815,6 +1081,15 @@ sealed class NodeKind {
         @SerialName("poll_interval_ms") val pollIntervalMs: Int = 120,
         @SerialName("desync_mode") val desyncMode: TcpDesyncMode = TcpDesyncMode.AUTO,
         @SerialName("allow_ipv6") val allowIpv6: Boolean = false,
+        @OptIn(ExperimentalSerializationApi::class)
+        @EncodeDefault(EncodeDefault.Mode.NEVER)
+        val resolvers: List<String> = emptyList(),
+        @OptIn(ExperimentalSerializationApi::class)
+        @EncodeDefault(EncodeDefault.Mode.NEVER)
+        @SerialName("record_type") val recordType: DnsTunnelRecordType = DnsTunnelRecordType.TXT,
+        @OptIn(ExperimentalSerializationApi::class)
+        @EncodeDefault(EncodeDefault.Mode.NEVER)
+        val protocol: DnsTunnelProtocol = DnsTunnelProtocol.BOOTFI_ARQ,
     ) : NodeKind()
 
     fun isExternalTunnel(): Boolean = this !is Direct && this !is LocalCompat
@@ -1218,6 +1493,7 @@ data class QuicEvidenceDto(
     @SerialName("version_negotiation") val versionNegotiation: Boolean = false,
     @SerialName("verified_ms") val verifiedMs: Long? = null,
     @SerialName("http_status") val httpStatus: Int? = null,
+    @SerialName("ooo_crypto_ok") val oooCryptoOk: Boolean? = null,
 )
 
 @Serializable

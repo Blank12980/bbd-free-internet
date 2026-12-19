@@ -114,10 +114,26 @@ object ProfileSanitizer {
                 is NodeKind.HttpProxy -> k.passwordRef?.let { refs += it }
                 is NodeKind.HttpsProxy -> k.passwordRef?.let { refs += it }
                 is NodeKind.WssRelay -> k.authTokenRef?.let { refs += it }
+                is NodeKind.Vless -> refs += k.uuidRef
+                is NodeKind.Hysteria2 -> {
+                    refs += k.passwordRef
+                    k.salamanderPasswordRef?.let { refs += it }
+                }
+                is NodeKind.Warp -> k.privateKeyRef?.let { refs += it }
+                is NodeKind.TrustTunnel -> k.passwordRef?.let { refs += it }
+                is NodeKind.AnyTls -> refs += k.passwordRef
+                is NodeKind.TurnRelay -> refs += k.passwordRef
+                is NodeKind.WebRtcSfu -> k.authTokenRef?.let { refs += it }
+                is NodeKind.XdriveRelay -> {
+                    k.authTokenRef?.let { refs += it }
+                    k.s3SecretKeyRef?.let { refs += it }
+                }
                 is NodeKind.XhttpRelay -> k.authTokenRef?.let { refs += it }
-                is NodeKind.XdriveRelay -> k.authTokenRef?.let { refs += it }
                 is NodeKind.WasmTransport -> k.authTokenRef?.let { refs += it }
-                is NodeKind.ProxyPool -> k.authTokenRef?.let { refs += it }
+                is NodeKind.ProxyPool -> {
+                    k.authTokenRef?.let { refs += it }
+                    k.vlessUuidRef?.let { refs += it }
+                }
                 is NodeKind.DnsTunnel -> {}
                 NodeKind.Direct, is NodeKind.LocalCompat -> {}
             }
@@ -975,6 +991,8 @@ class ProfileRepository(
             updatedRaw.allowSignedWasmTransports != current.allowSignedWasmTransports ||
             updatedRaw.allowExternalProxyScrapers != current.allowExternalProxyScrapers ||
             updatedRaw.allowDnsTunneling != current.allowDnsTunneling ||
+            updatedRaw.allowUnifiedPushBootstrap != current.allowUnifiedPushBootstrap ||
+            updatedRaw.allowExternalUrnetworkSdk != current.allowExternalUrnetworkSdk ||
             updatedRaw.rememberNetworkStrategies != current.rememberNetworkStrategies ||
             updatedRaw.historyRetention != current.historyRetention
         val finalState = if (policyChanged && updatedRaw.consentRevision == current.consentRevision) {

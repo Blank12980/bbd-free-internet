@@ -233,6 +233,119 @@ class ProfileCommandExecutor(
                 }
                 node.copy(kind = k.copy(authTokenRef = nextRef))
             }
+            is NodeKind.Vless -> {
+                val oldRef = (existingNode?.kind as? NodeKind.Vless)?.uuidRef
+                val newTok = newSecrets[SecretSlot.WSS_AUTH_TOKEN]?.takeIf { it.isNotBlank() }
+                val nextRef = when {
+                    newTok != null -> {
+                        val fresh = secretStore.generateOpaqueRef("${node.id}_vless_uuid")
+                        stagedRefs += fresh
+                        stagedValues[fresh] = newTok
+                        oldRef?.takeIf { it != fresh }?.let { replacedRefs += it }
+                        fresh
+                    }
+                    else -> k.uuidRef
+                }
+                node.copy(kind = k.copy(uuidRef = nextRef))
+            }
+            is NodeKind.Hysteria2 -> {
+                val oldPw = (existingNode?.kind as? NodeKind.Hysteria2)?.passwordRef
+                val newPw = newSecrets[SecretSlot.PROXY_PASSWORD]?.takeIf { it.isNotBlank() }
+                    ?: newSecrets[SecretSlot.WSS_AUTH_TOKEN]?.takeIf { it.isNotBlank() }
+                val nextPw = if (newPw != null) {
+                    val fresh = secretStore.generateOpaqueRef("${node.id}_hy2_pw")
+                    stagedRefs += fresh
+                    stagedValues[fresh] = newPw
+                    oldPw?.takeIf { it != fresh }?.let { replacedRefs += it }
+                    fresh
+                } else {
+                    k.passwordRef
+                }
+                val oldSal = (existingNode?.kind as? NodeKind.Hysteria2)?.salamanderPasswordRef
+                val newSal = newSecrets[SecretSlot.WG_PRESHARED_KEY]?.takeIf { it.isNotBlank() }
+                val nextSal = if (newSal != null) {
+                    val fresh = secretStore.generateOpaqueRef("${node.id}_hy2_sal")
+                    stagedRefs += fresh
+                    stagedValues[fresh] = newSal
+                    oldSal?.takeIf { it != fresh }?.let { replacedRefs += it }
+                    fresh
+                } else {
+                    k.salamanderPasswordRef
+                }
+                node.copy(kind = k.copy(passwordRef = nextPw, salamanderPasswordRef = nextSal))
+            }
+            is NodeKind.Warp -> {
+                val oldPriv = (existingNode?.kind as? NodeKind.Warp)?.privateKeyRef
+                val newPriv = newSecrets[SecretSlot.WG_PRIVATE_KEY]?.takeIf { it.isNotBlank() }
+                val nextPriv = if (newPriv != null) {
+                    val fresh = secretStore.generateOpaqueRef("${node.id}_warp_priv")
+                    stagedRefs += fresh
+                    stagedValues[fresh] = newPriv
+                    oldPriv?.takeIf { it != fresh }?.let { replacedRefs += it }
+                    fresh
+                } else {
+                    k.privateKeyRef
+                }
+                node.copy(kind = k.copy(privateKeyRef = nextPriv))
+            }
+            is NodeKind.TrustTunnel -> {
+                val oldPw = (existingNode?.kind as? NodeKind.TrustTunnel)?.passwordRef
+                val newPw = newSecrets[SecretSlot.PROXY_PASSWORD]?.takeIf { it.isNotBlank() }
+                val nextPw = if (newPw != null) {
+                    val fresh = secretStore.generateOpaqueRef("${node.id}_tt_pw")
+                    stagedRefs += fresh
+                    stagedValues[fresh] = newPw
+                    oldPw?.takeIf { it != fresh }?.let { replacedRefs += it }
+                    fresh
+                } else {
+                    k.passwordRef
+                }
+                node.copy(kind = k.copy(passwordRef = nextPw))
+            }
+            is NodeKind.AnyTls -> {
+                val oldPw = (existingNode?.kind as? NodeKind.AnyTls)?.passwordRef
+                val newPw = newSecrets[SecretSlot.PROXY_PASSWORD]?.takeIf { it.isNotBlank() }
+                    ?: newSecrets[SecretSlot.WSS_AUTH_TOKEN]?.takeIf { it.isNotBlank() }
+                val nextPw = if (newPw != null) {
+                    val fresh = secretStore.generateOpaqueRef("${node.id}_anytls_pw")
+                    stagedRefs += fresh
+                    stagedValues[fresh] = newPw
+                    oldPw?.takeIf { it != fresh }?.let { replacedRefs += it }
+                    fresh
+                } else {
+                    k.passwordRef
+                }
+                node.copy(kind = k.copy(passwordRef = nextPw))
+            }
+            is NodeKind.TurnRelay -> {
+                val oldPw = (existingNode?.kind as? NodeKind.TurnRelay)?.passwordRef
+                val newPw = newSecrets[SecretSlot.PROXY_PASSWORD]?.takeIf { it.isNotBlank() }
+                    ?: newSecrets[SecretSlot.WSS_AUTH_TOKEN]?.takeIf { it.isNotBlank() }
+                val nextPw = if (newPw != null) {
+                    val fresh = secretStore.generateOpaqueRef("${node.id}_turn_pw")
+                    stagedRefs += fresh
+                    stagedValues[fresh] = newPw
+                    oldPw?.takeIf { it != fresh }?.let { replacedRefs += it }
+                    fresh
+                } else {
+                    k.passwordRef
+                }
+                node.copy(kind = k.copy(passwordRef = nextPw))
+            }
+            is NodeKind.WebRtcSfu -> {
+                val oldTok = (existingNode?.kind as? NodeKind.WebRtcSfu)?.authTokenRef
+                val newTok = newSecrets[SecretSlot.WSS_AUTH_TOKEN]?.takeIf { it.isNotBlank() }
+                val nextTok = if (newTok != null) {
+                    val fresh = secretStore.generateOpaqueRef("${node.id}_sfu_tok")
+                    stagedRefs += fresh
+                    stagedValues[fresh] = newTok
+                    oldTok?.takeIf { it != fresh }?.let { replacedRefs += it }
+                    fresh
+                } else {
+                    k.authTokenRef
+                }
+                node.copy(kind = k.copy(authTokenRef = nextTok))
+            }
             is NodeKind.XhttpRelay -> {
                 val oldRef = (existingNode?.kind as? NodeKind.XhttpRelay)?.authTokenRef
                 val newTok = newSecrets[SecretSlot.WSS_AUTH_TOKEN]?.takeIf { it.isNotBlank() }
@@ -425,6 +538,16 @@ class ProfileCommandExecutor(
             is NodeKind.HttpProxy -> k.passwordRef?.let { ref -> parsed.secrets[ref]?.let { slots[SecretSlot.PROXY_PASSWORD] = it } }
             is NodeKind.HttpsProxy -> k.passwordRef?.let { ref -> parsed.secrets[ref]?.let { slots[SecretSlot.PROXY_PASSWORD] = it } }
             is NodeKind.WssRelay -> k.authTokenRef?.let { ref -> parsed.secrets[ref]?.let { slots[SecretSlot.WSS_AUTH_TOKEN] = it } }
+            is NodeKind.Vless -> parsed.secrets[k.uuidRef]?.let { slots[SecretSlot.WSS_AUTH_TOKEN] = it }
+            is NodeKind.Hysteria2 -> {
+                parsed.secrets[k.passwordRef]?.let { slots[SecretSlot.PROXY_PASSWORD] = it }
+                k.salamanderPasswordRef?.let { ref -> parsed.secrets[ref]?.let { slots[SecretSlot.WG_PRESHARED_KEY] = it } }
+            }
+            is NodeKind.Warp -> k.privateKeyRef?.let { ref -> parsed.secrets[ref]?.let { slots[SecretSlot.WG_PRIVATE_KEY] = it } }
+            is NodeKind.TrustTunnel -> k.passwordRef?.let { ref -> parsed.secrets[ref]?.let { slots[SecretSlot.PROXY_PASSWORD] = it } }
+            is NodeKind.AnyTls -> parsed.secrets[k.passwordRef]?.let { slots[SecretSlot.PROXY_PASSWORD] = it }
+            is NodeKind.TurnRelay -> parsed.secrets[k.passwordRef]?.let { slots[SecretSlot.PROXY_PASSWORD] = it }
+            is NodeKind.WebRtcSfu -> k.authTokenRef?.let { ref -> parsed.secrets[ref]?.let { slots[SecretSlot.WSS_AUTH_TOKEN] = it } }
             is NodeKind.XhttpRelay -> k.authTokenRef?.let { ref -> parsed.secrets[ref]?.let { slots[SecretSlot.WSS_AUTH_TOKEN] = it } }
             is NodeKind.XdriveRelay -> k.authTokenRef?.let { ref -> parsed.secrets[ref]?.let { slots[SecretSlot.WSS_AUTH_TOKEN] = it } }
             is NodeKind.WasmTransport -> k.authTokenRef?.let { ref -> parsed.secrets[ref]?.let { slots[SecretSlot.WSS_AUTH_TOKEN] = it } }

@@ -647,6 +647,16 @@
     <string name="privacy_toggle_bg_probes">Фоновые проверки DPI (Auto-Tune)</string>
     <string name="privacy_toggle_cf_relay">Внешний посредник CF Proxy (LocalCompat)</string>
     <string name="privacy_cf_relay_active_fmt">Узлов LocalCompat с CF Proxy в профиле: %1$d</string>
+    <string name="privacy_toggle_wasm">Подписанные транспорты W.A.T.E.R. (.wasm)</string>
+    <string name="privacy_toggle_wasm_sub">Песочница с закреплённым ключом Ed25519 и доступом только к узлу</string>
+    <string name="privacy_toggle_proxy_pools">Внешние пулы ProxyIP и подписки</string>
+    <string name="privacy_toggle_proxy_pools_sub">Ограниченные HTTPS-списки (сторонние прокси видят метаданные)</string>
+    <string name="privacy_toggle_dns_tunnel">Шифрованный DNS-туннель (dnstt / ARQ)</string>
+    <string name="privacy_toggle_dns_tunnel_sub">Аварийный канал для текста отдельно от чистого DNS</string>
+    <string name="privacy_toggle_unified_push">CenPush-бутстрап через UnifiedPush (FOSS)</string>
+    <string name="privacy_toggle_unified_push_sub">Приём подписанных Ed25519 списков мостов без Google Play Services</string>
+    <string name="privacy_toggle_urnetwork">Опциональный хук URnetwork SDK (внешний AAR)</string>
+    <string name="privacy_toggle_urnetwork_sub">Работает только при ручном добавлении URnetworkSdk.aar в android/app/libs/</string>
     <string name="privacy_manual_only_badge">Только по кнопке</string>
     <string name="privacy_user_dns_badge">Текущий выбор DNS</string>
     <string name="privacy_diag_notice">Диагностический отчёт собирается локально и никуда не отправляется автоматически. Выданные внешние копии отозвать нельзя.</string>

@@ -182,6 +182,15 @@ pub fn bind_udp_protected(
     bind_addr: SocketAddr,
     protector: &dyn SocketProtector,
 ) -> Result<UdpSocket, TransportError> {
+    let std_udp = bind_std_udp_protected(bind_addr, protector)?;
+    Ok(UdpSocket::from_std(std_udp)?)
+}
+
+/// Binds a non-blocking `std::net::UdpSocket` with `protect(fd)` called strictly BEFORE `bind()`.
+pub fn bind_std_udp_protected(
+    bind_addr: SocketAddr,
+    protector: &dyn SocketProtector,
+) -> Result<std::net::UdpSocket, TransportError> {
     let domain = if bind_addr.is_ipv4() {
         Domain::IPV4
     } else {
@@ -191,6 +200,42 @@ pub fn bind_udp_protected(
     sock.set_nonblocking(true)?;
     protect_socket(&sock, protector)?;
     sock.bind(&bind_addr.into())?;
-    let std_udp: std::net::UdpSocket = sock.into();
-    Ok(UdpSocket::from_std(std_udp)?)
+    Ok(sock.into())
+}
+
+/// Creates a Quinn client endpoint over a `VpnService`-protected UDP socket.
+/// Never calls `quinn::Endpoint::client()` (which skips `protect(fd)`).
+pub fn create_protected_quinn_endpoint(
+    bind_addr: SocketAddr,
+    client_config: quinn::ClientConfig,
+    protector: &dyn SocketProtector,
+) -> Result<quinn::Endpoint, TransportError> {
+    let std_udp = bind_std_udp_protected(bind_addr, protector)?;
+    let mut endpoint = quinn::Endpoint::new(
+        quinn::EndpointConfig::default(),
+        None,
+        std_udp,
+        Arc::new(quinn::TokioRuntime),
+    )
+    .map_err(|e| TransportError::Protocol(format!("failed to create QUIC endpoint: {e}")))?;
+    endpoint.set_default_client_config(client_config);
+    Ok(endpoint)
+}
+
+/// Creates a Quinn client endpoint wrapping a custom protected `AsyncUdpSocket` (e.g. Salamander).
+pub fn create_protected_quinn_endpoint_with_socket(
+    client_config: quinn::ClientConfig,
+    socket: Arc<dyn quinn::AsyncUdpSocket>,
+) -> Result<quinn::Endpoint, TransportError> {
+    let mut endpoint = quinn::Endpoint::new_with_abstract_socket(
+        quinn::EndpointConfig::default(),
+        None,
+        socket,
+        Arc::new(quinn::TokioRuntime),
+    )
+    .map_err(|e| {
+        TransportError::Protocol(format!("failed to create abstract QUIC endpoint: {e}"))
+    })?;
+    endpoint.set_default_client_config(client_config);
+    Ok(endpoint)
 }

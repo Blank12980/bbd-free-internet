@@ -43,6 +43,76 @@ impl ProxyPoolEntry {
     }
 }
 
+/// Parses plain-text or Base64-encoded proxy subscription URI lists (`vless://`, `hy2://`,
+/// `hysteria2://`, `anytls://`, `tt://`, `socks5://`, `https://`), bounded to `<= 256 KiB` / `<= 512`.
+pub fn parse_subscription_uris(raw: &str, max_entries: usize) -> Vec<String> {
+    use base64::Engine as _;
+    let cap = max_entries.clamp(1, MAX_POOL_ENTRIES);
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_POOL_BODY_BYTES {
+        return Vec::new();
+    }
+    const SCHEMES: &[&str] = &[
+        "vless://",
+        "hy2://",
+        "hysteria2://",
+        "anytls://",
+        "tt://",
+        "socks5://",
+        "socks5h://",
+        "https://",
+        "wss://",
+    ];
+    let has_plain_uri = SCHEMES.iter().any(|s| trimmed.contains(s));
+    let decoded_owned;
+    let body = if has_plain_uri {
+        trimmed
+    } else {
+        let compact: String = trimmed.chars().filter(|c| !c.is_whitespace()).collect();
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(&compact)
+            .or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(&compact))
+            .or_else(|_| base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(&compact));
+        let Ok(b) = bytes else {
+            return Vec::new();
+        };
+        decoded_owned = String::from_utf8_lossy(&b).into_owned();
+        &decoded_owned
+    };
+    let mut out = Vec::new();
+    for line in body.lines() {
+        if out.len() >= cap {
+            break;
+        }
+        let s = line.trim();
+        if s.is_empty() || !SCHEMES.iter().any(|p| s.starts_with(p)) {
+            continue;
+        }
+        // Reject literal private/LAN hosts inside URIs.
+        if let Some((_, rest)) = s.split_once("://") {
+            let after_auth = rest.rsplit_once('@').map(|(_, r)| r).unwrap_or(rest);
+            let authority = after_auth.split(['/', '?', '#']).next().unwrap_or("");
+            let host = if let Some(h) = authority
+                .strip_prefix('[')
+                .and_then(|r| r.split(']').next())
+            {
+                h
+            } else {
+                authority.split(':').next().unwrap_or("")
+            };
+            if host.eq_ignore_ascii_case("localhost")
+                || host.parse::<IpAddr>().is_ok_and(is_private_or_lan_ip)
+            {
+                continue;
+            }
+        }
+        if !out.iter().any(|existing| existing == s) {
+            out.push(s.to_string());
+        }
+    }
+    out
+}
+
 /// Parses newline/comma/JSON-array lists of `ip[:port]` or `host[:port]` entries.
 /// Rejects malformed lines and private/LAN literal IP addresses.
 pub fn parse_proxy_pool_entries(
@@ -262,35 +332,263 @@ pub async fn fetch_proxy_pool(
     Err(last_err)
 }
 
-/// Thread-safe rotating cache of fetched proxy/edge entries.
+/// Per-entry health metrics tracked inside `ProxyIpPoolCache`.
+#[derive(Debug, Clone, Default)]
+struct EntryHealth {
+    rtt_ms: Option<u32>,
+    consecutive_failures: u32,
+    cooldown_until: Option<Instant>,
+}
+
+/// Thread-safe rotating cache of fetched proxy/edge entries with per-entry health ranking.
+#[derive(Debug, Default)]
+struct ProxyPoolCacheInner {
+    items: Vec<(ProxyPoolEntry, EntryHealth)>,
+    cursor: usize,
+    fetched_at: Option<Instant>,
+}
+
+/// Thread-safe rotating cache of fetched proxy/edge entries with per-entry health ranking.
 #[derive(Debug, Default)]
 pub struct ProxyIpPoolCache {
-    entries: Mutex<(Vec<ProxyPoolEntry>, usize, Option<Instant>)>,
+    state: Mutex<ProxyPoolCacheInner>,
 }
 
 impl ProxyIpPoolCache {
     pub fn update(&self, entries: Vec<ProxyPoolEntry>) {
-        *self.entries.lock().unwrap_or_else(|e| e.into_inner()) =
-            (entries, 0, Some(Instant::now()));
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let old_health: std::collections::HashMap<String, EntryHealth> = guard
+            .items
+            .drain(..)
+            .map(|(e, h)| (e.as_host_port(), h))
+            .collect();
+        let next = entries
+            .into_iter()
+            .map(|e| {
+                let h = old_health
+                    .get(&e.as_host_port())
+                    .cloned()
+                    .unwrap_or_default();
+                (e, h)
+            })
+            .collect();
+        *guard = ProxyPoolCacheInner {
+            items: next,
+            cursor: 0,
+            fetched_at: Some(Instant::now()),
+        };
+    }
+
+    pub fn update_ranked(&self, ranked: Vec<(ProxyPoolEntry, u32)>) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let next = ranked
+            .into_iter()
+            .map(|(e, rtt_ms)| {
+                (
+                    e,
+                    EntryHealth {
+                        rtt_ms: Some(rtt_ms),
+                        consecutive_failures: 0,
+                        cooldown_until: None,
+                    },
+                )
+            })
+            .collect();
+        *guard = ProxyPoolCacheInner {
+            items: next,
+            cursor: 0,
+            fetched_at: Some(Instant::now()),
+        };
+    }
+
+    pub fn clear(&self) {
+        *self.state.lock().unwrap_or_else(|e| e.into_inner()) = ProxyPoolCacheInner::default();
+    }
+
+    pub fn len(&self) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .items
+            .len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
     }
 
     pub fn next_entry(&self) -> Option<ProxyPoolEntry> {
-        let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.0.is_empty() {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.items.is_empty() {
             return None;
         }
-        let idx = guard.1 % guard.0.len();
-        guard.1 = guard.1.wrapping_add(1);
-        Some(guard.0[idx].clone())
+        let idx = guard.cursor % guard.items.len();
+        guard.cursor = guard.cursor.wrapping_add(1);
+        Some(guard.items[idx].0.clone())
+    }
+
+    /// Selects up to `limit` best entries, preferring non-cooled-down entries with lowest RTT
+    /// and fewest consecutive failures. Falls back to cooled-down entries if all are penalized.
+    pub fn select_best_entries(&self, limit: usize) -> Vec<ProxyPoolEntry> {
+        let cap = limit.max(1);
+        let now = Instant::now();
+        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.items.is_empty() {
+            return Vec::new();
+        }
+        let healthy: Vec<&(ProxyPoolEntry, EntryHealth)> = guard
+            .items
+            .iter()
+            .filter(|(_, h)| h.cooldown_until.is_none_or(|until| now >= until))
+            .collect();
+        let mut pool = if healthy.is_empty() {
+            guard.items.iter().collect::<Vec<_>>()
+        } else {
+            healthy
+        };
+        pool.sort_by_key(|(_, h)| (h.consecutive_failures, h.rtt_ms.unwrap_or(u32::MAX / 2)));
+        pool.into_iter().take(cap).map(|(e, _)| e.clone()).collect()
+    }
+
+    /// Records the dial/probe outcome for `entry`.
+    pub fn record_outcome(&self, entry: &ProxyPoolEntry, outcome: Result<u32, ()>) {
+        let key = entry.as_host_port();
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, h)) = guard
+            .items
+            .iter_mut()
+            .find(|(e, _)| e.as_host_port() == key)
+        {
+            match outcome {
+                Ok(rtt_ms) => {
+                    h.rtt_ms = Some(match h.rtt_ms {
+                        Some(prev) => ((u64::from(prev) * 3 + u64::from(rtt_ms)) / 4) as u32,
+                        None => rtt_ms,
+                    });
+                    h.consecutive_failures = 0;
+                    h.cooldown_until = None;
+                }
+                Err(()) => {
+                    h.consecutive_failures = h.consecutive_failures.saturating_add(1);
+                    let secs = match h.consecutive_failures {
+                        0 | 1 => 10,
+                        2 => 30,
+                        3 => 90,
+                        _ => 300,
+                    };
+                    h.cooldown_until = Some(Instant::now() + Duration::from_secs(secs));
+                }
+            }
+        }
     }
 
     pub fn is_stale(&self, refresh_interval_secs: u32) -> bool {
-        let guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        match guard.2 {
+        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.items.is_empty() {
+            return true;
+        }
+        match guard.fetched_at {
             None => true,
             Some(at) => at.elapsed() >= Duration::from_secs(u64::from(refresh_interval_secs)),
         }
     }
+}
+
+/// Concurrently probes candidate pool entries (`urltest` style) and stores them sorted by RTT.
+pub async fn probe_proxy_pool_urltest(
+    cache: &ProxyIpPoolCache,
+    entries: &[ProxyPoolEntry],
+    timeout: Duration,
+    protector: std::sync::Arc<dyn SocketProtector>,
+) -> Vec<(ProxyPoolEntry, u32)> {
+    let mut ranked = Vec::new();
+    let probe_timeout = timeout.min(Duration::from_millis(2500));
+    for chunk in entries.iter().take(16).collect::<Vec<_>>().chunks(4) {
+        let mut set = tokio::task::JoinSet::new();
+        for entry in chunk {
+            let e = (*entry).clone();
+            let prot = std::sync::Arc::clone(&protector);
+            set.spawn(async move {
+                let Ok(ip) = e.host.parse::<IpAddr>() else {
+                    return None;
+                };
+                if is_private_or_lan_ip(ip) {
+                    return None;
+                }
+                let sa = SocketAddr::new(ip, e.port);
+                let started = Instant::now();
+                match crate::socket::connect_tcp_protected(sa, probe_timeout, prot.as_ref(), true)
+                    .await
+                {
+                    Ok(_) => Some((e, started.elapsed().as_millis() as u32)),
+                    Err(_) => None,
+                }
+            });
+        }
+        while let Some(res) = set.join_next().await {
+            if let Ok(Some(hit)) = res {
+                ranked.push(hit);
+            }
+        }
+    }
+    ranked.sort_by_key(|(_, rtt)| *rtt);
+    if !ranked.is_empty() {
+        cache.update_ranked(ranked.clone());
+    }
+    ranked
+}
+
+/// Connects through a `ProxyPoolConfig`, reusing cached entries until stale and ranking by health.
+#[allow(clippy::too_many_arguments)]
+pub async fn connect_proxy_pool_cached_with_options(
+    cache: &ProxyIpPoolCache,
+    cfg: &ProxyPoolConfig,
+    target_host: &str,
+    target_port: u16,
+    auth_token: Option<&str>,
+    tls_profile: &TlsClientProfile,
+    compat: &LocalCompatProfile,
+    edge_override: Option<SocketAddr>,
+    outer_desync_override: Option<crate::local_compat::DesyncStrategy>,
+    timeout: Duration,
+    protector: std::sync::Arc<dyn SocketProtector>,
+) -> Result<(BoxedAsyncStream, RelayConnectMeta), TransportError> {
+    if cache.is_stale(cfg.refresh_interval_secs) {
+        let fetched = fetch_proxy_pool(
+            &cfg.source_url,
+            443,
+            cfg.max_entries as usize,
+            cfg.sni_override.as_deref(),
+            auth_token,
+            cfg.desync_mode,
+            cfg.allow_ipv6,
+            timeout,
+            protector.as_ref(),
+        )
+        .await?;
+        cache.update(fetched);
+    }
+    let candidates = cache.select_best_entries(4);
+    if candidates.is_empty() {
+        return Err(TransportError::Protocol(
+            "ProxyPool cache has no valid entries".to_string(),
+        ));
+    }
+    connect_proxy_pool_entries_with_options(
+        Some(cache),
+        &candidates,
+        cfg,
+        target_host,
+        target_port,
+        auth_token,
+        tls_profile,
+        compat,
+        edge_override,
+        outer_desync_override,
+        timeout,
+        protector,
+    )
+    .await
 }
 
 /// Connects through a `ProxyPoolConfig` by rotating across fetched `ProxyIP` / `EdgeTunnel` / HTTP entries.
@@ -305,7 +603,7 @@ pub async fn connect_proxy_pool_with_options(
     edge_override: Option<SocketAddr>,
     outer_desync_override: Option<crate::local_compat::DesyncStrategy>,
     timeout: Duration,
-    protector: &dyn SocketProtector,
+    protector: std::sync::Arc<dyn SocketProtector>,
 ) -> Result<(BoxedAsyncStream, RelayConnectMeta), TransportError> {
     let entries = fetch_proxy_pool(
         &cfg.source_url,
@@ -316,13 +614,133 @@ pub async fn connect_proxy_pool_with_options(
         cfg.desync_mode,
         cfg.allow_ipv6,
         timeout,
-        protector,
+        protector.as_ref(),
     )
     .await?;
+    connect_proxy_pool_entries_with_options(
+        None,
+        &entries,
+        cfg,
+        target_host,
+        target_port,
+        auth_token,
+        tls_profile,
+        compat,
+        edge_override,
+        outer_desync_override,
+        timeout,
+        protector,
+    )
+    .await
+}
 
+#[allow(clippy::too_many_arguments)]
+async fn connect_proxy_pool_entries_with_options(
+    cache: Option<&ProxyIpPoolCache>,
+    entries: &[ProxyPoolEntry],
+    cfg: &ProxyPoolConfig,
+    target_host: &str,
+    target_port: u16,
+    auth_token: Option<&str>,
+    tls_profile: &TlsClientProfile,
+    compat: &LocalCompatProfile,
+    edge_override: Option<SocketAddr>,
+    outer_desync_override: Option<crate::local_compat::DesyncStrategy>,
+    timeout: Duration,
+    protector: std::sync::Arc<dyn SocketProtector>,
+) -> Result<(BoxedAsyncStream, RelayConnectMeta), TransportError> {
     let mut last_err = TransportError::Protocol("ProxyPool entries unreachable".to_string());
-    for entry in entries.into_iter().take(4) {
+    for entry in entries.iter().take(4) {
+        let started = Instant::now();
         match cfg.pool_kind {
+            ProxyPoolKind::EdgeTunnel if cfg.vless_uuid_ref.is_some() => {
+                let Some(worker_url) = cfg.worker_url.as_deref().filter(|s| !s.trim().is_empty())
+                else {
+                    return Err(TransportError::InvalidConfig(
+                        "ProxyPool EdgeTunnel requires worker_url".to_string(),
+                    ));
+                };
+                let Some(uuid_str) = auth_token.map(str::trim).filter(|s| !s.is_empty()) else {
+                    return Err(TransportError::Auth(
+                        "ProxyPool EdgeTunnel VLESS-WS requires UUID secret".to_string(),
+                    ));
+                };
+                let url = build_edgetunnel_worker_url(worker_url, entry);
+                let parsed = parse_xhttp_relay_url(
+                    &url.replacen("wss://", "https://", 1)
+                        .replacen("ws://", "http://", 1),
+                )?;
+                let path = url
+                    .split_once("://")
+                    .and_then(|(_, r)| r.find('/').map(|i| r[i..].to_string()))
+                    .unwrap_or_else(|| "/".to_string());
+                let vcfg = bootfi_model::VlessConfig {
+                    host: parsed.host.clone(),
+                    port: parsed.port,
+                    uuid_ref: cfg.vless_uuid_ref.clone().unwrap_or_default(),
+                    transport: bootfi_model::VlessTransport::Ws,
+                    xhttp_mode: bootfi_model::XhttpMode::PacketUp,
+                    path: Some(path),
+                    host_header: Some(parsed.host.clone()),
+                    download_url: None,
+                    tls: parsed.use_tls,
+                    sni: cfg
+                        .sni_override
+                        .clone()
+                        .unwrap_or_else(|| parsed.host.clone()),
+                    fingerprint: bootfi_model::TlsFingerprintPreset::Firefox,
+                    sni_push_out: false,
+                    reality_public_key_b64: None,
+                    reality_short_id_hex: None,
+                    flow: None,
+                    desync_mode: cfg.desync_mode,
+                    xmux_max_connections: 2,
+                    xmux_max_requests: 600,
+                    allow_ipv6: cfg.allow_ipv6,
+                    udp_enabled: false,
+                };
+                let target = crate::proxy::ProxyTarget::Domain {
+                    host: target_host.to_string(),
+                    port: target_port,
+                };
+                let edge = edge_override.or_else(|| {
+                    entry
+                        .host
+                        .parse::<IpAddr>()
+                        .ok()
+                        .filter(|ip| !is_private_or_lan_ip(*ip))
+                        .map(|ip| SocketAddr::new(ip, entry.port))
+                });
+                match crate::vless::connect_vless_stream(
+                    &vcfg,
+                    uuid_str,
+                    crate::vless::VlessCmd::Tcp,
+                    &target,
+                    edge,
+                    compat,
+                    tls_profile,
+                    timeout,
+                    std::sync::Arc::clone(&protector),
+                )
+                .await
+                {
+                    Ok((s, meta)) => {
+                        if let Some(c) = cache {
+                            c.record_outcome(entry, Ok(started.elapsed().as_millis() as u32));
+                        }
+                        return Ok((Box::new(s), meta));
+                    }
+                    Err(e @ TransportError::Auth(_)) | Err(e @ TransportError::TlsCert(_)) => {
+                        return Err(e);
+                    }
+                    Err(e) => {
+                        if let Some(c) = cache {
+                            c.record_outcome(entry, Err(()));
+                        }
+                        last_err = e;
+                    }
+                }
+            }
             ProxyPoolKind::EdgeTunnel | ProxyPoolKind::ProxyIp => {
                 let Some(worker_url) = cfg.worker_url.as_deref().filter(|s| !s.trim().is_empty())
                 else {
@@ -331,7 +749,7 @@ pub async fn connect_proxy_pool_with_options(
                     ));
                 };
                 let url = if cfg.pool_kind == ProxyPoolKind::EdgeTunnel {
-                    build_edgetunnel_worker_url(worker_url, &entry)
+                    build_edgetunnel_worker_url(worker_url, entry)
                 } else {
                     worker_url.to_string()
                 };
@@ -344,6 +762,7 @@ pub async fn connect_proxy_pool_with_options(
                 });
                 let relay_cfg = WssRelayConfig {
                     url,
+                    backup_urls: Vec::new(),
                     sni_override: cfg.sni_override.clone(),
                     auth_token_ref: cfg.auth_token_ref.clone(),
                     desync_mode: cfg.desync_mode,
@@ -361,18 +780,26 @@ pub async fn connect_proxy_pool_with_options(
                     true,
                     true,
                     timeout,
-                    protector,
+                    protector.as_ref(),
                 )
                 .await
                 {
                     Ok((s, meta)) => {
+                        if let Some(c) = cache {
+                            c.record_outcome(entry, Ok(started.elapsed().as_millis() as u32));
+                        }
                         let s: WssTcpTunnelStream<BoxedAsyncStream> = s;
                         return Ok((Box::new(s), meta));
                     }
                     Err(e @ TransportError::Auth(_)) | Err(e @ TransportError::TlsCert(_)) => {
                         return Err(e);
                     }
-                    Err(e) => last_err = e,
+                    Err(e) => {
+                        if let Some(c) = cache {
+                            c.record_outcome(entry, Err(()));
+                        }
+                        last_err = e;
+                    }
                 }
             }
             ProxyPoolKind::HttpProxyList => {
@@ -391,11 +818,14 @@ pub async fn connect_proxy_pool_with_options(
                     compat,
                     outer_desync_override,
                     timeout,
-                    protector,
+                    protector.as_ref(),
                 )
                 .await
                 {
                     Ok(tcp) => {
+                        if let Some(c) = cache {
+                            c.record_outcome(entry, Ok(started.elapsed().as_millis() as u32));
+                        }
                         return Ok((
                             Box::new(tcp),
                             RelayConnectMeta {
@@ -406,8 +836,18 @@ pub async fn connect_proxy_pool_with_options(
                             },
                         ));
                     }
-                    Err(e) => last_err = e,
+                    Err(e) => {
+                        if let Some(c) = cache {
+                            c.record_outcome(entry, Err(()));
+                        }
+                        last_err = e;
+                    }
                 }
+            }
+            ProxyPoolKind::SubscriptionUriList => {
+                return Err(TransportError::InvalidConfig(
+                    "SubscriptionUriList entries must be imported into concrete nodes via parse_subscription_uris".to_string(),
+                ));
             }
         }
     }
@@ -506,5 +946,45 @@ mod tests {
         assert_eq!(entries.len(), 2);
         assert_eq!(entries[0].as_host_port(), "198.51.100.22:443");
         let _ = srv.await;
+    }
+
+    #[test]
+    fn proxy_pool_cache_ranks_by_health_and_rtt() {
+        let cache = ProxyIpPoolCache::default();
+        assert!(cache.is_stale(60));
+        let e1 = ProxyPoolEntry {
+            host: "198.51.100.1".to_string(),
+            port: 443,
+        };
+        let e2 = ProxyPoolEntry {
+            host: "198.51.100.2".to_string(),
+            port: 443,
+        };
+        let e3 = ProxyPoolEntry {
+            host: "198.51.100.3".to_string(),
+            port: 443,
+        };
+        cache.update(vec![e1.clone(), e2.clone(), e3.clone()]);
+        assert!(!cache.is_stale(60));
+        cache.record_outcome(&e1, Err(()));
+        cache.record_outcome(&e2, Ok(180));
+        cache.record_outcome(&e3, Ok(45));
+        let ranked = cache.select_best_entries(3);
+        assert_eq!(ranked[0].host, "198.51.100.3");
+        assert_eq!(ranked[1].host, "198.51.100.2");
+    }
+
+    #[test]
+    fn parse_subscription_uris_handles_plain_and_base64_and_rejects_private_ips() {
+        use base64::Engine as _;
+        let plain = "# comment\nsocks5://198.51.100.10:1080\nvless://01020304-0506-0708-090a-0b0c0d0e0f10@203.0.113.5:443?security=reality#n1\nhttp://127.0.0.1:8080\nsocks5://127.0.0.1:1080\n";
+        let entries = parse_subscription_uris(plain, 16);
+        assert_eq!(entries.len(), 2);
+        assert!(entries[0].starts_with("socks5://198.51.100.10:1080"));
+        assert!(entries[1].starts_with("vless://"));
+
+        let b64 = base64::engine::general_purpose::STANDARD.encode(plain);
+        let decoded_entries = parse_subscription_uris(&b64, 16);
+        assert_eq!(decoded_entries.len(), 2);
     }
 }

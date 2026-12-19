@@ -13,8 +13,8 @@ android {
         applicationId = "org.bootfi.android"
         minSdk = 29
         targetSdk = 35
-        versionCode = 15
-        versionName = "1.3.0"
+        versionCode = 16
+        versionName = "1.4.0"
         resourceConfigurations += listOf("en", "ru")
 
         buildConfigField("String", "GITHUB_REPO", "\"Blank12980/bbd-free-internet\"")
@@ -96,6 +96,9 @@ android {
 }
 
 dependencies {
+    // Optional user-supplied drop-in AARs (e.g., URnetworkSdk.aar); zero Go/MPL blobs in repo/CI.
+    implementation(fileTree(mapOf("dir" to "libs", "include" to listOf("*.aar"))))
+
     implementation("androidx.core:core-ktx:1.15.0")
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.7")
     implementation("androidx.lifecycle:lifecycle-viewmodel-compose:2.8.7")

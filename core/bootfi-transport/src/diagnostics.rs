@@ -4788,6 +4788,13 @@ async fn run_diagnostic_stages(
                                     | NodeKind::WasmTransport(_)
                                     | NodeKind::ProxyPool(_)
                                     | NodeKind::DnsTunnel(_)
+                                    | NodeKind::Vless(_)
+                                    | NodeKind::Hysteria2(_)
+                                    | NodeKind::Warp(_)
+                                    | NodeKind::TrustTunnel(_)
+                                    | NodeKind::AnyTls(_)
+                                    | NodeKind::TurnRelay(_)
+                                    | NodeKind::WebRtcSfu(_)
                             );
                             let is_proxy = matches!(
                                 n.kind,
@@ -5874,6 +5881,13 @@ async fn run_diagnostic_stages(
                             | NodeKind::WasmTransport(_)
                             | NodeKind::ProxyPool(_)
                             | NodeKind::DnsTunnel(_)
+                            | NodeKind::Vless(_)
+                            | NodeKind::Hysteria2(_)
+                            | NodeKind::Warp(_)
+                            | NodeKind::TrustTunnel(_)
+                            | NodeKind::AnyTls(_)
+                            | NodeKind::TurnRelay(_)
+                            | NodeKind::WebRtcSfu(_)
                     );
                     let is_proxy = matches!(
                         node.kind,

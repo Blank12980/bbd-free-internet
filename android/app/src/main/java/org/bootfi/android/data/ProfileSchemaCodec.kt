@@ -120,6 +120,45 @@ object ProfileSchemaCodec {
                 } else {
                     node
                 }
+                is NodeKind.Vless -> {
+                    nodesNeedingKeys += node.id
+                    node.copy(kind = k.copy(uuidRef = newUnboundRef(node.id, "uuid")))
+                }
+                is NodeKind.Hysteria2 -> {
+                    nodesNeedingKeys += node.id
+                    node.copy(
+                        kind = k.copy(
+                            passwordRef = newUnboundRef(node.id, "pw"),
+                            salamanderPasswordRef = k.salamanderPasswordRef?.let { newUnboundRef(node.id, "sal") },
+                        ),
+                    )
+                }
+                is NodeKind.Warp -> if (!k.privateKeyRef.isNullOrBlank()) {
+                    nodesNeedingKeys += node.id
+                    node.copy(kind = k.copy(privateKeyRef = newUnboundRef(node.id, "priv")))
+                } else {
+                    node
+                }
+                is NodeKind.TrustTunnel -> if (!k.passwordRef.isNullOrBlank()) {
+                    nodesNeedingKeys += node.id
+                    node.copy(kind = k.copy(passwordRef = newUnboundRef(node.id, "pw")))
+                } else {
+                    node
+                }
+                is NodeKind.AnyTls -> {
+                    nodesNeedingKeys += node.id
+                    node.copy(kind = k.copy(passwordRef = newUnboundRef(node.id, "pw")))
+                }
+                is NodeKind.TurnRelay -> {
+                    nodesNeedingKeys += node.id
+                    node.copy(kind = k.copy(passwordRef = newUnboundRef(node.id, "pw")))
+                }
+                is NodeKind.WebRtcSfu -> if (!k.authTokenRef.isNullOrBlank()) {
+                    nodesNeedingKeys += node.id
+                    node.copy(kind = k.copy(authTokenRef = newUnboundRef(node.id, "tok")))
+                } else {
+                    node
+                }
                 is NodeKind.XhttpRelay -> if (!k.authTokenRef.isNullOrBlank()) {
                     nodesNeedingKeys += node.id
                     node.copy(kind = k.copy(authTokenRef = newUnboundRef(node.id, "tok")))

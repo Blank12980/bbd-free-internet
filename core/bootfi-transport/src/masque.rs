@@ -164,6 +164,179 @@ pub async fn connect_udp(
     .map_err(|_| TransportError::Timeout("CONNECT-UDP timed out".into()))?
 }
 
+/// RFC 9298 `CONNECT-UDP` tunnel over HTTP/3 (`quinn` + `h3` + `h3-quinn`) using
+/// RFC 9297 capsule framing on the HTTP/3 extended-CONNECT stream.
+pub struct H3UdpTunnel {
+    send: h3::client::SendRequest<h3_quinn::OpenStreams, bytes::Bytes>,
+    stream: h3::client::RequestStream<h3_quinn::BidiStream<bytes::Bytes>, bytes::Bytes>,
+    _endpoint: quinn::Endpoint,
+    _conn: quinn::Connection,
+    incoming: BytesMut,
+    timeout: Duration,
+}
+
+impl H3UdpTunnel {
+    pub async fn send(&mut self, data: &[u8]) -> Result<(), TransportError> {
+        if data.len() > 65_507 {
+            return Err(TransportError::MtuExceeded {
+                size: data.len(),
+                mtu: 65_507,
+            });
+        }
+        let mut frame = Vec::with_capacity(data.len() + 6);
+        frame.push(0);
+        varint::put(&mut frame, data.len() as u32 + 1);
+        frame.push(0);
+        frame.extend_from_slice(data);
+        tokio::time::timeout(
+            self.timeout,
+            self.stream.send_data(bytes::Bytes::from(frame)),
+        )
+        .await
+        .map_err(|_| TransportError::Timeout("CONNECT-UDP H3 write timed out".into()))?
+        .map_err(|e| TransportError::Protocol(format!("CONNECT-UDP H3 write failed: {e}")))
+    }
+
+    pub async fn recv(&mut self) -> Result<bytes::Bytes, TransportError> {
+        let _ = &self.send;
+        loop {
+            let mut cursor = self.incoming.as_ref();
+            if let (Some(kind), Some(size)) = (varint::take(&mut cursor), varint::take(&mut cursor))
+            {
+                if size > MAX_CAPSULE as u64 {
+                    return Err(TransportError::Protocol("oversized H3 capsule".into()));
+                }
+                let size = size as usize;
+                if cursor.len() >= size {
+                    self.incoming.advance(self.incoming.len() - cursor.len());
+                    let mut body = self.incoming.split_to(size).freeze();
+                    if kind != 0 {
+                        continue;
+                    }
+                    let mut payload = body.as_ref();
+                    let id = varint::take(&mut payload)
+                        .ok_or_else(|| TransportError::Protocol("missing UDP context".into()))?;
+                    if id != 0 {
+                        continue;
+                    }
+                    body.advance(body.len() - payload.len());
+                    return Ok(body);
+                }
+            }
+            match tokio::time::timeout(self.timeout, self.stream.recv_data()).await {
+                Ok(Ok(Some(mut chunk))) => {
+                    while chunk.has_remaining() {
+                        let s = chunk.chunk();
+                        self.incoming.extend_from_slice(s);
+                        let n = s.len();
+                        chunk.advance(n);
+                    }
+                }
+                Ok(Ok(None)) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "H3 UDP tunnel closed",
+                    )
+                    .into());
+                }
+                Ok(Err(e)) => {
+                    return Err(TransportError::Protocol(format!(
+                        "CONNECT-UDP H3 read failed: {e}"
+                    )));
+                }
+                Err(_) => {
+                    return Err(TransportError::Timeout(
+                        "CONNECT-UDP H3 read timed out".into(),
+                    ));
+                }
+            }
+        }
+    }
+}
+
+/// Opens an RFC 9298 `CONNECT-UDP` session over HTTP/3 using a `VpnService`-protected Quinn endpoint.
+pub async fn connect_udp_h3(
+    addr: SocketAddr,
+    sni: &str,
+    target: SocketAddr,
+    auth: Option<(&str, &str)>,
+    tls_profile: &TlsClientProfile,
+    timeout: Duration,
+    protector: &dyn SocketProtector,
+) -> Result<H3UdpTunnel, TransportError> {
+    if target.port() == 0 || bootfi_model::is_private_or_lan_ip(target.ip()) {
+        return Err(TransportError::InvalidConfig(
+            "invalid MASQUE H3 destination".into(),
+        ));
+    }
+    let bind_addr: SocketAddr = if addr.is_ipv4() {
+        "0.0.0.0:0"
+            .parse()
+            .map_err(|_| TransportError::InvalidConfig("invalid IPv4 bind".into()))?
+    } else {
+        "[::]:0"
+            .parse()
+            .map_err(|_| TransportError::InvalidConfig("invalid IPv6 bind".into()))?
+    };
+    let client_cfg =
+        crate::hysteria2::build_quic_client_config(&[b"h3"], None, false, tls_profile)?;
+    let ep = crate::socket::create_protected_quinn_endpoint(bind_addr, client_cfg, protector)?;
+    let conn = tokio::time::timeout(
+        timeout,
+        ep.connect(addr, sni)
+            .map_err(|e| TransportError::InvalidConfig(format!("MASQUE H3 connect: {e}")))?,
+    )
+    .await
+    .map_err(|_| TransportError::Timeout("MASQUE H3 handshake timed out".into()))?
+    .map_err(|e| TransportError::Protocol(format!("MASQUE H3 handshake failed: {e}")))?;
+
+    let (mut driver, mut send_req) = h3::client::new(h3_quinn::Connection::new(conn.clone()))
+        .await
+        .map_err(|e| TransportError::Protocol(format!("MASQUE H3 init failed: {e}")))?;
+    tokio::spawn(async move {
+        let _ = std::future::poll_fn(|cx| driver.poll_close(cx)).await;
+    });
+
+    let ip_enc = target.ip().to_string().replace(':', "%3A");
+    let uri = format!(
+        "https://{sni}/.well-known/masque/udp/{ip_enc}/{}/",
+        target.port()
+    );
+    let mut req_b = http::Request::builder()
+        .method(http::Method::CONNECT)
+        .uri(&uri)
+        .header("capsule-protocol", "?1");
+    if let Some((user, pass)) = auth {
+        let tok = base64::engine::general_purpose::STANDARD.encode(format!("{user}:{pass}"));
+        req_b = req_b.header("proxy-authorization", format!("Basic {tok}"));
+    }
+    let req = req_b
+        .body(())
+        .map_err(|e| TransportError::InvalidConfig(format!("MASQUE H3 req: {e}")))?;
+    let mut stream = tokio::time::timeout(timeout, send_req.send_request(req))
+        .await
+        .map_err(|_| TransportError::Timeout("MASQUE H3 send timed out".into()))?
+        .map_err(|e| TransportError::Protocol(format!("MASQUE H3 send failed: {e}")))?;
+    let resp = tokio::time::timeout(timeout, stream.recv_response())
+        .await
+        .map_err(|_| TransportError::Timeout("MASQUE H3 resp timed out".into()))?
+        .map_err(|e| TransportError::Protocol(format!("MASQUE H3 resp failed: {e}")))?;
+    if !resp.status().is_success() {
+        return Err(TransportError::Protocol(format!(
+            "MASQUE H3 CONNECT-UDP rejected (HTTP {})",
+            resp.status()
+        )));
+    }
+    Ok(H3UdpTunnel {
+        send: send_req,
+        stream,
+        _endpoint: ep,
+        _conn: conn,
+        incoming: BytesMut::with_capacity(1024),
+        timeout,
+    })
+}
+
 impl<S: AsyncRead + AsyncWrite + Unpin> UdpTunnel<S> {
     pub async fn send(&mut self, data: &[u8]) -> Result<(), TransportError> {
         if data.len() > 65507 {

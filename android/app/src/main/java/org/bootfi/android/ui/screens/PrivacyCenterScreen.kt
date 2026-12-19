@@ -52,6 +52,11 @@ fun PrivacyCenterScreen(
     onSetAutoCheckUpdates: (Boolean) -> Unit,
     onSetBackgroundAutoTuneProbes: (Boolean) -> Unit,
     onSetAllowExternalCfProxyRelay: (Boolean) -> Unit,
+    onSetAllowSignedWasmTransports: (Boolean) -> Unit = {},
+    onSetAllowExternalProxyScrapers: (Boolean) -> Unit = {},
+    onSetAllowDnsTunneling: (Boolean) -> Unit = {},
+    onSetAllowUnifiedPushBootstrap: (Boolean) -> Unit = {},
+    onSetAllowExternalUrnetworkSdk: (Boolean) -> Unit = {},
     onSetRememberNetworkStrategies: (Boolean) -> Unit,
     onSetHistoryRetentionPolicy: (HistoryRetentionPolicy) -> Unit,
     onRevokeAllOptionalConsents: () -> Unit,
@@ -73,6 +78,11 @@ fun PrivacyCenterScreen(
         consents.autoCheckUpdates,
         consents.backgroundAutoTuneProbes,
         consents.allowExternalCfProxyRelay,
+        consents.allowSignedWasmTransports,
+        consents.allowExternalProxyScrapers,
+        consents.allowDnsTunneling,
+        consents.allowUnifiedPushBootstrap,
+        consents.allowExternalUrnetworkSdk,
     ).count { it }
 
     val cfProxyNodeCount = state.profile.nodes.count {
@@ -216,6 +226,11 @@ fun PrivacyCenterScreen(
                 OutboundEndpointCategory.NODE_PROBES,
                 OutboundEndpointCategory.DNS_RESOLVER,
                 OutboundEndpointCategory.CF_PROXY_RELAY,
+                OutboundEndpointCategory.SIGNED_WASM_TRANSPORTS,
+                OutboundEndpointCategory.EXTERNAL_PROXY_POOLS,
+                OutboundEndpointCategory.DNS_TUNNELING,
+                OutboundEndpointCategory.UNIFIED_PUSH_BOOTSTRAP,
+                OutboundEndpointCategory.EXTERNAL_URNETWORK_HOOK,
                 -> null
             }
             val lastObservedText = lastObservedMs?.let {
@@ -246,6 +261,51 @@ fun PrivacyCenterScreen(
                             subtitle = stringResource(R.string.privacy_cf_relay_active_fmt, cfProxyNodeCount),
                             checked = consents.allowExternalCfProxyRelay,
                             onCheckedChange = onSetAllowExternalCfProxyRelay,
+                            showDivider = false,
+                        )
+                    }
+                    OutboundEndpointCategory.SIGNED_WASM_TRANSPORTS -> {
+                        QuietSwitchRow(
+                            title = stringResource(R.string.privacy_toggle_wasm),
+                            subtitle = stringResource(R.string.privacy_toggle_wasm_sub),
+                            checked = consents.allowSignedWasmTransports,
+                            onCheckedChange = onSetAllowSignedWasmTransports,
+                            showDivider = false,
+                        )
+                    }
+                    OutboundEndpointCategory.EXTERNAL_PROXY_POOLS -> {
+                        QuietSwitchRow(
+                            title = stringResource(R.string.privacy_toggle_proxy_pools),
+                            subtitle = stringResource(R.string.privacy_toggle_proxy_pools_sub),
+                            checked = consents.allowExternalProxyScrapers,
+                            onCheckedChange = onSetAllowExternalProxyScrapers,
+                            showDivider = false,
+                        )
+                    }
+                    OutboundEndpointCategory.DNS_TUNNELING -> {
+                        QuietSwitchRow(
+                            title = stringResource(R.string.privacy_toggle_dns_tunnel),
+                            subtitle = stringResource(R.string.privacy_toggle_dns_tunnel_sub),
+                            checked = consents.allowDnsTunneling,
+                            onCheckedChange = onSetAllowDnsTunneling,
+                            showDivider = false,
+                        )
+                    }
+                    OutboundEndpointCategory.UNIFIED_PUSH_BOOTSTRAP -> {
+                        QuietSwitchRow(
+                            title = stringResource(R.string.privacy_toggle_unified_push),
+                            subtitle = stringResource(R.string.privacy_toggle_unified_push_sub),
+                            checked = consents.allowUnifiedPushBootstrap,
+                            onCheckedChange = onSetAllowUnifiedPushBootstrap,
+                            showDivider = false,
+                        )
+                    }
+                    OutboundEndpointCategory.EXTERNAL_URNETWORK_HOOK -> {
+                        QuietSwitchRow(
+                            title = stringResource(R.string.privacy_toggle_urnetwork),
+                            subtitle = stringResource(R.string.privacy_toggle_urnetwork_sub),
+                            checked = consents.allowExternalUrnetworkSdk,
+                            onCheckedChange = onSetAllowExternalUrnetworkSdk,
                             showDivider = false,
                         )
                     }

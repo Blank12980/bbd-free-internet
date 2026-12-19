@@ -94,7 +94,84 @@ pub(crate) struct HttpResponseHead {
     pub content_length: Option<usize>,
     pub chunked: bool,
     pub connection_close: bool,
+    pub migrate_url: Option<String>,
     pub leftover: Vec<u8>,
+}
+
+/// Validates and normalizes a `CensorLess` `X-Bootfi-Migrate-Url` hint (must be non-private `https://` or `wss://`).
+pub fn validate_migrate_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 512
+        || trimmed.bytes().any(|b| b.is_ascii_whitespace() || b < 0x20)
+    {
+        return None;
+    }
+    let rest = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("wss://"))?;
+    let authority = rest.split('/').next().unwrap_or("");
+    let (host, _) = parse_authority(authority, 443).ok()?;
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        if bootfi_model::is_private_or_lan_ip(ip) {
+            return None;
+        }
+    } else if host.eq_ignore_ascii_case("localhost") || host.ends_with(".local") {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+/// Thread-safe `CensorLess` URL rotator over `[primary_url] + backup_urls` plus runtime migrations.
+#[derive(Debug, Default)]
+pub struct RelayUrlRotator {
+    urls: Mutex<(Vec<String>, usize)>,
+}
+
+impl RelayUrlRotator {
+    pub fn new(primary: &str, backups: &[String]) -> Self {
+        let mut list = vec![primary.trim().to_string()];
+        for b in backups {
+            let t = b.trim();
+            if !t.is_empty() && !list.iter().any(|x| x == t) {
+                list.push(t.to_string());
+            }
+        }
+        Self {
+            urls: Mutex::new((list, 0)),
+        }
+    }
+
+    pub fn current(&self) -> Option<String> {
+        let g = self.urls.lock().unwrap_or_else(|e| e.into_inner());
+        g.0.get(g.1 % g.0.len().max(1)).cloned()
+    }
+
+    pub fn advance(&self) -> Option<String> {
+        let mut g = self.urls.lock().unwrap_or_else(|e| e.into_inner());
+        if g.0.is_empty() {
+            return None;
+        }
+        g.1 = (g.1 + 1) % g.0.len();
+        g.0.get(g.1).cloned()
+    }
+
+    pub fn promote_migrated(&self, raw_url: &str) -> bool {
+        let Some(clean) = validate_migrate_url(raw_url) else {
+            return false;
+        };
+        let mut g = self.urls.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(idx) = g.0.iter().position(|x| x == &clean) {
+            g.1 = idx;
+        } else {
+            if g.0.len() >= 16 {
+                g.0.pop();
+            }
+            g.0.insert(0, clean);
+            g.1 = 0;
+        }
+        true
+    }
 }
 
 pub(crate) async fn read_http_response_head<S>(
@@ -146,6 +223,7 @@ where
     let mut content_length = None;
     let mut chunked = false;
     let mut connection_close = false;
+    let mut migrate_url = None;
     for line in head.lines().skip(1) {
         if let Some((name, val)) = line.split_once(':') {
             let lname = name.trim().to_ascii_lowercase();
@@ -156,6 +234,8 @@ where
                 chunked = true;
             } else if lname == "connection" && lval.contains("close") {
                 connection_close = true;
+            } else if lname == "x-bootfi-migrate-url" {
+                migrate_url = validate_migrate_url(val);
             }
         }
     }
@@ -165,6 +245,7 @@ where
         content_length,
         chunked,
         connection_close,
+        migrate_url,
         leftover,
     })
 }
@@ -510,6 +591,17 @@ pub struct XhttpTunnelStream {
     eof: bool,
     reader_task: JoinHandle<()>,
     writer_task: JoinHandle<()>,
+    migrated_url: Arc<Mutex<Option<String>>>,
+}
+
+impl XhttpTunnelStream {
+    /// Returns the most recent validated `X-Bootfi-Migrate-Url` hint received from the relay.
+    pub fn last_migrate_url(&self) -> Option<String> {
+        self.migrated_url
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
 }
 
 impl Drop for XhttpTunnelStream {
@@ -670,6 +762,7 @@ async fn send_xhttp_post(
     auth_hdr: &str,
     body: &[u8],
     close: bool,
+    migrated_url: &Arc<Mutex<Option<String>>>,
 ) -> Result<(), TransportError> {
     let enc_dst = encode_query_component(target_host);
     let close_qs = if close { "&close=1" } else { "" };
@@ -725,6 +818,9 @@ async fn send_xhttp_post(
                 continue;
             }
         };
+        if let Some(ref url) = head.migrate_url {
+            *migrated_url.lock().unwrap_or_else(|e| e.into_inner()) = Some(url.clone());
+        }
         if head.status == 401 || head.status == 403 {
             entry.stream = None;
             return Err(TransportError::Auth(format!(
@@ -840,9 +936,83 @@ async fn pump_xhttp_downlink(
 }
 
 /// Connects to an `XHTTP` (`SplitHTTP` `packet-up`) relay with optional Layer 1 clean-edge
-/// override, Layer 2 outer desync cascade, asymmetric `download_url`, and XMUX budgeting.
+/// override, Layer 2 outer desync cascade, asymmetric `download_url`, backup URL failover, and XMUX budgeting.
 #[allow(clippy::too_many_arguments)]
 pub async fn connect_xhttp_relay_with_options(
+    cfg: &XhttpRelayConfig,
+    target_host: &str,
+    target_port: u16,
+    auth_token: Option<&str>,
+    tls_profile: &TlsClientProfile,
+    compat: &LocalCompatProfile,
+    edge_override: Option<SocketAddr>,
+    outer_desync_override: Option<crate::local_compat::DesyncStrategy>,
+    allow_cf_edge_discovery: bool,
+    allow_outer_desync_cascade: bool,
+    timeout: Duration,
+    protector: Arc<dyn SocketProtector>,
+) -> Result<(XhttpTunnelStream, RelayConnectMeta), TransportError> {
+    if cfg.backup_urls.is_empty() {
+        return connect_xhttp_relay_single(
+            cfg,
+            target_host,
+            target_port,
+            auth_token,
+            tls_profile,
+            compat,
+            edge_override,
+            outer_desync_override,
+            allow_cf_edge_discovery,
+            allow_outer_desync_cascade,
+            timeout,
+            protector,
+        )
+        .await;
+    }
+    let rotator = RelayUrlRotator::new(&cfg.url, &cfg.backup_urls);
+    let total = 1 + cfg.backup_urls.len().min(7);
+    let mut last_err = TransportError::Protocol("XHTTP relay unavailable".to_string());
+    let mut seen = Vec::with_capacity(total);
+    for idx in 0..total {
+        let Some(url) = (if idx == 0 {
+            rotator.current()
+        } else {
+            rotator.advance()
+        }) else {
+            break;
+        };
+        if seen.contains(&url) {
+            break;
+        }
+        seen.push(url.clone());
+        let mut attempt_cfg = cfg.clone();
+        attempt_cfg.url = url;
+        match connect_xhttp_relay_single(
+            &attempt_cfg,
+            target_host,
+            target_port,
+            auth_token,
+            tls_profile,
+            compat,
+            if idx == 0 { edge_override } else { None },
+            outer_desync_override,
+            allow_cf_edge_discovery,
+            allow_outer_desync_cascade,
+            timeout,
+            Arc::clone(&protector),
+        )
+        .await
+        {
+            Ok(ok) => return Ok(ok),
+            Err(e @ (TransportError::Auth(_) | TransportError::TlsCert(_))) => return Err(e),
+            Err(e) => last_err = e,
+        }
+    }
+    Err(last_err)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn connect_xhttp_relay_single(
     cfg: &XhttpRelayConfig,
     target_host: &str,
     target_port: u16,
@@ -921,6 +1091,164 @@ pub async fn connect_xhttp_relay_with_options(
     let auth_hdr = format_auth_header(auth_token);
     let enc_dst = encode_query_component(target_host);
 
+    let migrated_url = Arc::new(Mutex::new(None::<String>));
+    let (rx_tx, rx) = mpsc::channel(STREAM_CHANNEL_CAPACITY);
+    let max_chunk = (cfg.max_packet_up_bytes as usize).clamp(1024, 65_536);
+
+    if cfg.http2 && up_ctx.parsed.use_tls {
+        let mut h2_tls = tls_profile.clone();
+        h2_tls.alpn_http11 = false;
+        let h2_dial = XhttpDialContext {
+            tls_profile: h2_tls,
+            ..up_ctx.clone()
+        };
+        if let Ok((carrier, h2_meta)) = h2_dial.dial().await {
+            let mut builder = h2::client::Builder::new();
+            if cfg.h2_header_fragmentation {
+                builder.max_frame_size(16_384);
+                builder.max_header_list_size(8_192);
+            }
+            let hs_res = tokio::time::timeout(timeout, builder.handshake(carrier)).await;
+            if let Ok(Ok((mut send_req, conn))) = hs_res {
+                tokio::spawn(async move {
+                    let _ = conn.await;
+                });
+                let uri = format!(
+                    "https://{}{}?dst={enc_dst}&port={target_port}&sid={sid}",
+                    h2_dial.parsed.host_header(),
+                    h2_dial.parsed.base_path
+                );
+                let mut req_b = http::Request::builder()
+                    .method(http::Method::POST)
+                    .uri(&uri)
+                    .header("content-type", "application/octet-stream")
+                    .header("x-session-id", &sid);
+                if let Some(tok) = auth_token.map(str::trim).filter(|t| !t.is_empty()) {
+                    req_b = req_b.header("authorization", format!("Bearer {tok}"));
+                }
+                if let Ok(req) = req_b.body(()) {
+                    if let Ok((resp_fut, mut send_stream)) = send_req.send_request(req, false) {
+                        let (tx, mut cmd_rx) = mpsc::channel::<UplinkMsg>(STREAM_CHANNEL_CAPACITY);
+                        let writer_task = tokio::spawn(async move {
+                            while let Some(msg) = cmd_rx.recv().await {
+                                match msg {
+                                    UplinkMsg::Data(bytes) => {
+                                        for chunk in bytes.chunks(max_chunk) {
+                                            let mut off = 0usize;
+                                            while off < chunk.len() {
+                                                let rem = chunk.len() - off;
+                                                send_stream.reserve_capacity(rem);
+                                                let cap = match std::future::poll_fn(|cx| {
+                                                    send_stream.poll_capacity(cx)
+                                                })
+                                                .await
+                                                {
+                                                    Some(Ok(c)) if c > 0 => c.min(rem),
+                                                    _ => return,
+                                                };
+                                                if send_stream
+                                                    .send_data(
+                                                        bytes::Bytes::copy_from_slice(
+                                                            &chunk[off..off + cap],
+                                                        ),
+                                                        false,
+                                                    )
+                                                    .is_err()
+                                                {
+                                                    return;
+                                                }
+                                                off += cap;
+                                            }
+                                        }
+                                    }
+                                    UplinkMsg::Flush(reply) => {
+                                        let _ = reply.send(Ok(()));
+                                    }
+                                    UplinkMsg::Close(reply) => {
+                                        let _ = send_stream.send_data(bytes::Bytes::new(), true);
+                                        let _ = reply.send(Ok(()));
+                                        return;
+                                    }
+                                }
+                            }
+                        });
+                        let reader_migrated = Arc::clone(&migrated_url);
+                        let reader_rx_tx = rx_tx.clone();
+                        let reader_task = tokio::spawn(async move {
+                            let Ok(Ok(resp)) = tokio::time::timeout(timeout, resp_fut).await else {
+                                let _ = reader_rx_tx
+                                    .send(Err(io::Error::new(
+                                        io::ErrorKind::TimedOut,
+                                        "XHTTP H2 response timeout",
+                                    )))
+                                    .await;
+                                return;
+                            };
+                            if let Some(raw_mig) = resp
+                                .headers()
+                                .get("x-bootfi-migrate-url")
+                                .and_then(|v| v.to_str().ok())
+                            {
+                                if let Some(clean) = validate_migrate_url(raw_mig) {
+                                    *reader_migrated.lock().unwrap_or_else(|e| e.into_inner()) =
+                                        Some(clean);
+                                }
+                            }
+                            if !resp.status().is_success() {
+                                let _ = reader_rx_tx
+                                    .send(Err(io::Error::new(
+                                        io::ErrorKind::ConnectionAborted,
+                                        format!("XHTTP H2 status {}", resp.status()),
+                                    )))
+                                    .await;
+                                return;
+                            }
+                            let mut body = resp.into_body();
+                            while let Some(item) = body.data().await {
+                                match item {
+                                    Ok(chunk) => {
+                                        let len = chunk.len();
+                                        if len > 0 {
+                                            let _ = body.flow_control().release_capacity(len);
+                                            if reader_rx_tx.send(Ok(chunk.to_vec())).await.is_err()
+                                            {
+                                                return;
+                                            }
+                                        }
+                                    }
+                                    Err(e) => {
+                                        let _ = reader_rx_tx
+                                            .send(Err(io::Error::new(
+                                                io::ErrorKind::ConnectionAborted,
+                                                e.to_string(),
+                                            )))
+                                            .await;
+                                        return;
+                                    }
+                                }
+                            }
+                            let _ = reader_rx_tx.send(Ok(Vec::new())).await;
+                        });
+                        return Ok((
+                            XhttpTunnelStream {
+                                rx,
+                                read_buf: VecDeque::new(),
+                                tx,
+                                pending_flush: None,
+                                pending_close: None,
+                                eof: false,
+                                reader_task,
+                                writer_task,
+                                migrated_url,
+                            },
+                            h2_meta,
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
     let (mut dl_stream, meta) = dl_ctx.dial().await?;
     let dl_req = format!(
         "GET {}?dst={enc_dst}&port={target_port}&sid={sid} HTTP/1.1\r\nHost: {}\r\nConnection: keep-alive\r\nX-Session-Id: {sid}\r\nAccept: application/octet-stream\r\n{auth_hdr}\r\n",
@@ -946,16 +1274,18 @@ pub async fn connect_xhttp_relay_with_options(
             dl_head.status
         )));
     }
+    if let Some(ref url) = dl_head.migrate_url {
+        *migrated_url.lock().unwrap_or_else(|e| e.into_inner()) = Some(url.clone());
+    }
 
-    let (rx_tx, rx) = mpsc::channel(STREAM_CHANNEL_CAPACITY);
     let reader_task = tokio::spawn(pump_xhttp_downlink(dl_stream, dl_head, rx_tx));
 
-    let max_chunk = (cfg.max_packet_up_bytes as usize).clamp(1024, 65_536);
     let xmux_conns = (cfg.xmux_max_connections as usize).clamp(1, 8);
     let xmux_max_reqs = cfg.xmux_max_requests.clamp(10, 10_000);
     let dst_host_owned = target_host.to_string();
     let (tx, mut cmd_rx) = mpsc::channel::<UplinkMsg>(STREAM_CHANNEL_CAPACITY);
 
+    let writer_migrated = Arc::clone(&migrated_url);
     let writer_task = tokio::spawn(async move {
         let mut pool: Vec<PooledConn> = (0..xmux_conns)
             .map(|_| PooledConn {
@@ -983,6 +1313,7 @@ pub async fn connect_xhttp_relay_with_options(
                             &auth_hdr,
                             chunk,
                             false,
+                            &writer_migrated,
                         )
                         .await
                         {
@@ -1015,6 +1346,7 @@ pub async fn connect_xhttp_relay_with_options(
                             &auth_hdr,
                             &[],
                             true,
+                            &writer_migrated,
                         )
                         .await
                         .map_err(transport_to_io)
@@ -1036,6 +1368,7 @@ pub async fn connect_xhttp_relay_with_options(
             eof: false,
             reader_task,
             writer_task,
+            migrated_url,
         },
         meta,
     ))
@@ -1251,6 +1584,7 @@ mod tests {
 
         let cfg = XhttpRelayConfig {
             url: format!("http://{up_addr}/up"),
+            backup_urls: Vec::new(),
             download_url: Some(format!("http://{dl_addr}/dn")),
             sni_override: None,
             auth_token_ref: None,
@@ -1259,6 +1593,8 @@ mod tests {
             max_packet_up_bytes: 1024,
             xmux_max_connections: 2,
             xmux_max_requests: 10,
+            http2: false,
+            h2_header_fragmentation: false,
         };
         let mut tunnel = match connect_xhttp_relay(
             &cfg,
@@ -1327,6 +1663,9 @@ mod tests {
             max_packet_up_bytes: 12_288,
             xmux_max_connections: 1,
             xmux_max_requests: 100,
+            backup_urls: Vec::new(),
+            http2: false,
+            h2_header_fragmentation: false,
         };
         let res = connect_xhttp_relay(
             &cfg,
@@ -1340,5 +1679,89 @@ mod tests {
         )
         .await;
         assert!(matches!(res, Err(TransportError::Auth(_))));
+    }
+
+    #[test]
+    fn migrate_url_validation_and_rotator_behave_safely() {
+        assert_eq!(
+            validate_migrate_url("https://relay2.example.com/up"),
+            Some("https://relay2.example.com/up".to_string())
+        );
+        assert_eq!(validate_migrate_url("http://relay2.example.com/up"), None);
+        assert_eq!(validate_migrate_url("https://127.0.0.1/up"), None);
+        assert_eq!(validate_migrate_url("https://192.168.1.1/up"), None);
+        assert_eq!(validate_migrate_url("https://localhost/up"), None);
+
+        let rot = RelayUrlRotator::new(
+            "https://primary.example.com/up",
+            &["https://backup.example.com/up".to_string()],
+        );
+        assert_eq!(
+            rot.current().as_deref(),
+            Some("https://primary.example.com/up")
+        );
+        assert_eq!(
+            rot.advance().as_deref(),
+            Some("https://backup.example.com/up")
+        );
+        assert!(rot.promote_migrated("https://migrated.example.com/up"));
+        assert_eq!(
+            rot.current().as_deref(),
+            Some("https://migrated.example.com/up")
+        );
+        assert!(!rot.promote_migrated("https://10.0.0.1/evil"));
+    }
+
+    #[tokio::test]
+    async fn xhttp_captures_migrate_url_header() {
+        let Ok(listener) = TcpListener::bind("127.0.0.1:0").await else {
+            panic!("bind failed");
+        };
+        let Ok(addr) = listener.local_addr() else {
+            panic!("addr failed");
+        };
+        tokio::spawn(async move {
+            if let Ok((mut s, _)) = listener.accept().await {
+                let mut req = [0u8; 1024];
+                let _ = s.read(&mut req).await;
+                let _ = s
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nX-Bootfi-Migrate-Url: https://next.example.com/x\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+                    )
+                    .await;
+            }
+        });
+        let cfg = XhttpRelayConfig {
+            url: format!("http://{addr}/up"),
+            download_url: None,
+            sni_override: None,
+            auth_token_ref: None,
+            desync_mode: TcpDesyncMode::Auto,
+            allow_ipv6: false,
+            max_packet_up_bytes: 12_288,
+            xmux_max_connections: 1,
+            xmux_max_requests: 100,
+            backup_urls: Vec::new(),
+            http2: false,
+            h2_header_fragmentation: false,
+        };
+        let Ok(tunnel) = connect_xhttp_relay(
+            &cfg,
+            "example.com",
+            443,
+            None,
+            &TlsClientProfile::default(),
+            &LocalCompatProfile::default(),
+            Duration::from_secs(2),
+            Arc::new(NoopProtector),
+        )
+        .await
+        else {
+            panic!("connect failed");
+        };
+        assert_eq!(
+            tunnel.last_migrate_url().as_deref(),
+            Some("https://next.example.com/x")
+        );
     }
 }

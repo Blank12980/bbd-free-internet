@@ -14,7 +14,7 @@
 
 - **Работа «из коробки» через слоёные доменные профили и автоподбор стратегий:** по умолчанию включён базовый пакет **Base Pack** (YouTube/Telegram/Discord/WhatsApp) с локальным обходом DPI и поддержкой Telegram WS/CF Relay; дополнительные пакеты (**Соцсети**, **ИИ-сервисы** и пользовательские профили) с приоритетом `▲`/`▼` открываются при наличии активного внешнего узла (VPN, прокси или WSS Relay). Раз в **6 часов** BootFI перепроверяет стратегии для конкретных сервисов и хостов. Устойчивые сбои одного сервиса запускают поиск раньше. При потере связи или ошибке диагностики BootFI сохраняет рабочие настройки и делает до трёх повторов за полчаса. Ответы HTTP 5xx сами по себе поиск не запускают.
 - **Политики по приложениям и Kill Switch (`Strict`, `Selective`, `AutoDirectAllowed`):** правила по приложениям работают **строго вручную** (исключены из автоподбора, с опциональным per-app DoH/DNS override) и по умолчанию приоритетнее доменных профилей (`APP_RULES_FIRST`, переключаемо на `DOMAIN_PROFILES_FIRST`). Обязательные правила туннелирования никогда не откатываются «втихую» на прямой выход; неизвестные UID блокируются по принципу fail-closed (`UnknownOwnerFailClosed`).
-- **Нативное Rust-ядро + Android `VpnService` + Serverless WSS Relay:** userspace-стек TCP/IP (`smoltcp` с немедленным TUN ACK), IP-туннель WireGuard (`boringtun`) с опциональной обфускацией **AmneziaWG (`Jc/Jmin/Jmax/S1/S2/H1–H4`)**, SOCKS5 (`CONNECT` + `UDP ASSOCIATE`), HTTP/HTTPS `CONNECT` и **`NodeKind::WssRelay`** для персональных serverless-релеев на Google Cloud Run / Cloudflare Workers ([инструкция](docs/serverless-relay.md)), а также интерактивный **Автоподбор стратегий** на шаге 3 онбординга и на главном экране.
+- **Нативное Rust-ядро + Android `VpnService` + расширенные транспорты:** userspace-стек TCP/IP (`smoltcp`), WireGuard (`boringtun`) с **AmneziaWG 1.0/2.0/3.1**, **VLESS / REALITY**, **Hysteria2** (QUIC/H3 + Salamander), **WARP / MASQUE H3**, **TrustTunnel**, **AnyTLS**, **TURN**, **WebRTC SFU** (чистый Rust), **WebTunnel**, **XHTTP** (H2 `stream-one` + миграция URL), **XDRIVE** (S3 SigV4 + E2E AEAD), **DnsTunnel** (ARQ / TCP-53 / HTTPS RR), подписанные модули **`W.A.T.E.R.` (`wasmi`)**, **`UnifiedPush`** bootstrap (без GMS) и опциональный хук `URnetworkSdk.aar` ([подробности](docs/advanced-transports.md), [serverless-релей](docs/serverless-relay.md), [GitHub Actions агрегатор](docs/proxy-aggregator-workflow.md)).
 - **Чистый DNS без использования для обхода блокировок:** перехват UDP/TCP DNS (`:53`), маршрутизация шифрованного DoH/DoT через разрешённый узел (включая `Balanced` с запасным DoH без утечки plain UDP), кэш DNS с раздельными ключами по узлам и защитой от DNS-rebinding, обнаружение конфликта системного Private DNS и точное определение стороннего VPN (с фильтрацией неактивных IMS/VoWiFi IPsec-сетей).
 - **Прозрачное распределение трафика, временные оверлеи AutoTune и Центр приватности:** главный экран раздельно показывает трафик через **Прямой выход**, **Туннель/Прокси**, **Блокировано** и **Сбои DNS** без домыслов о конкретном узле в заголовке; фоновый автоподбор работает как неразрушающий временный оверлей (с откатом «Вернуть мой» или явным сохранением в профиль), локальная история качества ограничена заданным сроком хранения (`Только в сессии` по умолчанию), а добровольные согласия управляются независимо в **Приватность и данные**.
 - **Секреты в Android Keystore и безопасная диагностика:** ключи WireGuard и пароли прокси шифруются `AES/GCM/NoPadding` в `AndroidKeyStore` и полностью отсутствуют в экспортируемых профилях и диагностических отчётах.
@@ -33,7 +33,7 @@ BootFI сопоставляет адреса IPv4 и IPv6 по результа�
 1. Откройте [GitHub Releases](https://github.com/Blank12980/bbd-free-internet/releases) и скачайте подписанный `bootfi-vX.Y.Z-universal-release.apk` вместе с `SHA256SUMS.txt`.
 2. Проверьте контрольную сумму:
    ```powershell
-   certutil -hashfile bootfi-v1.3.0-universal-release.apk SHA256
+   certutil -hashfile bootfi-v1.4.0-universal-release.apk SHA256
    ```
 3. Внутри уже установленного приложения проверка обновлений привязана к этому же репозиторию (`Система → Обновления (GitHub Releases)`): BootFI загружает релиз, сверяет SHA-256 с `SHA256SUMS.txt` и запускает системный установщик Android.
 
@@ -73,7 +73,9 @@ python scripts\check-repo-hygiene.py
 - [DEPLOY.md](DEPLOY.md) — подпись релизов, 16 KB ELF/ZIP-аудит, GitHub Releases и откат конфигураций.
 - [CHANGELOG.md](CHANGELOG.md) — история версий и заметных изменений.
 - [docs/telegram-cf-worker.md](docs/telegram-cf-worker.md) — настройка персонального Telegram WS Relay (Cloudflare Worker) при IP-блоке на мобильной сети.
-- [docs/serverless-relay.md](docs/serverless-relay.md) — настройка персонального WSS Relay (Cloudflare Workers и Google Cloud Run).
+- [docs/serverless-relay.md](docs/serverless-relay.md) — настройка персонального WSS/XHTTP Relay (Cloudflare Workers и Google Cloud Run).
+- [docs/advanced-transports.md](docs/advanced-transports.md) — справочник расширенных транспортов (VLESS/REALITY, Hysteria2, WARP, TrustTunnel, AnyTLS, TURN, WebRTC SFU, WebTunnel, W.A.T.E.R. v1, UnifiedPush).
+- [docs/proxy-aggregator-workflow.md](docs/proxy-aggregator-workflow.md) — GitHub Actions агрегатор подписанных Ed25519 подписок.
 - [CONTRIBUTING.md](CONTRIBUTING.md) и [SECURITY.md](SECURITY.md) — правила контрибуции и раскрытия уязвимостей.
 
 ## Лицензия

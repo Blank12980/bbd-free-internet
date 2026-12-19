@@ -178,3 +178,95 @@ gcloud run deploy bootfi-wss-relay \
 1. Open **Узлы → Добавить узел → WSS Relay** (or **Импортировать** and paste `wss://your-relay.example/tunnel`).
 2. Enter your `wss://` URL and optional Bearer auth token (stored encrypted in Android Keystore).
 3. Keep the node enabled: BootFI Diagnostics (`Profiles -> Calibrate`) will automatically test `WssRelay` fallback for domains that fail Direct DPI and Smart DNS (such as geo-blocked AI services), or you can assign the node directly inside a domain profile rule.
+
+---
+
+## Option C: XHTTP (`packet-up` / `stream-one`) + `CensorLess` Live Migration
+
+BootFI's `NodeKind::XhttpRelay` supports STMS-sized uplink chunks (`<= 12 KiB`), optional asymmetric `download_url`, HTTP/2 (`h2`), and live rotation via the `X-Bootfi-Migrate-Url` response header (strictly validated `https://` non-private URL).
+
+Minimal Node.js server compatible with **IBM Cloud Code Engine** (Knative, permanent free tier, up to 24 h timeout), **Render** (Docker, 100 GB egress), or **Vercel Functions** (WebSockets GA; `<= 4.5 MB` body limit aligns cleanly with BootFI's `12 KiB` chunks):
+
+```js
+import http from "node:http";
+import net from "node:net";
+
+const PORT = Number(process.env.PORT || 8080);
+const TOKEN = process.env.RELAY_TOKEN || "";
+const MIGRATE_URL = process.env.MIGRATE_URL || ""; // optional CensorLess rotation hint
+const ALLOWED_PORTS = new Set([80, 443, 5222, 8443]);
+const sessions = new Map();
+
+function getSession(sid, host, port) {
+  let s = sessions.get(sid);
+  if (!s) {
+    const sock = net.connect({ host, port });
+    s = { sock, chunks: [], waiters: [], closed: false };
+    sock.on("data", (buf) => {
+      if (s.waiters.length) s.waiters.shift()(buf);
+      else s.chunks.push(buf);
+    });
+    const finish = () => {
+      s.closed = true;
+      while (s.waiters.length) s.waiters.shift()(null);
+      sessions.delete(sid);
+    };
+    sock.on("end", finish);
+    sock.on("error", finish);
+    sessions.set(sid, s);
+  }
+  return s;
+}
+
+http.createServer((req, res) => {
+  if (TOKEN && req.headers.authorization !== `Bearer ${TOKEN}`) {
+    res.writeHead(401).end();
+    return;
+  }
+  if (MIGRATE_URL) res.setHeader("X-Bootfi-Migrate-Url", MIGRATE_URL);
+  const u = new URL(req.url || "/", "http://localhost");
+  const sid = (u.searchParams.get("sid") || req.headers["x-session-id"] || "").toString();
+  const host = (u.searchParams.get("dst") || "").toString().trim();
+  const port = Number(u.searchParams.get("port") || "443");
+  if (!sid || !host || !ALLOWED_PORTS.has(port)) {
+    res.writeHead(403).end();
+    return;
+  }
+  const s = getSession(sid, host, port);
+  if (req.method === "POST") {
+    req.on("data", (chunk) => s.sock.write(chunk));
+    req.on("end", () => {
+      if (u.searchParams.get("close") === "1") s.sock.end();
+      res.writeHead(204).end();
+    });
+    return;
+  }
+  if (req.method === "GET") {
+    res.writeHead(200, { "Content-Type": "application/octet-stream" });
+    (async () => {
+      while (!res.destroyed) {
+        const buf = s.chunks.shift() ?? await new Promise((r) => {
+          if (s.closed) r(null); else s.waiters.push(r);
+        });
+        if (!buf) break;
+        res.write(buf);
+      }
+      res.end();
+    })();
+    return;
+  }
+  res.writeHead(405).end();
+}).listen(PORT, "0.0.0.0");
+```
+
+### Deployment Platform Guidance (Late 2026)
+
+| Platform | Status | Notes |
+| --- | --- | --- |
+| **Cloudflare Workers / R2** | Recommended | 100k req/day free; R2 gives 10 GB / 0 egress for `XDRIVE` S3 SigV4. Watch carrier 16 KB throttling (enable outer desync / clean Anycast edge). |
+| **IBM Cloud Code Engine** | Recommended | Permanent free tier (`100k vCPU-s`, `200k GB-s`, `100k req/mo`), corporate ASN reputation, timeouts up to 24 h. |
+| **Vercel Functions (WS GA)** | Good for bursts | WebSockets GA since Oct 2026, 100 GB/mo free, 300 s timeout, 4.5 MB body cap (fits BootFI STMS `12 KiB` chunks). |
+| **Render** | Good backup | 750 h/mo, 100 GB egress, sleeps after 15 min idle (~1 min cold start). |
+| **Google Cloud Run** | Good | Full WebSocket + raw TCP egress (`--timeout 3600`). |
+| **Deno Deploy / Val Town** | **Avoid (sunsetting)** | Deno Deploy shuts down April 2027; Val Town moved read-only Dec 2026. |
+| **Koyeb / HF Spaces / Serv00** | **Avoid** | Koyeb dropped free tier; HF Docker Spaces require Pro; Serv00 ToS bans proxy/VPN/tunneling. |

@@ -20,3 +20,6 @@
 -keepclassmembers class <1> {
     static <1>$Companion Companion;
 }
+
+# Optional drop-in URnetworkSdk.aar (not bundled in default repo/CI builds).
+-dontwarn com.bringyour.sdk.**

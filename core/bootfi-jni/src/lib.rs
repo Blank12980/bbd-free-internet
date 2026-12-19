@@ -2220,5 +2220,270 @@ async fn probe_node_async(
                 Err(e) => ProbeNodeResponse::err(true, Some(e.failure_class()), e.to_string()),
             }
         }
+        NodeKind::Hysteria2(h2) => {
+            let pw = secrets
+                .get(&h2.password_ref)
+                .map(|s| s.expose())
+                .unwrap_or_default();
+            let sal = h2
+                .salamander_password_ref
+                .as_deref()
+                .and_then(|r| secrets.get(r))
+                .map(|s| s.expose());
+            let tls = TlsClientProfile::default();
+            match bootfi_transport::probe_hysteria2(h2, pw, sal, &tls, timeout, protector.as_ref())
+                .await
+            {
+                Ok(rtt_ms) => ProbeNodeResponse {
+                    ok: true,
+                    rtt_ms: Some(rtt_ms),
+                    tcp: true,
+                    udp: h2.udp_enabled,
+                    ipv4: true,
+                    ipv6: h2.allow_ipv6,
+                    encrypted: true,
+                    remote_dns: true,
+                    failure_class: None,
+                    error: None,
+                    service_checks: Vec::new(),
+                },
+                Err(e) => ProbeNodeResponse::err(true, Some(e.failure_class()), e.to_string()),
+            }
+        }
+        NodeKind::Warp(w) => {
+            let sa_res = format!("{}:{}", w.endpoint_host.trim(), w.endpoint_port)
+                .parse::<std::net::SocketAddr>();
+            match sa_res {
+                Ok(sa) => {
+                    let found = bootfi_transport::scan_warp_endpoints(
+                        &[sa],
+                        timeout.min(Duration::from_millis(2000)),
+                        Arc::clone(&protector),
+                    )
+                    .await;
+                    if let Some((_, rtt)) = found.first() {
+                        ProbeNodeResponse {
+                            ok: true,
+                            rtt_ms: Some(*rtt),
+                            tcp: true,
+                            udp: w.udp_enabled,
+                            ipv4: w.local_ipv4.is_some()
+                                || w.mode == bootfi_model::WarpMode::MasqueH3,
+                            ipv6: w.allow_ipv6 || w.local_ipv6.is_some(),
+                            encrypted: true,
+                            remote_dns: true,
+                            failure_class: None,
+                            error: None,
+                            service_checks: Vec::new(),
+                        }
+                    } else {
+                        ProbeNodeResponse::err(
+                            true,
+                            Some(FailureClass::NodeUnavailable),
+                            "WARP endpoint did not respond to probe".to_string(),
+                        )
+                    }
+                }
+                Err(e) => {
+                    ProbeNodeResponse::err(true, Some(FailureClass::NodeUnavailable), e.to_string())
+                }
+            }
+        }
+        NodeKind::TrustTunnel(tt) => {
+            let pw = tt
+                .password_ref
+                .as_deref()
+                .and_then(|r| secrets.get(r))
+                .map(|s| s.expose());
+            let tls = TlsClientProfile::default();
+            match bootfi_transport::probe_trusttunnel(tt, pw, &tls, timeout, protector.as_ref())
+                .await
+            {
+                Ok(rtt_ms) => ProbeNodeResponse {
+                    ok: true,
+                    rtt_ms: Some(rtt_ms),
+                    tcp: true,
+                    udp: tt.udp_enabled,
+                    ipv4: true,
+                    ipv6: tt.allow_ipv6,
+                    encrypted: true,
+                    remote_dns: true,
+                    failure_class: None,
+                    error: None,
+                    service_checks: Vec::new(),
+                },
+                Err(e) => ProbeNodeResponse::err(true, Some(e.failure_class()), e.to_string()),
+            }
+        }
+        NodeKind::AnyTls(at) => {
+            let pw = secrets
+                .get(&at.password_ref)
+                .map(|s| s.expose())
+                .unwrap_or_default();
+            let tls = TlsClientProfile::default();
+            match bootfi_transport::probe_anytls(at, pw, &tls, timeout, protector.as_ref()).await {
+                Ok(rtt_ms) => ProbeNodeResponse {
+                    ok: true,
+                    rtt_ms: Some(rtt_ms),
+                    tcp: true,
+                    udp: at.udp_enabled,
+                    ipv4: true,
+                    ipv6: at.allow_ipv6,
+                    encrypted: true,
+                    remote_dns: true,
+                    failure_class: None,
+                    error: None,
+                    service_checks: Vec::new(),
+                },
+                Err(e) => ProbeNodeResponse::err(true, Some(e.failure_class()), e.to_string()),
+            }
+        }
+        NodeKind::TurnRelay(tr) => {
+            let pw = secrets
+                .get(&tr.password_ref)
+                .map(|s| s.expose())
+                .unwrap_or_default();
+            let tls = TlsClientProfile::default();
+            let enc = matches!(tr.transport, bootfi_model::TurnTransport::Tls);
+            match bootfi_transport::probe_turn_relay(tr, pw, &tls, timeout, protector.as_ref())
+                .await
+            {
+                Ok(rtt_ms) => ProbeNodeResponse {
+                    ok: true,
+                    rtt_ms: Some(rtt_ms),
+                    tcp: false,
+                    udp: true,
+                    ipv4: true,
+                    ipv6: tr.allow_ipv6,
+                    encrypted: enc,
+                    remote_dns: false,
+                    failure_class: None,
+                    error: None,
+                    service_checks: Vec::new(),
+                },
+                Err(e) => ProbeNodeResponse::err(enc, Some(e.failure_class()), e.to_string()),
+            }
+        }
+        NodeKind::WebRtcSfu(sfu) => {
+            let tok = sfu
+                .auth_token_ref
+                .as_deref()
+                .and_then(|r| secrets.get(r))
+                .map(|s| s.expose());
+            let tls = TlsClientProfile::default();
+            let enc = sfu.peer_pubkey_hex.is_some();
+            match bootfi_transport::probe_webrtc_sfu(sfu, tok, &tls, timeout, protector.as_ref())
+                .await
+            {
+                Ok(rtt_ms) => ProbeNodeResponse {
+                    ok: true,
+                    rtt_ms: Some(rtt_ms),
+                    tcp: true,
+                    udp: false,
+                    ipv4: true,
+                    ipv6: sfu.allow_ipv6,
+                    encrypted: enc,
+                    remote_dns: true,
+                    failure_class: None,
+                    error: None,
+                    service_checks: Vec::new(),
+                },
+                Err(e) => ProbeNodeResponse::err(enc, Some(e.failure_class()), e.to_string()),
+            }
+        }
+        NodeKind::Vless(v) => {
+            let uuid_str = secrets
+                .get(&v.uuid_ref)
+                .map(|s| s.expose())
+                .unwrap_or_default();
+            let tls = TlsClientProfile::default();
+            let encrypted = v.tls || v.reality_public_key_b64.is_some();
+            match bootfi_transport::probe_vless(v, uuid_str, &tls, timeout, Arc::clone(&protector))
+                .await
+            {
+                Ok(rtt_ms) => ProbeNodeResponse {
+                    ok: true,
+                    rtt_ms: Some(rtt_ms),
+                    tcp: true,
+                    udp: v.udp_enabled,
+                    ipv4: true,
+                    ipv6: v.allow_ipv6,
+                    encrypted,
+                    remote_dns: true,
+                    failure_class: None,
+                    error: None,
+                    service_checks: Vec::new(),
+                },
+                Err(e) => ProbeNodeResponse::err(encrypted, Some(e.failure_class()), e.to_string()),
+            }
+        }
     }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_bootfi_android_nativebridge_NativeEngine_nativeRegisterWarpAccount<
+    'local,
+>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    callbacks: JObject<'local>,
+) -> JString<'local> {
+    let result = catch_unwind(AssertUnwindSafe(|| -> Result<String, String> {
+        let jvm = env
+            .get_java_vm()
+            .map_err(|e| format!("failed to get JavaVM: {e}"))?;
+        let callback_ref = env
+            .new_global_ref(callbacks)
+            .map_err(|e| format!("failed to pin callbacks: {e}"))?;
+        let protector: Arc<dyn SocketProtector> =
+            Arc::new(JniCallbacksBridge { jvm, callback_ref });
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| format!("failed to create Tokio runtime: {e}"))?;
+        match rt.block_on(bootfi_transport::register_warp_account(
+            None,
+            Duration::from_secs(8),
+            protector.as_ref(),
+        )) {
+            Ok(reg) => Ok(serde_json::json!({ "ok": true, "registration": reg }).to_string()),
+            Err(e) => Ok(serde_json::json!({ "ok": false, "error": e.to_string() }).to_string()),
+        }
+    }));
+    let json = match result {
+        Ok(Ok(s)) => s,
+        Ok(Err(e)) => serde_json::json!({ "ok": false, "error": e }).to_string(),
+        Err(_) => serde_json::json!({ "ok": false, "error": "panic in nativeRegisterWarpAccount" })
+            .to_string(),
+    };
+    new_jstring(&mut env, &json)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_bootfi_android_nativebridge_NativeEngine_nativeVerifySignedBootstrap<
+    'local,
+>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    payload_utf8: JString<'local>,
+    signature_hex: JString<'local>,
+    pubkey_hex: JString<'local>,
+) -> jni::sys::jboolean {
+    let ok = catch_unwind(AssertUnwindSafe(|| -> bool {
+        let Ok(payload) = env.get_string(&payload_utf8) else {
+            return false;
+        };
+        let Ok(sig) = env.get_string(&signature_hex) else {
+            return false;
+        };
+        let Ok(pk) = env.get_string(&pubkey_hex) else {
+            return false;
+        };
+        let payload_str: String = payload.into();
+        let sig_str: String = sig.into();
+        let pk_str: String = pk.into();
+        bootfi_transport::verify_ed25519_bootstrap(payload_str.as_bytes(), &sig_str, &pk_str)
+    }))
+    .unwrap_or(false);
+    u8::from(ok)
 }

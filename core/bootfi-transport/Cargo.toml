@@ -11,12 +11,18 @@ workspace = true
 
 [dependencies]
 base64.workspace = true
+blake2.workspace = true
 bootfi-model = { path = "../bootfi-model" }
 bootfi-policy = { path = "../bootfi-policy" }
 boringtun.workspace = true
 bytes.workspace = true
+h2.workspace = true
+h3.workspace = true
+h3-quinn.workspace = true
 hex.workspace = true
+http.workspace = true
 parking_lot.workspace = true
+quinn.workspace = true
 rand.workspace = true
 ring.workspace = true
 serde.workspace = true

@@ -26,6 +26,7 @@ pub enum DpiProfile {
     SignatureDpi,
     BehavioralDpi,
     ThreeLockGauntlet,
+    StrictWhitelist,
 }
 
 /// Measured overhead, latency, throughput, and unlock outcome for a DPI lab trial.
@@ -406,6 +407,7 @@ pub async fn run_behavioral_dpi_xhttp_trial(
 
     let cfg = XhttpRelayConfig {
         url: format!("http://{up_addr}/up"),
+        backup_urls: Vec::new(),
         download_url: Some(format!("http://{dl_addr}/dn")),
         sni_override: None,
         auth_token_ref: None,
@@ -414,6 +416,8 @@ pub async fn run_behavioral_dpi_xhttp_trial(
         max_packet_up_bytes,
         xmux_max_connections: 2,
         xmux_max_requests: 120,
+        http2: false,
+        h2_header_fragmentation: false,
     };
     let started = Instant::now();
     let payload: Vec<u8> = (0..payload_size).map(|i| (i % 251) as u8).collect();
@@ -578,6 +582,7 @@ pub async fn run_three_lock_gauntlet(
 
     let cfg = XhttpRelayConfig {
         url: format!("http://{addr}/xhttp"),
+        backup_urls: Vec::new(),
         download_url: None,
         sni_override: None,
         auth_token_ref: None,
@@ -586,6 +591,8 @@ pub async fn run_three_lock_gauntlet(
         max_packet_up_bytes: 12_288,
         xmux_max_connections: 1,
         xmux_max_requests: 100,
+        http2: false,
+        h2_header_fragmentation: false,
     };
     let mut inner_body = Vec::new();
     let res = connect_xhttp_relay(
@@ -786,6 +793,11 @@ pub async fn run_xdrive_loopback_scorecard(
         slot_count,
         max_chunk_bytes,
         poll_interval_ms: 50,
+        storage_mode: bootfi_model::XdriveStorageMode::RawTemplate,
+        s3_region: None,
+        s3_access_key_id: None,
+        s3_secret_key_ref: None,
+        server_pubkey_hex: None,
     };
     let payload: Vec<u8> = (0..payload_size).map(|i| ((i * 5) % 251) as u8).collect();
     let started = Instant::now();
@@ -851,4 +863,134 @@ pub fn verify_behavioral_burst_pacer(host: &str) -> bool {
     let d2 = pacer.register_and_delay(host, t0 + Duration::from_millis(50));
     let d3 = pacer.register_and_delay(host, t0 + Duration::from_millis(100));
     d1.is_zero() && d2.is_zero() && d3 >= Duration::from_millis(300)
+}
+
+/// Deterministic lossy & reordering UDP pipe simulator for loopback transport testing.
+#[derive(Debug)]
+pub struct LossyUdpPipe {
+    loss_pct: u8,
+    reorder_window: usize,
+    seq: u64,
+    buffer: Vec<Vec<u8>>,
+}
+
+impl LossyUdpPipe {
+    pub fn new(loss_pct: u8, reorder_window: usize) -> Self {
+        Self {
+            loss_pct: loss_pct.min(95),
+            reorder_window: reorder_window.max(1),
+            seq: 0,
+            buffer: Vec::new(),
+        }
+    }
+
+    /// Feeds one datagram; returns packets emitted immediately (possibly reordered or dropped).
+    pub fn push(&mut self, pkt: Vec<u8>) -> Vec<Vec<u8>> {
+        self.seq = self.seq.wrapping_add(1);
+        let bucket = (self.seq.wrapping_mul(37).wrapping_add(13)) % 100;
+        if bucket < u64::from(self.loss_pct) {
+            return Vec::new();
+        }
+        self.buffer.push(pkt);
+        if self.buffer.len() >= self.reorder_window {
+            let mut out = std::mem::take(&mut self.buffer);
+            out.reverse();
+            return out;
+        }
+        Vec::new()
+    }
+
+    /// Flushes any remaining buffered packets in reversed order.
+    pub fn flush(&mut self) -> Vec<Vec<u8>> {
+        let mut out = std::mem::take(&mut self.buffer);
+        out.reverse();
+        out
+    }
+}
+
+/// Computes Shannon entropy in bits/byte (`0.0..=8.0`).
+pub fn shannon_entropy(data: &[u8]) -> f64 {
+    if data.is_empty() {
+        return 0.0;
+    }
+    let mut counts = [0u64; 256];
+    for &b in data {
+        counts[b as usize] += 1;
+    }
+    let len = data.len() as f64;
+    let mut ent = 0.0;
+    for c in counts {
+        if c > 0 {
+            let p = c as f64 / len;
+            ent -= p * p.log2();
+        }
+    }
+    ent
+}
+
+/// Computes mean set bits (popcount) per byte (`0.0..=8.0`; uniform ciphertext is ~`4.0`).
+pub fn mean_popcount(data: &[u8]) -> f64 {
+    if data.is_empty() {
+        return 0.0;
+    }
+    let bits: u64 = data.iter().map(|b| u64::from(b.count_ones())).sum();
+    bits as f64 / data.len() as f64
+}
+
+/// Exact Mann-Whitney U / ROC-AUC in `0.0..=1.0` measuring separability of positive vs negative scores.
+/// A value near `0.5` indicates indistinguishable traffic; near `1.0` indicates trivially separable traffic.
+pub fn ml_surrogate_auc(positive_scores: &[f64], negative_scores: &[f64]) -> f64 {
+    if positive_scores.is_empty() || negative_scores.is_empty() {
+        return 0.5;
+    }
+    let mut wins = 0.0;
+    for &p in positive_scores {
+        for &n in negative_scores {
+            if p > n {
+                wins += 1.0;
+            } else if (p - n).abs() < f64::EPSILON {
+                wins += 0.5;
+            }
+        }
+    }
+    wins / (positive_scores.len() as f64 * negative_scores.len() as f64)
+}
+
+/// Simulates a strict CIDR/SNI whitelist: direct foreign IPs drop while allowed-SNI relay passes.
+pub async fn run_strict_whitelist_scorecard(use_relay_via_clean_sni: bool) -> TransportScorecard {
+    let label = if use_relay_via_clean_sni {
+        "strict_whitelist_clean_sni_relay"
+    } else {
+        "strict_whitelist_direct_foreign_ip"
+    };
+    let started = Instant::now();
+    if !use_relay_via_clean_sni {
+        return compute_scorecard(
+            label,
+            DpiProfile::StrictWhitelist,
+            false,
+            false,
+            (1024, 0),
+            (started.elapsed(), started.elapsed()),
+            "dropped_non_whitelisted_ip",
+        );
+    }
+    let card =
+        run_signature_dpi_trial("allowlisted.cdn.example", Some(DesyncStrategy::EarlyTwoOob)).await;
+    compute_scorecard(
+        label,
+        DpiProfile::StrictWhitelist,
+        card.unlocked,
+        card.unlocked,
+        (card.payload_bytes, card.wire_bytes),
+        (
+            started.elapsed(),
+            Duration::from_millis(u64::from(card.ttfb_ms)),
+        ),
+        if card.unlocked {
+            "strict_whitelist_relay_unlocked"
+        } else {
+            "strict_whitelist_relay_blocked"
+        },
+    )
 }

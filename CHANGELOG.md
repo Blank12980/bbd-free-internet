@@ -4,6 +4,22 @@
 
 ## [Unreleased]
 
+## [1.4.0] - 2026-12-19
+
+### Добавлено
+- **Транспорты `VLESS` / `REALITY`, `Hysteria2`, `WARP` / `MASQUE H3`, `TrustTunnel`, `AnyTLS` (`bootfi-model`, `bootfi-transport`, `bootfi-policy`, `bootfi-engine`, `bootfi-jni`, Android):**
+  - `reality.rs` и `vless.rs`: имперсонация TLS 1.3 ClientHello (`Firefox`/`OkHttp`/`Chrome`), RFC 7685 SNI Push-Out (>1460 Б MSS), XTLS REALITY с проверкой Ed25519 `CertificateVerify` (RFC 8446 §4.4.3), отклонение `HelloRetryRequest`, VLESS v0 (`TCP`/`REALITY`, `WS`, `XHTTP` H2/H1.1, UDP) с H2 flow control.
+  - `xhttp.rs` / `wss_relay.rs` / `proxy_pool.rs`: H2 `stream-one` до H1 fallback, перехват `X-Bootfi-Migrate-Url` и `RelayUrlRotator`, `backup_urls` failover, `ProxyIpPoolCache` с конкурентным `JoinSet` urltest и разбор `SubscriptionUriList`.
+  - `hysteria2.rs`, `warp.rs`, `masque.rs`, `trusttunnel.rs`, `anytls.rs`: добавлены `quinn 0.11`, `h3 0.0.9`, `h3-quinn 0.0.12` (чистый Rust/ring), `create_protected_quinn_endpoint` (`protect(fd)` до `bind`), Salamander BLAKE2b-256 + port hopping + `pin_sha256_hex`, 1-тап регистрация WARP (`nativeRegisterWarpAccount`), RFC 9298 `H3UdpTunnel`, `TrustTunnel` (H3/H2 `CONNECT`) и `AnyTLS` v2 mux.
+- **Каскад 2-го эшелона (`TurnRelay`, `WebRtcSfu`, `WebTunnel`, `DnsTunnel` ARQ/TCP-53/HTTPS RR, `XDRIVE` S3 SigV4 + E2E AEAD):**
+  - `turn_relay.rs` (RFC 5389/5766/8656), чисто-Rust `webrtc_sfu.rs` (`ring` X25519 + ChaCha20-Poly1305 DataChannel over WSS), `webtunnel.rs` (covert-path WS-over-HTTPS), `DnsTunnelTransport::Tcp` + `HttpsSvc` (RRType 65) + `DnsArqSession` (окно 8, SACK, адаптивный RTO), S3 `SigV4` и E2E AEAD в `xdrive.rs`.
+- **Signed bootstrap (`CenPush` / UnifiedPush), `W.A.T.E.R.` v1, UCB1 MAB и расширенная DPI-лаборатория:**
+  - `bootstrap.rs` (6-канальный каскад + `verify_ed25519_bootstrap`), JNI `nativeVerifySignedBootstrap`, `SignedBootstrapVerifier` и GMS-free `UnifiedPushReceiver` (под согласием `allowUnifiedPushBootstrap`).
+  - `UrNetworkBridge`: опциональный рефлексионный drop-in хук для локального `URnetworkSdk.aar` (без Go/MPL-артефактов в репозитории и CI).
+  - `WasmAbiMode::WaterV1` в `wasm_transport.rs`: capability-restricted импорты `water.{dial_upstream, sock_read, sock_write, sleep_ms, random_bytes}` в `wasmi` на `spawn_blocking`, залоченные на валидированный non-private `upstream_url`.
+  - UCB1 multi-armed bandit статистика и `LocalDesyncMutator` в `DesyncStrategyCache`, `probe_quic_ooo_crypto` (`QuicEvidence.ooo_crypto_ok`), `DpiProfile::StrictWhitelist`, `LossyUdpPipe` и stealth-метрики (`shannon_entropy`, `mean_popcount`, `ml_surrogate_auc`) в `bootfi-bench::dpi_lab`.
+  - Документация `docs/advanced-transports.md`, `docs/proxy-aggregator-workflow.md` и обновлённый `docs/serverless-relay.md`.
+
 ## [1.3.0] - 2026-12-19
 
 ### Добавлено

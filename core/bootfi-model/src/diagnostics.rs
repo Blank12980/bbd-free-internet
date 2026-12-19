@@ -79,6 +79,8 @@ pub struct QuicEvidence {
     pub version_negotiation: bool,
     pub verified_ms: Option<u32>,
     pub http_status: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ooo_crypto_ok: Option<bool>,
 }
 
 /// Layered diagnostic report (DNS -> TCP Ping -> HTTP/80 -> TLS -> 20 KB body -> QUIC -> Desync matrix)

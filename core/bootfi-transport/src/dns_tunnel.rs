@@ -276,6 +276,202 @@ pub fn extract_dns_txt_payload(packet: &[u8]) -> Option<Vec<u8>> {
     None
 }
 
+/// Returns the DNS RRType wire code for `DnsTunnelRecordType`.
+pub fn dns_tunnel_record_type_code(rt: bootfi_model::DnsTunnelRecordType) -> u16 {
+    match rt {
+        bootfi_model::DnsTunnelRecordType::Txt => 16,
+        bootfi_model::DnsTunnelRecordType::HttpsSvc => 65,
+        bootfi_model::DnsTunnelRecordType::Aaaa => 28,
+    }
+}
+
+/// Extracts tunnel downlink payload from TXT (16), HTTPS/SVCB (65), or AAAA (28) answer records.
+pub fn extract_dns_tunnel_record_payload(
+    packet: &[u8],
+    record_type: bootfi_model::DnsTunnelRecordType,
+) -> Option<Vec<u8>> {
+    if matches!(record_type, bootfi_model::DnsTunnelRecordType::Txt) {
+        return extract_dns_txt_payload(packet);
+    }
+    if packet.len() < 12 {
+        return None;
+    }
+    let want = dns_tunnel_record_type_code(record_type);
+    let qdcount = u16::from_be_bytes([packet[4], packet[5]]) as usize;
+    let ancount = u16::from_be_bytes([packet[6], packet[7]]) as usize;
+    let mut off = 12usize;
+    for _ in 0..qdcount {
+        while off < packet.len() {
+            let len = usize::from(packet[off]);
+            off += 1;
+            if len == 0 {
+                break;
+            }
+            if (len & 0xc0) == 0xc0 {
+                off += 1;
+                break;
+            }
+            off += len;
+        }
+        off += 4;
+    }
+    let mut raw = Vec::new();
+    for _ in 0..ancount {
+        if off >= packet.len() {
+            break;
+        }
+        if (packet[off] & 0xc0) == 0xc0 {
+            off += 2;
+        } else {
+            while off < packet.len() && packet[off] != 0 {
+                off += usize::from(packet[off]) + 1;
+            }
+            off += 1;
+        }
+        if off + 10 > packet.len() {
+            break;
+        }
+        let rtype = u16::from_be_bytes([packet[off], packet[off + 1]]);
+        let rdlen = u16::from_be_bytes([packet[off + 8], packet[off + 9]]) as usize;
+        off += 10;
+        if off + rdlen > packet.len() {
+            break;
+        }
+        if rtype == want {
+            match record_type {
+                bootfi_model::DnsTunnelRecordType::HttpsSvc if rdlen > 3 => {
+                    // Skip SvcPriority(2) + TargetName(>=1), then extract SvcParam value bytes (key=65280 or raw).
+                    let mut p = off + 2;
+                    while p < off + rdlen && packet[p] != 0 {
+                        p += usize::from(packet[p]) + 1;
+                    }
+                    p += 1;
+                    if p + 4 <= off + rdlen {
+                        let vlen = u16::from_be_bytes([packet[p + 2], packet[p + 3]]) as usize;
+                        if p + 4 + vlen <= off + rdlen {
+                            raw.extend_from_slice(&packet[p + 4..p + 4 + vlen]);
+                        }
+                    }
+                }
+                bootfi_model::DnsTunnelRecordType::Aaaa if rdlen == 16 => {
+                    raw.extend_from_slice(&packet[off..off + 16]);
+                }
+                _ => {}
+            }
+        }
+        off += rdlen;
+    }
+    (!raw.is_empty()).then_some(raw)
+}
+
+/// Sliding-window ARQ engine (`window = 8`) with SACK bitmask, adaptive RTO, and OOO reassembly.
+#[derive(Debug)]
+pub struct DnsArqSession {
+    window: usize,
+    next_send_seq: u32,
+    send_unacked: std::collections::BTreeMap<u32, (Vec<u8>, Instant, u32)>,
+    next_recv_seq: u32,
+    recv_ooo: std::collections::BTreeMap<u32, Vec<u8>>,
+    srtt_ms: f64,
+    rttvar_ms: f64,
+}
+
+impl Default for DnsArqSession {
+    fn default() -> Self {
+        Self::new(8)
+    }
+}
+
+impl DnsArqSession {
+    pub fn new(window: usize) -> Self {
+        Self {
+            window: window.clamp(1, 32),
+            next_send_seq: 1,
+            send_unacked: std::collections::BTreeMap::new(),
+            next_recv_seq: 1,
+            recv_ooo: std::collections::BTreeMap::new(),
+            srtt_ms: 180.0,
+            rttvar_ms: 90.0,
+        }
+    }
+
+    pub fn can_send(&self) -> bool {
+        self.send_unacked.len() < self.window
+    }
+
+    pub fn enqueue_tx(&mut self, payload: Vec<u8>, now: Instant) -> Option<u32> {
+        if !self.can_send() {
+            return None;
+        }
+        let seq = self.next_send_seq;
+        self.next_send_seq = self.next_send_seq.wrapping_add(1);
+        self.send_unacked.insert(seq, (payload, now, 0));
+        Some(seq)
+    }
+
+    /// Processes cumulative `ack_seq` + 8-bit `sack_mask` (bit `i` confirms `ack_seq + 1 + i`).
+    pub fn on_ack(&mut self, ack_seq: u32, sack_mask: u8, now: Instant) {
+        let mut acked = Vec::new();
+        for (&seq, (_, sent_at, _)) in &self.send_unacked {
+            let cum_ok = seq <= ack_seq;
+            let sack_ok = seq > ack_seq
+                && (seq - ack_seq) <= 8
+                && (sack_mask & (1u8 << (seq - ack_seq - 1))) != 0;
+            if cum_ok || sack_ok {
+                let sample = now.saturating_duration_since(*sent_at).as_millis() as f64;
+                self.rttvar_ms = 0.75 * self.rttvar_ms + 0.25 * (self.srtt_ms - sample).abs();
+                self.srtt_ms = 0.875 * self.srtt_ms + 0.125 * sample;
+                acked.push(seq);
+            }
+        }
+        for s in acked {
+            self.send_unacked.remove(&s);
+        }
+    }
+
+    pub fn rto(&self) -> Duration {
+        let ms = (self.srtt_ms + 4.0 * self.rttvar_ms).clamp(60.0, 2500.0);
+        Duration::from_millis(ms as u64)
+    }
+
+    pub fn collect_retransmits(&mut self, now: Instant) -> Vec<(u32, Vec<u8>)> {
+        let rto = self.rto();
+        let mut out = Vec::new();
+        for (&seq, (data, sent_at, retries)) in &mut self.send_unacked {
+            if now.saturating_duration_since(*sent_at) >= rto {
+                *sent_at = now;
+                *retries = retries.saturating_add(1);
+                out.push((seq, data.clone()));
+            }
+        }
+        out
+    }
+
+    /// Inserts a received packet and returns contiguous in-order chunks plus `(ack_seq, sack_mask)`.
+    pub fn on_rx(&mut self, seq: u32, payload: Vec<u8>) -> (Vec<Vec<u8>>, u32, u8) {
+        if seq >= self.next_recv_seq && seq < self.next_recv_seq + (self.window as u32) * 2 {
+            self.recv_ooo.entry(seq).or_insert(payload);
+        }
+        let mut ready = Vec::new();
+        while let Some(chunk) = self.recv_ooo.remove(&self.next_recv_seq) {
+            ready.push(chunk);
+            self.next_recv_seq = self.next_recv_seq.wrapping_add(1);
+        }
+        let ack_seq = self.next_recv_seq.saturating_sub(1);
+        let mut sack_mask = 0u8;
+        for i in 0..8u32 {
+            if self.recv_ooo.contains_key(&(ack_seq + 1 + i)) {
+                sack_mask |= 1u8 << i;
+            }
+        }
+        (ready, ack_seq, sack_mask)
+    }
+
+    pub fn has_in_flight(&self) -> bool {
+        !self.send_unacked.is_empty()
+    }
+}
+
 /// Computes the max raw plaintext payload bytes fitting inside a single DNS tunnel query.
 pub fn max_dns_tunnel_chunk_bytes(
     zone: &str,
@@ -450,6 +646,11 @@ async fn send_dns_query(
 ) -> Result<Vec<u8>, TransportError> {
     match cfg.transport {
         DnsTunnelTransport::Udp => resolve_dns_udp(resolver_sa, query, timeout, protector).await,
+        DnsTunnelTransport::Tcp => {
+            let mut tcp =
+                crate::socket::connect_tcp_protected(resolver_sa, timeout, protector, true).await?;
+            crate::dns::resolve_dns_tcp_over_stream(&mut tcp, query, timeout).await
+        }
         DnsTunnelTransport::Dot => {
             resolve_dns_dot(resolver_sa, doh_host, query, tls, timeout, protector).await
         }
@@ -499,7 +700,7 @@ pub async fn connect_dns_tunnel(
                 })?;
             (ip, parsed.host, parsed.base_path)
         }
-        DnsTunnelTransport::Dot | DnsTunnelTransport::Udp => {
+        DnsTunnelTransport::Dot | DnsTunnelTransport::Udp | DnsTunnelTransport::Tcp => {
             let (host, port_str) = cfg.resolver.rsplit_once(':').ok_or_else(|| {
                 TransportError::InvalidConfig("DNS tunnel resolver must be host:port".to_string())
             })?;
@@ -905,6 +1106,9 @@ mod tests {
             poll_interval_ms: 50,
             desync_mode: bootfi_model::TcpDesyncMode::Auto,
             allow_ipv6: false,
+            resolvers: Vec::new(),
+            record_type: bootfi_model::DnsTunnelRecordType::Txt,
+            protocol: bootfi_model::DnsTunnelProtocol::BootfiArq,
         };
         let mut tunnel = match connect_dns_tunnel(
             &cfg,
@@ -932,5 +1136,54 @@ mod tests {
         assert_eq!(&got, b"hello-dnst-e2e");
         let _ = tunnel.shutdown().await;
         let _ = srv_task.await;
+    }
+
+    #[test]
+    fn dns_arq_recovers_losslessly_under_30pct_loss_and_reordering() {
+        let mut tx = DnsArqSession::new(8);
+        let mut rx = DnsArqSession::new(8);
+        let mut now = Instant::now();
+        let total = 30usize;
+        let mut expected = Vec::new();
+        let mut received = Vec::new();
+        let mut next_input = 0usize;
+        let mut in_flight: Vec<(u32, Vec<u8>)> = Vec::new();
+        let mut rng_state = 0x1234_5678_9abc_def0u64;
+
+        let mut next_rand = || -> u64 {
+            rng_state = rng_state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            rng_state >> 33
+        };
+
+        for _tick in 0..400 {
+            while next_input < total && tx.can_send() {
+                let chunk = vec![next_input as u8; 4];
+                expected.push(chunk.clone());
+                if let Some(seq) = tx.enqueue_tx(chunk.clone(), now) {
+                    in_flight.push((seq, chunk));
+                }
+                next_input += 1;
+            }
+            // Simulate ~30% packet drop and reverse delivery order for OOO arrival.
+            let batch: Vec<_> = in_flight.drain(..).rev().collect();
+            for (seq, data) in batch {
+                if (next_rand() % 10) < 3 {
+                    continue; // 30% simulated loss
+                }
+                let (ready, ack_seq, sack_mask) = rx.on_rx(seq, data);
+                received.extend(ready);
+                tx.on_ack(ack_seq, sack_mask, now);
+            }
+            if next_input == total && !tx.has_in_flight() {
+                break;
+            }
+            now += Duration::from_millis(250);
+            for (seq, data) in tx.collect_retransmits(now) {
+                in_flight.push((seq, data));
+            }
+        }
+        assert_eq!(received, expected);
     }
 }

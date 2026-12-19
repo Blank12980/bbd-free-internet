@@ -495,6 +495,7 @@ fn validate_wss_relay_and_domain_rule_references() {
         priority: 15,
         kind: NodeKind::WssRelay(WssRelayConfig {
             url: "wss://relay-xyz.a.run.app/tunnel".to_string(),
+            backup_urls: Vec::new(),
             sni_override: None,
             auth_token_ref: Some("relay_tok".to_string()),
             desync_mode: TcpDesyncMode::Auto,
@@ -795,6 +796,7 @@ fn validate_xhttp_and_xdrive_relays_and_turn3_desync_modes(
         priority: 12,
         kind: NodeKind::XhttpRelay(XhttpRelayConfig {
             url: "https://up.example.com/xhttp".to_string(),
+            backup_urls: Vec::new(),
             download_url: Some("https://cdn.example.com/dl".to_string()),
             sni_override: None,
             auth_token_ref: Some("xhttp_tok".to_string()),
@@ -803,6 +805,8 @@ fn validate_xhttp_and_xdrive_relays_and_turn3_desync_modes(
             max_packet_up_bytes: DEFAULT_XHTTP_MAX_PACKET_UP_BYTES,
             xmux_max_connections: DEFAULT_XHTTP_XMUX_MAX_CONNECTIONS,
             xmux_max_requests: DEFAULT_XHTTP_XMUX_MAX_REQUESTS,
+            http2: false,
+            h2_header_fragmentation: false,
         }),
     });
     prof.nodes.push(NodeConfig {
@@ -821,6 +825,11 @@ fn validate_xhttp_and_xdrive_relays_and_turn3_desync_modes(
             slot_count: DEFAULT_XDRIVE_SLOT_COUNT,
             max_chunk_bytes: DEFAULT_XDRIVE_MAX_CHUNK_BYTES,
             poll_interval_ms: DEFAULT_XDRIVE_POLL_INTERVAL_MS,
+            storage_mode: XdriveStorageMode::RawTemplate,
+            s3_region: None,
+            s3_access_key_id: None,
+            s3_secret_key_ref: None,
+            server_pubkey_hex: None,
         }),
     });
     assert!(validate_profile(&prof, "org.bootfi.android").valid);
@@ -920,6 +929,7 @@ fn validate_awg2_wasm_proxypool_and_dnstunnel_configs() -> Result<(), Box<dyn st
             module_base64: "AGFzbQEAAAA=".to_string(),
             signature_hex: "aa".repeat(64),
             trusted_signer_pubkeys_hex: vec!["bb".repeat(32)],
+            abi_mode: WasmAbiMode::ByteFilter,
             sni_override: None,
             auth_token_ref: None,
             desync_mode: TcpDesyncMode::Auto,
@@ -937,6 +947,7 @@ fn validate_awg2_wasm_proxypool_and_dnstunnel_configs() -> Result<(), Box<dyn st
             source_url: "https://pool.example.com/proxyips.txt".to_string(),
             pool_kind: ProxyPoolKind::EdgeTunnel,
             worker_url: Some("wss://worker.example.com/ws".to_string()),
+            vless_uuid_ref: None,
             sni_override: None,
             auth_token_ref: None,
             desync_mode: TcpDesyncMode::Auto,
@@ -960,10 +971,234 @@ fn validate_awg2_wasm_proxypool_and_dnstunnel_configs() -> Result<(), Box<dyn st
             poll_interval_ms: DEFAULT_DNS_TUNNEL_POLL_INTERVAL_MS,
             desync_mode: TcpDesyncMode::Auto,
             allow_ipv6: false,
+            resolvers: Vec::new(),
+            record_type: DnsTunnelRecordType::Txt,
+            protocol: DnsTunnelProtocol::BootfiArq,
         }),
     });
     assert!(validate_profile(&ext, "org.bootfi.android").valid);
     let round: ProfileConfig = serde_json::from_str(&serde_json::to_string(&ext)?)?;
     assert_eq!(round, ext);
+
+    // Legacy WasmTransport JSON without `abi_mode` defaults to ByteFilter; WaterV1 roundtrips.
+    let legacy_wasm_json = r#"{
+        "upstream_url": "wss://water.example.com/ws",
+        "module_base64": "AGFzbQEAAAA=",
+        "signature_hex": "aa",
+        "trusted_signer_pubkeys_hex": ["bb"]
+    }"#;
+    let legacy_decoded: WasmTransportConfig = serde_json::from_str(legacy_wasm_json)?;
+    assert_eq!(legacy_decoded.abi_mode, WasmAbiMode::ByteFilter);
+    let mut water_cfg = legacy_decoded;
+    water_cfg.abi_mode = WasmAbiMode::WaterV1;
+    let water_json = serde_json::to_string(&water_cfg)?;
+    assert!(water_json.contains("\"abi_mode\":\"water_v1\""));
+    let water_rt: WasmTransportConfig = serde_json::from_str(&water_json)?;
+    assert_eq!(water_rt.abi_mode, WasmAbiMode::WaterV1);
+    Ok(())
+}
+
+#[test]
+fn wave2_vless_and_subscription_pool_roundtrip_and_validate(
+) -> Result<(), Box<dyn std::error::Error>> {
+    use base64::Engine as _;
+    let mut profile = ProfileConfig::default();
+    profile.nodes.push(NodeConfig {
+        id: "vless_1".to_string(),
+        name: "VLESS REALITY".to_string(),
+        enabled: true,
+        priority: 20,
+        kind: NodeKind::Vless(VlessConfig {
+            host: "203.0.113.10".to_string(),
+            port: 443,
+            uuid_ref: "vless_uuid_1".to_string(),
+            transport: VlessTransport::Tcp,
+            xhttp_mode: XhttpMode::PacketUp,
+            path: None,
+            host_header: None,
+            download_url: None,
+            tls: true,
+            sni: "cover.example.com".to_string(),
+            fingerprint: TlsFingerprintPreset::Firefox,
+            sni_push_out: true,
+            reality_public_key_b64: Some(
+                base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([0x42u8; 32]),
+            ),
+            reality_short_id_hex: Some("aabbccdd".to_string()),
+            flow: None,
+            desync_mode: TcpDesyncMode::Auto,
+            xmux_max_connections: 2,
+            xmux_max_requests: 600,
+            allow_ipv6: false,
+            udp_enabled: true,
+        }),
+    });
+    profile.nodes.push(NodeConfig {
+        id: "sub_pool".to_string(),
+        name: "Sub Pool".to_string(),
+        enabled: true,
+        priority: 21,
+        kind: NodeKind::ProxyPool(ProxyPoolConfig {
+            source_url: "https://sub.example.com/list.txt".to_string(),
+            pool_kind: ProxyPoolKind::SubscriptionUriList,
+            worker_url: None,
+            vless_uuid_ref: Some("vless_uuid_1".to_string()),
+            sni_override: None,
+            auth_token_ref: None,
+            desync_mode: TcpDesyncMode::Auto,
+            allow_ipv6: false,
+            refresh_interval_secs: DEFAULT_PROXY_POOL_REFRESH_SECS,
+            max_entries: DEFAULT_PROXY_POOL_MAX_ENTRIES,
+        }),
+    });
+    assert!(validate_profile(&profile, "org.bootfi.android").valid);
+    let json = serde_json::to_string(&profile)?;
+    let round: ProfileConfig = serde_json::from_str(&json)?;
+    assert_eq!(round, profile);
+    Ok(())
+}
+
+#[test]
+fn wave3_hysteria2_warp_trusttunnel_anytls_roundtrip_and_validate(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut profile = ProfileConfig::default();
+    profile.nodes.push(NodeConfig {
+        id: "hy2_1".to_string(),
+        name: "Hysteria2".to_string(),
+        enabled: true,
+        priority: 30,
+        kind: NodeKind::Hysteria2(Hysteria2Config {
+            host: "203.0.113.20".to_string(),
+            port: 443,
+            port_hopping: Some("20000-20099,30000".to_string()),
+            password_ref: "hy2_pw".to_string(),
+            salamander_password_ref: Some("hy2_sal".to_string()),
+            sni: "hy2.example.com".to_string(),
+            pin_sha256_hex: Some("ab".repeat(32)),
+            insecure: false,
+            up_mbps: 20,
+            down_mbps: 100,
+            allow_ipv6: false,
+            udp_enabled: true,
+        }),
+    });
+    profile.nodes.push(NodeConfig {
+        id: "warp_1".to_string(),
+        name: "WARP".to_string(),
+        enabled: true,
+        priority: 31,
+        kind: NodeKind::Warp(WarpConfig {
+            mode: WarpMode::WireGuardAwg,
+            endpoint_host: "162.159.192.1".to_string(),
+            endpoint_port: 2408,
+            private_key_ref: Some("warp_priv".to_string()),
+            peer_public_key_b64: Some("bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo=".to_string()),
+            client_id_b64: Some("AQID".to_string()),
+            local_ipv4: Some("172.16.0.2/32".to_string()),
+            local_ipv6: Some("2606:4700:110::2/128".to_string()),
+            mtu: 1280,
+            obfuscation: None,
+            chain_node_id: None,
+            allow_ipv6: true,
+            udp_enabled: true,
+        }),
+    });
+    profile.nodes.push(NodeConfig {
+        id: "tt_1".to_string(),
+        name: "TrustTunnel".to_string(),
+        enabled: true,
+        priority: 32,
+        kind: NodeKind::TrustTunnel(TrustTunnelConfig {
+            host: "tt.example.com".to_string(),
+            port: 443,
+            sni: "tt.example.com".to_string(),
+            username: Some("alice".to_string()),
+            password_ref: Some("tt_pw".to_string()),
+            protocol: TrustTunnelProtocol::Auto,
+            allow_ipv6: false,
+            udp_enabled: true,
+        }),
+    });
+    profile.nodes.push(NodeConfig {
+        id: "at_1".to_string(),
+        name: "AnyTLS".to_string(),
+        enabled: true,
+        priority: 33,
+        kind: NodeKind::AnyTls(AnyTlsConfig {
+            host: "at.example.com".to_string(),
+            port: 443,
+            sni: "at.example.com".to_string(),
+            password_ref: "at_pw".to_string(),
+            padding_scheme: Some("0=30-60".to_string()),
+            idle_session_check_interval_secs: 30,
+            idle_session_timeout_secs: 30,
+            min_idle_session: 1,
+            allow_ipv6: false,
+            udp_enabled: true,
+        }),
+    });
+    assert!(validate_profile(&profile, "org.bootfi.android").valid);
+    let round: ProfileConfig = serde_json::from_str(&serde_json::to_string(&profile)?)?;
+    assert_eq!(round, profile);
+    Ok(())
+}
+
+#[test]
+fn wave4_turn_webrtc_dns_xdrive_roundtrip_and_validate() -> Result<(), Box<dyn std::error::Error>> {
+    let mut profile = ProfileConfig::default();
+    profile.nodes.push(NodeConfig {
+        id: "turn_1".to_string(),
+        name: "TURN Relay".to_string(),
+        enabled: true,
+        priority: 40,
+        kind: NodeKind::TurnRelay(TurnRelayConfig {
+            host: "turn.example.com".to_string(),
+            port: 3478,
+            transport: TurnTransport::Tls,
+            sni: "turn.example.com".to_string(),
+            username: "u1".to_string(),
+            password_ref: "turn_pw".to_string(),
+            peer_addr: "203.0.113.50:51820".to_string(),
+            allow_ipv6: false,
+        }),
+    });
+    profile.nodes.push(NodeConfig {
+        id: "sfu_1".to_string(),
+        name: "WebRTC SFU".to_string(),
+        enabled: true,
+        priority: 41,
+        kind: NodeKind::WebRtcSfu(WebRtcSfuConfig {
+            signaling_url: "wss://sfu.example.com/rtc".to_string(),
+            mode: WebRtcSfuMode::LiveKitWs,
+            sni_override: None,
+            auth_token_ref: Some("sfu_tok".to_string()),
+            peer_pubkey_hex: Some("dd".repeat(32)),
+            frame_pacing_ms: 20,
+            allow_ipv6: false,
+        }),
+    });
+    profile.nodes.push(NodeConfig {
+        id: "dnst_tcp".to_string(),
+        name: "DNS ARQ TCP".to_string(),
+        enabled: true,
+        priority: 42,
+        kind: NodeKind::DnsTunnel(DnsTunnelConfig {
+            domain: "t.example.com".to_string(),
+            resolver: "1.1.1.1:53".to_string(),
+            transport: DnsTunnelTransport::Tcp,
+            server_pubkey_hex: "cc".repeat(32),
+            max_label_bytes: DEFAULT_DNS_TUNNEL_MAX_LABEL_BYTES,
+            max_qname_bytes: DEFAULT_DNS_TUNNEL_MAX_QNAME_BYTES,
+            poll_interval_ms: DEFAULT_DNS_TUNNEL_POLL_INTERVAL_MS,
+            desync_mode: TcpDesyncMode::Auto,
+            allow_ipv6: false,
+            resolvers: vec!["8.8.8.8:53".to_string()],
+            record_type: DnsTunnelRecordType::HttpsSvc,
+            protocol: DnsTunnelProtocol::BootfiArq,
+        }),
+    });
+    assert!(validate_profile(&profile, "org.bootfi.android").valid);
+    let round: ProfileConfig = serde_json::from_str(&serde_json::to_string(&profile)?)?;
+    assert_eq!(round, profile);
     Ok(())
 }
