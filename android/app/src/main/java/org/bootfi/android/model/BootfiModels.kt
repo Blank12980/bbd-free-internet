@@ -613,6 +613,8 @@ sealed class NodeKind {
                 return "S2-S4 must be 0..1188"
             }
             if (s1 + 56 == s2) return "S1 + 56 must not equal S2"
+            if (s1 + 84 == s3) return "S1 + 84 must not equal S3"
+            if (s2 + 28 == s3) return "S2 + 28 must not equal S3"
             val ranges = listOf(
                 h1 to (h1Max ?: h1),
                 h2 to (h2Max ?: h2),
@@ -627,6 +629,54 @@ sealed class NodeKind {
                 if (sorted[i + 1].first <= sorted[i].second) {
                     return "H1-H4 ranges must not overlap"
                 }
+            }
+            for ((label, expr) in listOf("I1" to i1, "I2" to i2, "I3" to i3, "I4" to i4, "I5" to i5)) {
+                val trimmed = expr?.trim().orEmpty()
+                if (trimmed.isNotEmpty()) {
+                    val err = validateCpsExpr(trimmed)
+                    if (err != null) return "$label: $err"
+                }
+            }
+            return null
+        }
+
+        private fun validateCpsExpr(expr: String): String? {
+            var pos = 0
+            var totalBytes = 0
+            while (pos < expr.length) {
+                while (pos < expr.length && expr[pos].isWhitespace()) pos++
+                if (pos >= expr.length) break
+                if (expr[pos] != '<') return "unexpected character outside CPS tag"
+                val close = expr.indexOf('>', pos + 1)
+                if (close < 0) return "unclosed CPS tag"
+                val tag = expr.substring(pos + 1, close).trim()
+                if (tag.isEmpty()) return "empty CPS tag"
+                val parts = tag.split(Regex("\\s+"))
+                when (parts[0]) {
+                    "b" -> {
+                        if (parts.size != 2 || !parts[1].startsWith("0x", ignoreCase = true)) {
+                            return "invalid <b> hex tag"
+                        }
+                        val hex = parts[1].substring(2)
+                        if (hex.isEmpty() || hex.length % 2 != 0 || !hex.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }) {
+                            return "invalid <b> hex payload"
+                        }
+                        totalBytes += hex.length / 2
+                    }
+                    "c", "t" -> {
+                        if (parts.size != 1) return "invalid <${parts[0]}> tag"
+                        totalBytes += 4
+                    }
+                    "r", "rc", "rd" -> {
+                        if (parts.size != 2) return "invalid <${parts[0]}> tag"
+                        val n = parts[1].toIntOrNull() ?: return "invalid <${parts[0]}> length"
+                        if (n !in 1..1400) return "<${parts[0]}> length must be 1..1400"
+                        totalBytes += n
+                    }
+                    else -> return "unknown CPS tag <${parts[0]}>"
+                }
+                if (totalBytes > 1400) return "CPS expression exceeds 1400 bytes"
+                pos = close + 1
             }
             return null
         }

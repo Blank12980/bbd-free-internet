@@ -40,21 +40,15 @@ async fn resolve_tt_addr(
     port: u16,
     allow_ipv6: bool,
     timeout: Duration,
+    protector: &dyn SocketProtector,
 ) -> Result<SocketAddr, TransportError> {
-    if let Ok(ip) = host.trim().parse::<IpAddr>() {
-        return Ok(SocketAddr::new(ip, port));
-    }
-    let addrs = tokio::time::timeout(timeout, tokio::net::lookup_host((host.trim(), port)))
-        .await
-        .map_err(|_| TransportError::Timeout("TrustTunnel DNS lookup timed out".to_string()))??;
-    for sa in addrs {
-        if sa.is_ipv4() || allow_ipv6 {
-            return Ok(sa);
-        }
-    }
-    Err(TransportError::Protocol(
-        "TrustTunnel host resolved to no usable address".to_string(),
-    ))
+    crate::wss_relay::resolve_public_host_protected(host, port, allow_ipv6, timeout, protector)
+        .await?
+        .into_iter()
+        .next()
+        .ok_or_else(|| {
+            TransportError::Protocol("TrustTunnel host resolved to no usable address".to_string())
+        })
 }
 
 type ReserveFut = Pin<
@@ -69,7 +63,7 @@ type ReserveFut = Pin<
 pub struct TrustTunnelStream {
     rx: mpsc::Receiver<io::Result<Vec<u8>>>,
     read_buf: VecDeque<u8>,
-    tx: mpsc::Sender<Vec<u8>>,
+    tx: Option<mpsc::Sender<Vec<u8>>>,
     pending_reserve: Option<ReserveFut>,
     eof: bool,
     reader: JoinHandle<()>,
@@ -157,7 +151,13 @@ impl AsyncWrite for TrustTunnelStream {
                     }
                 }
             }
-            match self.tx.clone().try_reserve_owned() {
+            let Some(ref sender) = self.tx else {
+                return Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "TrustTunnel uplink shut down",
+                )));
+            };
+            match sender.clone().try_reserve_owned() {
                 Ok(permit) => {
                     let take = buf.len().min(16_384);
                     permit.send(buf[..take].to_vec());
@@ -170,7 +170,7 @@ impl AsyncWrite for TrustTunnelStream {
                     )));
                 }
                 Err(mpsc::error::TrySendError::Full(_)) => {
-                    let tx = self.tx.clone();
+                    let tx = sender.clone();
                     self.pending_reserve = Some(Box::pin(async move { tx.reserve_owned().await }));
                 }
             }
@@ -181,7 +181,9 @@ impl AsyncWrite for TrustTunnelStream {
         Poll::Ready(Ok(()))
     }
 
-    fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    fn poll_shutdown(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.pending_reserve = None;
+        self.tx = None;
         Poll::Ready(Ok(()))
     }
 }
@@ -198,6 +200,7 @@ async fn connect_tt_h2(
     let tcp = connect_tcp_protected(addr, timeout, protector, true).await?;
     let mut h2_tls = tls_profile.clone();
     h2_tls.alpn_http11 = false;
+    h2_tls.alpn_h2 = true;
     let tls = connect_tls_stream(tcp, sni, &h2_tls, timeout).await?;
     let (mut send_req, conn) = tokio::time::timeout(timeout, h2::client::handshake(tls))
         .await
@@ -287,7 +290,7 @@ async fn connect_tt_h2(
     Ok(TrustTunnelStream {
         rx,
         read_buf: VecDeque::new(),
-        tx,
+        tx: Some(tx),
         pending_reserve: None,
         eof: false,
         reader,
@@ -322,11 +325,15 @@ async fn connect_tt_h3(
     )
     .await
     .map_err(|_| TransportError::Timeout("TrustTunnel H3 handshake timed out".to_string()))?
-    .map_err(|e| TransportError::Protocol(format!("TrustTunnel H3 handshake failed: {e}")))?;
+    .map_err(crate::hysteria2::classify_quinn_connect_error)?;
 
-    let (mut driver, mut send_req) = h3::client::new(h3_quinn::Connection::new(conn.clone()))
-        .await
-        .map_err(|e| TransportError::Protocol(format!("TrustTunnel H3 init failed: {e}")))?;
+    let (mut driver, mut send_req) = tokio::time::timeout(
+        timeout,
+        h3::client::new(h3_quinn::Connection::new(conn.clone())),
+    )
+    .await
+    .map_err(|_| TransportError::Timeout("TrustTunnel H3 init timed out".to_string()))?
+    .map_err(|e| TransportError::Protocol(format!("TrustTunnel H3 init failed: {e}")))?;
     tokio::spawn(async move {
         let _ = std::future::poll_fn(|cx| driver.poll_close(cx)).await;
     });
@@ -373,14 +380,17 @@ async fn connect_tt_h3(
         let _ = send_s.finish().await;
     });
     let reader = tokio::spawn(async move {
-        let _keep = (ep, conn);
+        let _keep = (ep, conn, send_req);
         loop {
             match recv_s.recv_data().await {
-                Ok(Some(buf)) => {
+                Ok(Some(mut buf)) => {
                     let mut out = BytesMut::with_capacity(buf.remaining());
-                    out.extend_from_slice(buf.chunk());
-                    let mut b = buf;
-                    b.advance(b.remaining());
+                    while buf.has_remaining() {
+                        let chunk = buf.chunk();
+                        out.extend_from_slice(chunk);
+                        let n = chunk.len();
+                        buf.advance(n);
+                    }
                     if !out.is_empty() && rx_tx.send(Ok(out.to_vec())).await.is_err() {
                         return;
                     }
@@ -404,7 +414,7 @@ async fn connect_tt_h3(
     Ok(TrustTunnelStream {
         rx,
         read_buf: VecDeque::new(),
-        tx,
+        tx: Some(tx),
         pending_reserve: None,
         eof: false,
         reader,
@@ -421,7 +431,7 @@ pub async fn connect_trusttunnel(
     timeout: Duration,
     protector: &dyn SocketProtector,
 ) -> Result<TrustTunnelStream, TransportError> {
-    let addr = resolve_tt_addr(&cfg.host, cfg.port, cfg.allow_ipv6, timeout).await?;
+    let addr = resolve_tt_addr(&cfg.host, cfg.port, cfg.allow_ipv6, timeout, protector).await?;
     let sni = if cfg.sni.trim().is_empty() {
         cfg.host.trim()
     } else {
@@ -467,7 +477,7 @@ pub async fn connect_trusttunnel(
             .await
             {
                 Ok(s) => Ok(s),
-                Err(e @ TransportError::Auth(_)) => Err(e),
+                Err(e @ (TransportError::Auth(_) | TransportError::TlsCert(_))) => Err(e),
                 Err(_) => {
                     connect_tt_h2(
                         addr,
@@ -483,6 +493,33 @@ pub async fn connect_trusttunnel(
             }
         }
     }
+}
+
+/// Opens a UDP-over-HTTP/3 (`CONNECT-UDP` RFC 9298) tunnel via a TrustTunnel node.
+pub async fn connect_trusttunnel_udp(
+    cfg: &TrustTunnelConfig,
+    password: Option<&str>,
+    target: SocketAddr,
+    tls_profile: &TlsClientProfile,
+    timeout: Duration,
+    protector: &dyn SocketProtector,
+) -> Result<crate::masque::H3UdpTunnel, TransportError> {
+    if !cfg.udp_enabled {
+        return Err(TransportError::UdpUnsupported);
+    }
+    let addr = resolve_tt_addr(&cfg.host, cfg.port, cfg.allow_ipv6, timeout, protector).await?;
+    let sni = if cfg.sni.trim().is_empty() {
+        cfg.host.trim()
+    } else {
+        cfg.sni.trim()
+    };
+    let auth = cfg
+        .username
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|u| (u, password.unwrap_or("")));
+    crate::masque::connect_udp_h3(addr, sni, target, auth, tls_profile, timeout, protector).await
 }
 
 /// Probes a TrustTunnel node via `CONNECT example.com:443`.

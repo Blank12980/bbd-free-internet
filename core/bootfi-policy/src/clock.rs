@@ -1,21 +1,31 @@
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::OnceLock;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 /// Time source abstraction enabling deterministic unit tests.
 pub trait Clock: Send + Sync {
     fn now_ms(&self) -> u64;
 }
 
-/// Real wall-clock source.
+/// Real monotonic-anchored wall-clock source immune to NTP backward jumps.
 #[derive(Debug, Default)]
 pub struct SystemClock;
 
-impl Clock for SystemClock {
-    fn now_ms(&self) -> u64 {
-        SystemTime::now()
+fn monotonic_anchor() -> &'static (u64, Instant) {
+    static ANCHOR: OnceLock<(u64, Instant)> = OnceLock::new();
+    ANCHOR.get_or_init(|| {
+        let base_epoch_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
-            .unwrap_or(0)
+            .unwrap_or(0);
+        (base_epoch_ms, Instant::now())
+    })
+}
+
+impl Clock for SystemClock {
+    fn now_ms(&self) -> u64 {
+        let (base_epoch_ms, start) = monotonic_anchor();
+        base_epoch_ms.saturating_add(start.elapsed().as_millis() as u64)
     }
 }
 

@@ -81,7 +81,13 @@ pub fn sign_s3_sigv4_headers(
         out
     }
 
-    let date_stamp = &amz_date[..amz_date.len().min(8)];
+    if amz_date.len() < 16
+        || !amz_date.is_ascii()
+        || !amz_date[..8].bytes().all(|b| b.is_ascii_digit())
+    {
+        return (String::new(), amz_date.to_string(), String::new());
+    }
+    let date_stamp = &amz_date[..8];
     let payload_hash = hex::encode(Sha256::digest(payload));
     let canonical_headers =
         format!("host:{host}\nx-amz-content-sha256:{payload_hash}\nx-amz-date:{amz_date}\n");
@@ -123,6 +129,11 @@ pub fn seal_xdrive_e2e_payload(
         let sh = sk.diffie_hellman(&PublicKey::from(*peer_pubkey)).to_bytes();
         (pk, sh)
     };
+    if shared == [0u8; 32] {
+        return Err(TransportError::Auth(
+            "XDRIVE low-order peer public key rejected".to_string(),
+        ));
+    }
     let mut h = Sha256::new();
     h.update(b"bootfi-xdrive-e2e-v1");
     h.update(shared);
@@ -165,6 +176,11 @@ pub fn open_xdrive_e2e_payload(
     eph_pub.copy_from_slice(&wire[..32]);
     let sk = StaticSecret::from(*server_privkey);
     let shared = sk.diffie_hellman(&PublicKey::from(eph_pub)).to_bytes();
+    if shared == [0u8; 32] {
+        return Err(TransportError::Auth(
+            "XDRIVE low-order ephemeral public key rejected".to_string(),
+        ));
+    }
     let mut h = Sha256::new();
     h.update(b"bootfi-xdrive-e2e-v1");
     h.update(shared);
@@ -180,6 +196,114 @@ pub fn open_xdrive_e2e_payload(
         .open_in_place(
             Nonce::assume_unique_for_key(nonce_b),
             Aad::empty(),
+            &mut buf,
+        )
+        .map_err(|_| TransportError::Protocol("XDRIVE E2E decrypt failed".to_string()))?;
+    Ok(plain.to_vec())
+}
+
+/// Seals an inner E2E AEAD payload binding `sid`, direction (`dir`), `seq`, and `fin` into KDF and AAD.
+pub fn seal_xdrive_e2e_payload_ctx(
+    peer_pubkey: &[u8; 32],
+    sid: &str,
+    dir: &str,
+    seq: u64,
+    fin: bool,
+    plaintext: &[u8],
+) -> Result<Vec<u8>, TransportError> {
+    use boringtun::x25519::{PublicKey, StaticSecret};
+    use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, CHACHA20_POLY1305};
+    use sha2::{Digest, Sha256};
+
+    let (eph_pub, shared) = {
+        let mut rng = rand::thread_rng();
+        let sk = StaticSecret::random_from_rng(&mut rng);
+        let pk = PublicKey::from(&sk).to_bytes();
+        let sh = sk.diffie_hellman(&PublicKey::from(*peer_pubkey)).to_bytes();
+        (pk, sh)
+    };
+    if shared == [0u8; 32] {
+        return Err(TransportError::Auth(
+            "XDRIVE low-order peer public key rejected".to_string(),
+        ));
+    }
+    let mut h = Sha256::new();
+    h.update(b"bootfi-xdrive-e2e-v2");
+    h.update(shared);
+    h.update(sid.as_bytes());
+    h.update([0]);
+    h.update(dir.as_bytes());
+    h.update([0]);
+    h.update(seq.to_be_bytes());
+    h.update([u8::from(fin)]);
+    let key_bytes: [u8; 32] = h.finalize().into();
+    let unbound = UnboundKey::new(&CHACHA20_POLY1305, &key_bytes)
+        .map_err(|_| TransportError::Protocol("XDRIVE E2E key init failed".to_string()))?;
+    let key = LessSafeKey::new(unbound);
+    let mut nonce_b = [0u8; 12];
+    nonce_b[4..12].copy_from_slice(&seq.to_be_bytes());
+    let aad_str = format!("bxd2:{sid}:{dir}:{seq}:{}", u8::from(fin));
+    let mut buf = plaintext.to_vec();
+    key.seal_in_place_append_tag(
+        Nonce::assume_unique_for_key(nonce_b),
+        Aad::from(aad_str.as_bytes()),
+        &mut buf,
+    )
+    .map_err(|_| TransportError::Protocol("XDRIVE E2E seal failed".to_string()))?;
+    let mut out = Vec::with_capacity(32 + buf.len());
+    out.extend_from_slice(&eph_pub);
+    out.extend_from_slice(&buf);
+    Ok(out)
+}
+
+/// Opens an inner E2E AEAD payload produced by `seal_xdrive_e2e_payload_ctx`.
+pub fn open_xdrive_e2e_payload_ctx(
+    server_privkey: &[u8; 32],
+    sid: &str,
+    dir: &str,
+    seq: u64,
+    fin: bool,
+    wire: &[u8],
+) -> Result<Vec<u8>, TransportError> {
+    use boringtun::x25519::{PublicKey, StaticSecret};
+    use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, CHACHA20_POLY1305};
+    use sha2::{Digest, Sha256};
+
+    if wire.len() < 32 + 16 {
+        return Err(TransportError::Protocol(
+            "XDRIVE E2E payload truncated".to_string(),
+        ));
+    }
+    let mut eph_pub = [0u8; 32];
+    eph_pub.copy_from_slice(&wire[..32]);
+    let sk = StaticSecret::from(*server_privkey);
+    let shared = sk.diffie_hellman(&PublicKey::from(eph_pub)).to_bytes();
+    if shared == [0u8; 32] {
+        return Err(TransportError::Auth(
+            "XDRIVE low-order ephemeral public key rejected".to_string(),
+        ));
+    }
+    let mut h = Sha256::new();
+    h.update(b"bootfi-xdrive-e2e-v2");
+    h.update(shared);
+    h.update(sid.as_bytes());
+    h.update([0]);
+    h.update(dir.as_bytes());
+    h.update([0]);
+    h.update(seq.to_be_bytes());
+    h.update([u8::from(fin)]);
+    let key_bytes: [u8; 32] = h.finalize().into();
+    let unbound = UnboundKey::new(&CHACHA20_POLY1305, &key_bytes)
+        .map_err(|_| TransportError::Protocol("XDRIVE E2E key init failed".to_string()))?;
+    let key = LessSafeKey::new(unbound);
+    let mut nonce_b = [0u8; 12];
+    nonce_b[4..12].copy_from_slice(&seq.to_be_bytes());
+    let aad_str = format!("bxd2:{sid}:{dir}:{seq}:{}", u8::from(fin));
+    let mut buf = wire[32..].to_vec();
+    let plain = key
+        .open_in_place(
+            Nonce::assume_unique_for_key(nonce_b),
+            Aad::from(aad_str.as_bytes()),
             &mut buf,
         )
         .map_err(|_| TransportError::Protocol("XDRIVE E2E decrypt failed".to_string()))?;
@@ -208,7 +332,10 @@ pub fn decode_xdrive_frame(
     let mut len_bytes = [0u8; 4];
     len_bytes.copy_from_slice(&raw[13..17]);
     let payload_len = u32::from_be_bytes(len_bytes) as usize;
-    if payload_len > max_payload_bytes || XDRIVE_HEADER_LEN + payload_len > raw.len() {
+    let total_len = XDRIVE_HEADER_LEN
+        .checked_add(payload_len)
+        .ok_or_else(|| TransportError::Protocol("XDRIVE frame length overflow".to_string()))?;
+    if payload_len > max_payload_bytes || total_len > raw.len() {
         return Err(TransportError::Protocol(
             "XDRIVE frame payload length out of bounds".to_string(),
         ));
@@ -216,7 +343,7 @@ pub fn decode_xdrive_frame(
     Ok(XdriveFrame {
         seq,
         fin,
-        payload: raw[XDRIVE_HEADER_LEN..XDRIVE_HEADER_LEN + payload_len].to_vec(),
+        payload: raw[XDRIVE_HEADER_LEN..total_len].to_vec(),
     })
 }
 
@@ -381,11 +508,19 @@ enum UplinkMsg {
     Close(oneshot::Sender<io::Result<()>>),
 }
 
+type ReserveUplinkFut = Pin<
+    Box<
+        dyn Future<Output = Result<mpsc::OwnedPermit<UplinkMsg>, mpsc::error::SendError<()>>>
+            + Send,
+    >,
+>;
+
 /// Bidirectional `AsyncRead + AsyncWrite` tunnel over an `XDRIVE` ring-buffer object store.
 pub struct XdriveTunnelStream {
     rx: mpsc::Receiver<io::Result<Vec<u8>>>,
     read_buf: VecDeque<u8>,
     tx: mpsc::Sender<UplinkMsg>,
+    pending_reserve: Option<ReserveUplinkFut>,
     pending_flush: Option<oneshot::Receiver<io::Result<()>>>,
     pending_close: Option<oneshot::Receiver<io::Result<()>>>,
     eof: bool,
@@ -448,75 +583,140 @@ impl AsyncRead for XdriveTunnelStream {
 
 impl AsyncWrite for XdriveTunnelStream {
     fn poll_write(
-        self: Pin<&mut Self>,
+        mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         if buf.is_empty() {
             return Poll::Ready(Ok(0));
         }
-        let permit = match self.tx.try_reserve() {
-            Ok(p) => p,
-            Err(mpsc::error::TrySendError::Closed(_)) => {
-                return Poll::Ready(Err(io::Error::new(
-                    io::ErrorKind::BrokenPipe,
-                    "XDRIVE uplink closed",
-                )));
+        loop {
+            if let Some(fut) = self.pending_reserve.as_mut() {
+                match fut.as_mut().poll(cx) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(Ok(permit)) => {
+                        self.pending_reserve = None;
+                        let take = buf.len().min(32_768);
+                        permit.send(UplinkMsg::Data(buf[..take].to_vec()));
+                        return Poll::Ready(Ok(take));
+                    }
+                    Poll::Ready(Err(_)) => {
+                        self.pending_reserve = None;
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::BrokenPipe,
+                            "XDRIVE uplink closed",
+                        )));
+                    }
+                }
             }
-            Err(mpsc::error::TrySendError::Full(_)) => {
-                cx.waker().wake_by_ref();
-                return Poll::Pending;
+            match self.tx.clone().try_reserve_owned() {
+                Ok(p) => {
+                    let take = buf.len().min(32_768);
+                    p.send(UplinkMsg::Data(buf[..take].to_vec()));
+                    return Poll::Ready(Ok(take));
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "XDRIVE uplink closed",
+                    )));
+                }
+                Err(mpsc::error::TrySendError::Full(_)) => {
+                    let tx = self.tx.clone();
+                    self.pending_reserve = Some(Box::pin(async move { tx.reserve_owned().await }));
+                }
             }
-        };
-        let take = buf.len().min(32_768);
-        permit.send(UplinkMsg::Data(buf[..take].to_vec()));
-        Poll::Ready(Ok(take))
+        }
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        if let Some(rx) = self.pending_flush.as_mut() {
-            match Pin::new(rx).poll(cx) {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(Ok(res)) => {
-                    self.pending_flush = None;
-                    return Poll::Ready(res);
+        loop {
+            if let Some(rx) = self.pending_flush.as_mut() {
+                match Pin::new(rx).poll(cx) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(Ok(res)) => {
+                        self.pending_flush = None;
+                        return Poll::Ready(res);
+                    }
+                    Poll::Ready(Err(_)) => {
+                        self.pending_flush = None;
+                        return Poll::Ready(Ok(()));
+                    }
                 }
-                Poll::Ready(Err(_)) => {
-                    self.pending_flush = None;
-                    return Poll::Ready(Ok(()));
+            }
+            if let Some(fut) = self.pending_reserve.as_mut() {
+                match fut.as_mut().poll(cx) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(Ok(permit)) => {
+                        self.pending_reserve = None;
+                        let (dtx, drx) = oneshot::channel();
+                        permit.send(UplinkMsg::Flush(dtx));
+                        self.pending_flush = Some(drx);
+                        continue;
+                    }
+                    Poll::Ready(Err(_)) => {
+                        self.pending_reserve = None;
+                        return Poll::Ready(Ok(()));
+                    }
+                }
+            }
+            let (done_tx, done_rx) = oneshot::channel();
+            match self.tx.try_send(UplinkMsg::Flush(done_tx)) {
+                Ok(()) => {
+                    self.pending_flush = Some(done_rx);
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => return Poll::Ready(Ok(())),
+                Err(mpsc::error::TrySendError::Full(_)) => {
+                    let tx = self.tx.clone();
+                    self.pending_reserve = Some(Box::pin(async move { tx.reserve_owned().await }));
                 }
             }
         }
-        let (done_tx, done_rx) = oneshot::channel();
-        if self.tx.try_send(UplinkMsg::Flush(done_tx)).is_err() {
-            return Poll::Ready(Ok(()));
-        }
-        self.pending_flush = Some(done_rx);
-        cx.waker().wake_by_ref();
-        Poll::Pending
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        if let Some(rx) = self.pending_close.as_mut() {
-            match Pin::new(rx).poll(cx) {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(Ok(res)) => {
-                    self.pending_close = None;
-                    return Poll::Ready(res);
+        loop {
+            if let Some(rx) = self.pending_close.as_mut() {
+                match Pin::new(rx).poll(cx) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(Ok(res)) => {
+                        self.pending_close = None;
+                        return Poll::Ready(res);
+                    }
+                    Poll::Ready(Err(_)) => {
+                        self.pending_close = None;
+                        return Poll::Ready(Ok(()));
+                    }
                 }
-                Poll::Ready(Err(_)) => {
-                    self.pending_close = None;
-                    return Poll::Ready(Ok(()));
+            }
+            if let Some(fut) = self.pending_reserve.as_mut() {
+                match fut.as_mut().poll(cx) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(Ok(permit)) => {
+                        self.pending_reserve = None;
+                        let (dtx, drx) = oneshot::channel();
+                        permit.send(UplinkMsg::Close(dtx));
+                        self.pending_close = Some(drx);
+                        continue;
+                    }
+                    Poll::Ready(Err(_)) => {
+                        self.pending_reserve = None;
+                        return Poll::Ready(Ok(()));
+                    }
+                }
+            }
+            let (done_tx, done_rx) = oneshot::channel();
+            match self.tx.try_send(UplinkMsg::Close(done_tx)) {
+                Ok(()) => {
+                    self.pending_close = Some(done_rx);
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => return Poll::Ready(Ok(())),
+                Err(mpsc::error::TrySendError::Full(_)) => {
+                    let tx = self.tx.clone();
+                    self.pending_reserve = Some(Box::pin(async move { tx.reserve_owned().await }));
                 }
             }
         }
-        let (done_tx, done_rx) = oneshot::channel();
-        if self.tx.try_send(UplinkMsg::Close(done_tx)).is_err() {
-            return Poll::Ready(Ok(()));
-        }
-        self.pending_close = Some(done_rx);
-        cx.waker().wake_by_ref();
-        Poll::Pending
     }
 }
 
@@ -538,6 +738,33 @@ fn format_auth_header(auth_token: Option<&str>) -> String {
         .unwrap_or_default()
 }
 
+fn unix_secs_to_amz_date(secs: u64) -> String {
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    let hour = rem / 3_600;
+    let min = (rem % 3_600) / 60;
+    let sec = rem % 60;
+    // Howard Hinnant civil_from_days
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = y + i64::from(m <= 2);
+    format!("{y:04}{m:02}{d:02}T{hour:02}{min:02}{sec:02}Z")
+}
+
+#[derive(Clone)]
+struct S3SigV4Ctx {
+    region: String,
+    access_key_id: String,
+    secret_key: String,
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn xdrive_http_request(
     dial: &XdriveDialContext,
@@ -548,17 +775,45 @@ async fn xdrive_http_request(
     sid: &str,
     target_hdr: &str,
     auth_hdr: &str,
+    s3_ctx: Option<&S3SigV4Ctx>,
     body: &[u8],
     max_resp_bytes: usize,
 ) -> Result<(u16, Vec<u8>), TransportError> {
+    let eff_auth_headers = if let Some(s3) = s3_ctx {
+        let secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let amz_date = unix_secs_to_amz_date(secs);
+        let (canonical_uri, canonical_query) = match req_target.split_once('?') {
+            Some((u, q)) => (u, q),
+            None => (req_target, ""),
+        };
+        let (payload_hash, date_hdr, auth_val) = sign_s3_sigv4_headers(
+            method,
+            &parsed.host_header(),
+            canonical_uri,
+            canonical_query,
+            body,
+            &s3.region,
+            &s3.access_key_id,
+            &s3.secret_key,
+            &amz_date,
+        );
+        format!(
+            "x-amz-content-sha256: {payload_hash}\r\nx-amz-date: {date_hdr}\r\nAuthorization: {auth_val}\r\n"
+        )
+    } else {
+        auth_hdr.to_string()
+    };
     let head_bytes = if body.is_empty() {
         format!(
-            "{method} {req_target} HTTP/1.1\r\nHost: {}\r\nConnection: keep-alive\r\nX-Session-Id: {sid}\r\nX-Target: {target_hdr}\r\n{auth_hdr}\r\n",
+            "{method} {req_target} HTTP/1.1\r\nHost: {}\r\nConnection: keep-alive\r\nX-Session-Id: {sid}\r\nX-Target: {target_hdr}\r\n{eff_auth_headers}\r\n",
             parsed.host_header()
         )
     } else {
         format!(
-            "{method} {req_target} HTTP/1.1\r\nHost: {}\r\nConnection: keep-alive\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nX-Session-Id: {sid}\r\nX-Target: {target_hdr}\r\n{auth_hdr}\r\n",
+            "{method} {req_target} HTTP/1.1\r\nHost: {}\r\nConnection: keep-alive\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nX-Session-Id: {sid}\r\nX-Target: {target_hdr}\r\n{eff_auth_headers}\r\n",
             parsed.host_header(),
             body.len()
         )
@@ -613,9 +868,21 @@ async fn xdrive_http_request(
                 resp_head.status
             )));
         }
-        let resp_body =
-            read_http_body_bounded(stream, &resp_head, max_resp_bytes, dial.timeout, "XDRIVE")
-                .await?;
+        let resp_body = match read_http_body_bounded(
+            stream,
+            &resp_head,
+            max_resp_bytes,
+            dial.timeout,
+            "XDRIVE",
+        )
+        .await
+        {
+            Ok(b) => b,
+            Err(e) => {
+                *conn_cache = None;
+                return Err(e);
+            }
+        };
         if resp_head.connection_close {
             *conn_cache = None;
         }
@@ -624,14 +891,14 @@ async fn xdrive_http_request(
     Err(last_err)
 }
 
-/// Connects to an `XDRIVE` ring-buffer object-store relay and validates initial reachability
-/// against slot `0` with optional Layer 1 clean-edge override and Layer 2 outer desync.
+/// Connects to an `XDRIVE` ring-buffer object-store relay with optional S3 SigV4 secret key.
 #[allow(clippy::too_many_arguments)]
-pub async fn connect_xdrive_relay_with_options(
+pub async fn connect_xdrive_relay_with_secrets(
     cfg: &XdriveRelayConfig,
     target_host: &str,
     target_port: u16,
     auth_token: Option<&str>,
+    s3_secret_key: Option<&str>,
     tls_profile: &TlsClientProfile,
     compat: &LocalCompatProfile,
     edge_override: Option<SocketAddr>,
@@ -646,16 +913,69 @@ pub async fn connect_xdrive_relay_with_options(
     let base_poll_ms = u64::from(cfg.poll_interval_ms.clamp(50, 5000));
     let max_poll_ms = (base_poll_ms.saturating_mul(8)).min(2000);
 
+    let s3_ctx = if cfg.storage_mode == bootfi_model::XdriveStorageMode::S3SigV4 {
+        let region = cfg
+            .s3_region
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| TransportError::InvalidConfig("XDRIVE S3 missing region".into()))?
+            .to_string();
+        let access_key_id = cfg
+            .s3_access_key_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| TransportError::InvalidConfig("XDRIVE S3 missing access_key_id".into()))?
+            .to_string();
+        let secret_key = s3_secret_key
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| TransportError::Auth("XDRIVE S3 secret key missing".into()))?
+            .to_string();
+        Some(S3SigV4Ctx {
+            region,
+            access_key_id,
+            secret_key,
+        })
+    } else {
+        None
+    };
+
+    let e2e_pubkey: Option<[u8; 32]> = if let Some(hex_pk) = cfg
+        .server_pubkey_hex
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let raw = hex::decode(hex_pk).map_err(|e| {
+            TransportError::InvalidConfig(format!("invalid XDRIVE server_pubkey_hex: {e}"))
+        })?;
+        let arr: [u8; 32] = raw.try_into().map_err(|_| {
+            TransportError::InvalidConfig("XDRIVE server_pubkey_hex must be 32 bytes".into())
+        })?;
+        if arr == [0u8; 32] {
+            return Err(TransportError::Auth(
+                "XDRIVE zero server_pubkey_hex rejected".into(),
+            ));
+        }
+        Some(arr)
+    } else {
+        None
+    };
+
+    let sid = random_session_id();
     // Validate templates up front before dialing.
-    let (probe_get_parsed, _) = expand_xdrive_url_template(&cfg.get_url_template, "dn", 0, 1)?;
-    let _ = expand_xdrive_url_template(&cfg.put_url_template, "up", 0, 1)?;
+    let (probe_get_parsed, _) =
+        expand_xdrive_url_template_with_sid(&cfg.get_url_template, "dn", 0, 1, &sid)?;
+    let _ = expand_xdrive_url_template_with_sid(&cfg.put_url_template, "up", 0, 1, &sid)?;
     if let Some(del_tmpl) = cfg
         .delete_url_template
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        let _ = expand_xdrive_url_template(del_tmpl, "dn", 0, 1)?;
+        let _ = expand_xdrive_url_template_with_sid(del_tmpl, "dn", 0, 1, &sid)?;
     }
 
     let mut h1_tls = tls_profile.clone();
@@ -678,7 +998,6 @@ pub async fn connect_xdrive_relay_with_options(
 
     // Perform initial TLS/TCP dial up front so Layer 1/2 metadata and reachability errors surface immediately.
     let (initial_stream, meta) = dial.dial(&probe_get_parsed).await?;
-    let sid = random_session_id();
     let target_hdr = format!("{}:{target_port}", encode_query_component(target_host));
     let auth_hdr = format_auth_header(auth_token);
 
@@ -694,6 +1013,7 @@ pub async fn connect_xdrive_relay_with_options(
     let dl_sid = sid.clone();
     let dl_target_hdr = target_hdr.clone();
     let dl_auth_hdr = auth_hdr.clone();
+    let dl_s3 = s3_ctx.clone();
 
     let reader_task = tokio::spawn(async move {
         let mut conn_cache = Some((
@@ -706,7 +1026,7 @@ pub async fn connect_xdrive_relay_with_options(
         loop {
             let slot = (next_seq - 1) % slot_count;
             let Ok((parsed, req_target)) =
-                expand_xdrive_url_template(&dl_tmpl, "dn", slot, next_seq)
+                expand_xdrive_url_template_with_sid(&dl_tmpl, "dn", slot, next_seq, &dl_sid)
             else {
                 let _ = rx_tx
                     .send(Err(io::Error::new(
@@ -725,8 +1045,9 @@ pub async fn connect_xdrive_relay_with_options(
                 &dl_sid,
                 &dl_target_hdr,
                 &dl_auth_hdr,
+                dl_s3.as_ref(),
                 &[],
-                max_chunk + XDRIVE_HEADER_LEN,
+                max_chunk + XDRIVE_HEADER_LEN + 48,
             )
             .await
             {
@@ -739,7 +1060,7 @@ pub async fn connect_xdrive_relay_with_options(
                         tokio::time::sleep(Duration::from_millis(poll_ms)).await;
                         continue;
                     }
-                    let frame = match decode_xdrive_frame(&body, max_chunk) {
+                    let frame = match decode_xdrive_frame(&body, max_chunk + 48) {
                         Ok(f) => f,
                         Err(e) => {
                             let _ = rx_tx.send(Err(transport_to_io(e))).await;
@@ -765,9 +1086,9 @@ pub async fn connect_xdrive_relay_with_options(
                     }
                     poll_ms = base_poll_ms;
                     if let Some(ref dtmpl) = del_tmpl {
-                        if let Ok((dparsed, dtarget)) =
-                            expand_xdrive_url_template(dtmpl, "dn", slot, next_seq)
-                        {
+                        if let Ok((dparsed, dtarget)) = expand_xdrive_url_template_with_sid(
+                            dtmpl, "dn", slot, next_seq, &dl_sid,
+                        ) {
                             let _ = xdrive_http_request(
                                 &dl_dial,
                                 &mut conn_cache,
@@ -777,6 +1098,7 @@ pub async fn connect_xdrive_relay_with_options(
                                 &dl_sid,
                                 &dl_target_hdr,
                                 &dl_auth_hdr,
+                                dl_s3.as_ref(),
                                 &[],
                                 4096,
                             )
@@ -811,6 +1133,7 @@ pub async fn connect_xdrive_relay_with_options(
 
     let put_tmpl = cfg.put_url_template.clone();
     let (tx, mut cmd_rx) = mpsc::channel::<UplinkMsg>(STREAM_CHANNEL_CAPACITY);
+    let ul_s3 = s3_ctx;
     let writer_task = tokio::spawn(async move {
         let mut conn_cache: Option<(String, u16, BoxedAsyncStream)> = None;
         let mut seq = 1u64;
@@ -819,10 +1142,13 @@ pub async fn connect_xdrive_relay_with_options(
         while let Some(msg) = cmd_rx.recv().await {
             match msg {
                 UplinkMsg::Data(bytes) => {
+                    if last_err.is_some() {
+                        continue;
+                    }
                     for chunk in bytes.chunks(max_chunk) {
                         let slot = (seq - 1) % slot_count;
                         let Ok((parsed, req_target)) =
-                            expand_xdrive_url_template(&put_tmpl, "up", slot, seq)
+                            expand_xdrive_url_template_with_sid(&put_tmpl, "up", slot, seq, &sid)
                         else {
                             last_err = Some(io::Error::new(
                                 io::ErrorKind::InvalidInput,
@@ -830,7 +1156,18 @@ pub async fn connect_xdrive_relay_with_options(
                             ));
                             break;
                         };
-                        let frame = encode_xdrive_frame(seq, false, chunk);
+                        let payload_wire = if let Some(ref pk) = e2e_pubkey {
+                            match seal_xdrive_e2e_payload_ctx(pk, &sid, "up", seq, false, chunk) {
+                                Ok(sealed) => sealed,
+                                Err(e) => {
+                                    last_err = Some(transport_to_io(e));
+                                    break;
+                                }
+                            }
+                        } else {
+                            chunk.to_vec()
+                        };
+                        let frame = encode_xdrive_frame(seq, false, &payload_wire);
                         match xdrive_http_request(
                             &dial,
                             &mut conn_cache,
@@ -840,6 +1177,7 @@ pub async fn connect_xdrive_relay_with_options(
                             &sid,
                             &target_hdr,
                             &auth_hdr,
+                            ul_s3.as_ref(),
                             &frame,
                             4096,
                         )
@@ -874,9 +1212,28 @@ pub async fn connect_xdrive_relay_with_options(
                         Err(e)
                     } else {
                         let slot = (seq - 1) % slot_count;
-                        match expand_xdrive_url_template(&put_tmpl, "up", slot, seq) {
+                        match expand_xdrive_url_template_with_sid(&put_tmpl, "up", slot, seq, &sid)
+                        {
                             Ok((parsed, req_target)) => {
-                                let fin_frame = encode_xdrive_frame(seq, true, &[]);
+                                let fin_payload = if let Some(ref pk) = e2e_pubkey {
+                                    match seal_xdrive_e2e_payload_ctx(
+                                        pk,
+                                        &sid,
+                                        "up",
+                                        seq,
+                                        true,
+                                        &[],
+                                    ) {
+                                        Ok(sealed) => sealed,
+                                        Err(e) => {
+                                            let _ = reply.send(Err(transport_to_io(e)));
+                                            break;
+                                        }
+                                    }
+                                } else {
+                                    Vec::new()
+                                };
+                                let fin_frame = encode_xdrive_frame(seq, true, &fin_payload);
                                 xdrive_http_request(
                                     &dial,
                                     &mut conn_cache,
@@ -886,6 +1243,7 @@ pub async fn connect_xdrive_relay_with_options(
                                     &sid,
                                     &target_hdr,
                                     &auth_hdr,
+                                    ul_s3.as_ref(),
                                     &fin_frame,
                                     4096,
                                 )
@@ -916,6 +1274,7 @@ pub async fn connect_xdrive_relay_with_options(
             rx,
             read_buf: VecDeque::new(),
             tx,
+            pending_reserve: None,
             pending_flush: None,
             pending_close: None,
             eof: false,
@@ -924,6 +1283,41 @@ pub async fn connect_xdrive_relay_with_options(
         },
         meta,
     ))
+}
+
+/// Connects to an `XDRIVE` ring-buffer object-store relay and validates initial reachability
+/// against slot `0` with optional Layer 1 clean-edge override and Layer 2 outer desync.
+#[allow(clippy::too_many_arguments)]
+pub async fn connect_xdrive_relay_with_options(
+    cfg: &XdriveRelayConfig,
+    target_host: &str,
+    target_port: u16,
+    auth_token: Option<&str>,
+    tls_profile: &TlsClientProfile,
+    compat: &LocalCompatProfile,
+    edge_override: Option<SocketAddr>,
+    outer_desync_override: Option<DesyncStrategy>,
+    allow_cf_edge_discovery: bool,
+    allow_outer_desync_cascade: bool,
+    timeout: Duration,
+    protector: Arc<dyn SocketProtector>,
+) -> Result<(XdriveTunnelStream, RelayConnectMeta), TransportError> {
+    connect_xdrive_relay_with_secrets(
+        cfg,
+        target_host,
+        target_port,
+        auth_token,
+        None,
+        tls_profile,
+        compat,
+        edge_override,
+        outer_desync_override,
+        allow_cf_edge_discovery,
+        allow_outer_desync_cascade,
+        timeout,
+        protector,
+    )
+    .await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -963,8 +1357,50 @@ pub async fn probe_xdrive_relay(
     timeout: Duration,
     protector: Arc<dyn SocketProtector>,
 ) -> Result<u32, TransportError> {
+    probe_xdrive_relay_with_secrets(cfg, auth_token, None, tls_profile, timeout, protector).await
+}
+
+/// Probes an `XDRIVE` relay with optional S3 SigV4 secret key.
+pub async fn probe_xdrive_relay_with_secrets(
+    cfg: &XdriveRelayConfig,
+    auth_token: Option<&str>,
+    s3_secret_key: Option<&str>,
+    tls_profile: &TlsClientProfile,
+    timeout: Duration,
+    protector: Arc<dyn SocketProtector>,
+) -> Result<u32, TransportError> {
     let started = Instant::now();
-    let (parsed, req_target) = expand_xdrive_url_template(&cfg.get_url_template, "dn", 0, 1)?;
+    let s3_ctx = if cfg.storage_mode == bootfi_model::XdriveStorageMode::S3SigV4 {
+        let region = cfg
+            .s3_region
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| TransportError::InvalidConfig("XDRIVE S3 missing region".into()))?
+            .to_string();
+        let access_key_id = cfg
+            .s3_access_key_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| TransportError::InvalidConfig("XDRIVE S3 missing access_key_id".into()))?
+            .to_string();
+        let secret_key = s3_secret_key
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| TransportError::Auth("XDRIVE S3 secret key missing".into()))?
+            .to_string();
+        Some(S3SigV4Ctx {
+            region,
+            access_key_id,
+            secret_key,
+        })
+    } else {
+        None
+    };
+    let sid = random_session_id();
+    let (parsed, req_target) =
+        expand_xdrive_url_template_with_sid(&cfg.get_url_template, "dn", 0, 1, &sid)?;
     let mut h1_tls = tls_profile.clone();
     h1_tls.alpn_http11 = true;
     let dial = XdriveDialContext {
@@ -988,9 +1424,10 @@ pub async fn probe_xdrive_relay(
         "GET",
         &parsed,
         &req_target,
-        &random_session_id(),
+        &sid,
         "example.com:443",
         &format_auth_header(auth_token),
+        s3_ctx.as_ref(),
         &[],
         4096,
     )
@@ -1271,6 +1708,24 @@ mod tests {
             Err(e) => panic!("open failed: {e}"),
         }
         assert!(open_xdrive_e2e_payload(&srv_sk, 8, &sealed).is_err());
+
+        // v2 context-bound E2E rejects cross-sid/dir/fin tampering and zero peer key.
+        let Ok(sealed_v2) =
+            seal_xdrive_e2e_payload_ctx(&srv_pk, "sid-a", "up", 5, false, b"ctx-chunk")
+        else {
+            panic!("seal_v2 failed");
+        };
+        assert_eq!(
+            open_xdrive_e2e_payload_ctx(&srv_sk, "sid-a", "up", 5, false, &sealed_v2).ok(),
+            Some(b"ctx-chunk".to_vec())
+        );
+        assert!(open_xdrive_e2e_payload_ctx(&srv_sk, "sid-b", "up", 5, false, &sealed_v2).is_err());
+        assert!(open_xdrive_e2e_payload_ctx(&srv_sk, "sid-a", "dn", 5, false, &sealed_v2).is_err());
+        assert!(open_xdrive_e2e_payload_ctx(&srv_sk, "sid-a", "up", 5, true, &sealed_v2).is_err());
+        assert!(matches!(
+            seal_xdrive_e2e_payload_ctx(&[0u8; 32], "sid-a", "up", 1, false, b"x"),
+            Err(TransportError::Auth(_))
+        ));
 
         let Ok((_, target)) = expand_xdrive_url_template_with_sid(
             "https://s3.example.com/{sid}/{dir}/{slot}?s={seq}",

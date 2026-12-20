@@ -32,7 +32,7 @@ use bootfi_transport::{
     resolve_dns_tcp_over_stream, resolve_dns_udp, resolve_sni_override_mode, resolve_strategy,
     restore_tcp_window_clamp, send_udp_with_compat, socks5_connect, socks5_udp_associate,
     strategy_name, strategy_tcp_mss, strategy_tcp_window_clamp, telegram_dc_mtproto_fallback_addrs,
-    telegram_ip_to_dc, tls_client_hello_expected_len, whatsapp_chat_fallback_addrs,
+    telegram_ip_to_dc, tls_client_hello_expected_len, whatsapp_chat_fallback_addrs_with_family,
     write_tcp_initial_with_compat, write_tcp_initial_with_strategy, CfFailureKind,
     CloudflareEdgeFallbackCache, DesyncStrategy, DesyncStrategyCache, DnsCacheKey,
     GoogleGfeFallbackCache, IsolatedDnsCache, MtprotoAbridgedSplitter, ProxyAuth, ProxyTarget,
@@ -43,7 +43,7 @@ use bootfi_transport::{
 use parking_lot::Mutex;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -52,6 +52,8 @@ struct RuntimeVipFailover {
     gfe: GoogleGfeFallbackCache,
     wa: WhatsappVipFallbackCache,
     cf: CloudflareEdgeFallbackCache,
+    allow_ipv6: AtomicBool,
+    pool_caches: Mutex<HashMap<NodeId, Arc<bootfi_transport::ProxyIpPoolCache>>>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -336,6 +338,7 @@ struct WgFlowMeta {
     node_id: NodeId,
     app_pkg: String,
     tun_client_ip: IpAddr,
+    orig_dst_ip: Option<IpAddr>,
     last_active_ms: u64,
     is_bypass: bool,
 }
@@ -519,6 +522,7 @@ struct SessionState {
     tg_ws_cache: Arc<TelegramWsFailCache>,
     gfe_cache: Arc<RuntimeVipFailover>,
     proxy_pool_caches: Arc<Mutex<HashMap<NodeId, Arc<bootfi_transport::ProxyIpPoolCache>>>>,
+    dns_tasks: tokio::task::JoinSet<()>,
     storm_sampler: IngressStormSampler<DecisionReason>,
     events: EventRingBuffer,
     blocked_flows: u64,
@@ -629,6 +633,26 @@ impl SessionState {
 
     fn is_tun_dns_ip(&self, ip: IpAddr) -> bool {
         ip == self.tun_dns_ip || self.tun_dns_ipv6 == Some(ip)
+    }
+
+    fn wg_dns_target_for_sink(&self, sink_ip: IpAddr) -> Option<IpAddr> {
+        if !self.is_tun_dns_ip(sink_ip) {
+            return None;
+        }
+        let target = if sink_ip.is_ipv4() {
+            self.direct_dns_server
+                .filter(|sa| sa.is_ipv4() && !is_private_or_lan_ip(sa.ip()))
+                .map(|sa| sa.ip())
+                .unwrap_or(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)))
+        } else {
+            self.direct_dns_server
+                .filter(|sa| sa.is_ipv6() && !is_private_or_lan_ip(sa.ip()))
+                .map(|sa| sa.ip())
+                .unwrap_or_else(|| {
+                    IpAddr::V6(Ipv6Addr::new(0x2606, 0x4700, 0x4700, 0, 0, 0, 0, 0x1111))
+                })
+        };
+        Some(target)
     }
 
     fn active_direct_dns(&self, family_ip: IpAddr) -> SocketAddr {
@@ -782,10 +806,17 @@ impl SessionState {
                         );
                         return;
                     };
-                    if wg_local_ip != parsed.src_ip
-                        && !rewrite_packet_ip(&mut pkt, Some(wg_local_ip), None)
-                    {
-                        return;
+                    let mut wg_dst = parsed.dst_ip;
+                    if let Some(orig) = self.wg_flows.get(&flow_key).and_then(|m| m.orig_dst_ip) {
+                        if let Some(mapped) = self.wg_dns_target_for_sink(orig) {
+                            wg_dst = mapped;
+                        }
+                    }
+                    if wg_local_ip != parsed.src_ip || wg_dst != parsed.dst_ip {
+                        let new_dst = (wg_dst != parsed.dst_ip).then_some(wg_dst);
+                        if !rewrite_packet_ip(&mut pkt, Some(wg_local_ip), new_dst) {
+                            return;
+                        }
                     }
                     let pkt_len = pkt.len() as u64;
                     let send_res = wg_entry.tx.try_send(pkt);
@@ -829,10 +860,8 @@ impl SessionState {
             } else {
                 None
             };
-            if let Some((plen, res)) = nat_tx_res {
-                if self.record_queue_drop(res) {
-                    self.total_up_bytes = self.total_up_bytes.saturating_add(plen);
-                }
+            if let Some((_plen, res)) = nat_tx_res {
+                let _ = self.record_queue_drop(res);
                 return;
             }
         }
@@ -932,10 +961,10 @@ impl SessionState {
             return;
         }
 
-        // 4a-bis. Intercept TCP DNS queries on port 53 (both TUN sinks and explicit non-WG DNS IPs).
+        // 4a-bis. Intercept TCP DNS queries on port 53 (non-WG nodes; WG/WARP rewrite TUN DNS sink in 4b).
         if flow_key.is_dns_port()
             && flow_key.proto == TransportProto::Tcp
-            && (ctx.is_tun_dns || node_as_wg_config(&node_cfg.kind).is_none())
+            && node_as_wg_config(&node_cfg.kind).is_none()
         {
             let Some((to_up_rx, from_up_tx)) =
                 self.netstack.open_flow(flow_key.clone(), node_id.clone())
@@ -1032,7 +1061,15 @@ impl SessionState {
                 self.record_block_event(&app_label, DecisionReason::MandatoryNodeUnavailable, &pkt);
                 return;
             };
-            if !is_ip_in_cidrs(parsed.dst_ip, &wg_entry.allowed_ips) {
+            let mut orig_dst_ip: Option<IpAddr> = None;
+            let mut wg_dst_ip = parsed.dst_ip;
+            if flow_key.is_dns_port() && flow_key.proto == TransportProto::Tcp && ctx.is_tun_dns {
+                if let Some(mapped) = self.wg_dns_target_for_sink(parsed.dst_ip) {
+                    orig_dst_ip = Some(parsed.dst_ip);
+                    wg_dst_ip = mapped;
+                }
+            }
+            if !is_ip_in_cidrs(wg_dst_ip, &wg_entry.allowed_ips) {
                 self.record_block_event(&app_label, DecisionReason::MandatoryNodeUnavailable, &pkt);
                 return;
             }
@@ -1046,9 +1083,11 @@ impl SessionState {
                 self.record_block_event(&app_label, DecisionReason::NoIpv6SupportOnRoute, &pkt);
                 return;
             };
-            if wg_local_ip != parsed.src_ip && !rewrite_packet_ip(&mut pkt, Some(wg_local_ip), None)
-            {
-                return;
+            if wg_local_ip != parsed.src_ip || wg_dst_ip != parsed.dst_ip {
+                let new_dst = (wg_dst_ip != parsed.dst_ip).then_some(wg_dst_ip);
+                if !rewrite_packet_ip(&mut pkt, Some(wg_local_ip), new_dst) {
+                    return;
+                }
             }
             self.wg_flows.insert(
                 flow_key,
@@ -1056,6 +1095,7 @@ impl SessionState {
                     node_id: effective_node_id,
                     app_pkg: app_label,
                     tun_client_ip: parsed.src_ip,
+                    orig_dst_ip,
                     last_active_ms: now_ms,
                     is_bypass,
                 },
@@ -1416,7 +1456,8 @@ impl SessionState {
         let tun_out = self.tun_out_tx.clone();
         let block_rebinding = self.profile.lan_policy == LanPolicy::Block;
 
-        tokio::spawn(async move {
+        while self.dns_tasks.try_join_next().is_some() {}
+        self.dns_tasks.spawn(async move {
             let mut outcome = resolve_dns_for_plan(
                 &eff_node,
                 &eff_dns_cfg,
@@ -1762,10 +1803,70 @@ impl SessionState {
                             .get(&tr.password_ref)
                             .ok_or_else(|| TransportError::Auth("Missing TURN password".into()))?
                             .expose();
-                        let alloc = bootfi_transport::allocate_turn_udp(
+                        let tls = bootfi_transport::TlsClientProfile {
+                            extra_roots_pem: roots.to_vec(),
+                            ..bootfi_transport::TlsClientProfile::default()
+                        };
+                        let alloc = bootfi_transport::allocate_turn_with_tls(
                             tr,
                             pw,
                             outbound_dst_sa,
+                            &tls,
+                            timeout,
+                            protector.as_ref(),
+                        )
+                        .await?;
+                        let idle = Duration::from_secs(30);
+                        let mut refresh_tick = tokio::time::interval(Duration::from_secs(240));
+                        refresh_tick.tick().await;
+                        loop {
+                            tokio::select! {
+                                data = rx.recv() => {
+                                    let Some(data) = data else { break };
+                                    alloc.send_channel(&data).await?;
+                                    up_bytes = up_bytes.saturating_add(data.len() as u64);
+                                }
+                                _ = refresh_tick.tick() => {
+                                    if alloc.refresh(600, Duration::from_secs(5)).await.is_err() {
+                                        break;
+                                    }
+                                }
+                                result = alloc.recv_channel(idle) => {
+                                    let Ok(data) = result else { break };
+                                    timing.observe(start.elapsed().as_millis() as u32);
+                                    let packet = match (tun_dst_sa, client_src) {
+                                        (SocketAddr::V4(s), SocketAddr::V4(d)) => try_build_ipv4_udp_packet(s, d, &data),
+                                        (SocketAddr::V6(s), SocketAddr::V6(d)) => try_build_ipv6_udp_packet(s, d, &data),
+                                        _ => None,
+                                    };
+                                    if let Some(packet) = packet {
+                                        down_bytes = down_bytes.saturating_add(data.len() as u64);
+                                        if !matches!(tokio::time::timeout(timeout, tun_out.send(packet)).await, Ok(Ok(()))) { break; }
+                                    }
+                                }
+                            }
+                        }
+                        Ok::<_, TransportError>(())
+                    }
+                    .await;
+                    failure = result.err().map(|err| err.failure_class());
+                }
+                NodeKind::TrustTunnel(tt) if tt.udp_enabled => {
+                    let result = async {
+                        let pw = tt
+                            .password_ref
+                            .as_deref()
+                            .and_then(|r| secrets.get(r))
+                            .map(|s| s.expose());
+                        let tls = bootfi_transport::TlsClientProfile {
+                            extra_roots_pem: roots.to_vec(),
+                            ..bootfi_transport::TlsClientProfile::default()
+                        };
+                        let mut tunnel = bootfi_transport::connect_trusttunnel_udp(
+                            tt,
+                            pw,
+                            outbound_dst_sa,
+                            &tls,
                             timeout,
                             protector.as_ref(),
                         )
@@ -1775,11 +1876,12 @@ impl SessionState {
                             tokio::select! {
                                 data = rx.recv() => {
                                     let Some(data) = data else { break };
-                                    alloc.send_channel(&data).await?;
+                                    tunnel.send(&data).await?;
                                     up_bytes = up_bytes.saturating_add(data.len() as u64);
                                 }
-                                result = alloc.recv_channel(idle) => {
-                                    let Ok(data) = result else { break };
+                                result = tokio::time::timeout(idle, tunnel.recv()) => {
+                                    let Ok(result) = result else { break };
+                                    let data = result?;
                                     timing.observe(start.elapsed().as_millis() as u32);
                                     let packet = match (tun_dst_sa, client_src) {
                                         (SocketAddr::V4(s), SocketAddr::V4(d)) => try_build_ipv4_udp_packet(s, d, &data),
@@ -2489,6 +2591,11 @@ impl SessionState {
                             .as_deref()
                             .and_then(|r| secrets.get(r))
                             .map(|v| v.expose());
+                        let s3_secret = xd
+                            .s3_secret_key_ref
+                            .as_deref()
+                            .and_then(|r| secrets.get(r))
+                            .map(|v| v.expose());
                         let tls = TlsClientProfile {
                             classical_curves_only: false,
                             extra_roots_pem: extra_roots.clone(),
@@ -2498,18 +2605,23 @@ impl SessionState {
                             desync_mode: xd.desync_mode,
                             ..LocalCompatProfile::default()
                         };
-                        bootfi_transport::connect_xdrive_relay(
+                        bootfi_transport::connect_xdrive_relay_with_secrets(
                             xd,
                             &dst_sa.ip().to_string(),
                             dst_sa.port(),
                             token,
+                            s3_secret,
                             &tls,
                             &compat,
+                            None,
+                            None,
+                            true,
+                            true,
                             attempt_timeout,
                             Arc::clone(&protector),
                         )
                         .await
-                        .map(|s| UpstreamConn::Dyn(Box::new(s)))
+                        .map(|(s, _)| UpstreamConn::Dyn(Box::new(s)))
                     }
                     NodeKind::WasmTransport(wt) => {
                         let token = wt
@@ -2526,7 +2638,7 @@ impl SessionState {
                             desync_mode: wt.desync_mode,
                             ..LocalCompatProfile::default()
                         };
-                        bootfi_transport::connect_wasm_transport_with_options(
+                        bootfi_transport::connect_wasm_transport_with_arc(
                             wt,
                             &dst_sa.ip().to_string(),
                             dst_sa.port(),
@@ -2538,7 +2650,7 @@ impl SessionState {
                             true,
                             true,
                             attempt_timeout,
-                            protector.as_ref(),
+                            Arc::clone(&protector),
                         )
                         .await
                         .map(|(s, _)| UpstreamConn::Dyn(Box::new(s)))
@@ -2546,6 +2658,11 @@ impl SessionState {
                     NodeKind::ProxyPool(pp) => {
                         let token = pp
                             .auth_token_ref
+                            .as_deref()
+                            .and_then(|r| secrets.get(r))
+                            .map(|v| v.expose());
+                        let vless_uuid = pp
+                            .vless_uuid_ref
                             .as_deref()
                             .and_then(|r| secrets.get(r))
                             .map(|v| v.expose());
@@ -2564,12 +2681,13 @@ impl SessionState {
                                 Arc::new(bootfi_transport::ProxyIpPoolCache::default())
                             }))
                         };
-                        bootfi_transport::connect_proxy_pool_cached_with_options(
+                        bootfi_transport::connect_proxy_pool_cached_with_secrets(
                             pool_cache.as_ref(),
                             pp,
                             &dst_sa.ip().to_string(),
                             dst_sa.port(),
                             token,
+                            vless_uuid,
                             &tls,
                             &compat,
                             None,
@@ -2603,61 +2721,63 @@ impl SessionState {
                         .map(|s| UpstreamConn::Dyn(Box::new(s)))
                     }
                     NodeKind::Vless(v) => {
-                        let uuid_str = secrets
-                            .get(&v.uuid_ref)
-                            .map(|s| s.expose())
-                            .unwrap_or_default();
-                        let tls = TlsClientProfile {
-                            classical_curves_only: false,
-                            extra_roots_pem: extra_roots.clone(),
-                            ..TlsClientProfile::default()
-                        };
-                        let compat = LocalCompatProfile {
-                            desync_mode: v.desync_mode,
-                            ..LocalCompatProfile::default()
-                        };
-                        let target = ProxyTarget::SocketAddr(dst_sa);
-                        bootfi_transport::connect_vless_stream(
-                            v,
-                            uuid_str,
-                            bootfi_transport::VlessCmd::Tcp,
-                            &target,
-                            None,
-                            &compat,
-                            &tls,
-                            attempt_timeout,
-                            Arc::clone(&protector),
-                        )
-                        .await
-                        .map(|(s, _)| UpstreamConn::Dyn(Box::new(s)))
+                        if let Some(uuid_str) = secrets.get(&v.uuid_ref).map(|s| s.expose()) {
+                            let tls = TlsClientProfile {
+                                classical_curves_only: false,
+                                extra_roots_pem: extra_roots.clone(),
+                                ..TlsClientProfile::default()
+                            };
+                            let compat = LocalCompatProfile {
+                                desync_mode: v.desync_mode,
+                                ..LocalCompatProfile::default()
+                            };
+                            let target = ProxyTarget::SocketAddr(dst_sa);
+                            bootfi_transport::connect_vless_stream(
+                                v,
+                                uuid_str,
+                                bootfi_transport::VlessCmd::Tcp,
+                                &target,
+                                None,
+                                &compat,
+                                &tls,
+                                attempt_timeout,
+                                Arc::clone(&protector),
+                            )
+                            .await
+                            .map(|(s, _)| UpstreamConn::Dyn(Box::new(s)))
+                        } else {
+                            Err(TransportError::Auth("Missing VLESS UUID secret".into()))
+                        }
                     }
                     NodeKind::Hysteria2(h2) => {
-                        let pw = secrets
-                            .get(&h2.password_ref)
-                            .map(|s| s.expose())
-                            .unwrap_or_default();
-                        let sal = h2
-                            .salamander_password_ref
-                            .as_deref()
-                            .and_then(|r| secrets.get(r))
-                            .map(|s| s.expose());
-                        let tls = TlsClientProfile {
-                            classical_curves_only: false,
-                            extra_roots_pem: extra_roots.clone(),
-                            ..TlsClientProfile::default()
-                        };
-                        let target = ProxyTarget::SocketAddr(dst_sa);
-                        bootfi_transport::connect_hysteria2_tcp(
-                            h2,
-                            pw,
-                            sal,
-                            &target,
-                            &tls,
-                            attempt_timeout,
-                            protector.as_ref(),
-                        )
-                        .await
-                        .map(|s| UpstreamConn::Dyn(Box::new(s)))
+                        if let Some(pw) = secrets.get(&h2.password_ref).map(|s| s.expose()) {
+                            let sal = h2
+                                .salamander_password_ref
+                                .as_deref()
+                                .and_then(|r| secrets.get(r))
+                                .map(|s| s.expose());
+                            let tls = TlsClientProfile {
+                                classical_curves_only: false,
+                                extra_roots_pem: extra_roots.clone(),
+                                ..TlsClientProfile::default()
+                            };
+                            let target = ProxyTarget::SocketAddr(dst_sa);
+                            bootfi_transport::connect_hysteria2_tcp(
+                                h2,
+                                pw,
+                                sal,
+                                &target,
+                                &tls,
+                                attempt_timeout,
+                                protector.as_ref(),
+                            )
+                            .await
+                            .map(|s| UpstreamConn::Dyn(Box::new(s)))
+                        } else {
+                            Err(TransportError::Auth(
+                                "Missing Hysteria2 password secret".into(),
+                            ))
+                        }
                     }
                     NodeKind::TrustTunnel(tt) => {
                         let pw = tt
@@ -2683,26 +2803,28 @@ impl SessionState {
                         .map(|s| UpstreamConn::Dyn(Box::new(s)))
                     }
                     NodeKind::AnyTls(at) => {
-                        let pw = secrets
-                            .get(&at.password_ref)
-                            .map(|s| s.expose())
-                            .unwrap_or_default();
-                        let tls = TlsClientProfile {
-                            classical_curves_only: false,
-                            extra_roots_pem: extra_roots.clone(),
-                            ..TlsClientProfile::default()
-                        };
-                        let target = ProxyTarget::SocketAddr(dst_sa);
-                        bootfi_transport::connect_anytls_tcp(
-                            at,
-                            pw,
-                            &target,
-                            &tls,
-                            attempt_timeout,
-                            protector.as_ref(),
-                        )
-                        .await
-                        .map(|s| UpstreamConn::Dyn(Box::new(s)))
+                        if let Some(pw) = secrets.get(&at.password_ref).map(|s| s.expose()) {
+                            let tls = TlsClientProfile {
+                                classical_curves_only: false,
+                                extra_roots_pem: extra_roots.clone(),
+                                ..TlsClientProfile::default()
+                            };
+                            let target = ProxyTarget::SocketAddr(dst_sa);
+                            bootfi_transport::connect_anytls_tcp(
+                                at,
+                                pw,
+                                &target,
+                                &tls,
+                                attempt_timeout,
+                                protector.as_ref(),
+                            )
+                            .await
+                            .map(|s| UpstreamConn::Dyn(Box::new(s)))
+                        } else {
+                            Err(TransportError::Auth(
+                                "Missing AnyTLS password secret".into(),
+                            ))
+                        }
                     }
                     NodeKind::WebRtcSfu(sfu) => {
                         let tok = sfu
@@ -3721,11 +3843,15 @@ async fn connect_external_or_direct(
                 ProxyTarget::Domain { host, port } => (host.clone(), *port),
                 ProxyTarget::SocketAddr(sa) => (sa.ip().to_string(), sa.port()),
             };
-            let (s, _meta) = bootfi_transport::connect_xdrive_relay_with_options(
+            let (s, _meta) = bootfi_transport::connect_xdrive_relay_with_secrets(
                 xd,
                 &t_host,
                 t_port,
                 token,
+                xd.s3_secret_key_ref
+                    .as_deref()
+                    .and_then(|r| secrets.get(r))
+                    .map(|v| v.expose()),
                 &tls,
                 &compat,
                 stacked.edge_override,
@@ -3763,7 +3889,7 @@ async fn connect_external_or_direct(
                 ProxyTarget::Domain { host, port } => (host.clone(), *port),
                 ProxyTarget::SocketAddr(sa) => (sa.ip().to_string(), sa.port()),
             };
-            let (s, _meta) = bootfi_transport::connect_wasm_transport_with_options(
+            let (s, _meta) = bootfi_transport::connect_wasm_transport_with_arc(
                 wt,
                 &t_host,
                 t_port,
@@ -3775,7 +3901,7 @@ async fn connect_external_or_direct(
                 true,
                 true,
                 attempt_timeout,
-                protector.as_ref(),
+                Arc::clone(protector),
             )
             .await?;
             Ok(Box::new(s))
@@ -3783,6 +3909,11 @@ async fn connect_external_or_direct(
         NodeKind::ProxyPool(pp) => {
             let token = pp
                 .auth_token_ref
+                .as_deref()
+                .and_then(|r| secrets.get(r))
+                .map(|v| v.expose());
+            let vless_uuid = pp
+                .vless_uuid_ref
                 .as_deref()
                 .and_then(|r| secrets.get(r))
                 .map(|v| v.expose());
@@ -3805,11 +3936,20 @@ async fn connect_external_or_direct(
                 ProxyTarget::Domain { host, port } => (host.clone(), *port),
                 ProxyTarget::SocketAddr(sa) => (sa.ip().to_string(), sa.port()),
             };
-            let (s, _meta) = bootfi_transport::connect_proxy_pool_with_options(
+            let pool_cache = {
+                let mut map = gfe_cache.pool_caches.lock();
+                Arc::clone(
+                    map.entry(node.id.clone())
+                        .or_insert_with(|| Arc::new(bootfi_transport::ProxyIpPoolCache::default())),
+                )
+            };
+            let (s, _meta) = bootfi_transport::connect_proxy_pool_cached_with_secrets(
+                pool_cache.as_ref(),
                 pp,
                 &t_host,
                 t_port,
                 token,
+                vless_uuid,
                 &tls,
                 &compat,
                 stacked.edge_override,
@@ -5139,13 +5279,198 @@ async fn resolve_dns_over_node_checked(
             )
             .await
         }
-        NodeKind::TurnRelay(_)
-        | NodeKind::WebRtcSfu(_)
-        | NodeKind::Warp(_)
-        | NodeKind::XdriveRelay(_)
-        | NodeKind::WasmTransport(_)
-        | NodeKind::ProxyPool(_)
-        | NodeKind::DnsTunnel(_) => DnsResolutionOutcome {
+        NodeKind::XdriveRelay(xd) => {
+            let token = xd
+                .auth_token_ref
+                .as_deref()
+                .and_then(|r| secrets.get(r))
+                .map(|v| v.expose());
+            let s3_secret = xd
+                .s3_secret_key_ref
+                .as_deref()
+                .and_then(|r| secrets.get(r))
+                .map(|v| v.expose());
+            let compat = LocalCompatProfile {
+                desync_mode: xd.desync_mode,
+                ..LocalCompatProfile::default()
+            };
+            resolve_dns_plan_via_proxy(
+                ProxyDnsTransport::XdriveRelay {
+                    cfg: xd,
+                    token,
+                    s3_secret,
+                    relay_tls: &tls,
+                    compat,
+                    protector: Arc::clone(&protector),
+                },
+                dns_cfg,
+                query,
+                fallback_dns,
+                &tls,
+                timeout,
+                live_epoch,
+                expected_epoch,
+                prot_ref,
+            )
+            .await
+        }
+        NodeKind::WasmTransport(wt) => {
+            let token = wt
+                .auth_token_ref
+                .as_deref()
+                .and_then(|r| secrets.get(r))
+                .map(|v| v.expose());
+            let compat = LocalCompatProfile {
+                desync_mode: wt.desync_mode,
+                ..LocalCompatProfile::default()
+            };
+            resolve_dns_plan_via_proxy(
+                ProxyDnsTransport::WasmTransport {
+                    cfg: wt,
+                    token,
+                    relay_tls: &tls,
+                    compat,
+                    protector: Arc::clone(&protector),
+                },
+                dns_cfg,
+                query,
+                fallback_dns,
+                &tls,
+                timeout,
+                live_epoch,
+                expected_epoch,
+                prot_ref,
+            )
+            .await
+        }
+        NodeKind::ProxyPool(pp) => {
+            let source_token = pp
+                .auth_token_ref
+                .as_deref()
+                .and_then(|r| secrets.get(r))
+                .map(|v| v.expose());
+            let vless_uuid = pp
+                .vless_uuid_ref
+                .as_deref()
+                .and_then(|r| secrets.get(r))
+                .map(|v| v.expose());
+            let compat = LocalCompatProfile {
+                desync_mode: pp.desync_mode,
+                ..LocalCompatProfile::default()
+            };
+            resolve_dns_plan_via_proxy(
+                ProxyDnsTransport::ProxyPool {
+                    cfg: pp,
+                    source_token,
+                    vless_uuid,
+                    relay_tls: &tls,
+                    compat,
+                    protector: Arc::clone(&protector),
+                },
+                dns_cfg,
+                query,
+                fallback_dns,
+                &tls,
+                timeout,
+                live_epoch,
+                expected_epoch,
+                prot_ref,
+            )
+            .await
+        }
+        NodeKind::DnsTunnel(dt) => {
+            let compat = LocalCompatProfile {
+                desync_mode: dt.desync_mode,
+                ..LocalCompatProfile::default()
+            };
+            resolve_dns_plan_via_proxy(
+                ProxyDnsTransport::DnsTunnel {
+                    cfg: dt,
+                    relay_tls: &tls,
+                    compat,
+                    protector: Arc::clone(&protector),
+                },
+                dns_cfg,
+                query,
+                fallback_dns,
+                &tls,
+                timeout,
+                live_epoch,
+                expected_epoch,
+                prot_ref,
+            )
+            .await
+        }
+        NodeKind::WebRtcSfu(sfu) => {
+            let token = sfu
+                .auth_token_ref
+                .as_deref()
+                .and_then(|r| secrets.get(r))
+                .map(|v| v.expose());
+            let compat = LocalCompatProfile::default();
+            resolve_dns_plan_via_proxy(
+                ProxyDnsTransport::WebRtcSfu {
+                    cfg: sfu,
+                    token,
+                    relay_tls: &tls,
+                    compat,
+                },
+                dns_cfg,
+                query,
+                fallback_dns,
+                &tls,
+                timeout,
+                live_epoch,
+                expected_epoch,
+                prot_ref,
+            )
+            .await
+        }
+        NodeKind::Warp(w) if w.mode == bootfi_model::WarpMode::MasqueH3 => {
+            let target_dns = if is_private_or_lan_ip(fallback_dns.ip()) {
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 53)
+            } else {
+                fallback_dns
+            };
+            let res = async {
+                let mut tun = {
+                    let remote = bootfi_transport::wss_relay::resolve_public_host_protected(
+                        &w.endpoint_host,
+                        w.endpoint_port,
+                        w.allow_ipv6,
+                        timeout,
+                        prot_ref,
+                    )
+                    .await?
+                    .into_iter()
+                    .next()
+                    .ok_or_else(TransportError::node_unavailable_stub)?;
+                    let sni = if w.endpoint_host.trim().is_empty() {
+                        "engage.cloudflareclient.com"
+                    } else {
+                        w.endpoint_host.trim()
+                    };
+                    bootfi_transport::masque::connect_udp_h3(
+                        remote, sni, target_dns, None, &tls, timeout, prot_ref,
+                    )
+                    .await?
+                };
+                tun.send(query).await?;
+                tokio::time::timeout(timeout, tun.recv())
+                    .await
+                    .map_err(|_| TransportError::Timeout("WARP MASQUE DNS timed out".into()))?
+                    .map(|b| b.to_vec())
+            }
+            .await;
+            DnsResolutionOutcome {
+                result: res,
+                transport: default_transport,
+                provider_label: default_label,
+                using_fallback: false,
+                fallback_reason: None,
+            }
+        }
+        NodeKind::TurnRelay(_) | NodeKind::Warp(_) => DnsResolutionOutcome {
             result: Err(TransportError::UdpUnsupported),
             transport: default_transport,
             provider_label: default_label,
@@ -5239,6 +5564,41 @@ enum ProxyDnsTransport<'a> {
         password: &'a str,
         relay_tls: &'a TlsClientProfile,
     },
+    XdriveRelay {
+        cfg: &'a bootfi_model::XdriveRelayConfig,
+        token: Option<&'a str>,
+        s3_secret: Option<&'a str>,
+        relay_tls: &'a TlsClientProfile,
+        compat: LocalCompatProfile,
+        protector: SharedProtector,
+    },
+    WasmTransport {
+        cfg: &'a bootfi_model::WasmTransportConfig,
+        token: Option<&'a str>,
+        relay_tls: &'a TlsClientProfile,
+        compat: LocalCompatProfile,
+        protector: SharedProtector,
+    },
+    ProxyPool {
+        cfg: &'a bootfi_model::ProxyPoolConfig,
+        source_token: Option<&'a str>,
+        vless_uuid: Option<&'a str>,
+        relay_tls: &'a TlsClientProfile,
+        compat: LocalCompatProfile,
+        protector: SharedProtector,
+    },
+    DnsTunnel {
+        cfg: &'a bootfi_model::DnsTunnelConfig,
+        relay_tls: &'a TlsClientProfile,
+        compat: LocalCompatProfile,
+        protector: SharedProtector,
+    },
+    WebRtcSfu {
+        cfg: &'a bootfi_model::WebRtcSfuConfig,
+        token: Option<&'a str>,
+        relay_tls: &'a TlsClientProfile,
+        compat: LocalCompatProfile,
+    },
 }
 
 impl ProxyDnsTransport<'_> {
@@ -5251,7 +5611,12 @@ impl ProxyDnsTransport<'_> {
             | Self::Vless { .. }
             | Self::Hysteria2 { .. }
             | Self::TrustTunnel { .. }
-            | Self::AnyTls { .. } => true,
+            | Self::AnyTls { .. }
+            | Self::XdriveRelay { .. }
+            | Self::WasmTransport { .. }
+            | Self::ProxyPool { .. }
+            | Self::DnsTunnel { .. }
+            | Self::WebRtcSfu { .. } => true,
         }
     }
 
@@ -5411,6 +5776,132 @@ impl ProxyDnsTransport<'_> {
             } => {
                 let s = bootfi_transport::connect_anytls_tcp(
                     cfg, password, target, relay_tls, timeout, protector,
+                )
+                .await?;
+                Ok(Box::new(s))
+            }
+            Self::XdriveRelay {
+                cfg,
+                token,
+                s3_secret,
+                relay_tls,
+                compat,
+                protector,
+            } => {
+                let (t_host, t_port) = match target {
+                    ProxyTarget::Domain { host, port } => (host.clone(), *port),
+                    ProxyTarget::SocketAddr(sa) => (sa.ip().to_string(), sa.port()),
+                };
+                let (s, _) = bootfi_transport::connect_xdrive_relay_with_secrets(
+                    cfg,
+                    &t_host,
+                    t_port,
+                    *token,
+                    *s3_secret,
+                    relay_tls,
+                    compat,
+                    None,
+                    None,
+                    true,
+                    true,
+                    timeout,
+                    Arc::clone(protector),
+                )
+                .await?;
+                Ok(Box::new(s))
+            }
+            Self::WasmTransport {
+                cfg,
+                token,
+                relay_tls,
+                compat,
+                protector,
+            } => {
+                let (t_host, t_port) = match target {
+                    ProxyTarget::Domain { host, port } => (host.clone(), *port),
+                    ProxyTarget::SocketAddr(sa) => (sa.ip().to_string(), sa.port()),
+                };
+                let (s, _) = bootfi_transport::connect_wasm_transport_with_arc(
+                    cfg,
+                    &t_host,
+                    t_port,
+                    *token,
+                    relay_tls,
+                    compat,
+                    None,
+                    None,
+                    true,
+                    true,
+                    timeout,
+                    Arc::clone(protector),
+                )
+                .await?;
+                Ok(Box::new(s))
+            }
+            Self::ProxyPool {
+                cfg,
+                source_token,
+                vless_uuid,
+                relay_tls,
+                compat,
+                protector,
+            } => {
+                let (t_host, t_port) = match target {
+                    ProxyTarget::Domain { host, port } => (host.clone(), *port),
+                    ProxyTarget::SocketAddr(sa) => (sa.ip().to_string(), sa.port()),
+                };
+                let cache = bootfi_transport::ProxyIpPoolCache::default();
+                let (s, _) = bootfi_transport::connect_proxy_pool_cached_with_secrets(
+                    &cache,
+                    cfg,
+                    &t_host,
+                    t_port,
+                    *source_token,
+                    *vless_uuid,
+                    relay_tls,
+                    compat,
+                    None,
+                    None,
+                    timeout,
+                    Arc::clone(protector),
+                )
+                .await?;
+                Ok(Box::new(s))
+            }
+            Self::DnsTunnel {
+                cfg,
+                relay_tls,
+                compat,
+                protector,
+            } => {
+                let (t_host, t_port) = match target {
+                    ProxyTarget::Domain { host, port } => (host.clone(), *port),
+                    ProxyTarget::SocketAddr(sa) => (sa.ip().to_string(), sa.port()),
+                };
+                let s = bootfi_transport::connect_dns_tunnel(
+                    cfg,
+                    &t_host,
+                    t_port,
+                    relay_tls,
+                    compat,
+                    timeout,
+                    Arc::clone(protector),
+                )
+                .await?;
+                Ok(Box::new(s))
+            }
+            Self::WebRtcSfu {
+                cfg,
+                token,
+                relay_tls,
+                compat,
+            } => {
+                let (t_host, t_port) = match target {
+                    ProxyTarget::Domain { host, port } => (host.clone(), *port),
+                    ProxyTarget::SocketAddr(sa) => (sa.ip().to_string(), sa.port()),
+                };
+                let s = bootfi_transport::connect_webrtc_sfu(
+                    cfg, *token, &t_host, t_port, relay_tls, compat, timeout, protector,
                 )
                 .await?;
                 Ok(Box::new(s))
@@ -5945,9 +6436,10 @@ async fn connect_tcp_with_fallbacks_inner(
             }
         }
     } else if cf_eligible {
+        let allow_v6 = gfe_cache.allow_ipv6.load(Ordering::Relaxed);
         for edge in gfe_cache
             .cf
-            .cached_for_blocked(Some(dst_sa.ip()))
+            .cached_for_blocked_filtered(Some(dst_sa.ip()), &CLOUDFLARE_ALT_HTTPS_PORTS, allow_v6)
             .into_iter()
             .take(2)
         {
@@ -5986,12 +6478,14 @@ async fn connect_tcp_with_fallbacks_inner(
         Ok(s) => Ok(s),
         Err(first_err) => {
             if gfe_eligible {
+                let allow_v6 = gfe_cache.allow_ipv6.load(Ordering::Relaxed);
                 if let Ok((stream, _gfe_ip)) = gfe_cache
                     .gfe
-                    .resolve_and_connect(
+                    .resolve_and_connect_with_family(
                         ngen,
                         dst_sa.ip(),
                         gfe_trigger_port,
+                        allow_v6,
                         attempt_timeout.min(Duration::from_millis(1800)),
                         Arc::clone(protector),
                         tcp_mss,
@@ -6002,12 +6496,14 @@ async fn connect_tcp_with_fallbacks_inner(
                     return Ok(stream);
                 }
             } else if wa_eligible {
+                let allow_v6 = gfe_cache.allow_ipv6.load(Ordering::Relaxed);
                 if let Ok((stream, _wa_ip)) = gfe_cache
                     .wa
-                    .resolve_and_connect(
+                    .resolve_and_connect_with_family(
                         ngen,
                         dst_sa.ip(),
                         gfe_trigger_port,
+                        allow_v6,
                         attempt_timeout.min(Duration::from_millis(1800)),
                         Arc::clone(protector),
                         tcp_mss,
@@ -6018,11 +6514,13 @@ async fn connect_tcp_with_fallbacks_inner(
                     return Ok(stream);
                 }
             } else if cf_eligible {
+                let allow_v6 = gfe_cache.allow_ipv6.load(Ordering::Relaxed);
                 let edges = gfe_cache
                     .cf
-                    .get_or_discover(
+                    .get_or_discover_filtered(
                         Some(dst_sa.ip()),
                         &CLOUDFLARE_ALT_HTTPS_PORTS,
+                        allow_v6,
                         attempt_timeout.min(Duration::from_millis(1600)),
                         Arc::clone(protector),
                     )
@@ -6045,10 +6543,12 @@ async fn connect_tcp_with_fallbacks_inner(
                     gfe_cache.cf.invalidate(edge);
                 }
             } else if wa_chat_eligible {
+                let allow_v6 = gfe_cache.allow_ipv6.load(Ordering::Relaxed);
                 let alt_timeout = attempt_timeout.min(Duration::from_millis(1600));
-                for alt_sa in whatsapp_chat_fallback_addrs(dst_sa.ip(), dst_sa.port())
-                    .into_iter()
-                    .take(4)
+                for alt_sa in
+                    whatsapp_chat_fallback_addrs_with_family(dst_sa.ip(), dst_sa.port(), allow_v6)
+                        .into_iter()
+                        .take(4)
                 {
                     if let Ok(s) = connect_tcp_protected_with_opts(
                         alt_sa,
@@ -6467,6 +6967,7 @@ async fn continue_local_compat_tcp_with_initial(
                     classical_curves_only: false,
                     extra_roots_pem: extra_roots.to_vec(),
                     alpn_http11: true,
+                    alpn_h2: false,
                 };
                 let skip_direct = tg_ws_cache.is_direct_blocked(ngen);
                 let preferred = tg_ws_cache.preferred_winner(ngen, mtproto.dc_id, mtproto.is_media);
@@ -7536,7 +8037,7 @@ async fn pump_tcp_stream_inner(
     let mut up_bytes = initial_up;
     let mut down_bytes = initial_down;
     let mut client_done = false;
-    let mut rx_buf = vec![0u8; 32_768];
+    let mut rx_buf = vec![0u8; 16_384];
     let mut last_down_at = Instant::now();
     let mut last_activity_at = Instant::now();
     let mut unanswered_up_since: Option<Instant> = None;
@@ -7674,7 +8175,7 @@ where
     let mut up_bytes = 0u64;
     let mut down_bytes = 0u64;
     let mut client_done = false;
-    let mut rx_buf = vec![0u8; 32_768];
+    let mut rx_buf = vec![0u8; 16_384];
     let mut last_down_at = Instant::now();
     let mut last_activity_at = Instant::now();
     let mut watchdog = tokio::time::interval(Duration::from_secs(2));
@@ -7690,7 +8191,9 @@ where
                     Some(data) => {
                         up_bytes = up_bytes.saturating_add(data.len() as u64);
                         last_activity_at = Instant::now();
-                        if stream.write_all(&data).await.is_err() {
+                        if stream.write_all(&data).await.is_err()
+                            || stream.flush().await.is_err()
+                        {
                             let _ = from_upstream.send(Vec::new()).await;
                             wake.notify_one();
                             return (up_bytes, down_bytes, Some(FailureClass::Network));
@@ -7823,6 +8326,7 @@ async fn run_session_loop(
     );
     let netstack_wake = Arc::new(Notify::new());
 
+    let init_allow_ipv6 = cfg.profile.allow_ipv6 && cfg.network.has_ipv6;
     let mut state = SessionState {
         session_id: cfg.session_id,
         own_package_name: cfg.own_package_name,
@@ -7854,8 +8358,12 @@ async fn run_session_loop(
         dns_status: Arc::new(Mutex::new(None)),
         desync_cache: Arc::new(DesyncStrategyCache::default()),
         tg_ws_cache: Arc::new(TelegramWsFailCache::default()),
-        gfe_cache: Arc::new(RuntimeVipFailover::default()),
+        gfe_cache: Arc::new(RuntimeVipFailover {
+            allow_ipv6: AtomicBool::new(init_allow_ipv6),
+            ..RuntimeVipFailover::default()
+        }),
         proxy_pool_caches: Arc::new(Mutex::new(HashMap::new())),
+        dns_tasks: tokio::task::JoinSet::new(),
         storm_sampler: IngressStormSampler::new(),
         events: EventRingBuffer::new(128),
         blocked_flows: 0,
@@ -7888,6 +8396,7 @@ async fn run_session_loop(
     stack_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut wg_tick = tokio::time::interval(Duration::from_secs(1));
     wg_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut stop_reply: Option<oneshot::Sender<()>> = None;
 
     loop {
         tokio::select! {
@@ -7918,12 +8427,16 @@ async fn run_session_loop(
                             && state.secrets.diff_keys(&prev_secrets).is_empty();
                         state.policy_version = new_ver;
                         state.live_context_epoch.fetch_add(1, Ordering::Release);
-                        state.route_engine.update_policy(new_ver, &state.profile.nodes);
+                        state
+                            .gfe_cache
+                            .allow_ipv6
+                            .store(state.profile.allow_ipv6 && state.network.has_ipv6, Ordering::Relaxed);
                         state.dns_cache.clear();
                         state.doh_cache.clear();
                         state.domain_ip_cache.clear();
                         state.desync_cache.clear();
                         state.proxy_pool_caches.lock().clear();
+                        state.gfe_cache.pool_caches.lock().clear();
 
                         // Identify changed/disabled nodes and apps whose effective rule changed.
                         let still_enabled: HashSet<NodeId> = state
@@ -7971,18 +8484,28 @@ async fn run_session_loop(
                                     .auth_token_ref
                                     .as_deref()
                                     .is_some_and(|r| changed_secrets.contains(r)),
-                                NodeKind::XdriveRelay(xd) => xd
-                                    .auth_token_ref
-                                    .as_deref()
-                                    .is_some_and(|r| changed_secrets.contains(r)),
+                                NodeKind::XdriveRelay(xd) => {
+                                    xd.auth_token_ref
+                                        .as_deref()
+                                        .is_some_and(|r| changed_secrets.contains(r))
+                                        || xd
+                                            .s3_secret_key_ref
+                                            .as_deref()
+                                            .is_some_and(|r| changed_secrets.contains(r))
+                                }
                                 NodeKind::WasmTransport(wt) => wt
                                     .auth_token_ref
                                     .as_deref()
                                     .is_some_and(|r| changed_secrets.contains(r)),
-                                NodeKind::ProxyPool(pp) => pp
-                                    .auth_token_ref
-                                    .as_deref()
-                                    .is_some_and(|r| changed_secrets.contains(r)),
+                                NodeKind::ProxyPool(pp) => {
+                                    pp.auth_token_ref
+                                        .as_deref()
+                                        .is_some_and(|r| changed_secrets.contains(r))
+                                        || pp
+                                            .vless_uuid_ref
+                                            .as_deref()
+                                            .is_some_and(|r| changed_secrets.contains(r))
+                                }
                                 NodeKind::DnsTunnel(_) => false,
                                 NodeKind::Vless(v) => changed_secrets.contains(&v.uuid_ref),
                                 NodeKind::Hysteria2(h2) => {
@@ -8012,6 +8535,13 @@ async fn run_session_loop(
                                 changed_nodes.insert(n.id.clone());
                             }
                         }
+                        let changed_nodes_btree: std::collections::BTreeSet<NodeId> =
+                            changed_nodes.iter().cloned().collect();
+                        state.route_engine.update_policy_with_changed_nodes(
+                            new_ver,
+                            &state.profile.nodes,
+                            &changed_nodes_btree,
+                        );
 
                         let global_tightened = state.profile.kill_switch != prev_profile.kill_switch
                             || state.profile.default_rule != prev_profile.default_rule
@@ -8090,6 +8620,12 @@ async fn run_session_loop(
                         state.network = net;
                         state.live_context_epoch.fetch_add(1, Ordering::Release);
                         state.route_engine.notify_network_change(ngen);
+                        state
+                            .gfe_cache
+                            .allow_ipv6
+                            .store(state.profile.allow_ipv6 && state.network.has_ipv6, Ordering::Relaxed);
+                        state.gfe_cache.cf.clear();
+                        state.gfe_cache.pool_caches.lock().clear();
                         state.dns_cache.clear();
                         state.doh_cache.clear();
                         state.domain_ip_cache.clear();
@@ -8133,6 +8669,8 @@ async fn run_session_loop(
                         let _ = reply.send(resp);
                     }
                     SessionCmd::Stop(reply) => {
+                        state.live_context_epoch.fetch_add(1, Ordering::Release);
+                        state.dns_tasks.abort_all();
                         let now = state.clock.now_ms();
                         let _ = state.netstack.abort_all(now);
                         state.tcp_flow_meta.clear();
@@ -8144,7 +8682,7 @@ async fn run_session_loop(
                             entry.task.abort();
                         }
                         state.emit_event(EngineEventKind::Stopped);
-                        let _ = reply.send(());
+                        stop_reply = Some(reply);
                         break;
                     }
                 }
@@ -8326,24 +8864,37 @@ async fn run_session_loop(
                                     dst_ip: fk.src_ip,
                                     dst_port: fk.src_port,
                                 });
-                                let target_client_ip = rev_key
-                                    .and_then(|rk| {
-                                        state
-                                            .wg_flows
-                                            .iter()
-                                            .find(|(fk, meta)| {
-                                                meta.node_id == node_id
-                                                    && fk.proto == rk.proto
-                                                    && fk.dst_ip == rk.dst_ip
-                                                    && fk.dst_port == rk.dst_port
-                                                    && fk.src_port == rk.src_port
-                                            })
-                                            .map(|(_, m)| m.tun_client_ip)
-                                    })
+                                let matched_meta = rev_key.and_then(|rk| {
+                                    state
+                                        .wg_flows
+                                        .iter()
+                                        .find(|(fk, meta)| {
+                                            meta.node_id == node_id
+                                                && fk.proto == rk.proto
+                                                && (fk.dst_ip == rk.dst_ip
+                                                    || meta.orig_dst_ip.is_some_and(|orig| {
+                                                        state.wg_dns_target_for_sink(orig)
+                                                            == Some(rk.dst_ip)
+                                                    }))
+                                                && fk.dst_port == rk.dst_port
+                                                && fk.src_port == rk.src_port
+                                        })
+                                        .map(|(_, m)| (m.tun_client_ip, m.orig_dst_ip))
+                                });
+                                let target_client_ip = matched_meta
+                                    .map(|(cip, _)| cip)
                                     .unwrap_or_else(|| wg.default_tun_ip_for(parsed.dst_ip));
+                                let orig_src_ip = matched_meta
+                                    .and_then(|(_, orig)| orig)
+                                    .filter(|&orig| orig != parsed.src_ip);
 
-                                if target_client_ip != parsed.dst_ip {
-                                    let _ = rewrite_packet_ip(&mut packet, None, Some(target_client_ip));
+                                if target_client_ip != parsed.dst_ip || orig_src_ip.is_some() {
+                                    let _ = rewrite_packet_ip(
+                                        &mut packet,
+                                        orig_src_ip,
+                                        (target_client_ip != parsed.dst_ip)
+                                            .then_some(target_client_ip),
+                                    );
                                 }
                             }
                         }
@@ -8459,10 +9010,13 @@ async fn run_session_loop(
     }
 
     drop(state);
+    let _ = writer_task.await;
     if let Ok(t) = Arc::try_unwrap(tun) {
         t.close();
     }
-    let _ = writer_task.await;
+    if let Some(reply) = stop_reply {
+        let _ = reply.send(());
+    }
 }
 
 async fn resolve_host_port(
@@ -8979,6 +9533,7 @@ mod tests {
             tg_ws_cache: Arc::new(TelegramWsFailCache::default()),
             gfe_cache: Arc::new(RuntimeVipFailover::default()),
             proxy_pool_caches: Arc::new(Mutex::new(HashMap::new())),
+            dns_tasks: tokio::task::JoinSet::new(),
             storm_sampler: IngressStormSampler::new(),
             events: EventRingBuffer::new(16),
             blocked_flows: 0,

@@ -10,6 +10,7 @@ import java.util.UUID
 data class ParsedNodeImport(
     val node: NodeConfig,
     val secrets: Map<String, String>,
+    val requestedInsecureTls: Boolean = false,
 )
 
 /**
@@ -174,7 +175,7 @@ object ConfigParsers {
         val uri = URI(uriText.trim())
         val scheme = uri.scheme?.lowercase()
             ?: throw IllegalArgumentException("Missing URI scheme")
-        val host = uri.host?.takeIf { it.isNotBlank() }
+        val host = uri.host?.removePrefix("[")?.removeSuffix("]")?.takeIf { it.isNotBlank() }
             ?: throw IllegalArgumentException("Missing host in URI")
         val port = when {
             uri.port > 0 -> uri.port
@@ -240,7 +241,8 @@ object ConfigParsers {
                     queryParams["transport"]?.lowercase() == "tcp" -> NodeKind.TurnTransport.TCP
                     else -> NodeKind.TurnTransport.UDP
                 }
-                val peer = queryParams["peer"]?.takeIf { it.isNotBlank() } ?: "203.0.113.1:51820"
+                val peer = queryParams["peer"]?.takeIf { it.isNotBlank() }
+                    ?: throw IllegalArgumentException("Missing required ?peer=host:port in $scheme:// URI")
                 return@runCatching ParsedNodeImport(
                     node = NodeConfig(
                         id = id,
@@ -262,8 +264,7 @@ object ConfigParsers {
                 )
             }
             "hy2", "hysteria2" -> {
-                val hyPw = username?.takeIf { it.isNotBlank() }
-                    ?: password?.takeIf { it.isNotBlank() }
+                val hyPw = uri.rawUserInfo?.takeIf { it.isNotEmpty() }?.let(::urlDecode)
                     ?: throw IllegalArgumentException("Missing password in $scheme:// URI")
                 val hyPort = if (uri.port > 0) uri.port else 443
                 val hyPwRef = "${id}_pw"
@@ -275,6 +276,8 @@ object ConfigParsers {
                 val mport = queryParams["mport"]?.takeIf { it.isNotBlank() }
                 val pin = queryParams["pinsha256"]?.takeIf { it.isNotBlank() }
                     ?: queryParams["pin_sha256"]?.takeIf { it.isNotBlank() }
+                val wantsInsecure = queryParams["insecure"] == "1" || queryParams["insecure"] == "true"
+                val needsInsecureConsent = wantsInsecure && pin.isNullOrBlank()
                 return@runCatching ParsedNodeImport(
                     node = NodeConfig(
                         id = id,
@@ -289,12 +292,13 @@ object ConfigParsers {
                             salamanderPasswordRef = salRef,
                             sni = queryParams["sni"]?.takeIf { it.isNotBlank() } ?: host,
                             pinSha256Hex = pin,
-                            insecure = queryParams["insecure"] == "1" || queryParams["insecure"] == "true",
+                            insecure = false,
                             allowIpv6 = queryParams["ipv6"] == "true",
                             udpEnabled = queryParams["udp"] != "false",
                         ),
                     ),
                     secrets = map,
+                    requestedInsecureTls = needsInsecureConsent,
                 )
             }
             "tt", "trusttunnel" -> {
@@ -325,8 +329,7 @@ object ConfigParsers {
                 )
             }
             "anytls" -> {
-                val atPw = username?.takeIf { it.isNotBlank() }
-                    ?: password?.takeIf { it.isNotBlank() }
+                val atPw = uri.rawUserInfo?.takeIf { it.isNotEmpty() }?.let(::urlDecode)
                     ?: throw IllegalArgumentException("Missing password in anytls:// URI")
                 val atPort = if (uri.port > 0) uri.port else 443
                 val atPwRef = "${id}_pw"
@@ -498,5 +501,19 @@ object ConfigParsers {
             else -> k
         }
         return parsed.copy(node = parsed.node.copy(kind = updatedKind))
+    }
+
+    fun requiresInsecureTlsConsent(parsed: ParsedNodeImport): Boolean =
+        parsed.requestedInsecureTls &&
+            parsed.node.kind is NodeKind.Hysteria2 &&
+            !(parsed.node.kind as NodeKind.Hysteria2).insecure &&
+            (parsed.node.kind as NodeKind.Hysteria2).pinSha256Hex.isNullOrBlank()
+
+    fun withInsecureTlsApproved(parsed: ParsedNodeImport): ParsedNodeImport {
+        val k = parsed.node.kind as? NodeKind.Hysteria2 ?: return parsed
+        return parsed.copy(
+            node = parsed.node.copy(kind = k.copy(insecure = true)),
+            requestedInsecureTls = false,
+        )
     }
 }

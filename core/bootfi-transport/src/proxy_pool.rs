@@ -90,8 +90,11 @@ pub fn parse_subscription_uris(raw: &str, max_entries: usize) -> Vec<String> {
         }
         // Reject literal private/LAN hosts inside URIs.
         if let Some((_, rest)) = s.split_once("://") {
-            let after_auth = rest.rsplit_once('@').map(|(_, r)| r).unwrap_or(rest);
-            let authority = after_auth.split(['/', '?', '#']).next().unwrap_or("");
+            let authority_full = rest.split(['/', '?', '#']).next().unwrap_or("");
+            let authority = authority_full
+                .rsplit_once('@')
+                .map(|(_, r)| r)
+                .unwrap_or(authority_full);
             let host = if let Some(h) = authority
                 .strip_prefix('[')
                 .and_then(|r| r.split(']').next())
@@ -100,8 +103,11 @@ pub fn parse_subscription_uris(raw: &str, max_entries: usize) -> Vec<String> {
             } else {
                 authority.split(':').next().unwrap_or("")
             };
-            if host.eq_ignore_ascii_case("localhost")
-                || host.parse::<IpAddr>().is_ok_and(is_private_or_lan_ip)
+            let lower_host = host.trim_end_matches('.').to_ascii_lowercase();
+            if lower_host == "localhost"
+                || lower_host.ends_with(".localhost")
+                || lower_host.ends_with(".local")
+                || lower_host.parse::<IpAddr>().is_ok_and(is_private_or_lan_ip)
             {
                 continue;
             }
@@ -169,7 +175,7 @@ pub fn parse_proxy_pool_entries(
                             host: ip.to_string(),
                             port,
                         })
-                    } else if h.contains('.') && !h.contains('/') && !h.contains(' ') {
+                    } else if is_valid_pool_hostname(h) {
                         Some(ProxyPoolEntry {
                             host: h.to_ascii_lowercase(),
                             port,
@@ -192,7 +198,7 @@ pub fn parse_proxy_pool_entries(
                 host: ip.to_string(),
                 port: default_port,
             })
-        } else if s.contains('.') && !s.contains('/') && !s.contains(' ') {
+        } else if is_valid_pool_hostname(s) {
             Some(ProxyPoolEntry {
                 host: s.to_ascii_lowercase(),
                 port: default_port,
@@ -208,6 +214,32 @@ pub fn parse_proxy_pool_entries(
         }
     }
     out
+}
+
+fn is_valid_pool_hostname(raw: &str) -> bool {
+    let trimmed = raw.trim().trim_end_matches('.');
+    if trimmed.is_empty() || trimmed.len() > 253 || !trimmed.contains('.') {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower == "localhost"
+        || lower.ends_with(".localhost")
+        || lower.ends_with(".local")
+        || lower.ends_with(".internal")
+        || lower.ends_with(".lan")
+        || lower.ends_with(".home.arpa")
+    {
+        return false;
+    }
+    lower.split('.').all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    })
 }
 
 /// Appends an `EdgeTunnel`-style `proxyip=HOST:PORT` hint onto a `wss://`/`https://` worker URL.
@@ -553,13 +585,46 @@ pub async fn connect_proxy_pool_cached_with_options(
     timeout: Duration,
     protector: std::sync::Arc<dyn SocketProtector>,
 ) -> Result<(BoxedAsyncStream, RelayConnectMeta), TransportError> {
+    connect_proxy_pool_cached_with_secrets(
+        cache,
+        cfg,
+        target_host,
+        target_port,
+        auth_token,
+        None,
+        tls_profile,
+        compat,
+        edge_override,
+        outer_desync_override,
+        timeout,
+        protector,
+    )
+    .await
+}
+
+/// Same as `connect_proxy_pool_cached_with_options` with distinct `source_auth_token` and `vless_uuid`.
+#[allow(clippy::too_many_arguments)]
+pub async fn connect_proxy_pool_cached_with_secrets(
+    cache: &ProxyIpPoolCache,
+    cfg: &ProxyPoolConfig,
+    target_host: &str,
+    target_port: u16,
+    source_auth_token: Option<&str>,
+    vless_uuid: Option<&str>,
+    tls_profile: &TlsClientProfile,
+    compat: &LocalCompatProfile,
+    edge_override: Option<SocketAddr>,
+    outer_desync_override: Option<crate::local_compat::DesyncStrategy>,
+    timeout: Duration,
+    protector: std::sync::Arc<dyn SocketProtector>,
+) -> Result<(BoxedAsyncStream, RelayConnectMeta), TransportError> {
     if cache.is_stale(cfg.refresh_interval_secs) {
         let fetched = fetch_proxy_pool(
             &cfg.source_url,
             443,
             cfg.max_entries as usize,
             cfg.sni_override.as_deref(),
-            auth_token,
+            source_auth_token,
             cfg.desync_mode,
             cfg.allow_ipv6,
             timeout,
@@ -580,7 +645,8 @@ pub async fn connect_proxy_pool_cached_with_options(
         cfg,
         target_host,
         target_port,
-        auth_token,
+        source_auth_token,
+        vless_uuid,
         tls_profile,
         compat,
         edge_override,
@@ -624,6 +690,7 @@ pub async fn connect_proxy_pool_with_options(
         target_host,
         target_port,
         auth_token,
+        None,
         tls_profile,
         compat,
         edge_override,
@@ -641,7 +708,8 @@ async fn connect_proxy_pool_entries_with_options(
     cfg: &ProxyPoolConfig,
     target_host: &str,
     target_port: u16,
-    auth_token: Option<&str>,
+    worker_auth_token: Option<&str>,
+    vless_uuid_opt: Option<&str>,
     tls_profile: &TlsClientProfile,
     compat: &LocalCompatProfile,
     edge_override: Option<SocketAddr>,
@@ -660,7 +728,11 @@ async fn connect_proxy_pool_entries_with_options(
                         "ProxyPool EdgeTunnel requires worker_url".to_string(),
                     ));
                 };
-                let Some(uuid_str) = auth_token.map(str::trim).filter(|s| !s.is_empty()) else {
+                let Some(uuid_str) = vless_uuid_opt
+                    .or(worker_auth_token)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
                     return Err(TransportError::Auth(
                         "ProxyPool EdgeTunnel VLESS-WS requires UUID secret".to_string(),
                     ));
@@ -772,7 +844,7 @@ async fn connect_proxy_pool_entries_with_options(
                     &relay_cfg,
                     target_host,
                     target_port,
-                    auth_token,
+                    worker_auth_token,
                     tls_profile,
                     compat,
                     edge,
@@ -861,13 +933,24 @@ pub async fn probe_proxy_pool(
     timeout: Duration,
     protector: &dyn SocketProtector,
 ) -> Result<u32, TransportError> {
+    probe_proxy_pool_with_secrets(cfg, auth_token, None, timeout, protector).await
+}
+
+/// Probes a `ProxyPoolConfig` using separate `source_auth_token` and optional `vless_uuid`.
+pub async fn probe_proxy_pool_with_secrets(
+    cfg: &ProxyPoolConfig,
+    source_auth_token: Option<&str>,
+    _vless_uuid: Option<&str>,
+    timeout: Duration,
+    protector: &dyn SocketProtector,
+) -> Result<u32, TransportError> {
     let started = Instant::now();
     let entries = fetch_proxy_pool(
         &cfg.source_url,
         443,
         cfg.max_entries as usize,
         cfg.sni_override.as_deref(),
-        auth_token,
+        source_auth_token,
         cfg.desync_mode,
         cfg.allow_ipv6,
         timeout,

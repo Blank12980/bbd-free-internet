@@ -42,12 +42,17 @@ class RoutePreviewAndPolicyTests {
     @Test
     fun t05_d4_tunSignatureUpdatesWhenBlockedRuleRequiresInTunLanEnforcement() {
         val basePermissive = ProfileConfig(
-            killSwitch = KillSwitchMode.SELECTIVE,
+            killSwitch = KillSwitchMode.AUTO_DIRECT_ALLOWED,
             lanPolicy = LanPolicy.ALLOW_PRIVATE_SUBNETS,
+            nodes = listOf(NodeConfig.directDefault()),
         )
         assertFalse(basePermissive.requiresInTunLanEnforcement())
         val sigPermissive = TunSignatureHash.buildCanonicalSignature(basePermissive, apiLevel = 35)
         assertTrue(sigPermissive.excludedLanCidrs.isNotEmpty())
+
+        // SELECTIVE and profiles without enabled Direct/LocalCompat MUST enforce LAN in TUN (BUG-065).
+        assertTrue(basePermissive.copy(killSwitch = KillSwitchMode.SELECTIVE).requiresInTunLanEnforcement())
+        assertTrue(basePermissive.copy(nodes = emptyList()).requiresInTunLanEnforcement())
 
         // Adding a single BLOCKED app rule under AllowPrivateSubnets MUST remove global LAN excludeRoute!
         val withBlocked = basePermissive.copy(

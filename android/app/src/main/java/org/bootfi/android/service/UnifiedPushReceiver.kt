@@ -33,9 +33,12 @@ class UnifiedPushReceiver : BroadcastReceiver() {
         if (pinnedKeys.isEmpty()) return
 
         val envelopeText = rawBytes.toString(Charsets.UTF_8)
-        val obj = runCatching { BootfiJson.parseToJsonElement(envelopeText).jsonObject }.getOrNull() ?: return
-        val payload = obj["payload"]?.jsonPrimitive?.content ?: return
-        val sigHex = obj["signature_hex"]?.jsonPrimitive?.content ?: return
+        val (payload, sigHex) = runCatching {
+            val obj = BootfiJson.parseToJsonElement(envelopeText).jsonObject
+            val pElem = obj["payload"]?.jsonPrimitive?.takeIf { it.isString } ?: return
+            val sElem = obj["signature_hex"]?.jsonPrimitive?.takeIf { it.isString } ?: return
+            pElem.content to sElem.content
+        }.getOrNull() ?: return
 
         if (SignedBootstrapVerifier.verify(payload, sigHex, pinnedKeys)) {
             prefs.edit()

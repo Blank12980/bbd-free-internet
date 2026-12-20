@@ -26,7 +26,14 @@ pub struct ParsedWssRelayUrl {
     pub host: String,
     pub port: u16,
     pub base_path: String,
+    pub base_query: Option<String>,
     pub use_tls: bool,
+}
+
+/// Returns true only for loopback addresses when compiled with `test` or `test-loopback`.
+#[inline]
+pub(crate) fn allow_test_loopback(ip: IpAddr) -> bool {
+    cfg!(any(test, feature = "test-loopback")) && ip.is_loopback()
 }
 
 /// Parses a `wss://` or `https://` relay endpoint URL into host, port, and normalized base path.
@@ -54,7 +61,22 @@ pub fn parse_wss_relay_url(raw: &str) -> Result<ParsedWssRelayUrl, TransportErro
         None => (rest, "/tunnel"),
     };
     let (host, port) = parse_authority(authority, default_port)?;
-    let path_clean = path_raw.split('?').next().unwrap_or("/tunnel");
+    if !use_tls {
+        let is_test_loop = host.parse::<IpAddr>().is_ok_and(allow_test_loopback);
+        if !is_test_loop {
+            return Err(TransportError::InvalidConfig(
+                "plaintext ws:// relay URLs are forbidden outside loopback tests".to_string(),
+            ));
+        }
+    }
+    let no_frag = path_raw.split('#').next().unwrap_or(path_raw);
+    let (path_clean, base_query) = match no_frag.split_once('?') {
+        Some((p, q)) => {
+            let qt = q.trim();
+            (p, (!qt.is_empty()).then(|| qt.to_string()))
+        }
+        None => (no_frag, None),
+    };
     let base_path = if path_clean.is_empty() || path_clean == "/" {
         "/tunnel".to_string()
     } else {
@@ -65,6 +87,7 @@ pub fn parse_wss_relay_url(raw: &str) -> Result<ParsedWssRelayUrl, TransportErro
         host,
         port,
         base_path,
+        base_query,
         use_tls,
     })
 }
@@ -114,10 +137,6 @@ pub(crate) fn parse_authority(
     Ok((authority.to_string(), default_port))
 }
 
-pub(crate) fn is_literal_loopback_host(host: &str) -> bool {
-    host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
-}
-
 pub(crate) fn encode_query_component(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     for b in raw.bytes() {
@@ -135,15 +154,25 @@ pub fn build_wss_tunnel_request_path(
     target_host: &str,
     target_port: u16,
 ) -> String {
+    build_wss_tunnel_request_path_with_query(base_path, None, target_host, target_port)
+}
+
+pub fn build_wss_tunnel_request_path_with_query(
+    base_path: &str,
+    base_query: Option<&str>,
+    target_host: &str,
+    target_port: u16,
+) -> String {
     let clean_base = if base_path.starts_with('/') {
         base_path
     } else {
         "/tunnel"
     };
-    format!(
-        "{clean_base}?dst={}&port={target_port}",
-        encode_query_component(target_host)
-    )
+    let enc_dst = encode_query_component(target_host);
+    match base_query.map(str::trim).filter(|q| !q.is_empty()) {
+        Some(q) => format!("{clean_base}?{q}&dst={enc_dst}&port={target_port}"),
+        None => format!("{clean_base}?dst={enc_dst}&port={target_port}"),
+    }
 }
 
 fn encode_ws_client_frame(opcode: u8, payload: &[u8]) -> Vec<u8> {
@@ -561,6 +590,16 @@ where
     Ok(WssTcpTunnelStream::new(stream, leftover))
 }
 
+pub async fn resolve_public_host_protected(
+    host: &str,
+    port: u16,
+    allow_ipv6: bool,
+    timeout: Duration,
+    protector: &dyn SocketProtector,
+) -> Result<Vec<SocketAddr>, TransportError> {
+    resolve_relay_addrs(host, port, allow_ipv6, timeout, protector).await
+}
+
 pub(crate) async fn resolve_relay_addrs(
     host: &str,
     port: u16,
@@ -569,6 +608,16 @@ pub(crate) async fn resolve_relay_addrs(
     protector: &dyn SocketProtector,
 ) -> Result<Vec<SocketAddr>, TransportError> {
     if let Ok(ip) = host.parse::<IpAddr>() {
+        if is_private_or_lan_ip(ip) && !allow_test_loopback(ip) {
+            return Err(TransportError::InvalidConfig(format!(
+                "refusing private/LAN relay IP {ip}"
+            )));
+        }
+        if !allow_ipv6 && ip.is_ipv6() {
+            return Err(TransportError::InvalidConfig(format!(
+                "IPv6 disabled for relay IP {ip}"
+            )));
+        }
         return Ok(vec![SocketAddr::new(ip, port)]);
     }
 
@@ -578,26 +627,29 @@ pub(crate) async fn resolve_relay_addrs(
         ([9, 9, 9, 9], "dns.quad9.net"),
         ([1, 1, 1, 1], "one.one.one.one"),
     ];
+    let qtypes: &[u16] = if allow_ipv6 { &[1, 28] } else { &[1] };
     for (octets, doh_host) in CLEAN_DOH {
         let sa = SocketAddr::new(IpAddr::V4(Ipv4Addr::from(octets)), 443);
-        if let Ok(q) = build_dns_query(0x4b11, host, 1) {
-            if let Ok(resp) = resolve_dns_doh(
-                sa,
-                doh_host,
-                "/dns-query",
-                &q,
-                &tls,
-                timeout.min(Duration::from_millis(1300)),
-                protector,
-            )
-            .await
-            {
-                if let Some((ips, _)) = extract_dns_answers(&resp) {
-                    for ip in ips {
-                        if !is_private_or_lan_ip(ip) && (allow_ipv6 || ip.is_ipv4()) {
-                            let cand = SocketAddr::new(ip, port);
-                            if !out.contains(&cand) {
-                                out.push(cand);
+        for &qtype in qtypes {
+            if let Ok(q) = build_dns_query(0x4b11, host, qtype) {
+                if let Ok(resp) = resolve_dns_doh(
+                    sa,
+                    doh_host,
+                    "/dns-query",
+                    &q,
+                    &tls,
+                    timeout.min(Duration::from_millis(1300)),
+                    protector,
+                )
+                .await
+                {
+                    if let Some((ips, _)) = extract_dns_answers(&resp) {
+                        for ip in ips {
+                            if !is_private_or_lan_ip(ip) && (allow_ipv6 || ip.is_ipv4()) {
+                                let cand = SocketAddr::new(ip, port);
+                                if !out.contains(&cand) {
+                                    out.push(cand);
+                                }
                             }
                         }
                     }
@@ -881,7 +933,12 @@ async fn connect_wss_tcp_relay_single(
         } else {
             format!("{}:{}", parsed.host, parsed.port)
         };
-    let req_path = build_wss_tunnel_request_path(&parsed.base_path, target_host, target_port);
+    let req_path = build_wss_tunnel_request_path_with_query(
+        &parsed.base_path,
+        parsed.base_query.as_deref(),
+        target_host,
+        target_port,
+    );
 
     let mut ws_tls_profile = tls_profile.clone();
     ws_tls_profile.alpn_http11 = true;
@@ -1121,6 +1178,7 @@ mod tests {
                 host: "my-relay.a.run.app".to_string(),
                 port: 443,
                 base_path: "/tunnel".to_string(),
+                base_query: None,
                 use_tls: true,
             })
         );
@@ -1131,8 +1189,29 @@ mod tests {
                 host: "relay.example.com".to_string(),
                 port: 8443,
                 base_path: "/ws".to_string(),
+                base_query: None,
                 use_tls: true,
             })
+        );
+        let p3 = parse_wss_relay_url("wss://edge.example.com/?proxyip=198.51.100.7:443").ok();
+        assert_eq!(
+            p3,
+            Some(ParsedWssRelayUrl {
+                host: "edge.example.com".to_string(),
+                port: 443,
+                base_path: "/tunnel".to_string(),
+                base_query: Some("proxyip=198.51.100.7:443".to_string()),
+                use_tls: true,
+            })
+        );
+        assert_eq!(
+            build_wss_tunnel_request_path_with_query(
+                "/tunnel",
+                Some("proxyip=198.51.100.7:443"),
+                "example.com",
+                443,
+            ),
+            "/tunnel?proxyip=198.51.100.7:443&dst=example.com&port=443"
         );
         assert!(parse_wss_relay_url("ftp://bad").is_err());
     }

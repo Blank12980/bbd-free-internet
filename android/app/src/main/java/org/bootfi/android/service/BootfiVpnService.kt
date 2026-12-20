@@ -237,7 +237,10 @@ class BootfiVpnService : VpnService() {
         if (!profile.allowIpv6) return false
         val physicalV6 = networkMonitor?.state?.value?.hasIpv6 == true
         val wgV6 = profile.nodes.any {
-            it.enabled && it.kind is NodeKind.WireGuard && !it.kind.localIpv6.isNullOrBlank()
+            it.enabled && (
+                (it.kind is NodeKind.WireGuard && !it.kind.localIpv6.isNullOrBlank()) ||
+                    (it.kind is NodeKind.Warp && !it.kind.localIpv6.isNullOrBlank())
+                )
         }
         return physicalV6 || wgV6
     }
@@ -415,35 +418,37 @@ class BootfiVpnService : VpnService() {
                 cancelAutonomousTune()
             }
             ACTION_SYNC_STRATEGY_MODE -> {
-                if (activeSessionId != null) {
-                    val consents = profileRepo.getPrivacyConsents()
-                    val mode = profileRepo.getStrategyControlMode()
-                    if (!consents.backgroundAutoTuneProbes || mode == StrategyControlMode.MANUAL) {
-                        synchronized(schedulerLock) {
-                            pausedContext = null
-                            if (!schedulerState.pendingIsOneShotManual) {
-                                recoveryJob?.cancel()
-                                recoveryJob = null
-                                recovery.align(null)
-                                autoTuneSeq.incrementAndGet()
-                                runCatching { diagnosticsSession.cancel() }
-                                autoTuneJob?.cancel()
-                                autoTuneJob = null
+                serviceScope.launch(Dispatchers.IO) {
+                    if (activeSessionId != null) {
+                        val consents = profileRepo.getPrivacyConsents()
+                        val mode = profileRepo.getStrategyControlMode()
+                        if (!consents.backgroundAutoTuneProbes || mode == StrategyControlMode.MANUAL) {
+                            synchronized(schedulerLock) {
+                                pausedContext = null
+                                if (!schedulerState.pendingIsOneShotManual) {
+                                    recoveryJob?.cancel()
+                                    recoveryJob = null
+                                    recovery.align(null)
+                                    autoTuneSeq.incrementAndGet()
+                                    runCatching { diagnosticsSession.cancel() }
+                                    autoTuneJob?.cancel()
+                                    autoTuneJob = null
+                                }
                             }
+                        } else {
+                            synchronized(schedulerLock) { pausedContext = null }
                         }
+                        scheduleAutonomousTune(forceProbe = false)
                     } else {
-                        synchronized(schedulerLock) { pausedContext = null }
+                        syncAutoTuneSnapshotIdle()
                     }
-                    scheduleAutonomousTune(forceProbe = false)
-                } else {
-                    syncAutoTuneSnapshotIdle()
                 }
             }
             ACTION_REVERT_AUTOTUNE_OVERRIDE -> {
                 cancelAutonomousTune(revert = true)
                 commandChannel.trySend(VpnCommand.RevertAutoTune(commandSeq.incrementAndGet(), activeSessionId))
             }
-            ACTION_START, null -> {
+            ACTION_START, VpnService.SERVICE_INTERFACE, null -> {
                 cancelPendingStart.set(false)
                 promoteToForeground(
                     contentText = getString(R.string.notif_starting),
@@ -576,7 +581,7 @@ class BootfiVpnService : VpnService() {
     private class VpnPreflightException(val stopReason: VpnStopReason, message: String) : Exception(message)
 
     private fun exportSecretsForProfileChecked(profile: ProfileConfig): Result<String> {
-        val refs = ProfileSanitizer.collectSecretRefs(profile)
+        val refs = ProfileSanitizer.collectEnabledSecretRefs(profile)
         return when (val res = secretStore.exportForNativeChecked(refs)) {
             is SecretExportResult.Ok -> Result.success(BootfiJson.encodeToString(res.bundle))
             is SecretExportResult.Incomplete -> {
@@ -652,9 +657,14 @@ class BootfiVpnService : VpnService() {
         profile: ProfileConfig,
         secJson: String,
         isReconfigure: Boolean,
+        canonicalProfileForRollback: ProfileConfig = profile,
     ): Boolean {
         val netGen = networkMonitor?.state?.value?.generation ?: 1L
-        val attempt = applyTracker.beginApply(sessionId = 0L, profile = profile, networkGeneration = netGen)
+        val attempt = applyTracker.beginApply(
+            sessionId = 0L,
+            profile = canonicalProfileForRollback,
+            networkGeneration = netGen,
+        )
 
         updateGlobalState {
             it.copy(
@@ -839,7 +849,9 @@ class BootfiVpnService : VpnService() {
             }
 
             networkMonitor?.state?.value?.let { net ->
-                NativeEngine.nativeNotifyNetworkChange(resp.sessionId, BootfiJson.encodeToString(net))
+                if (!NativeEngine.nativeNotifyNetworkChange(resp.sessionId, BootfiJson.encodeToString(net))) {
+                    android.util.Log.w("BootfiVpnService", "nativeNotifyNetworkChange returned false on start (sid=${resp.sessionId})")
+                }
             }
             promoteToForeground(
                 contentText = getString(R.string.notif_running),
@@ -1108,7 +1120,13 @@ class BootfiVpnService : VpnService() {
                     lockdown = isLockdownEnabled,
                 )
                 stopSessionInternal(revokedBySystem = false, stopServiceAfter = false)
-                startSessionInternal(commandSeq.incrementAndGet(), readyProfile, secJson, isReconfigure = true)
+                startSessionInternal(
+                    commandSeq.incrementAndGet(),
+                    readyProfile,
+                    secJson,
+                    isReconfigure = true,
+                    canonicalProfileForRollback = readyProfileRaw,
+                )
             }
         }
         return true
@@ -1128,7 +1146,9 @@ class BootfiVpnService : VpnService() {
             handleReloadCommand()
         } else {
             val net = networkMonitor?.state?.value ?: return
-            NativeEngine.nativeNotifyNetworkChange(sid, BootfiJson.encodeToString(net))
+            if (!NativeEngine.nativeNotifyNetworkChange(sid, BootfiJson.encodeToString(net))) {
+                android.util.Log.w("BootfiVpnService", "nativeNotifyNetworkChange returned false on reconcile (sid=$sid)")
+            }
             refreshDiagnostics()
         }
     }
@@ -1324,7 +1344,9 @@ class BootfiVpnService : VpnService() {
                 dispatchScheduler(SchedulerEvent.Invalidate("network_changed"))
             }
         }
-        NativeEngine.nativeNotifyNetworkChange(sid, BootfiJson.encodeToString(dto))
+        if (!NativeEngine.nativeNotifyNetworkChange(sid, BootfiJson.encodeToString(dto))) {
+            android.util.Log.w("BootfiVpnService", "nativeNotifyNetworkChange returned false on network change (sid=$sid)")
+        }
         refreshDiagnostics()
         commandChannel.trySend(VpnCommand.NetworkTunReconcile(commandSeq.incrementAndGet()))
         networkSettleJob = serviceScope.launch {

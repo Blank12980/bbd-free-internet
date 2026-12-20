@@ -1936,4 +1936,89 @@ class BootfiUnitTests {
         assertTrue(waterJson.contains("\"abi_mode\":\"water_v1\""))
         assertEquals(waterV1, BootfiJson.decodeFromString(NodeKind.serializer(), waterJson))
     }
+
+    @Test
+    fun wave6_bugHunt_androidHardeningRegressions() {
+        // BUG-032: isolateImportedSecretRefs must rewrite s3SecretKeyRef and vlessUuidRef.
+        val prof = ProfileConfig(
+            nodes = listOf(
+                NodeConfig(
+                    id = "xd1",
+                    name = "XD",
+                    enabled = true,
+                    priority = 10,
+                    kind = NodeKind.XdriveRelay(
+                        putUrlTemplate = "https://s3.example.com/up/{slot}",
+                        getUrlTemplate = "https://s3.example.com/dn/{slot}",
+                        authTokenRef = "local_tok",
+                        s3SecretKeyRef = "local_s3",
+                    ),
+                ),
+                NodeConfig(
+                    id = "pp1",
+                    name = "PP",
+                    enabled = false,
+                    priority = 20,
+                    kind = NodeKind.ProxyPool(
+                        sourceUrl = "https://pool.example.com/list",
+                        authTokenRef = "local_ptok",
+                        vlessUuidRef = "local_uuid",
+                    ),
+                ),
+            ),
+        )
+        val isolated = org.bootfi.android.data.ProfileSchemaCodec.isolateImportedSecretRefs(prof)
+        val xdAfter = isolated.profile.nodes[0].kind as NodeKind.XdriveRelay
+        val ppAfter = isolated.profile.nodes[1].kind as NodeKind.ProxyPool
+        assertTrue(org.bootfi.android.data.ProfileSchemaCodec.isUnboundImportRef(xdAfter.s3SecretKeyRef))
+        assertTrue(org.bootfi.android.data.ProfileSchemaCodec.isUnboundImportRef(ppAfter.vlessUuidRef))
+
+        // BUG-063: collectEnabledSecretRefs skips disabled node refs while collectSecretRefs keeps them.
+        assertEquals(setOf("local_tok", "local_s3"), ProfileSanitizer.collectEnabledSecretRefs(prof))
+        assertEquals(setOf("local_tok", "local_s3", "local_ptok", "local_uuid"), ProfileSanitizer.collectSecretRefs(prof))
+
+        // BUG-053 / BUG-071: AmneziaWgConfig.validate rejects s1+84==s3, s2+28==s3, and oversized CPS.
+        val badS3 = NodeKind.AmneziaWgConfig(s1 = 10, s2 = 20, s3 = 94)
+        assertTrue(badS3.validate()?.contains("S3") == true)
+        val badS3b = NodeKind.AmneziaWgConfig(s1 = 10, s2 = 20, s3 = 48)
+        assertTrue(badS3b.validate()?.contains("S3") == true)
+        val badCps = NodeKind.AmneziaWgConfig(i1 = "<r 1000><r 1000>")
+        assertTrue(badCps.validate()?.contains("1400") == true)
+
+        // BUG-067: ConfigParsers full userinfo, insecure=1 consent gate, explicit turn ?peer=, IPv6 strip.
+        val hy2 = ConfigParsers.parseProxyUri("hy2://u:p:w@edge.example.com:443?insecure=1#H").getOrThrow()
+        val hy2k = hy2.node.kind as NodeKind.Hysteria2
+        assertEquals("u:p:w", hy2.secrets[hy2k.passwordRef])
+        assertFalse(hy2k.insecure)
+        assertTrue(ConfigParsers.requiresInsecureTlsConsent(hy2))
+        val hy2Approved = ConfigParsers.withInsecureTlsApproved(hy2)
+        assertTrue((hy2Approved.node.kind as NodeKind.Hysteria2).insecure)
+        val at = ConfigParsers.parseProxyUri("anytls://user:sec@edge.example.com:443#A").getOrThrow()
+        val atk = at.node.kind as NodeKind.AnyTls
+        assertEquals("user:sec", at.secrets[atk.passwordRef])
+        assertTrue(ConfigParsers.parseProxyUri("turn://u:p@turn.example.com:3478").isFailure)
+        val v6 = ConfigParsers.parseProxyUri("socks5://[2001:db8::1]:1080").getOrThrow()
+        assertEquals("2001:db8::1", (v6.node.kind as NodeKind.Socks5).host)
+
+        // BUG-069: PolicyStrictnessGuard flags Hysteria2.insecure and allowInsecurePlaintextAuth relaxations.
+        val base = ProfileConfig(
+            nodes = listOf(
+                NodeConfig(
+                    id = "h1",
+                    name = "H",
+                    enabled = true,
+                    priority = 10,
+                    kind = NodeKind.Hysteria2(host = "h.example.com", port = 443, passwordRef = "pw", insecure = false),
+                ),
+            ),
+        )
+        val relaxed = base.copy(
+            nodes = listOf(
+                base.nodes[0].copy(
+                    kind = (base.nodes[0].kind as NodeKind.Hysteria2).copy(insecure = true),
+                ),
+            ),
+        )
+        assertTrue(org.bootfi.android.data.PolicyStrictnessGuard.hasAnyRelaxation(relaxed, base))
+    }
 }

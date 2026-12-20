@@ -31,7 +31,7 @@ use sha2::{Digest, Sha256};
 use socket2::{Domain, Protocol, Socket, Type};
 use std::collections::VecDeque;
 use std::io::{self, Read as _, Write as _};
-use std::net::{IpAddr, SocketAddr, TcpStream as StdTcpStream, ToSocketAddrs};
+use std::net::{IpAddr, SocketAddr, TcpStream as StdTcpStream};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
@@ -69,9 +69,24 @@ struct WaterV1HostState {
     upstream_addrs: Vec<SocketAddr>,
     protector: Arc<dyn SocketProtector>,
     timeout: Duration,
+    deadline: Instant,
     stream: Option<StdTcpStream>,
     dialed: bool,
     rng: SystemRandom,
+}
+
+fn check_deadline_and_consume_fuel(caller: &mut Caller<'_, WaterV1HostState>, cost: u64) -> bool {
+    if Instant::now() >= caller.data().deadline {
+        return false;
+    }
+    let Ok(rem) = caller.get_fuel() else {
+        return false;
+    };
+    if rem < cost {
+        let _ = caller.set_fuel(0);
+        return false;
+    }
+    caller.set_fuel(rem - cost).is_ok()
 }
 
 /// Parses and SSRF-validates a `WaterV1` upstream endpoint (`wss://`, `https://`, or `tcp://`).
@@ -173,12 +188,21 @@ fn register_water_v1_imports(linker: &mut Linker<WaterV1HostState>) -> Result<()
             "water",
             "dial_upstream",
             |mut caller: Caller<'_, WaterV1HostState>| -> i32 {
+                if !check_deadline_and_consume_fuel(&mut caller, 10_000) {
+                    return -1;
+                }
                 let state = caller.data_mut();
                 if state.dialed {
                     return -1;
                 }
                 state.dialed = true;
-                let timeout = state.timeout;
+                let rem_timeout = state
+                    .deadline
+                    .saturating_duration_since(Instant::now())
+                    .min(state.timeout);
+                if rem_timeout.is_zero() {
+                    return -1;
+                }
                 let addrs = state.upstream_addrs.clone();
                 let protector = Arc::clone(&state.protector);
                 for addr in addrs {
@@ -194,11 +218,11 @@ fn register_water_v1_imports(linker: &mut Linker<WaterV1HostState>) -> Result<()
                     if protect_std_socket(&sock, protector.as_ref()).is_err() {
                         continue;
                     }
-                    if sock.connect_timeout(&addr.into(), timeout).is_ok() {
+                    if sock.connect_timeout(&addr.into(), rem_timeout).is_ok() {
                         let stream: StdTcpStream = sock.into();
                         let _ = stream.set_nodelay(true);
-                        let _ = stream.set_read_timeout(Some(timeout));
-                        let _ = stream.set_write_timeout(Some(timeout));
+                        let _ = stream.set_read_timeout(Some(rem_timeout));
+                        let _ = stream.set_write_timeout(Some(rem_timeout));
                         caller.data_mut().stream = Some(stream);
                         return WATER_UPSTREAM_HANDLE;
                     }
@@ -220,8 +244,18 @@ fn register_water_v1_imports(linker: &mut Linker<WaterV1HostState>) -> Result<()
                 if n > WATER_MAX_IO_BYTES {
                     return -1;
                 }
+                if !check_deadline_and_consume_fuel(&mut caller, 1_000 + (n as u64)) {
+                    return -1;
+                }
                 if n == 0 {
                     return 0;
+                }
+                let rem = caller
+                    .data()
+                    .deadline
+                    .saturating_duration_since(Instant::now());
+                if rem.is_zero() {
+                    return -1;
                 }
                 let Some(Extern::Memory(mem)) = caller.get_export("memory") else {
                     return -1;
@@ -233,6 +267,7 @@ fn register_water_v1_imports(linker: &mut Linker<WaterV1HostState>) -> Result<()
                 let Some(stream) = caller.data_mut().stream.as_mut() else {
                     return -1;
                 };
+                let _ = stream.set_write_timeout(Some(rem));
                 match stream.write(&buf) {
                     Ok(written) => written as i32,
                     Err(_) => -1,
@@ -250,8 +285,18 @@ fn register_water_v1_imports(linker: &mut Linker<WaterV1HostState>) -> Result<()
                     return -1;
                 }
                 let want = (cap as usize).min(WATER_MAX_IO_BYTES);
+                if !check_deadline_and_consume_fuel(&mut caller, 1_000 + (want as u64)) {
+                    return -1;
+                }
                 if want == 0 {
                     return 0;
+                }
+                let rem = caller
+                    .data()
+                    .deadline
+                    .saturating_duration_since(Instant::now());
+                if rem.is_zero() {
+                    return -1;
                 }
                 let Some(Extern::Memory(mem)) = caller.get_export("memory") else {
                     return -1;
@@ -261,6 +306,7 @@ fn register_water_v1_imports(linker: &mut Linker<WaterV1HostState>) -> Result<()
                     let Some(stream) = caller.data_mut().stream.as_mut() else {
                         return -1;
                     };
+                    let _ = stream.set_read_timeout(Some(rem));
                     match stream.read(&mut buf) {
                         Ok(n) => n,
                         Err(_) => return -1,
@@ -281,8 +327,17 @@ fn register_water_v1_imports(linker: &mut Linker<WaterV1HostState>) -> Result<()
         .func_wrap(
             "water",
             "sleep_ms",
-            |_caller: Caller<'_, WaterV1HostState>, ms: i32| -> i32 {
-                let clamped = ms.clamp(0, WATER_MAX_SLEEP_MS) as u64;
+            |mut caller: Caller<'_, WaterV1HostState>, ms: i32| -> i32 {
+                let rem_ms = caller
+                    .data()
+                    .deadline
+                    .saturating_duration_since(Instant::now())
+                    .as_millis() as u64;
+                let clamped = (ms.clamp(0, WATER_MAX_SLEEP_MS) as u64).min(rem_ms);
+                let fuel_cost = 1_000 + clamped.saturating_mul(1_000);
+                if !check_deadline_and_consume_fuel(&mut caller, fuel_cost) {
+                    return -1;
+                }
                 if clamped > 0 {
                     std::thread::sleep(Duration::from_millis(clamped));
                 }
@@ -346,49 +401,58 @@ async fn execute_water_v1_exchange_inner(
             "execute_water_v1_exchange requires abi_mode = water_v1".to_string(),
         ));
     }
+    if payload.len() > SCRATCH_IN_CAP {
+        return Err(TransportError::InvalidConfig(format!(
+            "WaterV1 payload length {} exceeds SCRATCH_IN_CAP ({SCRATCH_IN_CAP})",
+            payload.len()
+        )));
+    }
     let verified = verify_signed_wasm_module(cfg)?;
     let (host, port) = parse_water_upstream_inner(&cfg.upstream_url, allow_loopback_for_test)?;
     let max_mem = cfg.max_memory_bytes;
     let fuel_cap = cfg.fuel_per_call.clamp(10_000, 50_000_000);
     let allow_ipv6 = cfg.allow_ipv6;
 
+    // Resolve upstream asynchronously via protected DoH before entering spawn_blocking.
+    let upstream_addrs: Vec<SocketAddr> = if let Ok(ip) = host.parse::<IpAddr>() {
+        if is_private_or_lan_ip(ip) && !(allow_loopback_for_test && ip.is_loopback()) {
+            return Err(TransportError::InvalidConfig(format!(
+                "WaterV1 upstream IP {ip} is private/LAN and blocked"
+            )));
+        }
+        if !allow_ipv6 && ip.is_ipv6() {
+            return Err(TransportError::InvalidConfig(
+                "WaterV1 IPv6 disabled".to_string(),
+            ));
+        }
+        vec![SocketAddr::new(ip, port)]
+    } else {
+        crate::wss_relay::resolve_relay_addrs(&host, port, allow_ipv6, timeout, protector.as_ref())
+            .await?
+    };
+    if upstream_addrs.is_empty() {
+        return Err(TransportError::InvalidConfig(
+            "WaterV1 upstream resolved to zero usable addresses".to_string(),
+        ));
+    }
+    let deadline = Instant::now() + timeout;
+
     tokio::task::spawn_blocking(move || -> Result<Vec<u8>, TransportError> {
         let mem_limit = (max_mem as usize).clamp(MIN_LINEAR_MEMORY_BYTES, 16 * 1024 * 1024);
         let mut wasm_cfg = WasmConfig::default();
         wasm_cfg.consume_fuel(true);
+        wasm_cfg.wasm_multi_memory(false);
         let engine = Engine::new(&wasm_cfg);
         let module = Module::new(&engine, &verified.wasm_bytes)
             .map_err(|e| TransportError::InvalidConfig(format!("WASM compile failed: {e}")))?;
-        // Enforce capability allowlist strictly BEFORE resolving upstream DNS.
+        // Enforce capability allowlist strictly BEFORE instantiating.
         validate_water_v1_imports(&module)?;
-
-        let mut upstream_addrs = Vec::new();
-        for addr in (host.as_str(), port)
-            .to_socket_addrs()
-            .map_err(|e| TransportError::InvalidConfig(format!("resolve WaterV1 failed: {e}")))?
-        {
-            if !allow_ipv6 && addr.is_ipv6() {
-                continue;
-            }
-            if is_private_or_lan_ip(addr.ip())
-                && !(allow_loopback_for_test && addr.ip().is_loopback())
-            {
-                return Err(TransportError::InvalidConfig(format!(
-                    "WaterV1 resolved private/LAN address {}",
-                    addr.ip()
-                )));
-            }
-            upstream_addrs.push(addr);
-        }
-        if upstream_addrs.is_empty() {
-            return Err(TransportError::InvalidConfig(
-                "WaterV1 upstream resolved to zero usable addresses".to_string(),
-            ));
-        }
 
         let limits = StoreLimitsBuilder::new()
             .memory_size(mem_limit)
+            .memories(1)
             .tables(2)
+            .table_elements(4096)
             .instances(1)
             .build();
         let state = WaterV1HostState {
@@ -396,6 +460,7 @@ async fn execute_water_v1_exchange_inner(
             upstream_addrs,
             protector,
             timeout,
+            deadline,
             stream: None,
             dialed: false,
             rng: SystemRandom::new(),
@@ -550,6 +615,7 @@ impl WasmStreamTransform {
 
         let mut wasm_cfg = WasmConfig::default();
         wasm_cfg.consume_fuel(true);
+        wasm_cfg.wasm_multi_memory(false);
         let engine = Engine::new(&wasm_cfg);
         let module = Module::new(&engine, &verified.wasm_bytes)
             .map_err(|e| TransportError::InvalidConfig(format!("WASM compile failed: {e}")))?;
@@ -563,7 +629,9 @@ impl WasmStreamTransform {
 
         let limits = StoreLimitsBuilder::new()
             .memory_size(mem_limit)
+            .memories(1)
             .tables(2)
+            .table_elements(4096)
             .instances(1)
             .build();
         let mut store = Store::new(&engine, WasmHostState { limits });
@@ -670,10 +738,11 @@ impl WasmStreamTransform {
     }
 }
 
-/// Async stream wrapper applying a sandboxed signed `.wasm` transform on both directions.
+/// Async stream wrapper applying a sandboxed signed `.wasm` transform on both directions
+/// (or acting as a passthrough wrapper when backed by a `WaterV1` exchange bridge).
 pub struct WasmTransportStream<S> {
     inner: S,
-    transform: Arc<Mutex<WasmStreamTransform>>,
+    transform: Option<Arc<Mutex<WasmStreamTransform>>>,
     read_plain_buf: VecDeque<u8>,
     write_wire_buf: Vec<u8>,
     write_wire_pos: usize,
@@ -684,7 +753,18 @@ impl<S> WasmTransportStream<S> {
     pub fn new(inner: S, transform: WasmStreamTransform) -> Self {
         Self {
             inner,
-            transform: Arc::new(Mutex::new(transform)),
+            transform: Some(Arc::new(Mutex::new(transform))),
+            read_plain_buf: VecDeque::new(),
+            write_wire_buf: Vec::new(),
+            write_wire_pos: 0,
+            pending_app_bytes: 0,
+        }
+    }
+
+    pub fn passthrough(inner: S) -> Self {
+        Self {
+            inner,
+            transform: None,
             read_plain_buf: VecDeque::new(),
             write_wire_buf: Vec::new(),
             write_wire_pos: 0,
@@ -741,27 +821,36 @@ where
         }
 
         let mut raw = [0u8; 8192];
-        let mut raw_buf = ReadBuf::new(&mut raw);
-        match Pin::new(&mut self.inner).poll_read(cx, &mut raw_buf) {
-            Poll::Pending => Poll::Pending,
-            Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
-            Poll::Ready(Ok(())) => {
-                let filled = raw_buf.filled();
-                if filled.is_empty() {
+        loop {
+            let mut raw_buf = ReadBuf::new(&mut raw);
+            match Pin::new(&mut self.inner).poll_read(cx, &mut raw_buf) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Ready(Ok(())) => {
+                    let filled = raw_buf.filled();
+                    if filled.is_empty() {
+                        return Poll::Ready(Ok(()));
+                    }
+                    let decoded = if let Some(ref tr) = self.transform {
+                        tr.lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .transform_inbound(filled)
+                            .map_err(|e| {
+                                io::Error::new(io::ErrorKind::InvalidData, e.to_string())
+                            })?
+                    } else {
+                        filled.to_vec()
+                    };
+                    if decoded.is_empty() {
+                        continue;
+                    }
+                    let take = buf.remaining().min(decoded.len());
+                    buf.put_slice(&decoded[..take]);
+                    if take < decoded.len() {
+                        self.read_plain_buf.extend(&decoded[take..]);
+                    }
                     return Poll::Ready(Ok(()));
                 }
-                let decoded = self
-                    .transform
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .transform_inbound(filled)
-                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
-                let take = buf.remaining().min(decoded.len());
-                buf.put_slice(&decoded[..take]);
-                if take < decoded.len() {
-                    self.read_plain_buf.extend(&decoded[take..]);
-                }
-                Poll::Ready(Ok(()))
             }
         }
     }
@@ -780,27 +869,39 @@ where
             match self.flush_wire_buf(cx) {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                Poll::Ready(Ok(())) => {}
+                Poll::Ready(Ok(())) => {
+                    if self.pending_app_bytes > 0 {
+                        let done = self.pending_app_bytes;
+                        self.pending_app_bytes = 0;
+                        return Poll::Ready(Ok(done));
+                    }
+                }
             }
+        } else if self.pending_app_bytes > 0 {
+            let done = self.pending_app_bytes;
+            self.pending_app_bytes = 0;
+            return Poll::Ready(Ok(done));
         }
         if buf.is_empty() {
             return Poll::Ready(Ok(0));
         }
         let take = buf.len().min(SCRATCH_IN_CAP);
-        let encoded = self
-            .transform
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .transform_outbound(&buf[..take])
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+        let encoded = if let Some(ref tr) = self.transform {
+            tr.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .transform_outbound(&buf[..take])
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?
+        } else {
+            buf[..take].to_vec()
+        };
         self.write_wire_buf = encoded;
         self.write_wire_pos = 0;
-        self.pending_app_bytes = take;
         match self.flush_wire_buf(cx) {
-            Poll::Pending | Poll::Ready(Ok(())) => {
-                self.pending_app_bytes = 0;
-                Poll::Ready(Ok(take))
+            Poll::Pending => {
+                self.pending_app_bytes = take;
+                Poll::Pending
             }
+            Poll::Ready(Ok(())) => Poll::Ready(Ok(take)),
             Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
         }
     }
@@ -822,6 +923,116 @@ where
         }
         Pin::new(&mut self.inner).poll_shutdown(cx)
     }
+}
+
+/// Same as `connect_wasm_transport_with_options`, accepting an `Arc<dyn SocketProtector>`
+/// so `WasmAbiMode::WaterV1` can also run as a live streaming duplex bridge.
+#[allow(clippy::too_many_arguments)]
+pub async fn connect_wasm_transport_with_arc(
+    cfg: &WasmTransportConfig,
+    target_host: &str,
+    target_port: u16,
+    auth_token: Option<&str>,
+    tls_profile: &TlsClientProfile,
+    compat: &LocalCompatProfile,
+    edge_override: Option<SocketAddr>,
+    outer_desync_override: Option<crate::local_compat::DesyncStrategy>,
+    allow_cf_edge_discovery: bool,
+    allow_outer_desync_cascade: bool,
+    timeout: Duration,
+    protector: Arc<dyn SocketProtector>,
+) -> Result<(WasmTransportStream<BoxedAsyncStream>, RelayConnectMeta), TransportError> {
+    if cfg.abi_mode == WasmAbiMode::WaterV1 {
+        let verified = verify_signed_wasm_module(cfg)?;
+        let (host, port) = parse_and_validate_water_upstream(&cfg.upstream_url)?;
+        let addrs = if let Ok(ip) = host.parse::<IpAddr>() {
+            if is_private_or_lan_ip(ip) {
+                return Err(TransportError::InvalidConfig(format!(
+                    "WaterV1 upstream IP {ip} is private/LAN and blocked"
+                )));
+            }
+            vec![SocketAddr::new(ip, port)]
+        } else {
+            crate::wss_relay::resolve_public_host_protected(
+                &host,
+                port,
+                cfg.allow_ipv6,
+                timeout,
+                protector.as_ref(),
+            )
+            .await?
+        };
+        let connected_addr = addrs.into_iter().next().ok_or_else(|| {
+            TransportError::InvalidConfig("WaterV1 upstream resolved to no addresses".to_string())
+        })?;
+        tokio::task::spawn_blocking(move || -> Result<(), TransportError> {
+            let mut wasm_cfg = WasmConfig::default();
+            wasm_cfg.consume_fuel(true);
+            wasm_cfg.wasm_multi_memory(false);
+            let engine = Engine::new(&wasm_cfg);
+            let module = Module::new(&engine, &verified.wasm_bytes)
+                .map_err(|e| TransportError::InvalidConfig(format!("WASM compile failed: {e}")))?;
+            validate_water_v1_imports(&module)
+        })
+        .await
+        .map_err(|e| TransportError::Protocol(format!("WaterV1 validate join failed: {e}")))??;
+
+        let (client_io, mut bridge_io) = tokio::io::duplex(65_536);
+        let cfg_c = cfg.clone();
+        let prot_c = Arc::clone(&protector);
+        tokio::spawn(async move {
+            let mut buf = vec![0u8; SCRATCH_IN_CAP.min(16_384)];
+            loop {
+                match bridge_io.read(&mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        match execute_water_v1_exchange(
+                            &cfg_c,
+                            buf[..n].to_vec(),
+                            timeout,
+                            Arc::clone(&prot_c),
+                        )
+                        .await
+                        {
+                            Ok(reply) if !reply.is_empty() => {
+                                if bridge_io.write_all(&reply).await.is_err() {
+                                    break;
+                                }
+                                if bridge_io.flush().await.is_err() {
+                                    break;
+                                }
+                            }
+                            Ok(_) => {}
+                            Err(_) => break,
+                        }
+                    }
+                }
+            }
+        });
+        let meta = RelayConnectMeta {
+            connected_addr,
+            used_outer_desync: None,
+            used_edge_override: false,
+            used_cf_clean_edge: false,
+        };
+        let boxed: BoxedAsyncStream = Box::new(client_io);
+        return Ok((WasmTransportStream::passthrough(boxed), meta));
+    }
+    connect_wasm_transport_with_options(
+        cfg,
+        target_host,
+        target_port,
+        auth_token,
+        tls_profile,
+        compat,
+        edge_override,
+        outer_desync_override,
+        allow_cf_edge_discovery,
+        allow_outer_desync_cascade,
+        timeout,
+        protector.as_ref(),
+    )
+    .await
 }
 
 /// Verifies the Ed25519 signature, instantiates the sandboxed `.wasm` transform, and wraps a
@@ -848,8 +1059,13 @@ pub async fn connect_wasm_transport_with_options(
             "WaterV1 ABI requires execute_water_v1_exchange".to_string(),
         ));
     }
-    let transform =
-        WasmStreamTransform::instantiate(&verified, cfg.max_memory_bytes, cfg.fuel_per_call)?;
+    let max_mem = cfg.max_memory_bytes;
+    let fuel = cfg.fuel_per_call;
+    let transform = tokio::task::spawn_blocking(move || {
+        WasmStreamTransform::instantiate(&verified, max_mem, fuel)
+    })
+    .await
+    .map_err(|e| TransportError::Protocol(format!("WASM instantiate join failed: {e}")))??;
     let relay_cfg = WssRelayConfig {
         url: cfg.upstream_url.clone(),
         backup_urls: Vec::new(),
@@ -886,6 +1102,29 @@ pub async fn probe_wasm_transport(
     protector: &dyn SocketProtector,
 ) -> Result<u32, TransportError> {
     let started = Instant::now();
+    if cfg.abi_mode == WasmAbiMode::WaterV1 {
+        let verified = verify_signed_wasm_module(cfg)?;
+        let (host, port) = parse_and_validate_water_upstream(&cfg.upstream_url)?;
+        let addrs = crate::wss_relay::resolve_public_host_protected(
+            &host,
+            port,
+            cfg.allow_ipv6,
+            timeout,
+            protector,
+        )
+        .await?;
+        let mut wasm_cfg = WasmConfig::default();
+        wasm_cfg.consume_fuel(true);
+        wasm_cfg.wasm_multi_memory(false);
+        let engine = Engine::new(&wasm_cfg);
+        let module = Module::new(&engine, &verified.wasm_bytes)
+            .map_err(|e| TransportError::InvalidConfig(format!("WASM compile failed: {e}")))?;
+        validate_water_v1_imports(&module)?;
+        if let Some(&addr) = addrs.first() {
+            let _ = crate::socket::connect_tcp_protected(addr, timeout, protector, true).await?;
+        }
+        return Ok(started.elapsed().as_millis() as u32);
+    }
     let stream = connect_wasm_transport_with_options(
         cfg,
         "example.com",

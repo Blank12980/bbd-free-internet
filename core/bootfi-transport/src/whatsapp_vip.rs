@@ -94,12 +94,24 @@ pub fn is_whatsapp_chat_host(host: &str) -> bool {
 /// Returns ordered fallback socket addresses for WhatsApp chat hosts, prioritizing port `5222`
 /// on `target_ip` (when `current_port != 5222`) followed by alternate-`/16` VIPs on ports `5222`/`443`.
 pub fn whatsapp_chat_fallback_addrs(target_ip: IpAddr, current_port: u16) -> Vec<SocketAddr> {
+    whatsapp_chat_fallback_addrs_with_family(target_ip, current_port, true)
+}
+
+/// Family-filtered variant of [`whatsapp_chat_fallback_addrs`].
+pub fn whatsapp_chat_fallback_addrs_with_family(
+    target_ip: IpAddr,
+    current_port: u16,
+    allow_ipv6: bool,
+) -> Vec<SocketAddr> {
     let mut addrs = Vec::with_capacity(10);
-    if current_port != 5222 && !is_private_or_lan_ip(target_ip) {
+    if current_port != 5222
+        && !is_private_or_lan_ip(target_ip)
+        && (allow_ipv6 || target_ip.is_ipv4())
+    {
         addrs.push(SocketAddr::new(target_ip, 5222));
     }
     for &ip in &STATIC_WA_MMX_FALLBACK_IPS {
-        if is_same_whatsapp_blocked_prefix(ip, target_ip) {
+        if (!allow_ipv6 && ip.is_ipv6()) || is_same_whatsapp_blocked_prefix(ip, target_ip) {
             continue;
         }
         let port = if current_port == 443 { 5222 } else { 443 };
@@ -109,7 +121,7 @@ pub fn whatsapp_chat_fallback_addrs(target_ip: IpAddr, current_port: u16) -> Vec
         }
     }
     for &ip in &STATIC_WA_MMX_FALLBACK_IPS {
-        if is_same_whatsapp_blocked_prefix(ip, target_ip) {
+        if (!allow_ipv6 && ip.is_ipv6()) || is_same_whatsapp_blocked_prefix(ip, target_ip) {
             continue;
         }
         let alt_port = if current_port == 443 { 443 } else { 5222 };
@@ -430,23 +442,56 @@ impl WhatsappVipFallbackCache {
         tcp_mss: Option<u16>,
         tcp_window_clamp: Option<u32>,
     ) -> Result<(TcpStream, IpAddr), TransportError> {
+        self.resolve_and_connect_with_family(
+            net_gen,
+            blocked_ip,
+            port,
+            true,
+            timeout,
+            protector,
+            tcp_mss,
+            tcp_window_clamp,
+        )
+        .await
+    }
+
+    /// Connects to a cached or freshly discovered reachable WhatsApp VIP honoring `allow_ipv6`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn resolve_and_connect_with_family(
+        &self,
+        net_gen: u64,
+        blocked_ip: IpAddr,
+        port: u16,
+        allow_ipv6: bool,
+        timeout: Duration,
+        protector: SharedProtector,
+        tcp_mss: Option<u16>,
+        tcp_window_clamp: Option<u32>,
+    ) -> Result<(TcpStream, IpAddr), TransportError> {
         if let Some(cached) = self.cached_ip(net_gen, blocked_ip) {
-            match connect_tcp_protected_with_opts(
-                SocketAddr::new(cached, port),
-                timeout,
-                protector.as_ref(),
-                true,
-                tcp_mss,
-                tcp_window_clamp,
-            )
-            .await
-            {
-                Ok(stream) => return Ok((stream, cached)),
-                Err(_) => self.invalidate_vip_ip(net_gen, cached),
+            if allow_ipv6 || cached.is_ipv4() {
+                match connect_tcp_protected_with_opts(
+                    SocketAddr::new(cached, port),
+                    timeout,
+                    protector.as_ref(),
+                    true,
+                    tcp_mss,
+                    tcp_window_clamp,
+                )
+                .await
+                {
+                    Ok(stream) => return Ok((stream, cached)),
+                    Err(_) => self.invalidate_vip_ip(net_gen, cached),
+                }
             }
         }
 
-        let pool = self.resolve_pool_cached(net_gen, timeout, &protector).await;
+        let pool = self
+            .resolve_pool_cached(net_gen, timeout, &protector)
+            .await
+            .into_iter()
+            .filter(|ip| allow_ipv6 || ip.is_ipv4())
+            .collect();
         let candidates = prioritize_distinct_prefix_ips(pool, &[blocked_ip], 4);
         if candidates.is_empty() {
             return Err(TransportError::Protocol(

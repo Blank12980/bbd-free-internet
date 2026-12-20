@@ -10,7 +10,7 @@ use rand::RngCore;
 use sha2::{Digest, Sha256};
 use std::collections::VecDeque;
 use std::io;
-use std::net::{IpAddr, SocketAddr};
+use std::net::SocketAddr;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
@@ -115,6 +115,8 @@ pub struct AnyTlsStream<S> {
     read_wire: Vec<u8>,
     write_wire: Vec<u8>,
     write_pos: usize,
+    pending_app_bytes: usize,
+    shutdown_sent: bool,
     eof: bool,
 }
 
@@ -127,6 +129,8 @@ impl<S> AnyTlsStream<S> {
             read_wire: Vec::new(),
             write_wire: Vec::new(),
             write_pos: 0,
+            pending_app_bytes: 0,
+            shutdown_sent: false,
             eof: false,
         }
     }
@@ -138,6 +142,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for AnyTlsStream<S> {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
+        if self.write_pos < self.write_wire.len() {
+            let _ = self.flush_pending(cx);
+        }
         if !self.read_plain.is_empty() {
             let take = buf.remaining().min(self.read_plain.len());
             let (h, t) = self.read_plain.as_slices();
@@ -185,9 +192,20 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for AnyTlsStream<S> {
                                 format!("AnyTLS alert: {msg}"),
                             )));
                         }
+                        CMD_SYN_ACK if sid == self.stream_id && !payload.is_empty() => {
+                            self.eof = true;
+                            let msg = String::from_utf8_lossy(&payload).into_owned();
+                            return Poll::Ready(Err(io::Error::new(
+                                io::ErrorKind::ConnectionRefused,
+                                format!("AnyTLS SYN_ACK error: {msg}"),
+                            )));
+                        }
                         CMD_HEART_REQUEST => {
-                            let pong = encode_frame(CMD_HEART_RESPONSE, sid, &[]);
-                            self.write_wire.extend_from_slice(&pong);
+                            if self.write_wire.len().saturating_add(7) <= 256 * 1024 {
+                                let pong = encode_frame(CMD_HEART_RESPONSE, sid, &[]);
+                                self.write_wire.extend_from_slice(&pong);
+                                let _ = self.flush_pending(cx);
+                            }
                         }
                         CMD_WASTE
                         | CMD_SETTINGS
@@ -249,8 +267,18 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for AnyTlsStream<S> {
             match self.flush_pending(cx) {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                Poll::Ready(Ok(())) => {}
+                Poll::Ready(Ok(())) => {
+                    if self.pending_app_bytes > 0 {
+                        let done = self.pending_app_bytes;
+                        self.pending_app_bytes = 0;
+                        return Poll::Ready(Ok(done));
+                    }
+                }
             }
+        } else if self.pending_app_bytes > 0 {
+            let done = self.pending_app_bytes;
+            self.pending_app_bytes = 0;
+            return Poll::Ready(Ok(done));
         }
         if buf.is_empty() {
             return Poll::Ready(Ok(0));
@@ -259,7 +287,11 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for AnyTlsStream<S> {
         self.write_wire = encode_frame(CMD_PSH, self.stream_id, &buf[..take]);
         self.write_pos = 0;
         match self.flush_pending(cx) {
-            Poll::Pending | Poll::Ready(Ok(())) => Poll::Ready(Ok(take)),
+            Poll::Pending => {
+                self.pending_app_bytes = take;
+                Poll::Pending
+            }
+            Poll::Ready(Ok(())) => Poll::Ready(Ok(take)),
             Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
         }
     }
@@ -279,17 +311,25 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for AnyTlsStream<S> {
             Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
             Poll::Ready(Ok(())) => {}
         }
-        let fin = encode_frame(CMD_FIN, self.stream_id, &[]);
-        self.write_wire = fin;
-        self.write_pos = 0;
-        let _ = self.flush_pending(cx);
+        if !self.shutdown_sent {
+            self.shutdown_sent = true;
+            let fin = encode_frame(CMD_FIN, self.stream_id, &[]);
+            self.write_wire = fin;
+            self.write_pos = 0;
+            match self.flush_pending(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Ready(Ok(())) => {}
+            }
+        }
         Pin::new(&mut self.io).poll_shutdown(cx)
     }
 }
 
-/// UDP-over-TCP (UoT) tunnel carried inside an AnyTLS v2 stream (`len_be16 || datagram`).
+/// UDP-over-TCP (UoT v2) tunnel carried inside an AnyTLS v2 stream (`len_be16 || datagram`).
 pub struct AnyTlsUdpTunnel<S> {
     stream: AnyTlsStream<S>,
+    incoming: bytes::BytesMut,
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin> AnyTlsUdpTunnel<S> {
@@ -309,13 +349,52 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AnyTlsUdpTunnel<S> {
     }
 
     pub async fn recv(&mut self) -> Result<Vec<u8>, TransportError> {
-        let mut hdr = [0u8; 2];
-        self.stream.read_exact(&mut hdr).await?;
-        let n = u16::from_be_bytes(hdr) as usize;
-        let mut out = vec![0u8; n];
-        self.stream.read_exact(&mut out).await?;
-        Ok(out)
+        use bytes::Buf as _;
+        loop {
+            if self.incoming.len() >= 2 {
+                let n = u16::from_be_bytes([self.incoming[0], self.incoming[1]]) as usize;
+                if self.incoming.len() >= 2 + n {
+                    self.incoming.advance(2);
+                    return Ok(self.incoming.split_to(n).to_vec());
+                }
+            }
+            let r = self.stream.read_buf(&mut self.incoming).await?;
+            if r == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "AnyTLS UDP tunnel closed",
+                )
+                .into());
+            }
+        }
     }
+}
+
+/// Encodes a sing-box UoT v2 connect address (`isConnect=0x01`, ATYP `0x00`=IPv4, `0x01`=IPv6, `0x02`=FQDN).
+fn encode_uot_v2_target(target: &ProxyTarget) -> Vec<u8> {
+    let mut out = Vec::with_capacity(32);
+    out.push(0x01); // isConnect = true
+    match target {
+        ProxyTarget::SocketAddr(SocketAddr::V4(v4)) => {
+            out.push(0x00);
+            out.extend_from_slice(&v4.ip().octets());
+            out.extend_from_slice(&v4.port().to_be_bytes());
+        }
+        ProxyTarget::SocketAddr(SocketAddr::V6(v6)) => {
+            out.push(0x01);
+            out.extend_from_slice(&v6.ip().octets());
+            out.extend_from_slice(&v6.port().to_be_bytes());
+        }
+        ProxyTarget::Domain { host, port } => {
+            let hb = host.as_bytes();
+            let take = hb.len().min(255);
+            out.push(0x02);
+            out.push(take as u8);
+            out.extend_from_slice(&hb[..take]);
+            out.extend_from_slice(&port.to_be_bytes());
+        }
+    }
+    out
 }
 
 async fn open_anytls_over_io<S: AsyncRead + AsyncWrite + Unpin>(
@@ -332,10 +411,15 @@ async fn open_anytls_over_io<S: AsyncRead + AsyncWrite + Unpin>(
     let settings = encode_frame(CMD_SETTINGS, 0, b"v=2\nclient=bootfi");
     let syn = encode_frame(CMD_SYN, stream_id, &[]);
     let dst = if udp_mode {
-        // UoT magic destination marker followed by real target address.
-        let mut b = vec![0x03, 19];
-        b.extend_from_slice(b"sp.v2.udp-over-tcp.");
-        b.extend_from_slice(&encode_socks_target(target));
+        // sing-box UoT v2 magic destination: domain "sp.v2.udp-over-tcp.arpa", port 0x0000,
+        // followed by UoT v2 request header (isConnect=1, ATYP 0x00/0x01/0x02).
+        const UOT_HOST: &[u8] = b"sp.v2.udp-over-tcp.arpa";
+        let mut b = Vec::with_capacity(2 + UOT_HOST.len() + 2 + 32);
+        b.push(0x03);
+        b.push(UOT_HOST.len() as u8);
+        b.extend_from_slice(UOT_HOST);
+        b.extend_from_slice(&[0x00, 0x00]); // port 0
+        b.extend_from_slice(&encode_uot_v2_target(target));
         b
     } else {
         encode_socks_target(target)
@@ -359,21 +443,15 @@ async fn resolve_anytls_addr(
     port: u16,
     allow_ipv6: bool,
     timeout: Duration,
+    protector: &dyn SocketProtector,
 ) -> Result<SocketAddr, TransportError> {
-    if let Ok(ip) = host.trim().parse::<IpAddr>() {
-        return Ok(SocketAddr::new(ip, port));
-    }
-    let addrs = tokio::time::timeout(timeout, tokio::net::lookup_host((host.trim(), port)))
-        .await
-        .map_err(|_| TransportError::Timeout("AnyTLS DNS lookup timed out".to_string()))??;
-    for sa in addrs {
-        if sa.is_ipv4() || allow_ipv6 {
-            return Ok(sa);
-        }
-    }
-    Err(TransportError::Protocol(
-        "AnyTLS host resolved to no usable address".to_string(),
-    ))
+    crate::wss_relay::resolve_public_host_protected(host, port, allow_ipv6, timeout, protector)
+        .await?
+        .into_iter()
+        .next()
+        .ok_or_else(|| {
+            TransportError::Protocol("AnyTLS host resolved to no usable address".to_string())
+        })
 }
 
 /// Connects a TCP stream over AnyTLS v2.
@@ -385,7 +463,7 @@ pub async fn connect_anytls_tcp(
     timeout: Duration,
     protector: &dyn SocketProtector,
 ) -> Result<AnyTlsStream<crate::wss_relay::BoxedAsyncStream>, TransportError> {
-    let addr = resolve_anytls_addr(&cfg.host, cfg.port, cfg.allow_ipv6, timeout).await?;
+    let addr = resolve_anytls_addr(&cfg.host, cfg.port, cfg.allow_ipv6, timeout, protector).await?;
     let sni = if cfg.sni.trim().is_empty() {
         cfg.host.trim()
     } else {
@@ -416,7 +494,7 @@ pub async fn connect_anytls_udp(
     if !cfg.udp_enabled {
         return Err(TransportError::UdpUnsupported);
     }
-    let addr = resolve_anytls_addr(&cfg.host, cfg.port, cfg.allow_ipv6, timeout).await?;
+    let addr = resolve_anytls_addr(&cfg.host, cfg.port, cfg.allow_ipv6, timeout, protector).await?;
     let sni = if cfg.sni.trim().is_empty() {
         cfg.host.trim()
     } else {
@@ -433,10 +511,13 @@ pub async fn connect_anytls_udp(
         timeout,
     )
     .await?;
-    Ok(AnyTlsUdpTunnel { stream })
+    Ok(AnyTlsUdpTunnel {
+        stream,
+        incoming: bytes::BytesMut::with_capacity(2048),
+    })
 }
 
-/// Probes an AnyTLS node via TCP tunnel to `example.com:443`.
+/// Probes an AnyTLS node via end-to-end TLS + HTTP probe to `example.com:443`.
 pub async fn probe_anytls(
     cfg: &AnyTlsConfig,
     password: &str,
@@ -449,16 +530,22 @@ pub async fn probe_anytls(
         host: "example.com".to_string(),
         port: 443,
     };
-    let mut s = connect_anytls_tcp(cfg, password, &target, tls_profile, timeout, protector).await?;
-    s.write_all(b"HEAD / HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n")
-        .await?;
+    let raw = connect_anytls_tcp(cfg, password, &target, tls_profile, timeout, protector).await?;
+    let mut tls = connect_tls_stream(raw, "example.com", tls_profile, timeout).await?;
+    tokio::time::timeout(timeout, async {
+        tls.write_all(b"HEAD / HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n")
+            .await?;
+        tls.flush().await
+    })
+    .await
+    .map_err(|_| TransportError::Timeout("AnyTLS probe write timed out".to_string()))??;
     let mut buf = [0u8; 32];
-    let n = tokio::time::timeout(timeout, s.read(&mut buf))
+    let n = tokio::time::timeout(timeout, tls.read(&mut buf))
         .await
         .map_err(|_| TransportError::Timeout("AnyTLS probe timed out".to_string()))??;
-    if n == 0 {
+    if n == 0 || !buf[..n].starts_with(b"HTTP/") {
         return Err(TransportError::Protocol(
-            "AnyTLS probe returned EOF".to_string(),
+            "AnyTLS probe returned invalid HTTP response".to_string(),
         ));
     }
     Ok(started.elapsed().as_millis() as u32)

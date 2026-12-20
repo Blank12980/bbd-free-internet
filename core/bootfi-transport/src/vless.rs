@@ -204,6 +204,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for VlessStream<S> {
 /// UDP-over-VLESS session (`u16_be len || payload` framing over a `VlessStream`).
 pub struct VlessUdpTunnel<S> {
     stream: VlessStream<S>,
+    incoming: bytes::BytesMut,
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin> VlessUdpTunnel<S> {
@@ -223,23 +224,34 @@ impl<S: AsyncRead + AsyncWrite + Unpin> VlessUdpTunnel<S> {
     }
 
     pub async fn recv(&mut self) -> Result<Vec<u8>, TransportError> {
-        let mut len_buf = [0u8; 2];
-        self.stream.read_exact(&mut len_buf).await?;
-        let n = u16::from_be_bytes(len_buf) as usize;
-        let mut out = vec![0u8; n];
-        if n > 0 {
-            self.stream.read_exact(&mut out).await?;
+        use bytes::Buf as _;
+        loop {
+            if self.incoming.len() >= 2 {
+                let n = u16::from_be_bytes([self.incoming[0], self.incoming[1]]) as usize;
+                if self.incoming.len() >= 2 + n {
+                    self.incoming.advance(2);
+                    let pkt = self.incoming.split_to(n).to_vec();
+                    return Ok(pkt);
+                }
+            }
+            let r = self.stream.read_buf(&mut self.incoming).await?;
+            if r == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "VLESS UDP tunnel closed",
+                )
+                .into());
+            }
         }
-        Ok(out)
     }
 }
 
-fn encode_ws_masked_binary(payload: &[u8]) -> Vec<u8> {
+fn encode_ws_masked_frame(opcode: u8, payload: &[u8]) -> Vec<u8> {
     let mut mask = [0u8; 4];
     rand::thread_rng().fill_bytes(&mut mask);
     let len = payload.len();
     let mut out = Vec::with_capacity(14 + len);
-    out.push(0x82); // FIN + binary opcode
+    out.push(0x80 | (opcode & 0x0f));
     if len <= 125 {
         out.push(0x80 | (len as u8));
     } else if len <= 65_535 {
@@ -256,6 +268,10 @@ fn encode_ws_masked_binary(payload: &[u8]) -> Vec<u8> {
     out
 }
 
+fn encode_ws_masked_binary(payload: &[u8]) -> Vec<u8> {
+    encode_ws_masked_frame(0x2, payload)
+}
+
 /// Minimal RFC 6455 binary WebSocket wrapper for `VLESS-over-WS` (EdgeTunnel/CFnew compatible).
 struct SimpleWsStream<S> {
     io: S,
@@ -263,6 +279,7 @@ struct SimpleWsStream<S> {
     read_plain: VecDeque<u8>,
     write_wire: Vec<u8>,
     write_pos: usize,
+    pending_app_bytes: usize,
     eof: bool,
 }
 
@@ -274,17 +291,21 @@ impl<S> SimpleWsStream<S> {
             read_plain: VecDeque::new(),
             write_wire: Vec::new(),
             write_pos: 0,
+            pending_app_bytes: 0,
             eof: false,
         }
     }
 }
 
-impl<S: AsyncRead + Unpin> AsyncRead for SimpleWsStream<S> {
+impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for SimpleWsStream<S> {
     fn poll_read(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
+        if self.write_pos < self.write_wire.len() {
+            let _ = self.flush_ws(cx);
+        }
         if !self.read_plain.is_empty() {
             let take = buf.remaining().min(self.read_plain.len());
             let (h, t) = self.read_plain.as_slices();
@@ -362,6 +383,14 @@ impl<S: AsyncRead + Unpin> AsyncRead for SimpleWsStream<S> {
                         self.eof = true;
                         return Poll::Ready(Ok(()));
                     }
+                    if opcode == 0x9 {
+                        let pong = encode_ws_masked_frame(0xA, &payload);
+                        if self.write_wire.len().saturating_add(pong.len()) <= 256 * 1024 {
+                            self.write_wire.extend_from_slice(&pong);
+                            let _ = self.flush_ws(cx);
+                        }
+                        continue;
+                    }
                     if matches!(opcode, 0x0..=0x2) && !payload.is_empty() {
                         let take = buf.remaining().min(payload.len());
                         buf.put_slice(&payload[..take]);
@@ -422,8 +451,18 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for SimpleWsStream<S> {
             match self.flush_ws(cx) {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                Poll::Ready(Ok(())) => {}
+                Poll::Ready(Ok(())) => {
+                    if self.pending_app_bytes > 0 {
+                        let done = self.pending_app_bytes;
+                        self.pending_app_bytes = 0;
+                        return Poll::Ready(Ok(done));
+                    }
+                }
             }
+        } else if self.pending_app_bytes > 0 {
+            let done = self.pending_app_bytes;
+            self.pending_app_bytes = 0;
+            return Poll::Ready(Ok(done));
         }
         if buf.is_empty() {
             return Poll::Ready(Ok(0));
@@ -432,7 +471,11 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for SimpleWsStream<S> {
         self.write_wire = encode_ws_masked_binary(&buf[..take]);
         self.write_pos = 0;
         match self.flush_ws(cx) {
-            Poll::Pending | Poll::Ready(Ok(())) => Poll::Ready(Ok(take)),
+            Poll::Pending => {
+                self.pending_app_bytes = take;
+                Poll::Pending
+            }
+            Poll::Ready(Ok(())) => Poll::Ready(Ok(take)),
             Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
         }
     }
@@ -467,7 +510,7 @@ type ReservePermitFut = Pin<
 struct H2DuplexStream {
     rx: mpsc::Receiver<io::Result<Vec<u8>>>,
     read_buf: VecDeque<u8>,
-    tx: mpsc::Sender<Vec<u8>>,
+    tx: Option<mpsc::Sender<Vec<u8>>>,
     pending_reserve: Option<ReservePermitFut>,
     eof: bool,
     reader: JoinHandle<()>,
@@ -555,7 +598,13 @@ impl AsyncWrite for H2DuplexStream {
                     }
                 }
             }
-            match self.tx.clone().try_reserve_owned() {
+            let Some(ref sender) = self.tx else {
+                return Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "VLESS XHTTP H2 uplink shut down",
+                )));
+            };
+            match sender.clone().try_reserve_owned() {
                 Ok(permit) => {
                     let take = buf.len().min(16_384);
                     permit.send(buf[..take].to_vec());
@@ -568,7 +617,7 @@ impl AsyncWrite for H2DuplexStream {
                     )));
                 }
                 Err(mpsc::error::TrySendError::Full(_)) => {
-                    let tx = self.tx.clone();
+                    let tx = sender.clone();
                     self.pending_reserve = Some(Box::pin(async move { tx.reserve_owned().await }));
                 }
             }
@@ -579,7 +628,9 @@ impl AsyncWrite for H2DuplexStream {
         Poll::Ready(Ok(()))
     }
 
-    fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    fn poll_shutdown(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.pending_reserve = None;
+        self.tx = None;
         Poll::Ready(Ok(()))
     }
 }
@@ -634,6 +685,7 @@ async fn dial_vless_carrier(
         } else if cfg.tls {
             let mut p = tls_profile.clone();
             p.alpn_http11 = !use_h2;
+            p.alpn_h2 = use_h2;
             dial_relay_stream(
                 addr,
                 true,
@@ -712,9 +764,22 @@ async fn upgrade_ws_stream(
     path: &str,
     timeout: Duration,
 ) -> Result<BoxedAsyncStream, TransportError> {
+    if host_header
+        .bytes()
+        .any(|b| b.is_ascii_whitespace() || b < 0x20 || b == 0x7f)
+        || path
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || b < 0x20 || b == 0x7f)
+    {
+        return Err(TransportError::InvalidConfig(
+            "VLESS WS host_header or path contains invalid whitespace/control characters"
+                .to_string(),
+        ));
+    }
     let mut key_raw = [0u8; 16];
     rand::thread_rng().fill_bytes(&mut key_raw);
     let ws_key = base64::engine::general_purpose::STANDARD.encode(key_raw);
+    let expected_accept = crate::telegram_ws::compute_ws_accept_key(&ws_key);
     let req_path = if path.starts_with('/') {
         path.to_string()
     } else {
@@ -735,6 +800,19 @@ async fn upgrade_ws_stream(
             "VLESS WS upgrade rejected with HTTP {}",
             head.status
         )));
+    }
+    let mut hdr_text = String::new();
+    for (k, v) in &head.headers {
+        hdr_text.push_str(k);
+        hdr_text.push_str(": ");
+        hdr_text.push_str(v);
+        hdr_text.push_str("\r\n");
+    }
+    if !crate::telegram_ws::verify_ws_upgrade_headers(&hdr_text, &expected_accept) {
+        return Err(TransportError::Protocol(
+            "VLESS WS 101 missing valid Upgrade/Connection/Sec-WebSocket-Accept headers"
+                .to_string(),
+        ));
     }
     Ok(Box::new(SimpleWsStream::new(stream, head.leftover)))
 }
@@ -867,7 +945,7 @@ async fn open_vless_xhttp_h2_stream(
     Ok(Box::new(H2DuplexStream {
         rx,
         read_buf: VecDeque::new(),
-        tx,
+        tx: Some(tx),
         pending_reserve: None,
         eof: false,
         reader,
@@ -946,52 +1024,90 @@ pub async fn connect_vless_stream(
             (h2s, meta)
         }
         VlessTransport::Xhttp => {
-            let scheme = if cfg.tls { "https" } else { "http" };
-            let url = format!(
-                "{scheme}://{}:{}{}",
-                cfg.host,
-                cfg.port,
-                cfg.path
+            let has_reality = cfg
+                .reality_public_key_b64
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty());
+            if has_reality {
+                let (raw, meta) = dial_vless_carrier(
+                    cfg,
+                    true,
+                    edge_override,
+                    compat,
+                    tls_profile,
+                    timeout,
+                    protector.as_ref(),
+                )
+                .await?;
+                let h2s = open_vless_xhttp_h2_stream(raw, cfg, timeout).await?;
+                (h2s, meta)
+            } else {
+                let scheme = if cfg.tls { "https" } else { "http" };
+                let host_fmt = if cfg.host.contains(':') && !cfg.host.starts_with('[') {
+                    format!("[{}]", cfg.host)
+                } else {
+                    cfg.host.clone()
+                };
+                let raw_path = cfg
+                    .path
                     .as_deref()
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
-                    .unwrap_or("/xhttp")
-            );
-            let _ = parse_xhttp_relay_url(&url)?;
-            let xhttp_cfg = bootfi_model::XhttpRelayConfig {
-                url,
-                backup_urls: Vec::new(),
-                download_url: cfg.download_url.clone(),
-                sni_override: (!cfg.sni.trim().is_empty()).then(|| cfg.sni.clone()),
-                auth_token_ref: None,
-                desync_mode: cfg.desync_mode,
-                allow_ipv6: cfg.allow_ipv6,
-                max_packet_up_bytes: bootfi_model::DEFAULT_XHTTP_MAX_PACKET_UP_BYTES,
-                xmux_max_connections: cfg.xmux_max_connections,
-                xmux_max_requests: cfg.xmux_max_requests,
-                http2: false,
-                h2_header_fragmentation: false,
-            };
-            let (dst_h, dst_p) = match target {
-                ProxyTarget::SocketAddr(sa) => (sa.ip().to_string(), sa.port()),
-                ProxyTarget::Domain { host, port } => (host.clone(), *port),
-            };
-            let (stream, meta) = crate::xhttp::connect_xhttp_relay_with_options(
-                &xhttp_cfg,
-                &dst_h,
-                dst_p,
-                None,
-                tls_profile,
-                compat,
-                edge_override,
-                None,
-                true,
-                true,
-                timeout,
-                protector,
-            )
-            .await?;
-            (Box::new(stream) as BoxedAsyncStream, meta)
+                    .unwrap_or("/xhttp");
+                let norm_path = if raw_path.starts_with('/') {
+                    raw_path.to_string()
+                } else {
+                    format!("/{raw_path}")
+                };
+                let url = format!("{scheme}://{host_fmt}:{}{norm_path}", cfg.port);
+                let _ = parse_xhttp_relay_url(&url)?;
+                let xhttp_cfg = bootfi_model::XhttpRelayConfig {
+                    url,
+                    backup_urls: Vec::new(),
+                    download_url: cfg.download_url.clone(),
+                    sni_override: cfg
+                        .sni
+                        .trim()
+                        .is_empty()
+                        .then(|| {
+                            cfg.host_header
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_string)
+                        })
+                        .flatten()
+                        .or_else(|| (!cfg.sni.trim().is_empty()).then(|| cfg.sni.clone())),
+                    auth_token_ref: None,
+                    desync_mode: cfg.desync_mode,
+                    allow_ipv6: cfg.allow_ipv6,
+                    max_packet_up_bytes: bootfi_model::DEFAULT_XHTTP_MAX_PACKET_UP_BYTES,
+                    xmux_max_connections: cfg.xmux_max_connections,
+                    xmux_max_requests: cfg.xmux_max_requests,
+                    http2: false,
+                    h2_header_fragmentation: false,
+                };
+                let (dst_h, dst_p) = match target {
+                    ProxyTarget::SocketAddr(sa) => (sa.ip().to_string(), sa.port()),
+                    ProxyTarget::Domain { host, port } => (host.clone(), *port),
+                };
+                let (stream, meta) = crate::xhttp::connect_xhttp_relay_with_options(
+                    &xhttp_cfg,
+                    &dst_h,
+                    dst_p,
+                    None,
+                    tls_profile,
+                    compat,
+                    edge_override,
+                    None,
+                    true,
+                    true,
+                    timeout,
+                    protector,
+                )
+                .await?;
+                (Box::new(stream) as BoxedAsyncStream, meta)
+            }
         }
     };
 
@@ -1032,7 +1148,10 @@ pub async fn connect_vless_udp(
         protector,
     )
     .await?;
-    Ok(VlessUdpTunnel { stream })
+    Ok(VlessUdpTunnel {
+        stream,
+        incoming: bytes::BytesMut::with_capacity(2048),
+    })
 }
 
 /// Probes a `VLESS` node by completing an end-to-end TLS probe against `example.com:443`.
@@ -1225,6 +1344,7 @@ mod tests {
         });
         let mut tun = VlessUdpTunnel {
             stream: VlessStream::new(client),
+            incoming: bytes::BytesMut::with_capacity(2048),
         };
         if let Err(e) = tun.send(b"udp-voice").await {
             panic!("udp send failed: {e}");

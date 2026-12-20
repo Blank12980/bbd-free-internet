@@ -341,7 +341,7 @@ class NetworkMonitor(
         val dnsServers = if (isOffline) {
             emptyList()
         } else {
-            linkProps?.dnsServers?.mapNotNull { it.hostAddress }.orEmpty()
+            linkProps?.dnsServers?.mapNotNull { it.hostAddress?.substringBefore('%') }.orEmpty()
         }
 
         _hasOtherActiveVpn.value = detectOtherActiveVpn(appContext, isOwnVpnActive())

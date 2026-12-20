@@ -393,23 +393,56 @@ impl GoogleGfeFallbackCache {
         tcp_mss: Option<u16>,
         tcp_window_clamp: Option<u32>,
     ) -> Result<(TcpStream, IpAddr), TransportError> {
+        self.resolve_and_connect_with_family(
+            net_gen,
+            blocked_ip,
+            port,
+            true,
+            timeout,
+            protector,
+            tcp_mss,
+            tcp_window_clamp,
+        )
+        .await
+    }
+
+    /// Connects to a cached or freshly discovered reachable GFE IP honoring `allow_ipv6`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn resolve_and_connect_with_family(
+        &self,
+        net_gen: u64,
+        blocked_ip: IpAddr,
+        port: u16,
+        allow_ipv6: bool,
+        timeout: Duration,
+        protector: SharedProtector,
+        tcp_mss: Option<u16>,
+        tcp_window_clamp: Option<u32>,
+    ) -> Result<(TcpStream, IpAddr), TransportError> {
         if let Some(cached) = self.cached_ip(net_gen, blocked_ip) {
-            match connect_tcp_protected_with_opts(
-                SocketAddr::new(cached, port),
-                timeout,
-                protector.as_ref(),
-                true,
-                tcp_mss,
-                tcp_window_clamp,
-            )
-            .await
-            {
-                Ok(stream) => return Ok((stream, cached)),
-                Err(_) => self.invalidate_gfe_ip(net_gen, cached),
+            if allow_ipv6 || cached.is_ipv4() {
+                match connect_tcp_protected_with_opts(
+                    SocketAddr::new(cached, port),
+                    timeout,
+                    protector.as_ref(),
+                    true,
+                    tcp_mss,
+                    tcp_window_clamp,
+                )
+                .await
+                {
+                    Ok(stream) => return Ok((stream, cached)),
+                    Err(_) => self.invalidate_gfe_ip(net_gen, cached),
+                }
             }
         }
 
-        let pool = self.resolve_pool_cached(net_gen, timeout, &protector).await;
+        let pool = self
+            .resolve_pool_cached(net_gen, timeout, &protector)
+            .await
+            .into_iter()
+            .filter(|ip| allow_ipv6 || ip.is_ipv4())
+            .collect();
         let candidates: Vec<IpAddr> = prioritize_gfe_candidates(pool, Some(blocked_ip), 6);
         if candidates.is_empty() {
             return Err(TransportError::Protocol(

@@ -13,7 +13,7 @@ workspace = true
 base64.workspace = true
 bootfi-model = { path = "../bootfi-model" }
 bootfi-policy = { path = "../bootfi-policy" }
-bootfi-transport = { path = "../bootfi-transport" }
+bootfi-transport = { path = "../bootfi-transport", features = ["test-loopback"] }
 bootfi-engine = { path = "../bootfi-engine" }
 boringtun.workspace = true
 parking_lot.workspace = true

@@ -212,11 +212,15 @@ async fn s01_flagship_two_apps_tunnel_cut_zero_leak_and_recovery() {
     assert!(wg_dropped.is_err());
     assert!(!servers.direct_observer.has_udp("dropped_while_cut"));
 
-    // 2) Also disable wg1 in policy: protected client gets immediate explicit block (TCP RST / DNS REFUSED).
+    // 2) Policy validation rejects disabling the only enabled protected tunnel under MandatoryTunnel
+    // (BUG-057), and the active session keeps blocking the protected client with zero direct leak.
     let mut broken_profile = profile.clone();
     broken_profile.nodes[1].enabled = false;
     let upd = handle.update_policy(broken_profile, secrets.clone()).await;
-    assert!(upd.is_ok(), "policy update failed: {upd:?}");
+    assert!(
+        upd.is_err(),
+        "MandatoryTunnel without an enabled protected tunnel must be rejected: {upd:?}"
+    );
 
     // Direct app continues working seamlessly!
     let direct_after_cut = tun_tcp_exchange(

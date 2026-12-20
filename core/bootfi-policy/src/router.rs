@@ -24,6 +24,7 @@ pub struct RouteSample {
 
 #[derive(Debug, Clone)]
 struct NodeRuntime {
+    kind: NodeKind,
     is_direct: bool,
     is_local_only: bool,
     health: NodeHealthState,
@@ -139,7 +140,10 @@ impl NodeRuntime {
                 udp: v.udp_enabled,
                 ipv4: true,
                 ipv6: v.allow_ipv6,
-                encrypted_to_node: v.tls || v.reality_public_key_b64.is_some(),
+                encrypted_to_node: v.tls
+                    || v.reality_public_key_b64
+                        .as_deref()
+                        .is_some_and(|k| !k.trim().is_empty()),
                 remote_dns: true,
             },
             NodeKind::Hysteria2(h2) => CapabilitySet {
@@ -147,11 +151,15 @@ impl NodeRuntime {
                 udp: h2.udp_enabled,
                 ipv4: true,
                 ipv6: h2.allow_ipv6,
-                encrypted_to_node: true,
+                encrypted_to_node: !h2.insecure
+                    || h2
+                        .pin_sha256_hex
+                        .as_deref()
+                        .is_some_and(|p| !p.trim().is_empty()),
                 remote_dns: true,
             },
             NodeKind::Warp(w) => CapabilitySet {
-                tcp: true,
+                tcp: w.mode == bootfi_model::WarpMode::WireGuardAwg,
                 udp: w.udp_enabled,
                 ipv4: w.local_ipv4.is_some() || w.mode == bootfi_model::WarpMode::MasqueH3,
                 ipv6: w.allow_ipv6 || w.local_ipv6.is_some(),
@@ -187,11 +195,16 @@ impl NodeRuntime {
                 udp: false,
                 ipv4: true,
                 ipv6: sfu.allow_ipv6,
-                encrypted_to_node: sfu.peer_pubkey_hex.is_some(),
+                encrypted_to_node: sfu
+                    .peer_pubkey_hex
+                    .as_deref()
+                    .map(str::trim)
+                    .is_some_and(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit())),
                 remote_dns: true,
             },
         };
         Self {
+            kind: cfg.kind.clone(),
             is_direct: matches!(cfg.kind, NodeKind::Direct),
             is_local_only: matches!(cfg.kind, NodeKind::Direct | NodeKind::LocalCompat(_)),
             health: NodeHealthState::Unknown,
@@ -356,8 +369,23 @@ impl RouteEngine {
         self.policy_version
     }
 
-    /// Updates node map on policy change while preserving fresh health info for surviving nodes.
+    /// Updates node map on policy change while preserving fresh health info for surviving unchanged nodes.
     pub fn update_policy(&mut self, new_policy_version: PolicyVersion, configs: &[NodeConfig]) {
+        self.update_policy_with_changed_nodes(
+            new_policy_version,
+            configs,
+            &std::collections::BTreeSet::new(),
+        );
+    }
+
+    /// Updates node map on policy change, resetting health/verified state when a node's config changed
+    /// or its id appears in `reset_node_ids` (e.g. rotated secret).
+    pub fn update_policy_with_changed_nodes(
+        &mut self,
+        new_policy_version: PolicyVersion,
+        configs: &[NodeConfig],
+        reset_node_ids: &std::collections::BTreeSet<NodeId>,
+    ) {
         self.policy_version = new_policy_version;
         let mut next = BTreeMap::new();
         for cfg in configs {
@@ -366,17 +394,19 @@ impl RouteEngine {
             }
             let mut runtime = NodeRuntime::from_config(cfg);
             if let Some(prev) = self.nodes.get(&cfg.id) {
-                runtime.health = prev.health;
-                runtime.capabilities.verified = prev.capabilities.verified.clone();
-                runtime.capabilities.verified_at_ms = prev.capabilities.verified_at_ms;
-                runtime.consecutive_failures = prev.consecutive_failures;
-                runtime.last_failure_window_start_ms = prev.last_failure_window_start_ms;
-                runtime.escalated_once = prev.escalated_once;
-                runtime.in_flight_probe = prev.in_flight_probe;
-                runtime.success_count = prev.success_count;
-                runtime.failure_count = prev.failure_count;
-                runtime.last_rtt_ms = prev.last_rtt_ms;
-                runtime.recent_samples = prev.recent_samples.clone();
+                if prev.kind == cfg.kind && !reset_node_ids.contains(&cfg.id) {
+                    runtime.health = prev.health;
+                    runtime.capabilities.verified = prev.capabilities.verified.clone();
+                    runtime.capabilities.verified_at_ms = prev.capabilities.verified_at_ms;
+                    runtime.consecutive_failures = prev.consecutive_failures;
+                    runtime.last_failure_window_start_ms = prev.last_failure_window_start_ms;
+                    runtime.escalated_once = prev.escalated_once;
+                    runtime.in_flight_probe = prev.in_flight_probe;
+                    runtime.success_count = prev.success_count;
+                    runtime.failure_count = prev.failure_count;
+                    runtime.last_rtt_ms = prev.last_rtt_ms;
+                    runtime.recent_samples = prev.recent_samples.clone();
+                }
             }
             next.insert(cfg.id.clone(), runtime);
         }
@@ -746,7 +776,9 @@ impl RouteEngine {
 
         match failure {
             None => {
-                rt.health = NodeHealthState::Healthy;
+                if !matches!(rt.health, NodeHealthState::NeedsFix { .. }) {
+                    rt.health = NodeHealthState::Healthy;
+                }
                 rt.consecutive_failures = 0;
                 rt.escalated_once = false;
                 rt.last_failure_window_start_ms = None;
@@ -764,8 +796,10 @@ impl RouteEngine {
                     }
                     samples.push_back(s);
                 }
-                self.last_good
-                    .insert((quality, proto, family), node_id.to_string());
+                if !matches!(rt.health, NodeHealthState::NeedsFix { .. }) {
+                    self.last_good
+                        .insert((quality, proto, family), node_id.to_string());
+                }
             }
             Some(fc) if fc.is_neutral_to_node() => {
                 // Client cancellation, policy block, or local network drop never penalizes a node.
@@ -776,7 +810,7 @@ impl RouteEngine {
             }
             Some(_) => {
                 rt.failure_count = rt.failure_count.saturating_add(1);
-                if !rt.is_local_only {
+                if !rt.is_local_only && !matches!(rt.health, NodeHealthState::NeedsFix { .. }) {
                     let in_same_window = rt.last_failure_window_start_ms.is_some_and(|start| {
                         now_ms.saturating_sub(start) < FAILURE_COALESCE_WINDOW_MS
                     });
@@ -850,7 +884,7 @@ impl RouteEngine {
         if !is_one_way && up_bytes >= BLACKHOLE_THRESHOLD_BYTES && down_bytes == 0 {
             if let Some(rt) = self.nodes.get_mut(node_id) {
                 rt.failure_count = rt.failure_count.saturating_add(1);
-                if rt.is_local_only {
+                if rt.is_local_only || matches!(rt.health, NodeHealthState::NeedsFix { .. }) {
                     return (true, None);
                 }
                 let prev = rt.health;

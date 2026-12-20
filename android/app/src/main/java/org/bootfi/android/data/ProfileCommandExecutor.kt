@@ -21,6 +21,8 @@ enum class SecretSlot {
     WG_PRESHARED_KEY,
     PROXY_PASSWORD,
     WSS_AUTH_TOKEN,
+    XDRIVE_S3_SECRET_KEY,
+    PROXY_POOL_VLESS_UUID,
 }
 
 enum class ImportApplyMode {
@@ -263,42 +265,57 @@ class ProfileCommandExecutor(
                 }
                 val oldSal = (existingNode?.kind as? NodeKind.Hysteria2)?.salamanderPasswordRef
                 val newSal = newSecrets[SecretSlot.WG_PRESHARED_KEY]?.takeIf { it.isNotBlank() }
-                val nextSal = if (newSal != null) {
-                    val fresh = secretStore.generateOpaqueRef("${node.id}_hy2_sal")
-                    stagedRefs += fresh
-                    stagedValues[fresh] = newSal
-                    oldSal?.takeIf { it != fresh }?.let { replacedRefs += it }
-                    fresh
-                } else {
-                    k.salamanderPasswordRef
+                val nextSal = when {
+                    SecretSlot.WG_PRESHARED_KEY in clearSecrets -> {
+                        oldSal?.let { replacedRefs += it }
+                        null
+                    }
+                    newSal != null -> {
+                        val fresh = secretStore.generateOpaqueRef("${node.id}_hy2_sal")
+                        stagedRefs += fresh
+                        stagedValues[fresh] = newSal
+                        oldSal?.takeIf { it != fresh }?.let { replacedRefs += it }
+                        fresh
+                    }
+                    else -> k.salamanderPasswordRef
                 }
                 node.copy(kind = k.copy(passwordRef = nextPw, salamanderPasswordRef = nextSal))
             }
             is NodeKind.Warp -> {
                 val oldPriv = (existingNode?.kind as? NodeKind.Warp)?.privateKeyRef
                 val newPriv = newSecrets[SecretSlot.WG_PRIVATE_KEY]?.takeIf { it.isNotBlank() }
-                val nextPriv = if (newPriv != null) {
-                    val fresh = secretStore.generateOpaqueRef("${node.id}_warp_priv")
-                    stagedRefs += fresh
-                    stagedValues[fresh] = newPriv
-                    oldPriv?.takeIf { it != fresh }?.let { replacedRefs += it }
-                    fresh
-                } else {
-                    k.privateKeyRef
+                val nextPriv = when {
+                    SecretSlot.WG_PRIVATE_KEY in clearSecrets -> {
+                        oldPriv?.let { replacedRefs += it }
+                        null
+                    }
+                    newPriv != null -> {
+                        val fresh = secretStore.generateOpaqueRef("${node.id}_warp_priv")
+                        stagedRefs += fresh
+                        stagedValues[fresh] = newPriv
+                        oldPriv?.takeIf { it != fresh }?.let { replacedRefs += it }
+                        fresh
+                    }
+                    else -> k.privateKeyRef
                 }
                 node.copy(kind = k.copy(privateKeyRef = nextPriv))
             }
             is NodeKind.TrustTunnel -> {
                 val oldPw = (existingNode?.kind as? NodeKind.TrustTunnel)?.passwordRef
                 val newPw = newSecrets[SecretSlot.PROXY_PASSWORD]?.takeIf { it.isNotBlank() }
-                val nextPw = if (newPw != null) {
-                    val fresh = secretStore.generateOpaqueRef("${node.id}_tt_pw")
-                    stagedRefs += fresh
-                    stagedValues[fresh] = newPw
-                    oldPw?.takeIf { it != fresh }?.let { replacedRefs += it }
-                    fresh
-                } else {
-                    k.passwordRef
+                val nextPw = when {
+                    SecretSlot.PROXY_PASSWORD in clearSecrets -> {
+                        oldPw?.let { replacedRefs += it }
+                        null
+                    }
+                    newPw != null -> {
+                        val fresh = secretStore.generateOpaqueRef("${node.id}_tt_pw")
+                        stagedRefs += fresh
+                        stagedValues[fresh] = newPw
+                        oldPw?.takeIf { it != fresh }?.let { replacedRefs += it }
+                        fresh
+                    }
+                    else -> k.passwordRef
                 }
                 node.copy(kind = k.copy(passwordRef = nextPw))
             }
@@ -335,14 +352,19 @@ class ProfileCommandExecutor(
             is NodeKind.WebRtcSfu -> {
                 val oldTok = (existingNode?.kind as? NodeKind.WebRtcSfu)?.authTokenRef
                 val newTok = newSecrets[SecretSlot.WSS_AUTH_TOKEN]?.takeIf { it.isNotBlank() }
-                val nextTok = if (newTok != null) {
-                    val fresh = secretStore.generateOpaqueRef("${node.id}_sfu_tok")
-                    stagedRefs += fresh
-                    stagedValues[fresh] = newTok
-                    oldTok?.takeIf { it != fresh }?.let { replacedRefs += it }
-                    fresh
-                } else {
-                    k.authTokenRef
+                val nextTok = when {
+                    SecretSlot.WSS_AUTH_TOKEN in clearSecrets -> {
+                        oldTok?.let { replacedRefs += it }
+                        null
+                    }
+                    newTok != null -> {
+                        val fresh = secretStore.generateOpaqueRef("${node.id}_sfu_tok")
+                        stagedRefs += fresh
+                        stagedValues[fresh] = newTok
+                        oldTok?.takeIf { it != fresh }?.let { replacedRefs += it }
+                        fresh
+                    }
+                    else -> k.authTokenRef
                 }
                 node.copy(kind = k.copy(authTokenRef = nextTok))
             }
@@ -382,7 +404,23 @@ class ProfileCommandExecutor(
                     }
                     else -> k.authTokenRef
                 }
-                node.copy(kind = k.copy(authTokenRef = nextRef))
+                val oldS3 = (existingNode?.kind as? NodeKind.XdriveRelay)?.s3SecretKeyRef
+                val newS3 = newSecrets[SecretSlot.XDRIVE_S3_SECRET_KEY]?.takeIf { it.isNotBlank() }
+                val nextS3 = when {
+                    SecretSlot.XDRIVE_S3_SECRET_KEY in clearSecrets -> {
+                        oldS3?.let { replacedRefs += it }
+                        null
+                    }
+                    newS3 != null -> {
+                        val fresh = secretStore.generateOpaqueRef("${node.id}_xdrive_s3")
+                        stagedRefs += fresh
+                        stagedValues[fresh] = newS3
+                        oldS3?.takeIf { it != fresh }?.let { replacedRefs += it }
+                        fresh
+                    }
+                    else -> k.s3SecretKeyRef
+                }
+                node.copy(kind = k.copy(authTokenRef = nextRef, s3SecretKeyRef = nextS3))
             }
             is NodeKind.WasmTransport -> {
                 val oldRef = (existingNode?.kind as? NodeKind.WasmTransport)?.authTokenRef
@@ -420,7 +458,23 @@ class ProfileCommandExecutor(
                     }
                     else -> k.authTokenRef
                 }
-                node.copy(kind = k.copy(authTokenRef = nextRef))
+                val oldUuid = (existingNode?.kind as? NodeKind.ProxyPool)?.vlessUuidRef
+                val newUuid = newSecrets[SecretSlot.PROXY_POOL_VLESS_UUID]?.takeIf { it.isNotBlank() }
+                val nextUuid = when {
+                    SecretSlot.PROXY_POOL_VLESS_UUID in clearSecrets -> {
+                        oldUuid?.let { replacedRefs += it }
+                        null
+                    }
+                    newUuid != null -> {
+                        val fresh = secretStore.generateOpaqueRef("${node.id}_pool_uuid")
+                        stagedRefs += fresh
+                        stagedValues[fresh] = newUuid
+                        oldUuid?.takeIf { it != fresh }?.let { replacedRefs += it }
+                        fresh
+                    }
+                    else -> k.vlessUuidRef
+                }
+                node.copy(kind = k.copy(authTokenRef = nextRef, vlessUuidRef = nextUuid))
             }
             is NodeKind.DnsTunnel -> node
             NodeKind.Direct, is NodeKind.LocalCompat -> node
@@ -492,6 +546,7 @@ class ProfileCommandExecutor(
     fun deleteNode(
         nodeId: String,
         expectedRevision: Long? = null,
+        postTransform: ((ProfileConfig) -> ProfileConfig)? = null,
     ): ProfileCommandResult = lock.withLock {
         if (nodeId == "direct") {
             return@withLock ProfileCommandResult.StorageOrSecretError("cannot_delete_direct", "Direct node cannot be deleted")
@@ -509,7 +564,8 @@ class ProfileCommandExecutor(
 
         val removedRefs = ProfileSanitizer.collectSecretRefs(ProfileConfig(nodes = listOf(targetNode)))
         val nextNodes = currentRec.profile.nodes.filterNot { it.id == nodeId }
-        val candidate = currentRec.profile.copy(nodes = nextNodes)
+        val baseCandidate = currentRec.profile.copy(nodes = nextNodes)
+        val candidate = postTransform?.invoke(baseCandidate) ?: baseCandidate
 
         // Note: removedRefs stay protected by active UndoRecord until Undo expires or is cleared!
         return@withLock commitActiveChange(
@@ -522,6 +578,11 @@ class ProfileCommandExecutor(
             allowUndo = true,
             presetOriginOverride = currentRec.presetOrigin,
         )
+    }
+
+    fun rollbackToLastKnownGood(profileId: String): ProfileConfig? = lock.withLock {
+        recoverPendingJournal()
+        profileRepo.rollbackToLastKnownGood(profileId)
     }
 
     fun importNode(
@@ -549,9 +610,15 @@ class ProfileCommandExecutor(
             is NodeKind.TurnRelay -> parsed.secrets[k.passwordRef]?.let { slots[SecretSlot.PROXY_PASSWORD] = it }
             is NodeKind.WebRtcSfu -> k.authTokenRef?.let { ref -> parsed.secrets[ref]?.let { slots[SecretSlot.WSS_AUTH_TOKEN] = it } }
             is NodeKind.XhttpRelay -> k.authTokenRef?.let { ref -> parsed.secrets[ref]?.let { slots[SecretSlot.WSS_AUTH_TOKEN] = it } }
-            is NodeKind.XdriveRelay -> k.authTokenRef?.let { ref -> parsed.secrets[ref]?.let { slots[SecretSlot.WSS_AUTH_TOKEN] = it } }
+            is NodeKind.XdriveRelay -> {
+                k.authTokenRef?.let { ref -> parsed.secrets[ref]?.let { slots[SecretSlot.WSS_AUTH_TOKEN] = it } }
+                k.s3SecretKeyRef?.let { ref -> parsed.secrets[ref]?.let { slots[SecretSlot.XDRIVE_S3_SECRET_KEY] = it } }
+            }
             is NodeKind.WasmTransport -> k.authTokenRef?.let { ref -> parsed.secrets[ref]?.let { slots[SecretSlot.WSS_AUTH_TOKEN] = it } }
-            is NodeKind.ProxyPool -> k.authTokenRef?.let { ref -> parsed.secrets[ref]?.let { slots[SecretSlot.WSS_AUTH_TOKEN] = it } }
+            is NodeKind.ProxyPool -> {
+                k.authTokenRef?.let { ref -> parsed.secrets[ref]?.let { slots[SecretSlot.WSS_AUTH_TOKEN] = it } }
+                k.vlessUuidRef?.let { ref -> parsed.secrets[ref]?.let { slots[SecretSlot.PROXY_POOL_VLESS_UUID] = it } }
+            }
             is NodeKind.DnsTunnel -> {}
             NodeKind.Direct, is NodeKind.LocalCompat -> {}
         }

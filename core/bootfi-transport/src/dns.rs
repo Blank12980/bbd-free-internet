@@ -57,6 +57,10 @@ fn decode_dns_name(packet: &[u8], mut offset: usize) -> Option<(String, usize)> 
             offset = ptr;
             continue;
         }
+        // RFC 1035 / RFC 6891: reserved label types 01xxxxxx / 10xxxxxx (0x40..=0xbf) are invalid.
+        if len > 63 {
+            return None;
+        }
         if len == 0 {
             if !jumped {
                 end_offset = offset + 1;
@@ -295,7 +299,46 @@ pub fn extract_dns_answers(resp: &[u8]) -> Option<(Vec<IpAddr>, u32)> {
     Some((ips, effective_ttl))
 }
 
+/// Parses RFC 9460 SVCB/HTTPS `ipv4hint` (key 4) and `ipv6hint` (key 6) SvcParams.
+fn extract_svcb_ip_hints(rdata: &[u8]) -> Option<Vec<IpAddr>> {
+    // SvcPriority (2 bytes) + TargetName (wire format, uncompressed per RFC 9460).
+    if rdata.len() < 3 {
+        return None;
+    }
+    let (_, mut pos) = decode_dns_name(rdata, 2)?;
+    let mut hints = Vec::new();
+    while pos < rdata.len() {
+        if pos + 4 > rdata.len() {
+            return None;
+        }
+        let key = u16::from_be_bytes([rdata[pos], rdata[pos + 1]]);
+        let val_len = u16::from_be_bytes([rdata[pos + 2], rdata[pos + 3]]) as usize;
+        pos += 4;
+        if pos + val_len > rdata.len() {
+            return None;
+        }
+        let val = &rdata[pos..pos + val_len];
+        if key == 4 && val_len % 4 == 0 {
+            for chunk in val.chunks_exact(4) {
+                hints.push(IpAddr::V4(Ipv4Addr::new(
+                    chunk[0], chunk[1], chunk[2], chunk[3],
+                )));
+            }
+        } else if key == 6 && val_len % 16 == 0 {
+            for chunk in val.chunks_exact(16) {
+                if let Ok(arr) = <[u8; 16]>::try_from(chunk) {
+                    hints.push(IpAddr::V6(Ipv6Addr::from(arr)));
+                }
+            }
+        }
+        pos += val_len;
+    }
+    Some(hints)
+}
+
 /// Returns true if a public domain name resolved to private/loopback/link-local LAN addresses (rebinding risk).
+/// Also inspects SVCB/HTTPS `ipv4hint`/`ipv6hint` parameters and fails closed if `ancount > 0`
+/// and answer parsing fails mid-response.
 pub fn has_dns_rebinding_answer(resp: &[u8], qname: &str) -> bool {
     let lower = qname.trim_end_matches('.').to_ascii_lowercase();
     if lower == "localhost"
@@ -307,10 +350,64 @@ pub fn has_dns_rebinding_answer(resp: &[u8], qname: &str) -> bool {
     {
         return false;
     }
-    let Some((ips, _)) = extract_dns_answers(resp) else {
+    if resp.len() < 12 {
         return false;
-    };
-    ips.into_iter().any(is_private_or_lan_ip)
+    }
+    let qdcount = u16::from_be_bytes([resp[4], resp[5]]) as usize;
+    let ancount = u16::from_be_bytes([resp[6], resp[7]]) as usize;
+    if ancount == 0 {
+        return false;
+    }
+    let mut offset = 12usize;
+    for _ in 0..qdcount {
+        let Some((_, next)) = decode_dns_name(resp, offset) else {
+            return true;
+        };
+        offset = next + 4;
+        if offset > resp.len() {
+            return true;
+        }
+    }
+    for _ in 0..ancount {
+        let Some((_, next)) = decode_dns_name(resp, offset) else {
+            return true;
+        };
+        if next + 10 > resp.len() {
+            return true;
+        }
+        let rtype = u16::from_be_bytes([resp[next], resp[next + 1]]);
+        let rdlen = u16::from_be_bytes([resp[next + 8], resp[next + 9]]) as usize;
+        let rdata_start = next + 10;
+        let Some(rdata_end) = rdata_start.checked_add(rdlen) else {
+            return true;
+        };
+        if rdata_end > resp.len() {
+            return true;
+        }
+        let rdata = &resp[rdata_start..rdata_end];
+        if rtype == 1 && rdlen == 4 {
+            let ip = IpAddr::V4(Ipv4Addr::new(rdata[0], rdata[1], rdata[2], rdata[3]));
+            if is_private_or_lan_ip(ip) {
+                return true;
+            }
+        } else if rtype == 28 && rdlen == 16 {
+            let Ok(arr) = <[u8; 16]>::try_from(rdata) else {
+                return true;
+            };
+            if is_private_or_lan_ip(IpAddr::V6(Ipv6Addr::from(arr))) {
+                return true;
+            }
+        } else if rtype == 64 || rtype == 65 {
+            let Some(hints) = extract_svcb_ip_hints(rdata) else {
+                return true;
+            };
+            if hints.into_iter().any(is_private_or_lan_ip) {
+                return true;
+            }
+        }
+        offset = rdata_end;
+    }
+    false
 }
 
 const DEFAULT_MAX_DNS_CACHE_ENTRIES: usize = 2048;
@@ -652,6 +749,17 @@ pub async fn resolve_dns_doh_over_stream<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
+    if host_header
+        .bytes()
+        .any(|b| b.is_ascii_whitespace() || b < 0x20 || b == 0x7f)
+        || path
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || b < 0x20 || b == 0x7f)
+    {
+        return Err(TransportError::InvalidConfig(
+            "DoH host_header or path contains invalid whitespace/control characters".to_string(),
+        ));
+    }
     let sni = host_header.split(':').next().unwrap_or(host_header);
     let mut tls = connect_tls_stream(stream, sni, tls_profile, timeout).await?;
 
@@ -813,9 +921,11 @@ pub async fn resolve_smart_dns_addrs(
         }
     }
     if let Ok(ip) = provider.host.trim().parse::<IpAddr>() {
-        let sa = SocketAddr::new(ip, provider.port);
-        if !addrs.contains(&sa) {
-            addrs.push(sa);
+        if !is_private_or_lan_ip(ip) && (!provider.prefer_ipv4 || ip.is_ipv4()) {
+            let sa = SocketAddr::new(ip, provider.port);
+            if !addrs.contains(&sa) {
+                addrs.push(sa);
+            }
         }
         return addrs;
     }

@@ -10,6 +10,7 @@ import org.bootfi.android.model.CURRENT_CONTAINER_VERSION
 import org.bootfi.android.model.CURRENT_PRESET_BASE_VERSION
 import org.bootfi.android.model.ConfirmedProfileSnapshot
 import org.bootfi.android.model.HistoryRetentionPolicy
+import org.bootfi.android.model.NodeConfig
 import org.bootfi.android.model.NodeKind
 import org.bootfi.android.model.OperationJournalEntry
 import org.bootfi.android.model.PresetUpgradeProposal
@@ -105,38 +106,54 @@ object ProfileSanitizer {
     fun collectSecretRefs(profile: ProfileConfig): Set<String> {
         val refs = linkedSetOf<String>()
         for (node in profile.nodes) {
-            when (val k = node.kind) {
-                is NodeKind.WireGuard -> {
-                    refs += k.privateKeyRef
-                    k.presharedKeyRef?.let { refs += it }
-                }
-                is NodeKind.Socks5 -> k.passwordRef?.let { refs += it }
-                is NodeKind.HttpProxy -> k.passwordRef?.let { refs += it }
-                is NodeKind.HttpsProxy -> k.passwordRef?.let { refs += it }
-                is NodeKind.WssRelay -> k.authTokenRef?.let { refs += it }
-                is NodeKind.Vless -> refs += k.uuidRef
-                is NodeKind.Hysteria2 -> {
-                    refs += k.passwordRef
-                    k.salamanderPasswordRef?.let { refs += it }
-                }
-                is NodeKind.Warp -> k.privateKeyRef?.let { refs += it }
-                is NodeKind.TrustTunnel -> k.passwordRef?.let { refs += it }
-                is NodeKind.AnyTls -> refs += k.passwordRef
-                is NodeKind.TurnRelay -> refs += k.passwordRef
-                is NodeKind.WebRtcSfu -> k.authTokenRef?.let { refs += it }
-                is NodeKind.XdriveRelay -> {
-                    k.authTokenRef?.let { refs += it }
-                    k.s3SecretKeyRef?.let { refs += it }
-                }
-                is NodeKind.XhttpRelay -> k.authTokenRef?.let { refs += it }
-                is NodeKind.WasmTransport -> k.authTokenRef?.let { refs += it }
-                is NodeKind.ProxyPool -> {
-                    k.authTokenRef?.let { refs += it }
-                    k.vlessUuidRef?.let { refs += it }
-                }
-                is NodeKind.DnsTunnel -> {}
-                NodeKind.Direct, is NodeKind.LocalCompat -> {}
+            refs += collectSecretRefsForNode(node)
+        }
+        return refs
+    }
+
+    fun collectEnabledSecretRefs(profile: ProfileConfig): Set<String> {
+        val refs = linkedSetOf<String>()
+        for (node in profile.nodes) {
+            if (node.enabled) {
+                refs += collectSecretRefsForNode(node)
             }
+        }
+        return refs
+    }
+
+    fun collectSecretRefsForNode(node: NodeConfig): Set<String> {
+        val refs = linkedSetOf<String>()
+        when (val k = node.kind) {
+            is NodeKind.WireGuard -> {
+                refs += k.privateKeyRef
+                k.presharedKeyRef?.let { refs += it }
+            }
+            is NodeKind.Socks5 -> k.passwordRef?.let { refs += it }
+            is NodeKind.HttpProxy -> k.passwordRef?.let { refs += it }
+            is NodeKind.HttpsProxy -> k.passwordRef?.let { refs += it }
+            is NodeKind.WssRelay -> k.authTokenRef?.let { refs += it }
+            is NodeKind.Vless -> refs += k.uuidRef
+            is NodeKind.Hysteria2 -> {
+                refs += k.passwordRef
+                k.salamanderPasswordRef?.let { refs += it }
+            }
+            is NodeKind.Warp -> k.privateKeyRef?.let { refs += it }
+            is NodeKind.TrustTunnel -> k.passwordRef?.let { refs += it }
+            is NodeKind.AnyTls -> refs += k.passwordRef
+            is NodeKind.TurnRelay -> refs += k.passwordRef
+            is NodeKind.WebRtcSfu -> k.authTokenRef?.let { refs += it }
+            is NodeKind.XdriveRelay -> {
+                k.authTokenRef?.let { refs += it }
+                k.s3SecretKeyRef?.let { refs += it }
+            }
+            is NodeKind.XhttpRelay -> k.authTokenRef?.let { refs += it }
+            is NodeKind.WasmTransport -> k.authTokenRef?.let { refs += it }
+            is NodeKind.ProxyPool -> {
+                k.authTokenRef?.let { refs += it }
+                k.vlessUuidRef?.let { refs += it }
+            }
+            is NodeKind.DnsTunnel -> {}
+            NodeKind.Direct, is NodeKind.LocalCompat -> {}
         }
         return refs
     }

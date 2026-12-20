@@ -62,7 +62,7 @@ dependencies = [
 
 [[package]]
 name = "bootfi-bench"
-version = "1.4.1"
+version = "1.4.3"
 dependencies = [
  "base64",
  "bootfi-engine",
@@ -79,7 +79,7 @@ dependencies = [
 
 [[package]]
 name = "bootfi-engine"
-version = "1.4.1"
+version = "1.4.3"
 dependencies = [
  "bootfi-model",
  "bootfi-policy",
@@ -97,7 +97,7 @@ dependencies = [
 
 [[package]]
 name = "bootfi-jni"
-version = "1.4.1"
+version = "1.4.3"
 dependencies = [
  "bootfi-engine",
  "bootfi-model",
@@ -109,11 +109,12 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+ "zeroize",
 ]
 
 [[package]]
 name = "bootfi-model"
-version = "1.4.1"
+version = "1.4.3"
 dependencies = [
  "base64",
  "hex",
@@ -127,7 +128,7 @@ dependencies = [
 
 [[package]]
 name = "bootfi-policy"
-version = "1.4.1"
+version = "1.4.3"
 dependencies = [
  "bootfi-model",
  "ipnet",
@@ -136,7 +137,7 @@ dependencies = [
 
 [[package]]
 name = "bootfi-transport"
-version = "1.4.1"
+version = "1.4.3"
 dependencies = [
  "base64",
  "blake2",
@@ -166,6 +167,7 @@ dependencies = [
  "tracing",
  "wasmi",
  "webpki-roots 0.26.11",
+ "zeroize",
 ]
 
 [[package]]

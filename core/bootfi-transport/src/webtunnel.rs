@@ -57,11 +57,27 @@ pub async fn connect_webtunnel(
     timeout: Duration,
     protector: &dyn SocketProtector,
 ) -> Result<(WssTcpTunnelStream<BoxedAsyncStream>, RelayConnectMeta), TransportError> {
-    let wss_url = if let Some(rest) = cfg.url.strip_prefix("https://") {
+    let trimmed = cfg.url.trim();
+    if trimmed.is_empty() || trimmed.bytes().any(|b| b.is_ascii_whitespace() || b < 0x20) {
+        return Err(TransportError::InvalidConfig(
+            "WebTunnel URL must not contain whitespace or control chars".to_string(),
+        ));
+    }
+    let wss_url = if let Some(rest) = trimmed.strip_prefix("https://") {
         format!("wss://{rest}")
+    } else if trimmed.starts_with("wss://") {
+        trimmed.to_string()
     } else {
-        cfg.url.clone()
+        return Err(TransportError::InvalidConfig(
+            "WebTunnel URL must start with https:// or wss://".to_string(),
+        ));
     };
+    let effective_desync = outer_desync_override.or_else(|| {
+        (cfg.sni_push_out && cfg.desync_mode == TcpDesyncMode::Auto)
+            .then_some(DesyncStrategy::TlsRecMicro16)
+    });
+    let mut wt_tls = tls_profile.clone();
+    wt_tls.alpn_http11 = true;
     let wss_cfg = WssRelayConfig {
         url: wss_url,
         backup_urls: Vec::new(),
@@ -75,10 +91,10 @@ pub async fn connect_webtunnel(
         target_host,
         target_port,
         None,
-        tls_profile,
+        &wt_tls,
         compat,
         edge_override,
-        outer_desync_override,
+        effective_desync,
         true,
         true,
         timeout,

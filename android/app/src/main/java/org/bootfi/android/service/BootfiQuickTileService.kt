@@ -90,10 +90,12 @@ class BootfiQuickTileService : TileService() {
                 }
             }
             QuickTilePolicy.TileDecision.STOP_VPN -> {
-                startService(
-                    Intent(applicationContext, BootfiVpnService::class.java)
-                        .setAction(BootfiVpnService.ACTION_STOP),
-                )
+                runCatching {
+                    startService(
+                        Intent(applicationContext, BootfiVpnService::class.java)
+                            .setAction(BootfiVpnService.ACTION_STOP),
+                    )
+                }
             }
             QuickTilePolicy.TileDecision.OPEN_APP_FOR_CONSENT,
             QuickTilePolicy.TileDecision.OPEN_APP_FOR_RECOVERY,

@@ -145,6 +145,16 @@ fn validate_awg_params(awg: &AmneziaWgConfig) -> Result<(), TransportError> {
             "AmneziaWG S1 + 56 must not equal S2".to_string(),
         ));
     }
+    if awg.s3 > 0 && awg.s1.saturating_add(84) == awg.s3 {
+        return Err(TransportError::InvalidConfig(
+            "AmneziaWG S1 + 84 must not equal S3".to_string(),
+        ));
+    }
+    if awg.s3 > 0 && awg.s2.saturating_add(28) == awg.s3 {
+        return Err(TransportError::InvalidConfig(
+            "AmneziaWG S2 + 28 must not equal S3".to_string(),
+        ));
+    }
     let mut ranges = [
         (awg.h1, awg.h1_max.unwrap_or(awg.h1)),
         (awg.h2, awg.h2_max.unwrap_or(awg.h2)),
@@ -235,10 +245,36 @@ pub fn obfuscate_wg_packet(wg_pkt: &[u8], awg: &AmneziaWgConfig) -> Vec<u8> {
 /// Validates and strips AmneziaWG (AWG 1.0 / 2.0 / 3.1) framing back into a standard WireGuard packet.
 /// Returns `None` for junk/CPS packets or non-matching noise so callers can safely drop them.
 pub fn deobfuscate_wg_packet(raw: &[u8], awg: &AmneziaWgConfig) -> Option<Vec<u8>> {
+    deobfuscate_wg_packet_with_hint(raw, awg, false)
+}
+
+/// Hint-aware AWG deobfuscation: when `established` is true, checks Data (`H4`/`S4`) before
+/// fixed-size control frames so data packets matching control lengths are not misclassified.
+pub fn deobfuscate_wg_packet_with_hint(
+    raw: &[u8],
+    awg: &AmneziaWgConfig,
+    established: bool,
+) -> Option<Vec<u8>> {
     let s1 = usize::from(awg.s1);
     let s2 = usize::from(awg.s2);
     let s3 = usize::from(awg.s3);
     let s4 = usize::from(awg.s4);
+    let check_data = || {
+        if raw.len() >= WG_DATA_MIN_LEN + s4
+            && read_le_u32(raw, s4).is_some_and(|v| header_matches(v, awg.h4, awg.h4_max))
+        {
+            let mut out = raw[s4..].to_vec();
+            out[0..4].copy_from_slice(&WG_TYPE_DATA.to_le_bytes());
+            Some(out)
+        } else {
+            None
+        }
+    };
+    if established {
+        if let Some(data_pkt) = check_data() {
+            return Some(data_pkt);
+        }
+    }
     if raw.len() == WG_INIT_LEN + s1
         && read_le_u32(raw, s1).is_some_and(|v| header_matches(v, awg.h1, awg.h1_max))
     {
@@ -257,14 +293,8 @@ pub fn deobfuscate_wg_packet(raw: &[u8], awg: &AmneziaWgConfig) -> Option<Vec<u8
         let mut out = raw[s3..].to_vec();
         out[0..4].copy_from_slice(&WG_TYPE_COOKIE.to_le_bytes());
         Some(out)
-    } else if raw.len() >= WG_DATA_MIN_LEN + s4
-        && read_le_u32(raw, s4).is_some_and(|v| header_matches(v, awg.h4, awg.h4_max))
-    {
-        let mut out = raw[s4..].to_vec();
-        out[0..4].copy_from_slice(&WG_TYPE_DATA.to_le_bytes());
-        Some(out)
     } else {
-        None
+        check_data()
     }
 }
 
@@ -487,8 +517,14 @@ impl WireGuardTunnel {
         timeout: Duration,
     ) -> Result<Option<Vec<u8>>, TransportError> {
         let deadline = tokio::time::Instant::now() + timeout;
-        let mut rx_buf = vec![0u8; 4096];
-        let mut out_buf = vec![0u8; 4096];
+        let max_s = self
+            .obfuscation
+            .as_ref()
+            .map(|a| usize::from(a.s1.max(a.s2).max(a.s3).max(a.s4)))
+            .unwrap_or(0);
+        let buf_cap = (usize::from(self.mtu) + max_s + 256).clamp(4096, 12_288);
+        let mut rx_buf = vec![0u8; buf_cap];
+        let mut out_buf = vec![0u8; buf_cap];
 
         enum Action {
             Ip(Vec<u8>),
@@ -512,7 +548,8 @@ impl WireGuardTunnel {
 
             let cleaned_storage;
             let datagram: &[u8] = if let Some(ref awg) = self.obfuscation {
-                let Some(decoded) = deobfuscate_wg_packet(raw, awg) else {
+                let established = self.connected.load(Ordering::Acquire);
+                let Some(decoded) = deobfuscate_wg_packet_with_hint(raw, awg, established) else {
                     continue;
                 };
                 cleaned_storage = decoded;

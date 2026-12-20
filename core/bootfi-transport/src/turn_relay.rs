@@ -290,10 +290,107 @@ fn random_tx_id() -> [u8; 12] {
     tx
 }
 
-/// Active TURN UDP relay allocation bound to a peer via `ChannelBind`.
+enum TurnTransportIo {
+    Udp(UdpSocket),
+    Stream(tokio::sync::Mutex<crate::wss_relay::BoxedAsyncStream>),
+}
+
+async fn write_turn_stream_frame(
+    stream: &mut crate::wss_relay::BoxedAsyncStream,
+    raw: &[u8],
+    timeout: Duration,
+) -> Result<(), TransportError> {
+    let pad = if !raw.is_empty() && (raw[0] & 0xC0) == 0x40 {
+        (4 - (raw.len() % 4)) % 4
+    } else {
+        0
+    };
+    tokio::time::timeout(timeout, async {
+        stream.write_all(raw).await?;
+        if pad > 0 {
+            const ZEROS: [u8; 4] = [0u8; 4];
+            stream.write_all(&ZEROS[..pad]).await?;
+        }
+        stream.flush().await
+    })
+    .await
+    .map_err(|_| TransportError::Timeout("TURN stream write timed out".to_string()))??;
+    Ok(())
+}
+
+async fn read_turn_stream_frame(
+    stream: &mut crate::wss_relay::BoxedAsyncStream,
+    timeout: Duration,
+) -> Result<Vec<u8>, TransportError> {
+    tokio::time::timeout(timeout, async {
+        let mut hdr4 = [0u8; 4];
+        stream.read_exact(&mut hdr4).await?;
+        if (hdr4[0] & 0xC0) == 0x40 {
+            let len = u16::from_be_bytes([hdr4[2], hdr4[3]]) as usize;
+            let pad = (4 - (len % 4)) % 4;
+            let mut out = vec![0u8; 4 + len];
+            out[..4].copy_from_slice(&hdr4);
+            stream.read_exact(&mut out[4..]).await?;
+            if pad > 0 {
+                let mut discard = [0u8; 4];
+                stream.read_exact(&mut discard[..pad]).await?;
+            }
+            Ok(out)
+        } else {
+            let msg_len = u16::from_be_bytes([hdr4[2], hdr4[3]]) as usize;
+            if msg_len > 65_515 {
+                return Err(TransportError::Protocol(format!(
+                    "TURN STUN frame too large: {msg_len}"
+                )));
+            }
+            let mut out = vec![0u8; 20 + msg_len];
+            out[..4].copy_from_slice(&hdr4);
+            stream.read_exact(&mut out[4..20]).await?;
+            if msg_len > 0 {
+                stream.read_exact(&mut out[20..]).await?;
+            }
+            Ok(out)
+        }
+    })
+    .await
+    .map_err(|_| TransportError::Timeout("TURN stream read timed out".to_string()))?
+}
+
+impl TurnTransportIo {
+    async fn send_frame(&self, raw: &[u8], timeout: Duration) -> Result<(), TransportError> {
+        match self {
+            Self::Udp(sock) => {
+                sock.send(raw).await?;
+                Ok(())
+            }
+            Self::Stream(stream) => {
+                let mut guard = stream.lock().await;
+                write_turn_stream_frame(&mut guard, raw, timeout).await
+            }
+        }
+    }
+
+    async fn recv_frame(&self, timeout: Duration) -> Result<Vec<u8>, TransportError> {
+        match self {
+            Self::Udp(sock) => {
+                let mut buf = vec![0u8; 65_535];
+                let n = tokio::time::timeout(timeout, sock.recv(&mut buf))
+                    .await
+                    .map_err(|_| TransportError::Timeout("TURN recv timed out".to_string()))??;
+                buf.truncate(n);
+                Ok(buf)
+            }
+            Self::Stream(stream) => {
+                let mut guard = stream.lock().await;
+                read_turn_stream_frame(&mut guard, timeout).await
+            }
+        }
+    }
+}
+
+/// Active TURN relay allocation bound to a peer via `ChannelBind` (UDP, TCP, or TLS).
 pub struct TurnUdpAllocation {
-    socket: UdpSocket,
-    server: SocketAddr,
+    io: TurnTransportIo,
     pub relayed_addr: SocketAddr,
     channel: u16,
     username: String,
@@ -305,17 +402,18 @@ pub struct TurnUdpAllocation {
 impl TurnUdpAllocation {
     pub async fn send_channel(&self, payload: &[u8]) -> Result<(), TransportError> {
         let frame = encode_channel_data(self.channel, payload);
-        self.socket.send_to(&frame, self.server).await?;
-        Ok(())
+        self.io.send_frame(&frame, Duration::from_secs(10)).await
     }
 
     pub async fn recv_channel(&self, timeout: Duration) -> Result<Vec<u8>, TransportError> {
-        let mut buf = vec![0u8; 65_535];
-        let n = tokio::time::timeout(timeout, self.socket.recv(&mut buf))
-            .await
-            .map_err(|_| TransportError::Timeout("TURN recv timed out".to_string()))??;
-        let (_, payload) = decode_channel_data(&buf[..n])
+        let buf = self.io.recv_frame(timeout).await?;
+        let (ch, payload) = decode_channel_data(&buf)
             .ok_or_else(|| TransportError::Protocol("TURN unexpected non-ChannelData".into()))?;
+        if ch != self.channel {
+            return Err(TransportError::Protocol(format!(
+                "TURN unexpected channel 0x{ch:04x}"
+            )));
+        }
         Ok(payload.to_vec())
     }
 
@@ -332,11 +430,10 @@ impl TurnUdpAllocation {
             (ATTR_NONCE, self.nonce.as_bytes().to_vec()),
         ];
         let msg = build_stun_message(MSG_REFRESH_REQ, &tx, &attrs, Some(&self.key));
-        self.socket.send_to(&msg, self.server).await?;
-        let mut buf = [0u8; 1024];
-        let _ = tokio::time::timeout(timeout, self.socket.recv(&mut buf))
-            .await
-            .map_err(|_| TransportError::Timeout("TURN Refresh timed out".to_string()))??;
+        self.io.send_frame(&msg, timeout).await?;
+        let buf = self.io.recv_frame(timeout).await?;
+        let check_key = (!self.realm.is_empty()).then_some(&self.key);
+        let _ = verify_stun_reply(&buf, &tx, 0x0104, check_key)?;
         Ok(())
     }
 }
@@ -346,21 +443,68 @@ async fn resolve_turn_addr(
     port: u16,
     allow_ipv6: bool,
     timeout: Duration,
+    protector: &dyn SocketProtector,
 ) -> Result<SocketAddr, TransportError> {
-    if let Ok(ip) = host.trim().parse::<IpAddr>() {
-        return Ok(SocketAddr::new(ip, port));
+    crate::wss_relay::resolve_public_host_protected(host, port, allow_ipv6, timeout, protector)
+        .await?
+        .into_iter()
+        .next()
+        .ok_or_else(|| {
+            TransportError::Protocol("TURN host resolved to no usable address".to_string())
+        })
+}
+
+fn verify_stun_reply(
+    raw: &[u8],
+    expected_tx: &[u8; 12],
+    expected_type: u16,
+    integrity_key: Option<&[u8; 16]>,
+) -> Result<StunMessage, TransportError> {
+    let msg = parse_stun_message(raw)
+        .ok_or_else(|| TransportError::Protocol("TURN invalid STUN reply".to_string()))?;
+    if msg.tx_id != *expected_tx {
+        return Err(TransportError::Protocol(
+            "TURN STUN transaction ID mismatch".to_string(),
+        ));
     }
-    let addrs = tokio::time::timeout(timeout, tokio::net::lookup_host((host.trim(), port)))
-        .await
-        .map_err(|_| TransportError::Timeout("TURN DNS lookup timed out".to_string()))??;
-    for sa in addrs {
-        if sa.is_ipv4() || allow_ipv6 {
-            return Ok(sa);
+    if msg.msg_type != expected_type {
+        return Err(TransportError::Protocol(format!(
+            "TURN unexpected STUN type 0x{:04x} (code {:?})",
+            msg.msg_type, msg.error_code
+        )));
+    }
+    if let Some(key_bytes) = integrity_key {
+        let msg_len = u16::from_be_bytes([raw[2], raw[3]]) as usize;
+        let end = 20 + msg_len;
+        let mut pos = 20usize;
+        let mut verified = false;
+        while pos + 4 <= end {
+            let atype = u16::from_be_bytes([raw[pos], raw[pos + 1]]);
+            let alen = u16::from_be_bytes([raw[pos + 2], raw[pos + 3]]) as usize;
+            let val_start = pos + 4;
+            if val_start + alen > end {
+                break;
+            }
+            if atype == ATTR_MESSAGE_INTEGRITY && alen == 20 {
+                let mut prefix = raw[..pos].to_vec();
+                let mi_len = (pos - 20 + 24) as u16;
+                prefix[2..4].copy_from_slice(&mi_len.to_be_bytes());
+                let key = hmac::Key::new(hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY, key_bytes);
+                if hmac::verify(&key, &prefix, &raw[val_start..val_start + 20]).is_ok() {
+                    verified = true;
+                }
+                break;
+            }
+            let pad = (4 - (alen % 4)) % 4;
+            pos = val_start + alen + pad;
+        }
+        if !verified {
+            return Err(TransportError::Auth(
+                "TURN STUN MESSAGE-INTEGRITY verification failed".to_string(),
+            ));
         }
     }
-    Err(TransportError::Protocol(
-        "TURN host resolved to no usable address".to_string(),
-    ))
+    Ok(msg)
 }
 
 /// Performs RFC 5766 UDP `Allocate` (with 401 digest challenge), `CreatePermission`, and
@@ -372,13 +516,59 @@ pub async fn allocate_turn_udp(
     timeout: Duration,
     protector: &dyn SocketProtector,
 ) -> Result<TurnUdpAllocation, TransportError> {
-    let server = resolve_turn_addr(&cfg.host, cfg.port, cfg.allow_ipv6, timeout).await?;
-    let bind_sa: SocketAddr = if server.is_ipv4() {
-        SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)
-    } else {
-        SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0)
+    allocate_turn_with_tls(
+        cfg,
+        password,
+        peer_addr,
+        &TlsClientProfile::default(),
+        timeout,
+        protector,
+    )
+    .await
+}
+
+/// Performs RFC 5766/8656 `Allocate` (with 401 digest challenge), `CreatePermission`, and
+/// `ChannelBind` against a TURN server over `UDP`, `TCP`, or `TLS` using protected sockets.
+pub async fn allocate_turn_with_tls(
+    cfg: &TurnRelayConfig,
+    password: &str,
+    peer_addr: SocketAddr,
+    tls_profile: &TlsClientProfile,
+    timeout: Duration,
+    protector: &dyn SocketProtector,
+) -> Result<TurnUdpAllocation, TransportError> {
+    if bootfi_model::is_private_or_lan_ip(peer_addr.ip()) {
+        return Err(TransportError::InvalidConfig(
+            "TURN peer_addr must not be private/LAN".to_string(),
+        ));
+    }
+    let server = resolve_turn_addr(&cfg.host, cfg.port, cfg.allow_ipv6, timeout, protector).await?;
+    let io = match cfg.transport {
+        TurnTransport::Udp => {
+            let bind_sa: SocketAddr = if server.is_ipv4() {
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)
+            } else {
+                SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0)
+            };
+            let sock = bind_udp_protected(bind_sa, protector)?;
+            sock.connect(server).await?;
+            TurnTransportIo::Udp(sock)
+        }
+        TurnTransport::Tcp => {
+            let tcp = connect_tcp_protected(server, timeout, protector, true).await?;
+            TurnTransportIo::Stream(tokio::sync::Mutex::new(Box::new(tcp)))
+        }
+        TurnTransport::Tls => {
+            let tcp = connect_tcp_protected(server, timeout, protector, true).await?;
+            let sni = if cfg.sni.trim().is_empty() {
+                cfg.host.trim()
+            } else {
+                cfg.sni.trim()
+            };
+            let tls = connect_tls_stream(tcp, sni, tls_profile, timeout).await?;
+            TurnTransportIo::Stream(tokio::sync::Mutex::new(Box::new(tls)))
+        }
     };
-    let sock = bind_udp_protected(bind_sa, protector)?;
 
     // Step 1: Unauthenticated Allocate to obtain 401 realm/nonce.
     let tx1 = random_tx_id();
@@ -388,59 +578,51 @@ pub async fn allocate_turn_udp(
         &[(ATTR_REQUESTED_TRANSPORT, vec![17, 0, 0, 0])], // UDP = 17
         None,
     );
-    sock.send_to(&req1, server).await?;
-    let mut buf = [0u8; 2048];
-    let n1 = tokio::time::timeout(timeout, sock.recv(&mut buf))
-        .await
-        .map_err(|_| TransportError::Timeout("TURN Allocate challenge timed out".to_string()))??;
-    let m1 = parse_stun_message(&buf[..n1])
+    io.send_frame(&req1, timeout).await?;
+    let b1 = io.recv_frame(timeout).await?;
+    let m1 = parse_stun_message(&b1)
         .ok_or_else(|| TransportError::Protocol("TURN invalid Allocate response".to_string()))?;
+    if m1.tx_id != tx1 {
+        return Err(TransportError::Protocol(
+            "TURN Allocate challenge transaction ID mismatch".to_string(),
+        ));
+    }
 
-    let (realm, nonce, relayed_addr) = if m1.msg_type == MSG_ALLOCATE_ERR
-        && m1.error_code == Some(401)
-    {
-        let realm = m1
-            .realm
-            .ok_or_else(|| TransportError::Auth("TURN 401 missing realm".to_string()))?;
-        let nonce = m1
-            .nonce
-            .ok_or_else(|| TransportError::Auth("TURN 401 missing nonce".to_string()))?;
-        let key = md5_turn_long_term_key(&cfg.username, &realm, password);
-        let tx2 = random_tx_id();
-        let attrs2 = vec![
-            (ATTR_REQUESTED_TRANSPORT, vec![17, 0, 0, 0]),
-            (ATTR_USERNAME, cfg.username.as_bytes().to_vec()),
-            (ATTR_REALM, realm.as_bytes().to_vec()),
-            (ATTR_NONCE, nonce.as_bytes().to_vec()),
-        ];
-        let req2 = build_stun_message(MSG_ALLOCATE_REQ, &tx2, &attrs2, Some(&key));
-        sock.send_to(&req2, server).await?;
-        let n2 = tokio::time::timeout(timeout, sock.recv(&mut buf))
-            .await
-            .map_err(|_| TransportError::Timeout("TURN auth Allocate timed out".to_string()))??;
-        let m2 = parse_stun_message(&buf[..n2]).ok_or_else(|| {
-            TransportError::Protocol("TURN invalid authenticated Allocate response".to_string())
-        })?;
-        if m2.msg_type != MSG_ALLOCATE_OK {
+    let (realm, nonce, relayed_addr) =
+        if m1.msg_type == MSG_ALLOCATE_ERR && m1.error_code == Some(401) {
+            let realm = m1
+                .realm
+                .ok_or_else(|| TransportError::Auth("TURN 401 missing realm".to_string()))?;
+            let nonce = m1
+                .nonce
+                .ok_or_else(|| TransportError::Auth("TURN 401 missing nonce".to_string()))?;
+            let key = md5_turn_long_term_key(&cfg.username, &realm, password);
+            let tx2 = random_tx_id();
+            let attrs2 = vec![
+                (ATTR_REQUESTED_TRANSPORT, vec![17, 0, 0, 0]),
+                (ATTR_USERNAME, cfg.username.as_bytes().to_vec()),
+                (ATTR_REALM, realm.as_bytes().to_vec()),
+                (ATTR_NONCE, nonce.as_bytes().to_vec()),
+            ];
+            let req2 = build_stun_message(MSG_ALLOCATE_REQ, &tx2, &attrs2, Some(&key));
+            io.send_frame(&req2, timeout).await?;
+            let b2 = io.recv_frame(timeout).await?;
+            let m2 = verify_stun_reply(&b2, &tx2, MSG_ALLOCATE_OK, Some(&key))?;
+            (realm, nonce, m2.relayed_addr)
+        } else if m1.msg_type == MSG_ALLOCATE_OK {
+            (String::new(), String::new(), m1.relayed_addr)
+        } else {
             return Err(TransportError::Auth(format!(
-                "TURN Allocate rejected (code {:?})",
-                m2.error_code
+                "TURN Allocate failed (code {:?})",
+                m1.error_code
             )));
-        }
-        (realm, nonce, m2.relayed_addr)
-    } else if m1.msg_type == MSG_ALLOCATE_OK {
-        (String::new(), String::new(), m1.relayed_addr)
-    } else {
-        return Err(TransportError::Auth(format!(
-            "TURN Allocate failed (code {:?})",
-            m1.error_code
-        )));
-    };
+        };
 
     let relayed_addr = relayed_addr.ok_or_else(|| {
         TransportError::Protocol("TURN Allocate missing XOR-RELAYED-ADDRESS".into())
     })?;
     let key = md5_turn_long_term_key(&cfg.username, &realm, password);
+    let check_key = (!realm.is_empty()).then_some(&key);
 
     // Step 2: CreatePermission.
     let tx_p = random_tx_id();
@@ -450,9 +632,10 @@ pub async fn allocate_turn_udp(
         (ATTR_REALM, realm.as_bytes().to_vec()),
         (ATTR_NONCE, nonce.as_bytes().to_vec()),
     ];
-    let perm_msg = build_stun_message(MSG_CREATE_PERM_REQ, &tx_p, &perm_attrs, Some(&key));
-    sock.send_to(&perm_msg, server).await?;
-    let _ = tokio::time::timeout(timeout, sock.recv(&mut buf)).await;
+    let perm_msg = build_stun_message(MSG_CREATE_PERM_REQ, &tx_p, &perm_attrs, check_key);
+    io.send_frame(&perm_msg, timeout).await?;
+    let bp = io.recv_frame(timeout).await?;
+    let _ = verify_stun_reply(&bp, &tx_p, 0x0108, check_key)?;
 
     // Step 3: ChannelBind.
     let tx_c = random_tx_id();
@@ -469,13 +652,13 @@ pub async fn allocate_turn_udp(
         (ATTR_REALM, realm.as_bytes().to_vec()),
         (ATTR_NONCE, nonce.as_bytes().to_vec()),
     ];
-    let cb_msg = build_stun_message(MSG_CHANNEL_BIND_REQ, &tx_c, &cb_attrs, Some(&key));
-    sock.send_to(&cb_msg, server).await?;
-    let _ = tokio::time::timeout(timeout, sock.recv(&mut buf)).await;
+    let cb_msg = build_stun_message(MSG_CHANNEL_BIND_REQ, &tx_c, &cb_attrs, check_key);
+    io.send_frame(&cb_msg, timeout).await?;
+    let bc = io.recv_frame(timeout).await?;
+    let _ = verify_stun_reply(&bc, &tx_c, 0x0109, check_key)?;
 
     Ok(TurnUdpAllocation {
-        socket: sock,
-        server,
+        io,
         relayed_addr,
         channel: DEFAULT_TURN_CHANNEL,
         username: cfg.username.clone(),
@@ -485,7 +668,8 @@ pub async fn allocate_turn_udp(
     })
 }
 
-/// Probes a TURN relay over its configured transport (`UDP`, `TCP`, or `TLS`).
+/// Probes a TURN relay over its configured transport (`UDP`, `TCP`, or `TLS`), verifying
+/// long-term digest authentication when challenged with `401`.
 pub async fn probe_turn_relay(
     cfg: &TurnRelayConfig,
     password: &str,
@@ -494,15 +678,8 @@ pub async fn probe_turn_relay(
     protector: &dyn SocketProtector,
 ) -> Result<u32, TransportError> {
     let started = Instant::now();
-    let server = resolve_turn_addr(&cfg.host, cfg.port, cfg.allow_ipv6, timeout).await?;
-    let tx = random_tx_id();
-    let req = build_stun_message(
-        MSG_ALLOCATE_REQ,
-        &tx,
-        &[(ATTR_REQUESTED_TRANSPORT, vec![17, 0, 0, 0])],
-        None,
-    );
-    match cfg.transport {
+    let server = resolve_turn_addr(&cfg.host, cfg.port, cfg.allow_ipv6, timeout, protector).await?;
+    let io = match cfg.transport {
         TurnTransport::Udp => {
             let bind_sa: SocketAddr = if server.is_ipv4() {
                 SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)
@@ -510,27 +687,12 @@ pub async fn probe_turn_relay(
                 SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0)
             };
             let sock = bind_udp_protected(bind_sa, protector)?;
-            sock.send_to(&req, server).await?;
-            let mut buf = [0u8; 1024];
-            let n = tokio::time::timeout(timeout, sock.recv(&mut buf))
-                .await
-                .map_err(|_| TransportError::Timeout("TURN UDP probe timed out".to_string()))??;
-            let _ = parse_stun_message(&buf[..n])
-                .ok_or_else(|| TransportError::Protocol("TURN invalid STUN reply".to_string()))?;
-            let _ = password;
+            sock.connect(server).await?;
+            TurnTransportIo::Udp(sock)
         }
         TurnTransport::Tcp => {
-            let mut tcp = connect_tcp_protected(server, timeout, protector, true).await?;
-            tcp.write_all(&req).await?;
-            let mut buf = [0u8; 1024];
-            let n = tokio::time::timeout(timeout, tcp.read(&mut buf))
-                .await
-                .map_err(|_| TransportError::Timeout("TURN TCP probe timed out".to_string()))??;
-            if n < 20 {
-                return Err(TransportError::Protocol(
-                    "TURN TCP probe returned short frame".to_string(),
-                ));
-            }
+            let tcp = connect_tcp_protected(server, timeout, protector, true).await?;
+            TurnTransportIo::Stream(tokio::sync::Mutex::new(Box::new(tcp)))
         }
         TurnTransport::Tls => {
             let tcp = connect_tcp_protected(server, timeout, protector, true).await?;
@@ -539,18 +701,59 @@ pub async fn probe_turn_relay(
             } else {
                 cfg.sni.trim()
             };
-            let mut tls = connect_tls_stream(tcp, sni, tls_profile, timeout).await?;
-            tls.write_all(&req).await?;
-            let mut buf = [0u8; 1024];
-            let n = tokio::time::timeout(timeout, tls.read(&mut buf))
-                .await
-                .map_err(|_| TransportError::Timeout("TURN TLS probe timed out".to_string()))??;
-            if n < 20 {
-                return Err(TransportError::Protocol(
-                    "TURN TLS probe returned short frame".to_string(),
-                ));
-            }
+            let tls = connect_tls_stream(tcp, sni, tls_profile, timeout).await?;
+            TurnTransportIo::Stream(tokio::sync::Mutex::new(Box::new(tls)))
         }
+    };
+    let tx = random_tx_id();
+    let req = build_stun_message(
+        MSG_ALLOCATE_REQ,
+        &tx,
+        &[(ATTR_REQUESTED_TRANSPORT, vec![17, 0, 0, 0])],
+        None,
+    );
+    io.send_frame(&req, timeout).await?;
+    let resp = io.recv_frame(timeout).await?;
+    let msg = parse_stun_message(&resp)
+        .ok_or_else(|| TransportError::Protocol("TURN probe invalid STUN reply".to_string()))?;
+    if msg.tx_id != tx {
+        return Err(TransportError::Protocol(
+            "TURN probe transaction ID mismatch".to_string(),
+        ));
+    }
+    if msg.msg_type == MSG_ALLOCATE_ERR && msg.error_code == Some(401) {
+        let realm = msg
+            .realm
+            .ok_or_else(|| TransportError::Auth("TURN probe 401 missing realm".to_string()))?;
+        let nonce = msg
+            .nonce
+            .ok_or_else(|| TransportError::Auth("TURN probe 401 missing nonce".to_string()))?;
+        let key = md5_turn_long_term_key(&cfg.username, &realm, password);
+        let tx2 = random_tx_id();
+        let attrs2 = vec![
+            (ATTR_REQUESTED_TRANSPORT, vec![17, 0, 0, 0]),
+            (ATTR_USERNAME, cfg.username.as_bytes().to_vec()),
+            (ATTR_REALM, realm.as_bytes().to_vec()),
+            (ATTR_NONCE, nonce.as_bytes().to_vec()),
+        ];
+        let req2 = build_stun_message(MSG_ALLOCATE_REQ, &tx2, &attrs2, Some(&key));
+        io.send_frame(&req2, timeout).await?;
+        let resp2 = io.recv_frame(timeout).await?;
+        let _ = verify_stun_reply(&resp2, &tx2, MSG_ALLOCATE_OK, Some(&key))?;
+        let tx_r = random_tx_id();
+        let rel_attrs = vec![
+            (ATTR_LIFETIME, 0u32.to_be_bytes().to_vec()),
+            (ATTR_USERNAME, cfg.username.as_bytes().to_vec()),
+            (ATTR_REALM, realm.as_bytes().to_vec()),
+            (ATTR_NONCE, nonce.as_bytes().to_vec()),
+        ];
+        let rel_msg = build_stun_message(MSG_REFRESH_REQ, &tx_r, &rel_attrs, Some(&key));
+        let _ = io.send_frame(&rel_msg, Duration::from_millis(500)).await;
+    } else if msg.msg_type != MSG_ALLOCATE_OK {
+        return Err(TransportError::Auth(format!(
+            "TURN probe failed (type 0x{:04x}, code {:?})",
+            msg.msg_type, msg.error_code
+        )));
     }
     Ok(started.elapsed().as_millis() as u32)
 }
@@ -583,6 +786,7 @@ mod tests {
         let Ok(srv_addr) = srv.local_addr() else {
             panic!("addr");
         };
+        let key = md5_turn_long_term_key("user1", "bootfi.test", "secret1");
         let srv_task = tokio::spawn(async move {
             let mut buf = [0u8; 2048];
             let mut seen_auth = false;
@@ -623,11 +827,11 @@ mod tests {
                                 ATTR_XOR_RELAYED_ADDRESS,
                                 encode_xor_addr(relayed, &msg.tx_id),
                             )],
-                            None,
+                            Some(&key),
                         )
                     }
-                    MSG_CREATE_PERM_REQ => build_stun_message(0x0108, &msg.tx_id, &[], None),
-                    MSG_CHANNEL_BIND_REQ => build_stun_message(0x0109, &msg.tx_id, &[], None),
+                    MSG_CREATE_PERM_REQ => build_stun_message(0x0108, &msg.tx_id, &[], Some(&key)),
+                    MSG_CHANNEL_BIND_REQ => build_stun_message(0x0109, &msg.tx_id, &[], Some(&key)),
                     _ => continue,
                 };
                 let _ = srv.send_to(&reply, from).await;
@@ -668,5 +872,20 @@ mod tests {
             Err(e) => panic!("recv_channel failed: {e}"),
         }
         let _ = srv_task.await;
+    }
+
+    #[test]
+    fn turn_verify_stun_reply_rejects_tampered_integrity_and_bad_tx() {
+        let key = md5_turn_long_term_key("u", "r", "p");
+        let tx = [1u8; 12];
+        let mut msg = build_stun_message(MSG_ALLOCATE_OK, &tx, &[], Some(&key));
+        assert!(verify_stun_reply(&msg, &tx, MSG_ALLOCATE_OK, Some(&key)).is_ok());
+        assert!(verify_stun_reply(&msg, &[2u8; 12], MSG_ALLOCATE_OK, Some(&key)).is_err());
+        let last = msg.len() - 1;
+        msg[last] ^= 0x01;
+        assert!(matches!(
+            verify_stun_reply(&msg, &tx, MSG_ALLOCATE_OK, Some(&key)),
+            Err(TransportError::Auth(_))
+        ));
     }
 }

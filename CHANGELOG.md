@@ -4,6 +4,44 @@
 
 ## [Unreleased]
 
+## [1.4.3] - 2026-12-20
+
+### Безопасность
+- **Политики и маршрутизация (`bootfi-model`, `bootfi-policy`, Android):**
+  - Закрыт обход `MandatoryTunnel`, `MandatoryNode`, `allow_direct=false`, `default_rule=Blocked` и `Strict` Kill Switch через доменные профили и `DomainRouteAction::Auto`; для `AppOwner::Unknown` локальная UDP-совместимость разрешена только при явном допуске прямого выхода и вне порта 53.
+  - Ужесточён `NodeKind::is_protected_tunnel()` (проверка непустого ключа REALITY / `peer_pubkey_hex` у `WebRtcSfu`, отказ считать незакреплённый `Hysteria2.insecure=true` защищённым туннелем) и синхронизирован legacy `PolicyDryRunEvaluator`.
+  - Расширены `is_private_or_lan_ip()` (`198.18.0.0/15`, `240.0.0.0/4`, `::/96`, `::ffff:0:0:0/96`, `2002::/16`, `fec0::/10`) и `has_dns_rebinding_answer()` (`SVCB`/`HTTPS` hints и fail-closed при ошибке парсинга ответа).
+  - Усилена SSRF- и DNS-изоляция транспортов (`resolve_public_host_protected`, фильтрация буквальных приватных IP, запрет `ws://`/`http://` вне loopback-тестов через feature `test-loopback`, same-origin проверка `X-Bootfi-Migrate-Url`, защита от CRLF-инъекций в VLESS WS и DoH, проверка `Sec-WebSocket-Accept`).
+  - Исправлена изоляция `SecretRef` при импорте профилей (`XdriveRelay.s3SecretKeyRef`, `ProxyPool.vlessUuidRef`), добавлен `android:dataExtractionRules` (API 31+), маскирование всех секретов новых узлов через `PasswordVisualTransformation` и consent-gate на пробы узлов с экспортом только секретов проверяемого узла.
+  - В `bootfi-jni` добавлено зануление строк секретов (`zeroize`), локальные JNI-фреймы, `clear_jni_exception`, `catch_unwind` на `nativeCancelDiagnostics` и проверка `Arc::ptr_eq` при сбросе отмены диагностики.
+- **Криптография и песочницы (`bootfi-transport`):**
+  - `REALITY`: добавлен `ed25519` (`0x0807`) в `signature_algorithms`, отклонение нулевого общего секрета X25519, лимит `hs_buf <= 64 KiB`, полная проверка `ServerHello` (включая `HelloRetryRequest`), обработка фатальных TLS-алертов.
+  - `XDRIVE`: подключены `S3SigV4`, шаблоны `{sid}` и контекстно-связанное E2E AEAD (`bootfi-xdrive-e2e-v2` с `sid`/`dir`/`seq`/`fin` в KDF и AAD) с отклонением нулевого ключа X25519.
+  - `TurnRelay`: добавлены нативный TCP/TLS фрейминг RFC 5766 §11.5, подключённые UDP-сокеты, проверка `tx_id`/`MESSAGE-INTEGRITY`, отклонение приватных `peer_addr`, периодический `refresh()` и аутентифицированная проверка в `probe_turn_relay`.
+  - `WasmTransport`: отключён `MULTI_MEMORY`, заданы лимиты `.memories(1)` и `.table_elements(4096)`, общий deadline и списание fuel в `sleep_ms`, асинхронный DoH-резолв, вынос `ByteFilter::instantiate` в `spawn_blocking` и потоковый мост `WaterV1` (`connect_wasm_transport_with_arc`).
+  - `ProxyPool`: разделены секреты `source_auth_token` и `vless_uuid`, исправлен парсинг `@` после `#`/`?`/`/`, строгая LDH-валидация и сохранение query-параметров (`?proxyip=`) в `wss_relay`.
+  - `WARP`: скрыт `private_key_b64` в `Debug` + `ZeroizeOnDrop`, безопасный парсинг chunked/IPv6 ответов при регистрации, реальная WG/MASQUE проверка в `probe_warp_node`.
+
+### Исправлено
+- **Транспорты (`bootfi-transport`):**
+  - `MASQUE H3`: включены `enable_extended_connect(true)` и `Protocol::CONNECT_UDP`, убран преждевременный read-таймаут из `H3UdpTunnel::recv`, `401`/`407` классифицируются как `Auth`.
+  - `TrustTunnel` / `VLESS` / `XHTTP`: добавлен ALPN `h2`, удержание `SendRequest` и чтение multi-chunk `Buf` в H3, реализован `poll_shutdown`, добавлен `connect_trusttunnel_udp`, исправлена классификация QUIC TLS-ошибок (`TlsCert`), таймауты `h3::client::new`/`finish` и общий `base_root_store()`.
+  - `Hysteria2`: учёт `UDP_GRO=0`/`stride` в `SalamanderUdpSocket`, `usize::try_from` для varint, сборка/фрагментация UDP-датаграмм, вызов `advance_hop_port()`.
+  - `VlessUdpTunnel` / `AnyTlsUdpTunnel`: cancel-safe буферизация `BytesMut`, исправлен заголовок UoT v2 в AnyTLS, ограничение и flush `CMD_HEART_REQUEST`, TLS-проба `probe_anytls`.
+  - Устранены дедлоки backpressure в `AsyncWrite` (`REALITY`, `VLESS`, `AnyTLS`, `WebRTC SFU`, `WasmTransport`) и waker-deadlock / busy-spin в `poll_flush`/`poll_shutdown` (`DnsTunnel`, `XHTTP`, `XDRIVE`), исправлены trailers в `ChunkedDecoder`, `checked_add` в `decode_xdrive_frame`, wraparound `u32` в `DnsArqSession` (и подключение ARQ в воркере), `AmneziaWG` коллизии `S3`/CPS `<= 1400B`/буферы MTU, `frame_pacing_ms` в `WebRtcSfu`, `sni_push_out` в `WebTunnel`, `allow_ipv6` и `net_gen`/порты в кэшах GFE/WhatsApp VIP/Cloudflare Edge.
+- **Движок и JNI (`bootfi-engine`, `bootfi-jni`):**
+  - Подключён DNS поверх `XdriveRelay`, `WasmTransport`, `ProxyPool`, `DnsTunnel`, `WebRtcSfu`, `Warp(MasqueH3)` и TCP/53 rewrite для `WireGuard`/`WARP`; подключены `TrustTunnel` UDP и периодический `refresh()` для `TurnRelay`.
+  - Исправлен двойной подсчёт `total_up_bytes` в UDP NAT, буферы `pump_*` приведены к `16_384` Б с `flush()`, отсутствующие секреты `Vless`/`Hysteria2`/`AnyTls` возвращают `TransportError::Auth`.
+  - В `UpdatePolicy` добавлен сброс `NeedsFix` и `verified` capabilities через `update_policy_with_changed_nodes`, учёт `s3_secret_key_ref` и `vless_uuid_ref`; в `Stop` добавлено отслеживание `dns_tasks` в `JoinSet` и закрытие `writer_task`/TUN до ответа; `nativeStopSession` больше не блокирует JNI-поток при конкурентном `Arc`.
+  - Исправлен парсинг не-начальных IPv6 Fragment заголовков и длина цитируемого IPv4-заголовка с опциями в `build_icmp_ptb`.
+  - `SystemClock::now_ms()` переведён на монотонный якорь (`OnceLock<(u64, Instant)>`).
+- **Android-приложение (`android/`):**
+  - Починен Always-On VPN (`VpnService.SERVICE_INTERFACE` в `BootfiVpnService.onStartCommand()`).
+  - Устранена поломка serde Rust↔Kotlin на link-local IPv6 DNS (`%scope` отрезается в `NetworkMonitor` и `MainViewModel`), добавлено логирование `false` от `nativeNotifyNetworkChange`.
+  - Защищён `UnifiedPushReceiver` от краша на некорректном JSON; при отзыве согласий сначала сохраняются флаги и сбрасывается `bootfi_unifiedpush_bootstrap`, затем вызывается `syncStrategyControlMode()`.
+  - Экспорт секретов при старте VPN и диагностике ограничен включёнными узлами (`collectEnabledSecretRefs`) с использованием `partialBundle` при неполных данных; `REBUILD_TUN` сохраняет в `lastKnownGood` исходный `readyProfileRaw`.
+  - Исправлены `requiresInTunLanEnforcement()` (`SELECTIVE` и профили без `Direct`/`LocalCompat`), `ConnectionsScreen` (сохранение не-UI полей v1.2–v1.4 через `.copy(...)`, чтение `username` для `TurnRelay`/`TrustTunnel`, бейджи отсутствующих ключей), `ConfigParsers` (полный `rawUserInfo`, согласие на `hy2://?insecure=1`, обязательный `?peer=` для `turn://`, снятие скобок `[ipv6]`), атомарный `deleteNode` с рабочим Undo, лок в `rollbackLastKnownGood`, `applyRecommendedDesync` (`WINCLAMP_MSS_DISORDER -> 88`, `tuningContext`, `knowledgeStore`), `Warp.localIpv6` в `computeEffectiveIpv6`, `ACTION_SYNC_STRATEGY_MODE` на `Dispatchers.IO`, `PolicyStrictnessGuard`, `runCatching` на `ACTION_STOP` в QuickTile и счётчик всех опциональных согласий в `SystemScreen`.
+
 ## [1.4.2] - 2026-12-20
 
 ### Добавлено

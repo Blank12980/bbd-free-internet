@@ -349,8 +349,15 @@ pub async fn discover_reachable_cloudflare_edge_with_ref(
 
 /// Process-local runtime cache of working Cloudflare Anycast clean-edge endpoints.
 #[derive(Debug, Default)]
+struct CfCacheInner {
+    net_gen: u64,
+    entries: Vec<(Option<IpAddr>, SocketAddr, Instant)>,
+}
+
+/// Process-local runtime cache of working Cloudflare Anycast clean-edge endpoints.
+#[derive(Debug, Default)]
 pub struct CloudflareEdgeFallbackCache {
-    entries: Mutex<Vec<(Option<IpAddr>, SocketAddr, Instant)>>,
+    inner: Mutex<CfCacheInner>,
 }
 
 impl CloudflareEdgeFallbackCache {
@@ -359,27 +366,64 @@ impl CloudflareEdgeFallbackCache {
         Self::default()
     }
 
-    /// Returns cached clean-edge candidates for `blocked_ip`, filtering expired and blocked entries.
-    pub fn cached_for_blocked(&self, blocked_ip: Option<IpAddr>) -> Vec<SocketAddr> {
-        let now = Instant::now();
-        let mut list = self
-            .entries
+    /// Clears all cached clean-edge endpoints (e.g. on network change).
+    pub fn clear(&self) {
+        let mut inner = self
+            .inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        list.retain(|(_, _, ts)| now.duration_since(*ts) < CACHE_TTL);
+        inner.entries.clear();
+    }
+
+    /// Updates the cache generation and clears stale entries if the generation changed.
+    pub fn reset_if_stale_gen(&self, net_gen: u64) {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if inner.net_gen != net_gen {
+            inner.net_gen = net_gen;
+            inner.entries.clear();
+        }
+    }
+
+    /// Returns cached clean-edge candidates for `blocked_ip`, filtering expired and blocked entries.
+    pub fn cached_for_blocked(&self, blocked_ip: Option<IpAddr>) -> Vec<SocketAddr> {
+        self.cached_for_blocked_filtered(blocked_ip, &[], true)
+    }
+
+    /// Returns cached clean-edge candidates filtered by allowed `ports` (if non-empty) and `allow_ipv6`.
+    pub fn cached_for_blocked_filtered(
+        &self,
+        blocked_ip: Option<IpAddr>,
+        ports: &[u16],
+        allow_ipv6: bool,
+    ) -> Vec<SocketAddr> {
+        let now = Instant::now();
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        inner
+            .entries
+            .retain(|(_, _, ts)| now.duration_since(*ts) < CACHE_TTL);
+
+        let allowed = |edge: &SocketAddr| {
+            (allow_ipv6 || edge.is_ipv4()) && (ports.is_empty() || ports.contains(&edge.port()))
+        };
 
         let mut out = Vec::new();
         // Exact match for `blocked_ip` first.
         if let Some(blocked) = blocked_ip {
-            for (tag, edge, _) in list.iter() {
-                if *tag == Some(blocked) && !out.contains(edge) {
+            for (tag, edge, _) in inner.entries.iter() {
+                if *tag == Some(blocked) && allowed(edge) && !out.contains(edge) {
                     out.push(*edge);
                 }
             }
         }
         // Remaining learned edges excluding `blocked_ip` itself.
-        for (_, edge, _) in list.iter() {
-            if blocked_ip != Some(edge.ip()) && !out.contains(edge) {
+        for (_, edge, _) in inner.entries.iter() {
+            if blocked_ip != Some(edge.ip()) && allowed(edge) && !out.contains(edge) {
                 out.push(*edge);
             }
         }
@@ -390,24 +434,26 @@ impl CloudflareEdgeFallbackCache {
     pub fn record_success(&self, blocked_ip: Option<IpAddr>, edge: SocketAddr) {
         let now = Instant::now();
         let tag = blocked_ip.filter(|&b| b != edge.ip());
-        let mut list = self
-            .entries
+        let mut inner = self
+            .inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        list.retain(|(existing_tag, existing_edge, ts)| {
+        inner.entries.retain(|(existing_tag, existing_edge, ts)| {
             !(existing_tag == &tag && existing_edge == &edge) && now.duration_since(*ts) < CACHE_TTL
         });
-        list.insert(0, (tag, edge, now));
-        list.truncate(MAX_CACHED_HITS);
+        inner.entries.insert(0, (tag, edge, now));
+        inner.entries.truncate(MAX_CACHED_HITS);
     }
 
     /// Removes a failing clean-edge endpoint from cache.
     pub fn invalidate(&self, edge: SocketAddr) {
-        let mut list = self
-            .entries
+        let mut inner = self
+            .inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        list.retain(|(_, existing_edge, _)| *existing_edge != edge);
+        inner
+            .entries
+            .retain(|(_, existing_edge, _)| *existing_edge != edge);
     }
 
     /// Returns cached hits first, or probes `CLOUDFLARE_EDGE_POOL` across `ports` when empty.
@@ -418,12 +464,29 @@ impl CloudflareEdgeFallbackCache {
         timeout: Duration,
         protector: SharedProtector,
     ) -> Vec<SocketAddr> {
-        let cached = self.cached_for_blocked(blocked_ip);
+        self.get_or_discover_filtered(blocked_ip, ports, true, timeout, protector)
+            .await
+    }
+
+    /// Returns cached hits filtered by `ports` and `allow_ipv6`, or probes `CLOUDFLARE_EDGE_POOL`.
+    pub async fn get_or_discover_filtered(
+        &self,
+        blocked_ip: Option<IpAddr>,
+        ports: &[u16],
+        allow_ipv6: bool,
+        timeout: Duration,
+        protector: SharedProtector,
+    ) -> Vec<SocketAddr> {
+        let cached = self.cached_for_blocked_filtered(blocked_ip, ports, allow_ipv6);
         if !cached.is_empty() {
             return cached;
         }
-        let discovered =
-            discover_reachable_cloudflare_edge(blocked_ip, ports, timeout, protector).await;
+        let discovered: Vec<SocketAddr> =
+            discover_reachable_cloudflare_edge(blocked_ip, ports, timeout, protector)
+                .await
+                .into_iter()
+                .filter(|sa| allow_ipv6 || sa.is_ipv4())
+                .collect();
         for &edge in discovered.iter().take(4) {
             self.record_success(blocked_ip, edge);
         }

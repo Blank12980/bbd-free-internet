@@ -111,8 +111,27 @@ fn parse_ipv6(pkt: &[u8]) -> Option<ParsedIpPacket> {
                 if offset + 8 > total_len {
                     return None;
                 }
-                proto_num = pkt[offset];
+                let next = pkt[offset];
+                let frag_off_flags = u16::from_be_bytes([pkt[offset + 2], pkt[offset + 3]]);
                 offset += 8;
+                proto_num = next;
+                if (frag_off_flags & 0xfff8) != 0 {
+                    let mut s = [0u8; 16];
+                    let mut d = [0u8; 16];
+                    s.copy_from_slice(&pkt[8..24]);
+                    d.copy_from_slice(&pkt[24..40]);
+                    return Some(ParsedIpPacket {
+                        src_ip: IpAddr::V6(Ipv6Addr::from(s)),
+                        dst_ip: IpAddr::V6(Ipv6Addr::from(d)),
+                        proto: L4Proto::Other(proto_num),
+                        src_port: 0,
+                        dst_port: 0,
+                        l4_offset: offset,
+                        payload_offset: offset,
+                        total_len,
+                        tcp: None,
+                    });
+                }
             }
             _ => break,
         }
@@ -422,7 +441,10 @@ pub fn build_icmp_ptb(req_pkt: &[u8], next_hop_mtu: u16) -> Option<Vec<u8>> {
     let parsed = parse_ip_packet(req_pkt)?;
     match (parsed.dst_ip, parsed.src_ip) {
         (IpAddr::V4(s_ip), IpAddr::V4(d_ip)) => {
-            let quoted_len = req_pkt.len().min(28);
+            let quoted_len = req_pkt
+                .len()
+                .min(parsed.l4_offset.saturating_add(8))
+                .min(576 - 28);
             let total_len = (20 + 8 + quoted_len) as u16;
             let mut pkt = vec![0u8; total_len as usize];
             pkt[0] = 0x45;
@@ -593,5 +615,48 @@ pub fn rewrite_packet_ip(pkt: &mut [u8], new_src: Option<IpAddr>, new_dst: Optio
             true
         }
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ipv6_non_initial_fragment_does_not_parse_l4_ports() {
+        let mut pkt = vec![0u8; 40 + 8 + 8];
+        pkt[0] = 0x60;
+        pkt[4..6].copy_from_slice(&16u16.to_be_bytes());
+        pkt[6] = 44; // Fragment header
+        pkt[7] = 64;
+        pkt[40] = 17; // Next Header = UDP
+                      // Fragment offset = 1 (8 bytes) -> 0x0008
+        pkt[42..44].copy_from_slice(&0x0008u16.to_be_bytes());
+        pkt[48..50].copy_from_slice(&1234u16.to_be_bytes());
+        pkt[50..52].copy_from_slice(&53u16.to_be_bytes());
+        let Some(parsed) = parse_ip_packet(&pkt) else {
+            panic!("parse failed");
+        };
+        assert_eq!(parsed.proto, L4Proto::Other(17));
+        assert_eq!(parsed.src_port, 0);
+        assert_eq!(parsed.dst_port, 0);
+    }
+
+    #[test]
+    fn icmpv4_ptb_quotes_full_ip_header_plus_8_bytes_with_options() {
+        // IPv4 header with IHL=6 (24 bytes) + 8-byte UDP header = 32 bytes quoted.
+        let mut pkt = vec![0u8; 24 + 8];
+        pkt[0] = 0x46;
+        pkt[2..4].copy_from_slice(&(32u16).to_be_bytes());
+        pkt[8] = 64;
+        pkt[9] = 17;
+        pkt[12..16].copy_from_slice(&[198, 18, 0, 1]);
+        pkt[16..20].copy_from_slice(&[203, 0, 113, 1]);
+        pkt[24..26].copy_from_slice(&5555u16.to_be_bytes());
+        pkt[26..28].copy_from_slice(&443u16.to_be_bytes());
+        let Some(ptb) = build_icmp_ptb(&pkt, 1280) else {
+            panic!("build_icmp_ptb returned None");
+        };
+        assert_eq!(ptb.len(), 20 + 8 + 32);
     }
 }

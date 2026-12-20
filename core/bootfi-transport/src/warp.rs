@@ -7,9 +7,11 @@ use crate::tls::{connect_tls_stream, TlsClientProfile};
 use base64::Engine as _;
 use boringtun::x25519::{PublicKey, StaticSecret};
 use serde::{Deserialize, Serialize};
+use std::fmt;
 use std::net::{IpAddr, SocketAddr};
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncWriteExt;
+use zeroize::ZeroizeOnDrop;
 
 pub const WARP_API_HOST: &str = "api.cloudflareclient.com";
 pub const WARP_API_PATH: &str = "/v0a2158/reg";
@@ -31,15 +33,35 @@ pub const WARP_ANYCAST_CANDIDATES: &[&str] = &[
 ];
 
 /// Returned credentials from an anonymous WARP registration.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, ZeroizeOnDrop)]
 pub struct WarpRegistration {
     pub private_key_b64: String,
+    #[zeroize(skip)]
     pub peer_public_key_b64: String,
+    #[zeroize(skip)]
     pub client_id_b64: String,
+    #[zeroize(skip)]
     pub local_ipv4: String,
+    #[zeroize(skip)]
     pub local_ipv6: String,
+    #[zeroize(skip)]
     pub endpoint_host: String,
+    #[zeroize(skip)]
     pub endpoint_port: u16,
+}
+
+impl fmt::Debug for WarpRegistration {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WarpRegistration")
+            .field("private_key_b64", &"<redacted>")
+            .field("peer_public_key_b64", &self.peer_public_key_b64)
+            .field("client_id_b64", &self.client_id_b64)
+            .field("local_ipv4", &self.local_ipv4)
+            .field("local_ipv6", &self.local_ipv6)
+            .field("endpoint_host", &self.endpoint_host)
+            .field("endpoint_port", &self.endpoint_port)
+            .finish()
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -159,11 +181,17 @@ pub async fn register_warp_account(
     };
     let addr = match api_addr_override {
         Some(a) => a,
-        None => tokio::time::timeout(timeout, tokio::net::lookup_host((WARP_API_HOST, 443)))
-            .await
-            .map_err(|_| TransportError::Timeout("WARP API DNS timed out".to_string()))??
-            .find(|s| s.is_ipv4())
-            .ok_or_else(|| TransportError::Protocol("WARP API DNS empty".to_string()))?,
+        None => crate::wss_relay::resolve_public_host_protected(
+            WARP_API_HOST,
+            443,
+            true,
+            timeout,
+            protector,
+        )
+        .await?
+        .into_iter()
+        .next()
+        .ok_or_else(|| TransportError::Protocol("WARP API DNS empty".to_string()))?,
     };
     let tcp = connect_tcp_protected(addr, timeout, protector, true).await?;
     let tls_profile = TlsClientProfile {
@@ -191,30 +219,20 @@ pub async fn register_warp_account(
     })
     .await
     .map_err(|_| TransportError::Timeout("WARP reg write timed out".to_string()))??;
-    let mut raw = Vec::new();
-    tokio::time::timeout(timeout, tls.take(65_536).read_to_end(&mut raw))
-        .await
-        .map_err(|_| TransportError::Timeout("WARP reg read timed out".to_string()))??;
-    let sep = raw
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .ok_or_else(|| TransportError::Protocol("WARP reg malformed HTTP response".to_string()))?;
-    let status = String::from_utf8_lossy(&raw[..sep])
-        .lines()
-        .next()
-        .and_then(|l| l.split_whitespace().nth(1))
-        .and_then(|s| s.parse::<u16>().ok())
-        .unwrap_or(0);
-    if status != 200 {
+    let head = crate::xhttp::read_http_response_head(&mut tls, timeout, "WARP reg").await?;
+    if head.status != 200 {
         return Err(TransportError::Protocol(format!(
-            "WARP registration rejected with HTTP {status}"
+            "WARP registration rejected with HTTP {}",
+            head.status
         )));
     }
-    parse_warp_registration_json(&priv_b64, &raw[sep + 4..])
+    let body =
+        crate::xhttp::read_http_body_bounded(&mut tls, &head, 65_536, timeout, "WARP reg").await?;
+    parse_warp_registration_json(&priv_b64, &body)
 }
 
-/// Probes candidate WARP Anycast endpoints concurrently with a WireGuard-sized UDP packet
-/// and returns reachable endpoints sorted by ascending RTT (ms).
+/// Probes candidate WARP Anycast endpoints concurrently with a 148-byte WG Type-1 initiation
+/// probe on a connected UDP socket and returns reachable endpoints sorted by ascending RTT (ms).
 pub async fn scan_warp_endpoints(
     candidates: &[SocketAddr],
     timeout: Duration,
@@ -235,14 +253,18 @@ pub async fn scan_warp_endpoints(
             let Ok(sock) = bind_udp_protected(bind_sa, prot.as_ref()) else {
                 return None;
             };
+            if sock.connect(addr).await.is_err() {
+                return None;
+            }
             let started = Instant::now();
-            // Send minimal 148-byte zeroed WG-like initiation probe (no real secret sent).
-            let probe = [0u8; 4];
-            if sock.send_to(&probe, addr).await.is_err() {
+            // 148-byte WireGuard Type-1 handshake initiation envelope (no real secret sent).
+            let mut probe = [0u8; 148];
+            probe[0] = 1;
+            if sock.send(&probe).await.is_err() {
                 return None;
             }
             let mut buf = [0u8; 128];
-            let Ok(Ok(_)) = tokio::time::timeout(timeout, sock.recv_from(&mut buf)).await else {
+            let Ok(Ok(_)) = tokio::time::timeout(timeout, sock.recv(&mut buf)).await else {
                 return None;
             };
             Some((addr, started.elapsed().as_millis() as u32))
@@ -256,6 +278,60 @@ pub async fn scan_warp_endpoints(
     }
     out.sort_by_key(|(_, rtt)| *rtt);
     out
+}
+
+/// Probes a configured WARP node end-to-end according to its mode (`WireGuardAwg` or `MasqueH3`).
+pub async fn probe_warp_node(
+    cfg: &bootfi_model::WarpConfig,
+    priv_key_b64: Option<&str>,
+    tls_profile: &TlsClientProfile,
+    timeout: Duration,
+    protector: &dyn SocketProtector,
+) -> Result<u32, TransportError> {
+    let started = Instant::now();
+    let remote = crate::wss_relay::resolve_public_host_protected(
+        &cfg.endpoint_host,
+        cfg.endpoint_port,
+        cfg.allow_ipv6,
+        timeout,
+        protector,
+    )
+    .await?
+    .into_iter()
+    .next()
+    .ok_or_else(|| TransportError::Protocol("WARP endpoint DNS empty".to_string()))?;
+    match cfg.mode {
+        bootfi_model::WarpMode::WireGuardAwg => {
+            let wg = cfg.as_wireguard_config().ok_or_else(|| {
+                TransportError::InvalidConfig("WARP WireGuard/AWG credentials missing".to_string())
+            })?;
+            let priv_k = priv_key_b64.ok_or_else(|| {
+                TransportError::Auth("WARP private key missing from SecretBundle".to_string())
+            })?;
+            let mut secrets = bootfi_model::SecretBundle::default();
+            secrets.insert(&wg.private_key_ref, priv_k);
+            let tun = crate::wireguard::WireGuardTunnel::new(&wg, &secrets, remote, protector)?;
+            tun.send_handshake_initiation().await?;
+            let _ = tun.recv_and_decapsulate(timeout).await?;
+            Ok(started.elapsed().as_millis() as u32)
+        }
+        bootfi_model::WarpMode::MasqueH3 => {
+            let target: SocketAddr = "1.1.1.1:53"
+                .parse()
+                .map_err(|_| TransportError::InvalidConfig("invalid probe target".to_string()))?;
+            let _ = crate::masque::connect_udp_h3(
+                remote,
+                "consumer-masque.cloudflareclient.com",
+                target,
+                None,
+                tls_profile,
+                timeout,
+                protector,
+            )
+            .await?;
+            Ok(started.elapsed().as_millis() as u32)
+        }
+    }
 }
 
 #[cfg(test)]

@@ -253,10 +253,10 @@ pub fn build_impersonated_client_hello(
         push_ext(&mut exts, 0x0010, &alpn_ext);
     }
 
-    // signature_algorithms (0x000d)
+    // signature_algorithms (0x000d) — includes ed25519 (0x0807) for REALITY cert verify.
     let sig_algs: &[u8] = &[
-        0x00, 0x12, 0x04, 0x03, 0x05, 0x03, 0x06, 0x03, 0x08, 0x04, 0x08, 0x05, 0x08, 0x06, 0x04,
-        0x01, 0x05, 0x01, 0x06, 0x01,
+        0x00, 0x14, 0x04, 0x03, 0x05, 0x03, 0x06, 0x03, 0x08, 0x04, 0x08, 0x05, 0x08, 0x06, 0x04,
+        0x01, 0x05, 0x01, 0x06, 0x01, 0x08, 0x07,
     ];
     push_ext(&mut exts, 0x000d, sig_algs);
 
@@ -520,15 +520,29 @@ const TLS13_HRR_RANDOM: [u8; 32] = [
     0xC2, 0xA2, 0x11, 0x16, 0x7A, 0xBB, 0x8C, 0x5E, 0x07, 0x9E, 0x09, 0xE2, 0xC8, 0xA8, 0x33, 0x9C,
 ];
 
-fn parse_server_hello(hs: &[u8]) -> Result<(u16, [u8; 32]), TransportError> {
+fn parse_server_hello(
+    hs: &[u8],
+    expected_sid: &[u8; 32],
+) -> Result<(u16, [u8; 32]), TransportError> {
     if hs.len() < 38 || hs[0] != HS_SERVER_HELLO {
         return Err(TransportError::Protocol(
             "expected TLS ServerHello".to_string(),
         ));
     }
+    let body_len = (usize::from(hs[1]) << 16) | (usize::from(hs[2]) << 8) | usize::from(hs[3]);
+    if 4 + body_len != hs.len() {
+        return Err(TransportError::Protocol(
+            "ServerHello length mismatch".to_string(),
+        ));
+    }
     if hs[6..38] == TLS13_HRR_RANDOM {
         return Err(TransportError::Protocol(
             "REALITY peer sent unsupported TLS 1.3 HelloRetryRequest".to_string(),
+        ));
+    }
+    if hs.len() < 42 {
+        return Err(TransportError::Protocol(
+            "truncated ServerHello".to_string(),
         ));
     }
     let mut pos = 4 + 2 + 32; // type+len, legacy_version, random
@@ -538,13 +552,30 @@ fn parse_server_hello(hs: &[u8]) -> Result<(u16, [u8; 32]), TransportError> {
         ));
     }
     let sid_len = usize::from(hs[pos]);
-    pos += 1 + sid_len;
+    pos += 1;
+    if sid_len != 32 || pos + sid_len > hs.len() {
+        return Err(TransportError::Protocol(
+            "ServerHello legacy_session_id length mismatch".to_string(),
+        ));
+    }
+    if &hs[pos..pos + 32] != expected_sid.as_slice() {
+        return Err(TransportError::Protocol(
+            "ServerHello legacy_session_id echo mismatch".to_string(),
+        ));
+    }
+    pos += sid_len;
     if pos + 3 > hs.len() {
         return Err(TransportError::Protocol(
             "truncated ServerHello cipher".to_string(),
         ));
     }
     let cipher = u16::from_be_bytes([hs[pos], hs[pos + 1]]);
+    let compression = hs[pos + 2];
+    if compression != 0 {
+        return Err(TransportError::Protocol(
+            "ServerHello non-null compression method".to_string(),
+        ));
+    }
     pos += 3; // cipher(2) + compression(1)
     if pos + 2 > hs.len() {
         return Err(TransportError::Protocol(
@@ -711,15 +742,20 @@ pub struct RealityTlsStream<S> {
     read_wire: Vec<u8>,
     write_wire: Vec<u8>,
     write_pos: usize,
+    pending_app_bytes: usize,
+    shutdown_sent: bool,
     eof: bool,
 }
 
-impl<S: AsyncRead + Unpin> AsyncRead for RealityTlsStream<S> {
+impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for RealityTlsStream<S> {
     fn poll_read(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
+        if self.write_pos < self.write_wire.len() {
+            let _ = self.flush_pending(cx);
+        }
         if !self.read_plain.is_empty() {
             let take = buf.remaining().min(self.read_plain.len());
             let (h, t) = self.read_plain.as_slices();
@@ -789,7 +825,16 @@ impl<S: AsyncRead + Unpin> AsyncRead for RealityTlsStream<S> {
                         }
                         TLS_REC_ALERT => {
                             self.eof = true;
-                            return Poll::Ready(Ok(()));
+                            let desc = plain.get(1).copied().unwrap_or(0);
+                            if plain.len() >= 2 && desc == 0 {
+                                // RFC 8446 close_notify
+                                return Poll::Ready(Ok(()));
+                            }
+                            let level = plain.first().copied().unwrap_or(2);
+                            return Poll::Ready(Err(io::Error::new(
+                                io::ErrorKind::ConnectionAborted,
+                                format!("REALITY TLS alert level={level} desc={desc}"),
+                            )));
                         }
                         _ => {}
                     }
@@ -846,8 +891,18 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for RealityTlsStream<S> {
             match self.flush_pending(cx) {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                Poll::Ready(Ok(())) => {}
+                Poll::Ready(Ok(())) => {
+                    if self.pending_app_bytes > 0 {
+                        let done = self.pending_app_bytes;
+                        self.pending_app_bytes = 0;
+                        return Poll::Ready(Ok(done));
+                    }
+                }
             }
+        } else if self.pending_app_bytes > 0 {
+            let done = self.pending_app_bytes;
+            self.pending_app_bytes = 0;
+            return Poll::Ready(Ok(done));
         }
         if buf.is_empty() {
             return Poll::Ready(Ok(0));
@@ -868,7 +923,11 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for RealityTlsStream<S> {
         self.write_wire = rec;
         self.write_pos = 0;
         match self.flush_pending(cx) {
-            Poll::Pending | Poll::Ready(Ok(())) => Poll::Ready(Ok(take)),
+            Poll::Pending => {
+                self.pending_app_bytes = take;
+                Poll::Pending
+            }
+            Poll::Ready(Ok(())) => Poll::Ready(Ok(take)),
             Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
         }
     }
@@ -888,14 +947,20 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for RealityTlsStream<S> {
             Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
             Poll::Ready(Ok(())) => {}
         }
-        let _ = self
-            .write_keys
-            .encrypt_record(TLS_REC_ALERT, &[1, 0])
-            .map(|r| {
-                self.write_wire = r;
-                self.write_pos = 0;
-            });
-        let _ = self.flush_pending(cx);
+        if !self.shutdown_sent {
+            self.shutdown_sent = true;
+            let alert = self
+                .write_keys
+                .encrypt_record(TLS_REC_ALERT, &[1, 0])
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+            self.write_wire = alert;
+            self.write_pos = 0;
+            match self.flush_pending(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Ready(Ok(())) => {}
+            }
+        }
         Pin::new(&mut self.io).poll_shutdown(cx)
     }
 }
@@ -924,6 +989,11 @@ where
         let ecdh_auth = client_priv
             .diffie_hellman(&PublicKey::from(params.public_key))
             .to_bytes();
+        if ecdh_auth == [0u8; 32] {
+            return Err(TransportError::TlsCert(
+                "REALITY low-order static public key rejected".to_string(),
+            ));
+        }
         let mut salt = [0u8; 20];
         salt.copy_from_slice(&client_random[..20]);
         let auth_key = derive_reality_auth_key(&ecdh_auth, &salt)?;
@@ -966,7 +1036,7 @@ where
                 "REALITY expected TLS ServerHello handshake record".to_string(),
             ));
         }
-        let (cipher_id, server_pub) = parse_server_hello(&sh_hs)?;
+        let (cipher_id, server_pub) = parse_server_hello(&sh_hs, &sealed_sid)?;
         let cipher = Tls13Cipher::from_id(cipher_id)?;
 
         // TLS 1.3 handshake key schedule.
@@ -982,6 +1052,11 @@ where
         let hs_shared = client_priv
             .diffie_hellman(&PublicKey::from(server_pub))
             .to_bytes();
+        if hs_shared == [0u8; 32] {
+            return Err(TransportError::TlsCert(
+                "REALITY low-order server ephemeral key_share rejected".to_string(),
+            ));
+        }
         let handshake_secret = hkdf_extract(cipher, &derived_early, &hs_shared);
 
         let c_hs_secret = derive_secret(
@@ -1001,12 +1076,19 @@ where
 
         // Consume encrypted handshake flight: EE, Certificate, CertificateVerify, Finished.
         let mut hs_buf = Vec::new();
+        let mut hs_records = 0usize;
         let mut cert_verified = false;
         let mut cert_verify_ok = false;
         let mut server_ed_pub: Option<[u8; 32]> = None;
         let mut server_finished_ok = false;
 
         while !server_finished_ok {
+            hs_records += 1;
+            if hs_records > 32 {
+                return Err(TransportError::Protocol(
+                    "REALITY exceeded max handshake record count".to_string(),
+                ));
+            }
             let (rtype, hdr, body) = read_tls_record(&mut io).await?;
             if rtype == TLS_REC_CHANGE_CIPHER_SPEC {
                 continue;
@@ -1029,6 +1111,11 @@ where
             }
             if inner_type != TLS_REC_HANDSHAKE {
                 continue;
+            }
+            if hs_buf.len().saturating_add(plain.len()) > 64 * 1024 {
+                return Err(TransportError::Protocol(
+                    "REALITY handshake buffer exceeded 64 KiB".to_string(),
+                ));
             }
             hs_buf.extend_from_slice(&plain);
 
@@ -1180,6 +1267,8 @@ where
             read_wire: Vec::new(),
             write_wire: Vec::new(),
             write_pos: 0,
+            pending_app_bytes: 0,
+            shutdown_sent: false,
             eof: false,
         })
     })
@@ -1496,8 +1585,9 @@ mod tests {
     fn parse_server_hello_rejects_hello_retry_request() {
         let mut hs = vec![HS_SERVER_HELLO, 0, 0, 34, 0x03, 0x03];
         hs.extend_from_slice(&TLS13_HRR_RANDOM);
+        let sid = [0u8; 32];
         assert!(matches!(
-            parse_server_hello(&hs),
+            parse_server_hello(&hs, &sid),
             Err(TransportError::Protocol(msg)) if msg.contains("HelloRetryRequest")
         ));
     }

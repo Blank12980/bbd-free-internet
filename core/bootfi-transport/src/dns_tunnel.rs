@@ -21,7 +21,7 @@ use sha2::{Digest, Sha256};
 use std::collections::VecDeque;
 use std::future::Future;
 use std::io;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -303,30 +303,31 @@ pub fn extract_dns_tunnel_record_payload(
     for _ in 0..qdcount {
         while off < packet.len() {
             let len = usize::from(packet[off]);
-            off += 1;
             if len == 0 {
-                break;
-            }
-            if (len & 0xc0) == 0xc0 {
                 off += 1;
                 break;
             }
-            off += len;
+            if (len & 0xc0) == 0xc0 {
+                off += 2;
+                break;
+            }
+            off += 1 + len;
         }
         off += 4;
     }
     let mut raw = Vec::new();
     for _ in 0..ancount {
-        if off >= packet.len() {
-            break;
-        }
-        if (packet[off] & 0xc0) == 0xc0 {
-            off += 2;
-        } else {
-            while off < packet.len() && packet[off] != 0 {
-                off += usize::from(packet[off]) + 1;
+        while off < packet.len() {
+            let len = usize::from(packet[off]);
+            if len == 0 {
+                off += 1;
+                break;
             }
-            off += 1;
+            if (len & 0xc0) == 0xc0 {
+                off += 2;
+                break;
+            }
+            off += 1 + len;
         }
         if off + 10 > packet.len() {
             break;
@@ -364,7 +365,21 @@ pub fn extract_dns_tunnel_record_payload(
     (!raw.is_empty()).then_some(raw)
 }
 
-/// Sliding-window ARQ engine (`window = 8`) with SACK bitmask, adaptive RTO, and OOO reassembly.
+/// Modular RFC 1982 comparison: true iff `a` is strictly greater than `b` in 32-bit sequence space.
+#[inline]
+fn seq_gt(a: u32, b: u32) -> bool {
+    a != b && a.wrapping_sub(b) < (1u32 << 31)
+}
+
+#[inline]
+fn seq_le(a: u32, b: u32) -> bool {
+    a == b || b.wrapping_sub(a) < (1u32 << 31)
+}
+
+const MAX_ARQ_RETRIES: u32 = 8;
+
+/// Sliding-window ARQ engine (`window = 8`) with modular RFC 1982 comparisons,
+/// SACK bitmask, Karn's algorithm for RTT estimation, retry cap, and OOO reassembly.
 #[derive(Debug)]
 pub struct DnsArqSession {
     window: usize,
@@ -374,6 +389,7 @@ pub struct DnsArqSession {
     recv_ooo: std::collections::BTreeMap<u32, Vec<u8>>,
     srtt_ms: f64,
     rttvar_ms: f64,
+    pub exceeded_retries: bool,
 }
 
 impl Default for DnsArqSession {
@@ -384,14 +400,19 @@ impl Default for DnsArqSession {
 
 impl DnsArqSession {
     pub fn new(window: usize) -> Self {
+        Self::with_start_seq(window, 1)
+    }
+
+    pub fn with_start_seq(window: usize, start_seq: u32) -> Self {
         Self {
             window: window.clamp(1, 32),
-            next_send_seq: 1,
+            next_send_seq: start_seq,
             send_unacked: std::collections::BTreeMap::new(),
-            next_recv_seq: 1,
+            next_recv_seq: start_seq,
             recv_ooo: std::collections::BTreeMap::new(),
             srtt_ms: 180.0,
             rttvar_ms: 90.0,
+            exceeded_retries: false,
         }
     }
 
@@ -410,17 +431,20 @@ impl DnsArqSession {
     }
 
     /// Processes cumulative `ack_seq` + 8-bit `sack_mask` (bit `i` confirms `ack_seq + 1 + i`).
+    /// Applies Karn's algorithm: skips RTT samples from retransmitted segments (`retries > 0`).
     pub fn on_ack(&mut self, ack_seq: u32, sack_mask: u8, now: Instant) {
         let mut acked = Vec::new();
-        for (&seq, (_, sent_at, _)) in &self.send_unacked {
-            let cum_ok = seq <= ack_seq;
-            let sack_ok = seq > ack_seq
-                && (seq - ack_seq) <= 8
-                && (sack_mask & (1u8 << (seq - ack_seq - 1))) != 0;
+        for (&seq, (_, sent_at, retries)) in &self.send_unacked {
+            let cum_ok = seq_le(seq, ack_seq);
+            let diff = seq.wrapping_sub(ack_seq);
+            let sack_ok =
+                seq_gt(seq, ack_seq) && diff <= 8 && (sack_mask & (1u8 << (diff - 1))) != 0;
             if cum_ok || sack_ok {
-                let sample = now.saturating_duration_since(*sent_at).as_millis() as f64;
-                self.rttvar_ms = 0.75 * self.rttvar_ms + 0.25 * (self.srtt_ms - sample).abs();
-                self.srtt_ms = 0.875 * self.srtt_ms + 0.125 * sample;
+                if *retries == 0 {
+                    let sample = now.saturating_duration_since(*sent_at).as_millis() as f64;
+                    self.rttvar_ms = 0.75 * self.rttvar_ms + 0.25 * (self.srtt_ms - sample).abs();
+                    self.srtt_ms = 0.875 * self.srtt_ms + 0.125 * sample;
+                }
                 acked.push(seq);
             }
         }
@@ -439,6 +463,10 @@ impl DnsArqSession {
         let mut out = Vec::new();
         for (&seq, (data, sent_at, retries)) in &mut self.send_unacked {
             if now.saturating_duration_since(*sent_at) >= rto {
+                if *retries >= MAX_ARQ_RETRIES {
+                    self.exceeded_retries = true;
+                    continue;
+                }
                 *sent_at = now;
                 *retries = retries.saturating_add(1);
                 out.push((seq, data.clone()));
@@ -449,7 +477,8 @@ impl DnsArqSession {
 
     /// Inserts a received packet and returns contiguous in-order chunks plus `(ack_seq, sack_mask)`.
     pub fn on_rx(&mut self, seq: u32, payload: Vec<u8>) -> (Vec<Vec<u8>>, u32, u8) {
-        if seq >= self.next_recv_seq && seq < self.next_recv_seq + (self.window as u32) * 2 {
+        let win_end = self.next_recv_seq.wrapping_add((self.window as u32) * 2);
+        if (seq == self.next_recv_seq || seq_gt(seq, self.next_recv_seq)) && seq_gt(win_end, seq) {
             self.recv_ooo.entry(seq).or_insert(payload);
         }
         let mut ready = Vec::new();
@@ -457,10 +486,10 @@ impl DnsArqSession {
             ready.push(chunk);
             self.next_recv_seq = self.next_recv_seq.wrapping_add(1);
         }
-        let ack_seq = self.next_recv_seq.saturating_sub(1);
+        let ack_seq = self.next_recv_seq.wrapping_sub(1);
         let mut sack_mask = 0u8;
         for i in 0..8u32 {
-            if self.recv_ooo.contains_key(&(ack_seq + 1 + i)) {
+            if self.recv_ooo.contains_key(&ack_seq.wrapping_add(1 + i)) {
                 sack_mask |= 1u8 << i;
             }
         }
@@ -496,11 +525,19 @@ enum UplinkMsg {
     Close(oneshot::Sender<io::Result<()>>),
 }
 
+type ReserveUplinkFut = Pin<
+    Box<
+        dyn Future<Output = Result<mpsc::OwnedPermit<UplinkMsg>, mpsc::error::SendError<()>>>
+            + Send,
+    >,
+>;
+
 /// Bidirectional encrypted stream over DNS `IN TXT` queries/answers (`AsyncRead + AsyncWrite`).
 pub struct DnsTunnelStream {
     rx: mpsc::Receiver<io::Result<Vec<u8>>>,
     read_buf: VecDeque<u8>,
     tx: mpsc::Sender<UplinkMsg>,
+    pending_reserve: Option<ReserveUplinkFut>,
     pending_flush: Option<oneshot::Receiver<io::Result<()>>>,
     pending_close: Option<oneshot::Receiver<io::Result<()>>>,
     eof: bool,
@@ -561,75 +598,140 @@ impl AsyncRead for DnsTunnelStream {
 
 impl AsyncWrite for DnsTunnelStream {
     fn poll_write(
-        self: Pin<&mut Self>,
+        mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         if buf.is_empty() {
             return Poll::Ready(Ok(0));
         }
-        let permit = match self.tx.try_reserve() {
-            Ok(p) => p,
-            Err(mpsc::error::TrySendError::Closed(_)) => {
-                return Poll::Ready(Err(io::Error::new(
-                    io::ErrorKind::BrokenPipe,
-                    "DNS tunnel closed",
-                )));
+        loop {
+            if let Some(fut) = self.pending_reserve.as_mut() {
+                match fut.as_mut().poll(cx) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(Ok(permit)) => {
+                        self.pending_reserve = None;
+                        let take = buf.len().min(4096);
+                        permit.send(UplinkMsg::Data(buf[..take].to_vec()));
+                        return Poll::Ready(Ok(take));
+                    }
+                    Poll::Ready(Err(_)) => {
+                        self.pending_reserve = None;
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::BrokenPipe,
+                            "DNS tunnel closed",
+                        )));
+                    }
+                }
             }
-            Err(mpsc::error::TrySendError::Full(_)) => {
-                cx.waker().wake_by_ref();
-                return Poll::Pending;
+            match self.tx.clone().try_reserve_owned() {
+                Ok(p) => {
+                    let take = buf.len().min(4096);
+                    p.send(UplinkMsg::Data(buf[..take].to_vec()));
+                    return Poll::Ready(Ok(take));
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "DNS tunnel closed",
+                    )));
+                }
+                Err(mpsc::error::TrySendError::Full(_)) => {
+                    let tx = self.tx.clone();
+                    self.pending_reserve = Some(Box::pin(async move { tx.reserve_owned().await }));
+                }
             }
-        };
-        let take = buf.len().min(4096);
-        permit.send(UplinkMsg::Data(buf[..take].to_vec()));
-        Poll::Ready(Ok(take))
+        }
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        if let Some(rx) = self.pending_flush.as_mut() {
-            match Pin::new(rx).poll(cx) {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(Ok(res)) => {
-                    self.pending_flush = None;
-                    return Poll::Ready(res);
+        loop {
+            if let Some(rx) = self.pending_flush.as_mut() {
+                match Pin::new(rx).poll(cx) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(Ok(res)) => {
+                        self.pending_flush = None;
+                        return Poll::Ready(res);
+                    }
+                    Poll::Ready(Err(_)) => {
+                        self.pending_flush = None;
+                        return Poll::Ready(Ok(()));
+                    }
                 }
-                Poll::Ready(Err(_)) => {
-                    self.pending_flush = None;
-                    return Poll::Ready(Ok(()));
+            }
+            if let Some(fut) = self.pending_reserve.as_mut() {
+                match fut.as_mut().poll(cx) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(Ok(permit)) => {
+                        self.pending_reserve = None;
+                        let (dtx, drx) = oneshot::channel();
+                        permit.send(UplinkMsg::Flush(dtx));
+                        self.pending_flush = Some(drx);
+                        continue;
+                    }
+                    Poll::Ready(Err(_)) => {
+                        self.pending_reserve = None;
+                        return Poll::Ready(Ok(()));
+                    }
+                }
+            }
+            let (done_tx, done_rx) = oneshot::channel();
+            match self.tx.try_send(UplinkMsg::Flush(done_tx)) {
+                Ok(()) => {
+                    self.pending_flush = Some(done_rx);
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => return Poll::Ready(Ok(())),
+                Err(mpsc::error::TrySendError::Full(_)) => {
+                    let tx = self.tx.clone();
+                    self.pending_reserve = Some(Box::pin(async move { tx.reserve_owned().await }));
                 }
             }
         }
-        let (done_tx, done_rx) = oneshot::channel();
-        if self.tx.try_send(UplinkMsg::Flush(done_tx)).is_err() {
-            return Poll::Ready(Ok(()));
-        }
-        self.pending_flush = Some(done_rx);
-        cx.waker().wake_by_ref();
-        Poll::Pending
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        if let Some(rx) = self.pending_close.as_mut() {
-            match Pin::new(rx).poll(cx) {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(Ok(res)) => {
-                    self.pending_close = None;
-                    return Poll::Ready(res);
+        loop {
+            if let Some(rx) = self.pending_close.as_mut() {
+                match Pin::new(rx).poll(cx) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(Ok(res)) => {
+                        self.pending_close = None;
+                        return Poll::Ready(res);
+                    }
+                    Poll::Ready(Err(_)) => {
+                        self.pending_close = None;
+                        return Poll::Ready(Ok(()));
+                    }
                 }
-                Poll::Ready(Err(_)) => {
-                    self.pending_close = None;
-                    return Poll::Ready(Ok(()));
+            }
+            if let Some(fut) = self.pending_reserve.as_mut() {
+                match fut.as_mut().poll(cx) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(Ok(permit)) => {
+                        self.pending_reserve = None;
+                        let (dtx, drx) = oneshot::channel();
+                        permit.send(UplinkMsg::Close(dtx));
+                        self.pending_close = Some(drx);
+                        continue;
+                    }
+                    Poll::Ready(Err(_)) => {
+                        self.pending_reserve = None;
+                        return Poll::Ready(Ok(()));
+                    }
+                }
+            }
+            let (done_tx, done_rx) = oneshot::channel();
+            match self.tx.try_send(UplinkMsg::Close(done_tx)) {
+                Ok(()) => {
+                    self.pending_close = Some(done_rx);
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => return Poll::Ready(Ok(())),
+                Err(mpsc::error::TrySendError::Full(_)) => {
+                    let tx = self.tx.clone();
+                    self.pending_reserve = Some(Box::pin(async move { tx.reserve_owned().await }));
                 }
             }
         }
-        let (done_tx, done_rx) = oneshot::channel();
-        if self.tx.try_send(UplinkMsg::Close(done_tx)).is_err() {
-            return Poll::Ready(Ok(()));
-        }
-        self.pending_close = Some(done_rx);
-        cx.waker().wake_by_ref();
-        Poll::Pending
     }
 }
 
@@ -689,33 +791,77 @@ pub async fn connect_dns_tunnel(
     let mut srv_pk = [0u8; 32];
     srv_pk.copy_from_slice(&pk_bytes);
 
-    let (resolver_sa, doh_host, doh_path) = match cfg.transport {
-        DnsTunnelTransport::Doh => {
-            let parsed = parse_xhttp_relay_url(&cfg.resolver)?;
-            let ip: SocketAddr = tokio::net::lookup_host((parsed.host.as_str(), parsed.port))
-                .await?
-                .find(|sa| cfg.allow_ipv6 || sa.is_ipv4())
-                .ok_or_else(|| {
-                    TransportError::InvalidConfig("cannot resolve DNS tunnel DoH host".to_string())
-                })?;
-            (ip, parsed.host, parsed.base_path)
+    let mut resolver_specs: Vec<String> = vec![cfg.resolver.clone()];
+    for extra in &cfg.resolvers {
+        let t = extra.trim();
+        if !t.is_empty() && !resolver_specs.iter().any(|x| x == t) {
+            resolver_specs.push(t.to_string());
         }
-        DnsTunnelTransport::Dot | DnsTunnelTransport::Udp | DnsTunnelTransport::Tcp => {
-            let (host, port_str) = cfg.resolver.rsplit_once(':').ok_or_else(|| {
-                TransportError::InvalidConfig("DNS tunnel resolver must be host:port".to_string())
-            })?;
-            let clean_host = host.trim_matches(['[', ']']);
-            let port = port_str.parse::<u16>().map_err(|_| {
-                TransportError::InvalidConfig("invalid DNS tunnel resolver port".to_string())
-            })?;
-            let sa = tokio::net::lookup_host((clean_host, port))
-                .await?
-                .find(|a| cfg.allow_ipv6 || a.is_ipv4())
-                .ok_or_else(|| {
-                    TransportError::InvalidConfig("cannot resolve DNS tunnel resolver".to_string())
-                })?;
-            (sa, clean_host.to_string(), "/dns-query".to_string())
+    }
+    let mut resolved_endpoints: Vec<(SocketAddr, String, String)> = Vec::new();
+    for spec in &resolver_specs {
+        let resolved = match cfg.transport {
+            DnsTunnelTransport::Doh => {
+                let Ok(parsed) = parse_xhttp_relay_url(spec) else {
+                    continue;
+                };
+                let Ok(addrs) = crate::wss_relay::resolve_public_host_protected(
+                    &parsed.host,
+                    parsed.port,
+                    cfg.allow_ipv6,
+                    timeout,
+                    protector.as_ref(),
+                )
+                .await
+                else {
+                    continue;
+                };
+                addrs
+                    .into_iter()
+                    .next()
+                    .map(|sa| (sa, parsed.host, parsed.base_path))
+            }
+            DnsTunnelTransport::Dot | DnsTunnelTransport::Udp | DnsTunnelTransport::Tcp => {
+                let Some((host, port_str)) = spec.rsplit_once(':') else {
+                    continue;
+                };
+                let clean_host = host.trim_matches(['[', ']']);
+                let Ok(port) = port_str.parse::<u16>() else {
+                    continue;
+                };
+                let res = if let Ok(ip) = clean_host.parse::<IpAddr>() {
+                    if bootfi_model::is_private_or_lan_ip(ip)
+                        && !crate::wss_relay::allow_test_loopback(ip)
+                    {
+                        continue;
+                    }
+                    if !cfg.allow_ipv6 && ip.is_ipv6() {
+                        continue;
+                    }
+                    Ok(vec![SocketAddr::new(ip, port)])
+                } else {
+                    crate::wss_relay::resolve_public_host_protected(
+                        clean_host,
+                        port,
+                        cfg.allow_ipv6,
+                        timeout,
+                        protector.as_ref(),
+                    )
+                    .await
+                };
+                res.ok()
+                    .and_then(|v| v.into_iter().next())
+                    .map(|sa| (sa, clean_host.to_string(), "/dns-query".to_string()))
+            }
+        };
+        if let Some(ep) = resolved {
+            resolved_endpoints.push(ep);
         }
+    }
+    let Some((resolver_sa, doh_host, doh_path)) = resolved_endpoints.first().cloned() else {
+        return Err(TransportError::InvalidConfig(
+            "cannot resolve any DNS tunnel resolver".to_string(),
+        ));
     };
 
     let (eph_pub, sid, up_key, dn_key) = {
@@ -723,6 +869,11 @@ pub async fn connect_dns_tunnel(
         let eph_priv = StaticSecret::random_from_rng(&mut rng);
         let eph_pub = PublicKey::from(&eph_priv).to_bytes();
         let shared = eph_priv.diffie_hellman(&PublicKey::from(srv_pk)).to_bytes();
+        if shared == [0u8; 32] {
+            return Err(TransportError::Auth(
+                "DNS tunnel low-order server public key rejected".to_string(),
+            ));
+        }
         let mut sid = [0u8; 8];
         rng.fill_bytes(&mut sid);
         let (up_key, dn_key) = derive_dns_tunnel_keys(&shared, &sid)?;
@@ -731,8 +882,9 @@ pub async fn connect_dns_tunnel(
 
     let init_payload = format!("{target_host}:{target_port}");
     let init_sealed = seal_dns_tunnel_frame(&up_key, 1, 1, 0, init_payload.as_bytes())?;
+    let init_tx_id = 0x5101u16;
     let init_q = build_dns_tunnel_query(
-        0x5101,
+        init_tx_id,
         &cfg.domain,
         &sid,
         Some(&eph_pub),
@@ -752,9 +904,20 @@ pub async fn connect_dns_tunnel(
         protector.as_ref(),
     )
     .await?;
-    let init_raw = extract_dns_txt_payload(&init_resp).ok_or_else(|| {
-        TransportError::Protocol("DNS tunnel server returned no TXT response on init".to_string())
-    })?;
+    if init_resp.len() < 3
+        || u16::from_be_bytes([init_resp[0], init_resp[1]]) != init_tx_id
+        || (init_resp[2] & 0x80) == 0
+    {
+        return Err(TransportError::Protocol(
+            "DNS tunnel init response failed tx_id/QR check".to_string(),
+        ));
+    }
+    let init_raw =
+        extract_dns_tunnel_record_payload(&init_resp, cfg.record_type).ok_or_else(|| {
+            TransportError::Protocol(
+                "DNS tunnel server returned no answer payload on init".to_string(),
+            )
+        })?;
     let (init_flags, init_plain) = open_dns_tunnel_frame(&dn_key, 2, 1, &init_raw)?;
 
     let (rx_tx, rx) = mpsc::channel(STREAM_CHANNEL_CAPACITY);
@@ -769,8 +932,12 @@ pub async fn connect_dns_tunnel(
     let cfg_c = cfg.clone();
     let tls_c = tls_profile.clone();
     let max_chunk =
-        max_dns_tunnel_chunk_bytes(&cfg.domain, cfg.max_label_bytes, cfg.max_qname_bytes, false)
-            .max(16);
+        max_dns_tunnel_chunk_bytes(&cfg.domain, cfg.max_label_bytes, cfg.max_qname_bytes, false);
+    if max_chunk == 0 {
+        return Err(TransportError::InvalidConfig(
+            "DNS tunnel zone leaves zero usable payload bytes per query".to_string(),
+        ));
+    }
     let base_poll_ms = u64::from(cfg.poll_interval_ms.clamp(50, 5000));
     let max_poll_ms = (base_poll_ms.saturating_mul(8)).min(2000);
 
@@ -780,11 +947,16 @@ pub async fn connect_dns_tunnel(
         let mut poll_ms = base_poll_ms;
         let mut pending_data = VecDeque::<Vec<u8>>::new();
         let mut closed = (init_flags & FRAME_FLAG_FIN) != 0;
+        let mut ep_idx = 0usize;
+        let use_arq = cfg_c.protocol == bootfi_model::DnsTunnelProtocol::BootfiArq;
+        let mut arq = DnsArqSession::with_start_seq(16, 2);
 
         loop {
             if closed {
                 break;
             }
+            let mut flush_replies: Vec<oneshot::Sender<io::Result<()>>> = Vec::new();
+            let mut close_reply: Option<oneshot::Sender<io::Result<()>>> = None;
             while let Ok(msg) = cmd_rx.try_recv() {
                 match msg {
                     UplinkMsg::Data(bytes) => {
@@ -793,54 +965,231 @@ pub async fn connect_dns_tunnel(
                         }
                     }
                     UplinkMsg::Flush(reply) => {
-                        let _ = reply.send(Ok(()));
+                        flush_replies.push(reply);
                     }
                     UplinkMsg::Close(reply) => {
-                        if let Ok(sealed) =
-                            seal_dns_tunnel_frame(&up_key, 1, up_seq, FRAME_FLAG_FIN, &[])
-                        {
-                            if let Ok(q) = build_dns_tunnel_query(
-                                (up_seq & 0xffff) as u16,
-                                &cfg_c.domain,
-                                &sid,
-                                None,
-                                up_seq,
-                                &sealed,
-                                cfg_c.max_label_bytes,
-                                cfg_c.max_qname_bytes,
-                            ) {
-                                let _ = send_dns_query(
-                                    &cfg_c,
-                                    resolver_sa,
-                                    &doh_host,
-                                    &doh_path,
-                                    &q,
-                                    &tls_c,
-                                    timeout,
-                                    protector.as_ref(),
-                                )
-                                .await;
-                            }
-                        }
-                        let _ = reply.send(Ok(()));
-                        closed = true;
+                        close_reply = Some(reply);
                         break;
                     }
                 }
+            }
+
+            if use_arq {
+                let retransmits = arq.collect_retransmits(Instant::now());
+                if arq.exceeded_retries {
+                    let _ = rx_tx
+                        .send(Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "DNS tunnel ARQ max retries exceeded",
+                        )))
+                        .await;
+                    closed = true;
+                } else {
+                    for (rseq, rchunk) in retransmits {
+                        let tx_id = (rseq & 0xffff) as u16;
+                        let Ok(sealed) =
+                            seal_dns_tunnel_frame(&up_key, 1, u64::from(rseq), 0, &rchunk)
+                        else {
+                            closed = true;
+                            break;
+                        };
+                        let Ok(q) = build_dns_tunnel_query(
+                            tx_id,
+                            &cfg_c.domain,
+                            &sid,
+                            None,
+                            u64::from(rseq),
+                            &sealed,
+                            cfg_c.max_label_bytes,
+                            cfg_c.max_qname_bytes,
+                        ) else {
+                            closed = true;
+                            break;
+                        };
+                        let (cur_sa, ref cur_h, ref cur_p) =
+                            resolved_endpoints[ep_idx % resolved_endpoints.len()];
+                        if let Ok(resp) = send_dns_query(
+                            &cfg_c,
+                            cur_sa,
+                            cur_h,
+                            cur_p,
+                            &q,
+                            &tls_c,
+                            timeout,
+                            protector.as_ref(),
+                        )
+                        .await
+                        {
+                            if resp.len() >= 3
+                                && u16::from_be_bytes([resp[0], resp[1]]) == tx_id
+                                && (resp[2] & 0x80) != 0
+                            {
+                                arq.on_ack(rseq, 0, Instant::now());
+                            }
+                        } else {
+                            ep_idx = ep_idx.wrapping_add(1);
+                        }
+                    }
+                }
+            }
+
+            // Flush all queued pending_data chunks before acknowledging Flush or Close.
+            while !closed {
+                if use_arq && !arq.can_send() {
+                    break;
+                }
+                let Some(chunk) = pending_data.pop_front() else {
+                    break;
+                };
+                let arq_seq = if use_arq {
+                    arq.enqueue_tx(chunk.clone(), Instant::now())
+                } else {
+                    None
+                };
+                let frame_seq = arq_seq.map(u64::from).unwrap_or(up_seq);
+                let tx_id = (frame_seq & 0xffff) as u16;
+                let Ok(sealed) = seal_dns_tunnel_frame(&up_key, 1, frame_seq, 0, &chunk) else {
+                    closed = true;
+                    break;
+                };
+                let Ok(q) = build_dns_tunnel_query(
+                    tx_id,
+                    &cfg_c.domain,
+                    &sid,
+                    None,
+                    frame_seq,
+                    &sealed,
+                    cfg_c.max_label_bytes,
+                    cfg_c.max_qname_bytes,
+                ) else {
+                    closed = true;
+                    break;
+                };
+                if use_arq {
+                    up_seq = u64::from(arq.next_send_seq);
+                } else {
+                    up_seq = up_seq.saturating_add(1);
+                }
+                let (cur_sa, ref cur_h, ref cur_p) =
+                    resolved_endpoints[ep_idx % resolved_endpoints.len()];
+                match send_dns_query(
+                    &cfg_c,
+                    cur_sa,
+                    cur_h,
+                    cur_p,
+                    &q,
+                    &tls_c,
+                    timeout,
+                    protector.as_ref(),
+                )
+                .await
+                {
+                    Ok(resp)
+                        if resp.len() >= 3
+                            && u16::from_be_bytes([resp[0], resp[1]]) == tx_id
+                            && (resp[2] & 0x80) != 0 =>
+                    {
+                        if let Some(s) = arq_seq {
+                            arq.on_ack(s, 0, Instant::now());
+                        }
+                        if let Some(raw_dn) =
+                            extract_dns_tunnel_record_payload(&resp, cfg_c.record_type)
+                        {
+                            match open_dns_tunnel_frame(&dn_key, 2, dn_seq, &raw_dn) {
+                                Ok((dn_flags, plain)) => {
+                                    dn_seq = dn_seq.saturating_add(1);
+                                    if !plain.is_empty() {
+                                        poll_ms = base_poll_ms;
+                                        if rx_tx.send(Ok(plain)).await.is_err() {
+                                            closed = true;
+                                            break;
+                                        }
+                                    }
+                                    if (dn_flags & FRAME_FLAG_FIN) != 0 {
+                                        let _ = rx_tx.send(Ok(Vec::new())).await;
+                                        closed = true;
+                                        break;
+                                    }
+                                }
+                                Err(e) => {
+                                    let _ = rx_tx
+                                        .send(Err(io::Error::new(
+                                            io::ErrorKind::InvalidData,
+                                            e.to_string(),
+                                        )))
+                                        .await;
+                                    closed = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    Ok(_) => {
+                        ep_idx = ep_idx.wrapping_add(1);
+                    }
+                    Err(e) => {
+                        ep_idx = ep_idx.wrapping_add(1);
+                        if !use_arq {
+                            let _ = rx_tx
+                                .send(Err(io::Error::new(
+                                    io::ErrorKind::ConnectionAborted,
+                                    e.to_string(),
+                                )))
+                                .await;
+                            closed = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            for r in flush_replies {
+                let _ = r.send(Ok(()));
+            }
+            if let Some(reply) = close_reply {
+                if !closed {
+                    let tx_id = (up_seq & 0xffff) as u16;
+                    if let Ok(sealed) =
+                        seal_dns_tunnel_frame(&up_key, 1, up_seq, FRAME_FLAG_FIN, &[])
+                    {
+                        if let Ok(q) = build_dns_tunnel_query(
+                            tx_id,
+                            &cfg_c.domain,
+                            &sid,
+                            None,
+                            up_seq,
+                            &sealed,
+                            cfg_c.max_label_bytes,
+                            cfg_c.max_qname_bytes,
+                        ) {
+                            let (cur_sa, ref cur_h, ref cur_p) =
+                                resolved_endpoints[ep_idx % resolved_endpoints.len()];
+                            let _ = send_dns_query(
+                                &cfg_c,
+                                cur_sa,
+                                cur_h,
+                                cur_p,
+                                &q,
+                                &tls_c,
+                                timeout,
+                                protector.as_ref(),
+                            )
+                            .await;
+                        }
+                    }
+                }
+                let _ = reply.send(Ok(()));
+                closed = true;
             }
             if closed {
                 break;
             }
 
-            let (flags, payload) = match pending_data.pop_front() {
-                Some(chunk) => (0u8, chunk),
-                None => (FRAME_FLAG_POLL, Vec::new()),
-            };
-            let Ok(sealed) = seal_dns_tunnel_frame(&up_key, 1, up_seq, flags, &payload) else {
+            let tx_id = (up_seq & 0xffff) as u16;
+            let Ok(sealed) = seal_dns_tunnel_frame(&up_key, 1, up_seq, FRAME_FLAG_POLL, &[]) else {
                 break;
             };
             let Ok(q) = build_dns_tunnel_query(
-                (up_seq & 0xffff) as u16,
+                tx_id,
                 &cfg_c.domain,
                 &sid,
                 None,
@@ -852,12 +1201,13 @@ pub async fn connect_dns_tunnel(
                 break;
             };
             up_seq = up_seq.saturating_add(1);
-
+            let (cur_sa, ref cur_h, ref cur_p) =
+                resolved_endpoints[ep_idx % resolved_endpoints.len()];
             match send_dns_query(
                 &cfg_c,
-                resolver_sa,
-                &doh_host,
-                &doh_path,
+                cur_sa,
+                cur_h,
+                cur_p,
                 &q,
                 &tls_c,
                 timeout,
@@ -865,8 +1215,14 @@ pub async fn connect_dns_tunnel(
             )
             .await
             {
-                Ok(resp) => {
-                    if let Some(raw_dn) = extract_dns_txt_payload(&resp) {
+                Ok(resp)
+                    if resp.len() >= 3
+                        && u16::from_be_bytes([resp[0], resp[1]]) == tx_id
+                        && (resp[2] & 0x80) != 0 =>
+                {
+                    if let Some(raw_dn) =
+                        extract_dns_tunnel_record_payload(&resp, cfg_c.record_type)
+                    {
                         match open_dns_tunnel_frame(&dn_key, 2, dn_seq, &raw_dn) {
                             Ok((dn_flags, plain)) => {
                                 dn_seq = dn_seq.saturating_add(1);
@@ -899,6 +1255,11 @@ pub async fn connect_dns_tunnel(
                         poll_ms = (poll_ms.saturating_mul(2)).min(max_poll_ms);
                     }
                 }
+                Ok(_) => {
+                    ep_idx = ep_idx.wrapping_add(1);
+                    tokio::time::sleep(Duration::from_millis(poll_ms)).await;
+                    poll_ms = (poll_ms.saturating_mul(2)).min(max_poll_ms);
+                }
                 Err(e) => {
                     let _ = rx_tx
                         .send(Err(io::Error::new(
@@ -916,6 +1277,7 @@ pub async fn connect_dns_tunnel(
         rx,
         read_buf: VecDeque::new(),
         tx,
+        pending_reserve: None,
         pending_flush: None,
         pending_close: None,
         eof: false,
@@ -1185,5 +1547,34 @@ mod tests {
             }
         }
         assert_eq!(received, expected);
+    }
+
+    #[test]
+    fn dns_arq_handles_u32_wraparound_without_panic_or_premature_ack() {
+        let start = u32::MAX - 1;
+        let mut tx = DnsArqSession::with_start_seq(4, start);
+        let mut rx = DnsArqSession::with_start_seq(4, start);
+        let now = Instant::now();
+        let s0 = tx.enqueue_tx(b"a".to_vec(), now);
+        let s1 = tx.enqueue_tx(b"b".to_vec(), now);
+        let s2 = tx.enqueue_tx(b"c".to_vec(), now);
+        assert_eq!(s0, Some(u32::MAX - 1));
+        assert_eq!(s1, Some(u32::MAX));
+        assert_eq!(s2, Some(0));
+        let (ready0, ack0, _) = rx.on_rx(u32::MAX - 1, b"a".to_vec());
+        assert_eq!(ready0, vec![b"a".to_vec()]);
+        assert_eq!(ack0, u32::MAX - 1);
+        tx.on_ack(ack0, 0, now);
+        assert!(tx.send_unacked.contains_key(&0));
+        let (ready1, ack1, _) = rx.on_rx(u32::MAX, b"b".to_vec());
+        assert_eq!(ready1, vec![b"b".to_vec()]);
+        assert_eq!(ack1, u32::MAX);
+        tx.on_ack(ack1, 0, now);
+        assert!(tx.send_unacked.contains_key(&0));
+        let (ready2, ack2, _) = rx.on_rx(0, b"c".to_vec());
+        assert_eq!(ready2, vec![b"c".to_vec()]);
+        assert_eq!(ack2, 0);
+        tx.on_ack(ack2, 0, now);
+        assert!(!tx.has_in_flight());
     }
 }

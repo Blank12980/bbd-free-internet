@@ -165,11 +165,23 @@ object ProfileSchemaCodec {
                 } else {
                     node
                 }
-                is NodeKind.XdriveRelay -> if (!k.authTokenRef.isNullOrBlank()) {
-                    nodesNeedingKeys += node.id
-                    node.copy(kind = k.copy(authTokenRef = newUnboundRef(node.id, "tok")))
-                } else {
-                    node
+                is NodeKind.XdriveRelay -> {
+                    var next = k
+                    var changed = false
+                    if (!k.authTokenRef.isNullOrBlank()) {
+                        next = next.copy(authTokenRef = newUnboundRef(node.id, "tok"))
+                        changed = true
+                    }
+                    if (!k.s3SecretKeyRef.isNullOrBlank()) {
+                        next = next.copy(s3SecretKeyRef = newUnboundRef(node.id, "s3"))
+                        changed = true
+                    }
+                    if (changed) {
+                        nodesNeedingKeys += node.id
+                        node.copy(kind = next)
+                    } else {
+                        node
+                    }
                 }
                 is NodeKind.WasmTransport -> if (!k.authTokenRef.isNullOrBlank()) {
                     nodesNeedingKeys += node.id
@@ -177,11 +189,23 @@ object ProfileSchemaCodec {
                 } else {
                     node
                 }
-                is NodeKind.ProxyPool -> if (!k.authTokenRef.isNullOrBlank()) {
-                    nodesNeedingKeys += node.id
-                    node.copy(kind = k.copy(authTokenRef = newUnboundRef(node.id, "tok")))
-                } else {
-                    node
+                is NodeKind.ProxyPool -> {
+                    var next = k
+                    var changed = false
+                    if (!k.authTokenRef.isNullOrBlank()) {
+                        next = next.copy(authTokenRef = newUnboundRef(node.id, "tok"))
+                        changed = true
+                    }
+                    if (!k.vlessUuidRef.isNullOrBlank()) {
+                        next = next.copy(vlessUuidRef = newUnboundRef(node.id, "uuid"))
+                        changed = true
+                    }
+                    if (changed) {
+                        nodesNeedingKeys += node.id
+                        node.copy(kind = next)
+                    } else {
+                        node
+                    }
                 }
                 is NodeKind.DnsTunnel -> node
                 NodeKind.Direct, is NodeKind.LocalCompat -> node

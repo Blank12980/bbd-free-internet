@@ -1386,15 +1386,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun deleteNode(nodeId: String) {
         if (nodeId == "direct") return
         val snapshot = _profile.value.nodes.firstOrNull { it.id == nodeId } ?: return
-        val res = commandExecutor.deleteNode(nodeId, expectedRevision = _profile.value.revision)
+        val res = commandExecutor.deleteNode(
+            nodeId,
+            expectedRevision = _profile.value.revision,
+            postTransform = { after -> DomainProfileDefaults.enforceExternalNodeGate(after) },
+        )
         if (res is ProfileCommandResult.Success) {
+            val prevHadExtra = _profile.value.domainProfiles.any { it.enabled && it.id != DomainProfileDefaults.PACK_BASE_ID }
             handleCommandResult(res)
-            val after = _profile.value
-            val gated = DomainProfileDefaults.enforceExternalNodeGate(after)
-            val extraPaused = gated != after
-            if (extraPaused) {
-                applyProfileUpdate(gated)
-            }
+            val extraPaused = prevHadExtra && res.activeProfile.domainProfiles.none { it.enabled && it.id != DomainProfileDefaults.PACK_BASE_ID }
             val undoOpId = res.undoOpId
             pushToast(
                 title = appStr(R.string.toast_node_deleted),
@@ -1423,7 +1423,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val parsed = ConfigParsers.parseImportText(rawText)
         return parsed.fold(
             onSuccess = { res ->
-                if (ConfigParsers.requiresPlaintextAuthConsent(res)) {
+                if (ConfigParsers.requiresPlaintextAuthConsent(res) ||
+                    ConfigParsers.requiresInsecureTlsConsent(res)
+                ) {
                     _pendingPlaintextAuthImport.value = res
                     return@fold true
                 }
@@ -1447,7 +1449,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun confirmPendingPlaintextAuthImport() {
         val pending = _pendingPlaintextAuthImport.value ?: return
         _pendingPlaintextAuthImport.value = null
-        val approved = ConfigParsers.withPlaintextAuthApproved(pending)
+        val approved = ConfigParsers.withInsecureTlsApproved(
+            ConfigParsers.withPlaintextAuthApproved(pending),
+        )
         val cmdRes = commandExecutor.importNode(approved, expectedRevision = _profile.value.revision)
         if (handleCommandResult(cmdRes)) {
             pushToast(appStr(R.string.toast_node_saved), detail = approved.node.name, tone = ToastTone.OK)
@@ -1505,14 +1509,27 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    private fun isNodeConsentDenied(node: NodeConfig): Boolean {
+        val consents = _privacyConsents.value
+        return when (node.kind) {
+            is NodeKind.WasmTransport -> !consents.allowSignedWasmTransports
+            is NodeKind.ProxyPool -> !consents.allowExternalProxyScrapers
+            is NodeKind.DnsTunnel -> !consents.allowDnsTunneling
+            else -> false
+        }
+    }
+
     private fun runProbeBlocking(node: NodeConfig): ProbeNodeResponseDto {
+        if (isNodeConsentDenied(node)) {
+            return ProbeNodeResponseDto(ok = false, error = "privacy_consent_required")
+        }
         val maskedProfile = ProfileSanitizer.applyConsentMask(_profile.value, _privacyConsents.value)
         val effectiveNode = BootfiVpnService.currentAppliedProfile()
             ?.nodes
             ?.firstOrNull { it.id == node.id }
             ?: maskedProfile.nodes.firstOrNull { it.id == node.id }
             ?: node
-        val secretsDto = secretStore.exportForNative(ProfileSanitizer.collectSecretRefs(_profile.value))
+        val secretsDto = secretStore.exportForNative(ProfileSanitizer.collectSecretRefsForNode(effectiveNode))
         val callbacks = object : NativeCallbacks {
             override fun protectSocket(fd: Int): Boolean =
                 BootfiVpnService.protectSocketIfRunning(fd)
@@ -1594,29 +1611,29 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             _probingNodes.value = _probingNodes.value + node.id
                             if (delayMs > 0L) delay(delayMs / 2)
                             val missingForNode = when (val k = node.kind) {
-                                is NodeKind.WireGuard -> k.privateKeyRef in missingKeys
+                                is NodeKind.WireGuard -> k.privateKeyRef in missingKeys || (k.presharedKeyRef != null && k.presharedKeyRef in missingKeys)
                                 is NodeKind.Socks5 -> k.passwordRef != null && k.passwordRef in missingKeys
                                 is NodeKind.HttpProxy -> k.passwordRef != null && k.passwordRef in missingKeys
                                 is NodeKind.HttpsProxy -> k.passwordRef != null && k.passwordRef in missingKeys
                                 is NodeKind.WssRelay -> k.authTokenRef != null && k.authTokenRef in missingKeys
                                 is NodeKind.Vless -> k.uuidRef in missingKeys
-                                is NodeKind.Hysteria2 -> k.passwordRef in missingKeys
+                                is NodeKind.Hysteria2 -> k.passwordRef in missingKeys || (k.salamanderPasswordRef != null && k.salamanderPasswordRef in missingKeys)
                                 is NodeKind.Warp -> k.privateKeyRef != null && k.privateKeyRef in missingKeys
                                 is NodeKind.TrustTunnel -> k.passwordRef != null && k.passwordRef in missingKeys
                                 is NodeKind.AnyTls -> k.passwordRef in missingKeys
                                 is NodeKind.TurnRelay -> k.passwordRef in missingKeys
                                 is NodeKind.WebRtcSfu -> k.authTokenRef != null && k.authTokenRef in missingKeys
                                 is NodeKind.XhttpRelay -> k.authTokenRef != null && k.authTokenRef in missingKeys
-                                is NodeKind.XdriveRelay -> k.authTokenRef != null && k.authTokenRef in missingKeys
+                                is NodeKind.XdriveRelay -> (k.authTokenRef != null && k.authTokenRef in missingKeys) || (k.s3SecretKeyRef != null && k.s3SecretKeyRef in missingKeys)
                                 is NodeKind.WasmTransport -> k.authTokenRef != null && k.authTokenRef in missingKeys
-                                is NodeKind.ProxyPool -> k.authTokenRef != null && k.authTokenRef in missingKeys
+                                is NodeKind.ProxyPool -> (k.authTokenRef != null && k.authTokenRef in missingKeys) || (k.vlessUuidRef != null && k.vlessUuidRef in missingKeys)
                                 is NodeKind.DnsTunnel -> false
                                 else -> false
                             }
-                            val parsed = if (missingForNode) {
-                                ProbeNodeResponseDto(ok = false, error = "missing_secret_key")
-                            } else {
-                                runProbeBlocking(node)
+                            val parsed = when {
+                                isNodeConsentDenied(node) -> ProbeNodeResponseDto(ok = false, error = "privacy_consent_required")
+                                missingForNode -> ProbeNodeResponseDto(ok = false, error = "missing_secret_key")
+                                else -> runProbeBlocking(node)
                             }
                             _probeResults.value = _probeResults.value + (node.id to parsed)
                             _probingNodes.value = _probingNodes.value - node.id
@@ -1935,7 +1952,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         telemetryCollector.clear()
         qualityHistoryStore.applyRetentionPolicy(HistoryRetentionPolicy.SESSION_ONLY, System.currentTimeMillis())
         _learnedNetworksCount.value = 0
-        controller.syncStrategyControlMode()
+        getApplication<Application>()
+            .getSharedPreferences(
+                org.bootfi.android.service.UnifiedPushReceiver.PREFS_NAME,
+                Context.MODE_PRIVATE,
+            )
+            .edit()
+            .putBoolean(org.bootfi.android.service.UnifiedPushReceiver.KEY_ENABLED, false)
+            .apply()
         val updated = profileRepo.updatePrivacyConsents {
             it.copy(
                 autoCheckUpdates = false,
@@ -1953,6 +1977,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
         _privacyConsents.value = updated
         _autoCheckUpdates.value = false
+        controller.syncStrategyControlMode()
         controller.reloadPolicy()
         pushToast(appStr(R.string.privacy_revoked_all_toast), tone = ToastTone.OK)
     }
@@ -2308,7 +2333,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             return RollbackAttemptResult.NEEDS_CONFIRMATION
         }
         _pendingRollback.value = null
-        profileRepo.rollbackToLastKnownGood(_profile.value.profileId)
+        commandExecutor.rollbackToLastKnownGood(_profile.value.profileId)
             ?: return RollbackAttemptResult.UNAVAILABLE
         val refreshed = profileRepo.loadState(secretStore)
         applyLoadedState(refreshed)
@@ -2423,9 +2448,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 mode = mode,
                 cachedHint = null,
             )
-            val secretsJson = when (val exp = secretStore.exportForNativeChecked(ProfileSanitizer.collectSecretRefs(profileSnap))) {
+            val secretsJson = when (val exp = secretStore.exportForNativeChecked(ProfileSanitizer.collectEnabledSecretRefs(profileSnap))) {
                 is SecretExportResult.Ok -> BootfiJson.encodeToString(exp.bundle)
-                is SecretExportResult.Incomplete -> "{}"
+                is SecretExportResult.Incomplete -> BootfiJson.encodeToString(exp.partialBundle)
             }
             val callbacks = object : NativeCallbacks {
                 override fun protectSocket(fd: Int): Boolean =
@@ -2507,7 +2532,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> "ethernet"
             else -> "other"
         }
-        val dnsServers = cm.getLinkProperties(net)?.dnsServers?.mapNotNull { it.hostAddress }.orEmpty()
+        val dnsServers = cm.getLinkProperties(net)?.dnsServers?.mapNotNull { it.hostAddress?.substringBefore('%') }.orEmpty()
         return NetworkStrategyKey.fromNetworkState(transport, dnsServers)
     }
 
@@ -2519,6 +2544,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             TcpDesyncMode.MSS_SPLIT,
             TcpDesyncMode.HYBRID_MSS_OOB,
             TcpDesyncMode.SNI_MICRO_LADDER,
+            TcpDesyncMode.WINCLAMP_MSS_DISORDER,
             -> 88
             TcpDesyncMode.TTL2_DISORDER_MSS -> 104
             else -> null
@@ -2540,17 +2566,33 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val updatedCompat = nextNodes.firstNotNullOfOrNull { it.kind as? NodeKind.LocalCompat }
             val netKey = resolveCurrentNetworkStrategyKey()
             if (netKey != null && updatedCompat != null && _privacyConsents.value.rememberNetworkStrategies) {
-                profileRepo.saveLearnedNetworkStrategy(
-                    netKey,
-                    LearnedNetworkStrategy(
-                        desyncMode = updatedCompat.desyncMode,
-                        categoryModes = updatedCompat.sniStrategyMap,
-                        tcpMss = updatedCompat.tcpMss,
-                        telegramDcIps = diagTgIps,
-                        updatedAtMs = System.currentTimeMillis(),
-                    ),
+                val nowMs = System.currentTimeMillis()
+                val ctx = AutonomousStrategyPlanner.tuningContext(_profile.value, _privacyConsents.value.consentRevision)
+                val learnedStrategy = LearnedNetworkStrategy(
+                    desyncMode = updatedCompat.desyncMode,
+                    categoryModes = updatedCompat.sniStrategyMap,
+                    tcpMss = updatedCompat.tcpMss,
+                    telegramDcIps = diagTgIps,
+                    updatedAtMs = nowMs,
+                    tuningContext = ctx,
                 )
-                _learnedNetworksCount.value = profileRepo.listLearnedNetworkStrategies().size
+                profileRepo.saveLearnedNetworkStrategy(netKey, learnedStrategy)
+                knowledgeStore.setPersistenceEnabled(true)
+                knowledgeStore.put(
+                    entry = NetworkKnowledgeEntryV2(
+                        networkKey = netKey,
+                        tuningContext = ctx,
+                        desyncMode = learnedStrategy.desyncMode,
+                        categoryModes = learnedStrategy.categoryModes,
+                        tcpMss = learnedStrategy.tcpMss,
+                        telegramDcIps = learnedStrategy.telegramDcIps,
+                        updatedAtMs = nowMs,
+                        confidence = NetworkConfidence.CONTINUOUS_LINK,
+                    ),
+                    rememberPersistent = true,
+                    nowMs = nowMs,
+                )
+                _learnedNetworksCount.value = knowledgeStore.count(true, nowMs)
             }
             val catSummary = categoryModes.entries
                 .sortedBy { it.key }
@@ -2652,9 +2694,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 mode = AvailabilityDiagMode.FULL,
                 cachedHint = null,
             )
-            val secretsJson = when (val exp = secretStore.exportForNativeChecked(ProfileSanitizer.collectSecretRefs(profileSnap))) {
+            val secretsJson = when (val exp = secretStore.exportForNativeChecked(ProfileSanitizer.collectEnabledSecretRefs(profileSnap))) {
                 is SecretExportResult.Ok -> BootfiJson.encodeToString(exp.bundle)
-                is SecretExportResult.Incomplete -> "{}"
+                is SecretExportResult.Incomplete -> BootfiJson.encodeToString(exp.partialBundle)
             }
             val callbacks = object : NativeCallbacks {
                 override fun protectSocket(fd: Int): Boolean =
@@ -3396,7 +3438,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             emptyList()
         } else {
             cm.getLinkProperties(physical)?.dnsServers
-                ?.mapNotNull { it.hostAddress }
+                ?.mapNotNull { it.hostAddress?.substringBefore('%') }
                 .orEmpty()
         }
         val key = if (kind == PhysicalNetworkKind.NONE) {
@@ -3594,6 +3636,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             priority = existing?.priority ?: 15,
             kind = NodeKind.WssRelay(
                 url = url.trim(),
+                backupUrls = existingRelay?.backupUrls.orEmpty(),
                 sniOverride = sniOverride?.trim()?.takeIf { it.isNotEmpty() },
                 authTokenRef = if (clearToken) null else existingRelay?.authTokenRef,
                 desyncMode = desyncMode,
@@ -3706,10 +3749,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 cachedHint = null,
             )
             val secretsJson = when (
-                val exp = secretStore.exportForNativeChecked(ProfileSanitizer.collectSecretRefs(profileSnap))
+                val exp = secretStore.exportForNativeChecked(ProfileSanitizer.collectEnabledSecretRefs(profileSnap))
             ) {
                 is SecretExportResult.Ok -> BootfiJson.encodeToString(exp.bundle)
-                is SecretExportResult.Incomplete -> "{}"
+                is SecretExportResult.Incomplete -> BootfiJson.encodeToString(exp.partialBundle)
             }
             var calPass = 0
             var calOffsetMs = 0

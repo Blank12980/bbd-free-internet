@@ -15,12 +15,12 @@ use crate::proxy::{
     http_connect, http_connect_with_compat, https_connect, https_connect_with_desync,
     socks5_connect, ProxyAuth, ProxyTarget,
 };
-use crate::proxy_pool::connect_proxy_pool_with_options;
+use crate::proxy_pool::{connect_proxy_pool_cached_with_secrets, ProxyIpPoolCache};
 use crate::socket::{connect_tcp_protected_with_opts, SharedProtector, SocketProtector};
 use crate::tls::{connect_tls_stream, TlsClientProfile};
-use crate::wasm_transport::connect_wasm_transport_with_options;
+use crate::wasm_transport::connect_wasm_transport_with_arc;
 use crate::wss_relay::{connect_wss_tcp_relay_with_options, AsyncIoStream};
-use crate::xdrive::connect_xdrive_relay_with_options;
+use crate::xdrive::connect_xdrive_relay_with_secrets;
 use crate::xhttp::connect_xhttp_relay_with_options;
 use bootfi_model::{
     is_private_or_lan_ip, BlockRootCause, DomainProbeSpec, LocalCompatProfile, NodeConfig,
@@ -1216,11 +1216,17 @@ pub async fn probe_target_via_external_node_layered(
                 .as_ref()
                 .and_then(|r| secrets.get(r))
                 .map(|v| v.expose().to_string());
-            let (stream, meta) = connect_xdrive_relay_with_options(
+            let s3_secret = xd
+                .s3_secret_key_ref
+                .as_ref()
+                .and_then(|r| secrets.get(r))
+                .map(|v| v.expose().to_string());
+            let (stream, meta) = connect_xdrive_relay_with_secrets(
                 xd,
                 target_host,
                 target_port,
                 tok.as_deref(),
+                s3_secret.as_deref(),
                 &tls,
                 compat,
                 edge_override,
@@ -1257,7 +1263,7 @@ pub async fn probe_target_via_external_node_layered(
                 .as_ref()
                 .and_then(|r| secrets.get(r))
                 .map(|v| v.expose().to_string());
-            let (stream, meta) = connect_wasm_transport_with_options(
+            let (stream, meta) = connect_wasm_transport_with_arc(
                 wt,
                 target_host,
                 target_port,
@@ -1269,7 +1275,7 @@ pub async fn probe_target_via_external_node_layered(
                 allow_cf_edge_discovery,
                 allow_outer_desync_cascade,
                 timeout,
-                protector.as_ref(),
+                Arc::clone(&protector),
             )
             .await
             .map_err(classify_outer_transport_err)?;
@@ -1298,11 +1304,19 @@ pub async fn probe_target_via_external_node_layered(
                 .as_ref()
                 .and_then(|r| secrets.get(r))
                 .map(|v| v.expose().to_string());
-            let (stream, meta) = connect_proxy_pool_with_options(
+            let vless_uuid = pp
+                .vless_uuid_ref
+                .as_ref()
+                .and_then(|r| secrets.get(r))
+                .map(|v| v.expose().to_string());
+            let pool_cache = ProxyIpPoolCache::default();
+            let (stream, meta) = connect_proxy_pool_cached_with_secrets(
+                &pool_cache,
                 pp,
                 target_host,
                 target_port,
                 tok.as_deref(),
+                vless_uuid.as_deref(),
                 &tls,
                 compat,
                 edge_override,

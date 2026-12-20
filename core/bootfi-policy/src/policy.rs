@@ -46,6 +46,7 @@ pub fn evaluate_policy(
     // invariants take precedence over permissive private-subnet shortcuts (D4).
     let auto_unknown_udp_compat = matches!(owner, AppOwner::Unknown)
         && !ctx.is_tun_dns
+        && !flow.is_dns_port()
         && profile.kill_switch == KillSwitchMode::AutoDirectAllowed
         && flow.proto == TransportProto::Udp;
 
@@ -158,7 +159,10 @@ pub fn evaluate_policy(
     let mut ordered_nodes: Vec<&NodeConfig> = profile.nodes.iter().filter(|n| n.enabled).collect();
     ordered_nodes.sort_by_key(|n| n.priority);
 
-    let unknown_udp_compat_id: Option<NodeId> = if auto_unknown_udp_compat && !captive_bypass_active
+    let unknown_udp_compat_id: Option<NodeId> = if auto_unknown_udp_compat
+        && !captive_bypass_active
+        && (matches!(rule.kind, AppRuleKind::DirectOnly)
+            || (rule.kind == AppRuleKind::Auto && rule.allow_direct))
     {
         ordered_nodes
             .iter()

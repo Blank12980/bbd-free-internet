@@ -16,11 +16,13 @@ use boringtun::x25519::{PublicKey, StaticSecret};
 use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, CHACHA20_POLY1305};
 use sha2::{Digest, Sha256};
 use std::collections::VecDeque;
+use std::future::Future;
 use std::io;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::time::Sleep;
 
 const SFU_TAG_LEN: usize = 16;
 
@@ -54,6 +56,10 @@ pub struct WebRtcSfuStream<S> {
     read_wire: Vec<u8>,
     write_wire: Vec<u8>,
     write_pos: usize,
+    pending_app_bytes: usize,
+    frame_pacing: Duration,
+    last_write_at: Option<Instant>,
+    pacing_sleep: Option<Pin<Box<Sleep>>>,
     eof: bool,
 }
 
@@ -69,6 +75,10 @@ impl<S> WebRtcSfuStream<S> {
             read_wire: Vec::new(),
             write_wire: Vec::new(),
             write_pos: 0,
+            pending_app_bytes: 0,
+            frame_pacing: Duration::ZERO,
+            last_write_at: None,
+            pacing_sleep: None,
             eof: false,
         }
     }
@@ -92,8 +102,17 @@ impl<S> WebRtcSfuStream<S> {
             read_wire: Vec::new(),
             write_wire: Vec::new(),
             write_pos: 0,
+            pending_app_bytes: 0,
+            frame_pacing: Duration::ZERO,
+            last_write_at: None,
+            pacing_sleep: None,
             eof: false,
         })
+    }
+
+    pub fn with_frame_pacing(mut self, pacing_ms: u16) -> Self {
+        self.frame_pacing = Duration::from_millis(u64::from(pacing_ms.min(500)));
+        self
     }
 
     fn seal_frame(&mut self, plain: &[u8]) -> io::Result<Vec<u8>> {
@@ -215,17 +234,50 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for WebRtcSfuStream<S> {
             match self.flush_pending(cx) {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                Poll::Ready(Ok(())) => {}
+                Poll::Ready(Ok(())) => {
+                    if self.pending_app_bytes > 0 {
+                        let done = self.pending_app_bytes;
+                        self.pending_app_bytes = 0;
+                        return Poll::Ready(Ok(done));
+                    }
+                }
             }
+        } else if self.pending_app_bytes > 0 {
+            let done = self.pending_app_bytes;
+            self.pending_app_bytes = 0;
+            return Poll::Ready(Ok(done));
         }
         if buf.is_empty() {
             return Poll::Ready(Ok(0));
         }
+        if !self.frame_pacing.is_zero() {
+            if let Some(sleep) = self.pacing_sleep.as_mut() {
+                match sleep.as_mut().poll(cx) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(()) => self.pacing_sleep = None,
+                }
+            } else if let Some(last) = self.last_write_at {
+                let elapsed = last.elapsed();
+                if elapsed < self.frame_pacing {
+                    let wait = self.frame_pacing - elapsed;
+                    let mut sleep = Box::pin(tokio::time::sleep(wait));
+                    if sleep.as_mut().poll(cx).is_pending() {
+                        self.pacing_sleep = Some(sleep);
+                        return Poll::Pending;
+                    }
+                }
+            }
+        }
         let take = buf.len().min(1200);
         self.write_wire = self.seal_frame(&buf[..take])?;
         self.write_pos = 0;
+        self.last_write_at = Some(Instant::now());
         match self.flush_pending(cx) {
-            Poll::Pending | Poll::Ready(Ok(())) => Poll::Ready(Ok(take)),
+            Poll::Pending => {
+                self.pending_app_bytes = take;
+                Poll::Pending
+            }
+            Poll::Ready(Ok(())) => Poll::Ready(Ok(take)),
             Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
         }
     }
@@ -281,12 +333,13 @@ pub async fn connect_webrtc_sfu(
     )
     .await?;
 
-    if let Some(pk_hex) = cfg
-        .peer_pubkey_hex
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
+    if let Some(ref raw_pk) = cfg.peer_pubkey_hex {
+        let pk_hex = raw_pk.trim();
+        if pk_hex.is_empty() {
+            return Err(TransportError::InvalidConfig(
+                "SFU peer_pubkey_hex must not be empty when specified".to_string(),
+            ));
+        }
         let pk_bytes = hex::decode(pk_hex)
             .map_err(|e| TransportError::InvalidConfig(format!("invalid SFU peer_pubkey: {e}")))?;
         if pk_bytes.len() != 32 {
@@ -308,15 +361,26 @@ pub async fn connect_webrtc_sfu(
         let shared = eph_priv
             .diffie_hellman(&PublicKey::from(peer_pk))
             .to_bytes();
+        if shared == [0u8; 32] {
+            return Err(TransportError::Auth(
+                "SFU low-order peer_pubkey_hex rejected".to_string(),
+            ));
+        }
         let (tx_k, rx_k) = derive_sfu_keys(&shared, &salt);
         let mut hello = Vec::with_capacity(40);
         hello.extend_from_slice(&eph_pub);
         hello.extend_from_slice(&salt);
-        ws.write_all(&hello).await?;
-        ws.flush().await?;
+        tokio::time::timeout(timeout, async {
+            ws.write_all(&hello).await?;
+            ws.flush().await
+        })
+        .await
+        .map_err(|_| TransportError::Timeout("SFU hello write timed out".to_string()))??;
         WebRtcSfuStream::encrypted(Box::new(ws) as BoxedAsyncStream, tx_k, rx_k)
+            .map(|s| s.with_frame_pacing(cfg.frame_pacing_ms.min(500) as u16))
     } else {
-        Ok(WebRtcSfuStream::plain(Box::new(ws) as BoxedAsyncStream))
+        Ok(WebRtcSfuStream::plain(Box::new(ws) as BoxedAsyncStream)
+            .with_frame_pacing(cfg.frame_pacing_ms.min(500) as u16))
     }
 }
 

@@ -145,6 +145,10 @@ fn is_private_or_lan_v4(v4: Ipv4Addr) -> bool {
         || v4.is_link_local()
         // RFC 6598 CGNAT 100.64.0.0/10
         || (octets[0] == 100 && (octets[1] & 0b1100_0000) == 64)
+        // RFC 2544 benchmarking 198.18.0.0/15 (also used as BootFI's virtual TUN subnet)
+        || (octets[0] == 198 && (octets[1] & 0xfe) == 18)
+        // RFC 1112 reserved 240.0.0.0/4 (includes broadcast)
+        || octets[0] >= 240
         || v4.is_multicast()
         || v4.is_broadcast()
 }
@@ -158,6 +162,36 @@ pub fn is_private_or_lan_ip(ip: IpAddr) -> bool {
                 return is_private_or_lan_v4(mapped_v4);
             }
             let segs = v6.segments();
+            // Deprecated IPv4-compatible ::/96 (excluding :: and ::1 handled below).
+            if segs[0..6] == [0, 0, 0, 0, 0, 0] && !v6.is_unspecified() && !v6.is_loopback() {
+                let embedded_v4 = Ipv4Addr::new(
+                    (segs[6] >> 8) as u8,
+                    (segs[6] & 0xff) as u8,
+                    (segs[7] >> 8) as u8,
+                    (segs[7] & 0xff) as u8,
+                );
+                return is_private_or_lan_v4(embedded_v4);
+            }
+            // RFC 2765 IPv4-translated ::ffff:0:0:0/96.
+            if segs[0..4] == [0, 0, 0, 0] && segs[4] == 0xffff && segs[5] == 0 {
+                let embedded_v4 = Ipv4Addr::new(
+                    (segs[6] >> 8) as u8,
+                    (segs[6] & 0xff) as u8,
+                    (segs[7] >> 8) as u8,
+                    (segs[7] & 0xff) as u8,
+                );
+                return is_private_or_lan_v4(embedded_v4);
+            }
+            // RFC 3056 6to4 2002::/16 wrapping embedded IPv4 in bits 16..48.
+            if segs[0] == 0x2002 {
+                let embedded_v4 = Ipv4Addr::new(
+                    (segs[1] >> 8) as u8,
+                    (segs[1] & 0xff) as u8,
+                    (segs[2] >> 8) as u8,
+                    (segs[2] & 0xff) as u8,
+                );
+                return is_private_or_lan_v4(embedded_v4);
+            }
             // RFC 6052 well-known NAT64 prefix 64:ff9b::/96 wrapping embedded IPv4.
             if segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2..6] == [0, 0, 0, 0] {
                 let embedded_v4 = Ipv4Addr::new(
@@ -176,6 +210,7 @@ pub fn is_private_or_lan_ip(ip: IpAddr) -> bool {
             v6.is_unspecified()
                 || v6.is_loopback()
                 || (seg0 & 0xffc0) == 0xfe80 // fe80::/10 link-local
+                || (seg0 & 0xffc0) == 0xfec0 // fec0::/10 deprecated site-local
                 || (seg0 & 0xfe00) == 0xfc00 // fc00::/7 unique local
                 || v6.is_multicast()
         }

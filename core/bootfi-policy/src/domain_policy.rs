@@ -1,6 +1,7 @@
 use bootfi_model::{
     AppOwner, AppRule, AppRuleKind, DecisionReason, DomainDnsPolicy, DomainProfileConfig,
-    DomainRouteAction, DomainServiceRule, KillSwitchMode, ProfileConfig, RulePrecedenceMode,
+    DomainRouteAction, DomainServiceRule, DomainStrategyMethod, KillSwitchMode, ProfileConfig,
+    RulePrecedenceMode,
 };
 use ipnet::IpNet;
 use std::net::IpAddr;
@@ -120,25 +121,48 @@ pub enum PrecedenceWinner<'a> {
     DefaultRule(&'a AppRule),
 }
 
-fn is_strict_safe_domain_match(profile: &ProfileConfig, dm: &DomainMatch<'_>) -> bool {
-    if profile.kill_switch != KillSwitchMode::Strict {
+fn is_policy_safe_domain_match(
+    profile: &ProfileConfig,
+    effective_rule: &AppRule,
+    dm: &DomainMatch<'_>,
+) -> bool {
+    let needs_protected_tunnel = effective_rule.kind == AppRuleKind::MandatoryTunnel;
+    let needs_allowed_node = effective_rule.kind == AppRuleKind::MandatoryNode
+        || (effective_rule.kind == AppRuleKind::MandatoryTunnel
+            && !effective_rule.allowed_nodes.is_empty());
+    let forbids_direct = profile.kill_switch == KillSwitchMode::Strict
+        || matches!(
+            effective_rule.kind,
+            AppRuleKind::MandatoryTunnel | AppRuleKind::MandatoryNode
+        )
+        || !effective_rule.allow_direct;
+
+    if !forbids_direct && !needs_protected_tunnel && !needs_allowed_node {
         return true;
     }
+
+    let node_satisfies = |nid: &String| {
+        profile.nodes.iter().any(|n| {
+            n.enabled
+                && n.id == *nid
+                && (!needs_allowed_node || effective_rule.allowed_nodes.iter().any(|a| a == nid))
+                && if needs_protected_tunnel {
+                    n.kind.is_protected_tunnel()
+                } else {
+                    n.kind.is_external_node()
+                }
+        })
+    };
+
     match &dm.rule.action {
         DomainRouteAction::Block => true,
-        DomainRouteAction::Node { node_id } => profile
-            .nodes
-            .iter()
-            .any(|n| n.enabled && n.id == *node_id && n.kind.is_external_node()),
-        DomainRouteAction::Auto => dm
-            .binding
-            .and_then(|rb| rb.proxy_node_id.as_ref())
-            .is_some_and(|nid| {
-                profile
-                    .nodes
-                    .iter()
-                    .any(|n| n.enabled && n.id == *nid && n.kind.is_external_node())
-            }),
+        DomainRouteAction::Node { node_id } => node_satisfies(node_id),
+        DomainRouteAction::Auto => dm.binding.is_some_and(|rb| {
+            matches!(
+                rb.method,
+                DomainStrategyMethod::UserProxy | DomainStrategyMethod::WssRelay
+            ) && rb.proxy_node_id.as_ref().is_some_and(node_satisfies)
+        }),
         DomainRouteAction::Direct
         | DomainRouteAction::DpiDesync { .. }
         | DomainRouteAction::SmartDns { .. } => false,
@@ -167,16 +191,15 @@ pub fn resolve_precedence_for_flow<'a>(
         AppOwner::LocalProxy { .. } => (None, None),
     };
 
-    if let Some(app_rule) = explicit_app_rule {
-        if app_rule.kind == AppRuleKind::Blocked {
-            return PrecedenceWinner::SafetyBlock(DecisionReason::ExplicitAppBlock);
-        }
+    let effective_rule = explicit_app_rule.unwrap_or(&profile.default_rule);
+    if effective_rule.kind == AppRuleKind::Blocked {
+        return PrecedenceWinner::SafetyBlock(DecisionReason::ExplicitAppBlock);
     }
 
     let domain_match = domain
         .and_then(|d| match_domain_in_profiles(&profile.domain_profiles, d))
         .or_else(|| match_ip_in_profiles(&profile.domain_profiles, dst_ip))
-        .filter(|dm| is_strict_safe_domain_match(profile, dm));
+        .filter(|dm| is_policy_safe_domain_match(profile, effective_rule, dm));
 
     match profile.rule_precedence {
         RulePrecedenceMode::AppRulesFirst => {

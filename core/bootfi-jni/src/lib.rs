@@ -22,10 +22,10 @@ use bootfi_transport::{
     is_cloudflare_discord_eligible_host, is_google_gfe_eligible_host,
     is_same_whatsapp_blocked_prefix, is_whatsapp_chat_host, is_whatsapp_mmx_eligible_host,
     parse_telegram_ws_relay_url, prioritize_distinct_prefix_ips, probe_cf_proxy_for_dc,
-    probe_dns_tunnel, probe_proxy_pool, probe_telegram_ws_e2e_over_stream, probe_tls_body_20kb,
-    probe_tls_http_l7, probe_wasm_transport, probe_wss_relay, probe_xdrive_relay,
-    probe_xhttp_relay, resolve_dns_doh_with_desync_fallback, resolve_sni_override_mode,
-    resolve_strategy, run_availability_diagnostics_with_progress,
+    probe_dns_tunnel, probe_proxy_pool_with_secrets, probe_telegram_ws_e2e_over_stream,
+    probe_tls_body_20kb, probe_tls_http_l7, probe_wasm_transport, probe_wss_relay,
+    probe_xdrive_relay_with_secrets, probe_xhttp_relay, resolve_dns_doh_with_desync_fallback,
+    resolve_sni_override_mode, resolve_strategy, run_availability_diagnostics_with_progress,
     run_availability_diagnostics_with_secrets, socks5_connect, socks5_udp_associate, strategy_name,
     strategy_tcp_mss, strategy_tcp_window_clamp, whatsapp_chat_fallback_addrs,
     DesyncFirstWriteStream, DesyncStrategy, DiagProgressSink, L7ProbeSpec, MaybeDesyncStream,
@@ -47,6 +47,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::runtime::Runtime;
 use tokio::sync::oneshot;
+use zeroize::Zeroize;
 
 static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
 static REGISTRY: OnceLock<Mutex<HashMap<SessionId, Arc<RunningSession>>>> = OnceLock::new();
@@ -58,6 +59,13 @@ fn registry() -> &'static Mutex<HashMap<SessionId, Arc<RunningSession>>> {
 
 fn diag_cancel_slot() -> &'static Mutex<Option<Arc<AtomicBool>>> {
     ACTIVE_DIAG_CANCEL.get_or_init(|| Mutex::new(None))
+}
+
+fn clear_diag_cancel_if_same(flag: &Arc<AtomicBool>) {
+    let mut slot = diag_cancel_slot().lock();
+    if slot.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, flag)) {
+        *slot = None;
+    }
 }
 
 struct RunningSession {
@@ -193,61 +201,66 @@ impl OwnerResolver for JniCallbacksBridge {
             TransportProto::Tcp => 6,
             TransportProto::Udp => 17,
         };
-        let Ok(src_ip_j) = env.new_string(src.ip().to_string()) else {
-            clear_jni_exception(&mut env);
-            return AppOwner::Unknown;
-        };
-        let Ok(dst_ip_j) = env.new_string(dst.ip().to_string()) else {
-            clear_jni_exception(&mut env);
-            return AppOwner::Unknown;
-        };
-        let res = env.call_method(
-            self.callback_ref.as_obj(),
-            "getConnectionOwnerUid",
-            "(ILjava/lang/String;ILjava/lang/String;I)I",
-            &[
-                JValue::Int(proto_num),
-                JValue::Object(&src_ip_j),
-                JValue::Int(i32::from(src.port())),
-                JValue::Object(&dst_ip_j),
-                JValue::Int(i32::from(dst.port())),
-            ],
-        );
-        if clear_jni_exception(&mut env) {
-            return AppOwner::Unknown;
-        }
-        match res.and_then(|v| v.i()) {
-            Ok(uid) if uid >= 0 => {
-                let pkg_res = env.call_method(
-                    self.callback_ref.as_obj(),
-                    "getPackageForUid",
-                    "(I)Ljava/lang/String;",
-                    &[JValue::Int(uid)],
-                );
-                let pkg = if clear_jni_exception(&mut env) {
-                    format!("uid:{uid}")
-                } else {
-                    pkg_res
-                        .ok()
-                        .and_then(|v| v.l().ok())
-                        .and_then(|obj| {
-                            if obj.is_null() {
-                                None
-                            } else {
-                                let jstr = JString::from(obj);
-                                env.get_string(&jstr).ok().map(String::from)
-                            }
-                        })
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or_else(|| format!("uid:{uid}"))
-                };
-                AppOwner::Known {
-                    uid: uid as u32,
-                    package_name: pkg,
-                }
+        let out = env.with_local_frame(16, |env| -> jni::errors::Result<AppOwner> {
+            let Ok(src_ip_j) = env.new_string(src.ip().to_string()) else {
+                clear_jni_exception(env);
+                return Ok(AppOwner::Unknown);
+            };
+            let Ok(dst_ip_j) = env.new_string(dst.ip().to_string()) else {
+                clear_jni_exception(env);
+                return Ok(AppOwner::Unknown);
+            };
+            let res = env.call_method(
+                self.callback_ref.as_obj(),
+                "getConnectionOwnerUid",
+                "(ILjava/lang/String;ILjava/lang/String;I)I",
+                &[
+                    JValue::Int(proto_num),
+                    JValue::Object(&src_ip_j),
+                    JValue::Int(i32::from(src.port())),
+                    JValue::Object(&dst_ip_j),
+                    JValue::Int(i32::from(dst.port())),
+                ],
+            );
+            if clear_jni_exception(env) {
+                return Ok(AppOwner::Unknown);
             }
-            _ => AppOwner::Unknown,
-        }
+            match res.and_then(|v| v.i()) {
+                Ok(uid) if uid >= 0 => {
+                    let pkg_res = env.call_method(
+                        self.callback_ref.as_obj(),
+                        "getPackageForUid",
+                        "(I)Ljava/lang/String;",
+                        &[JValue::Int(uid)],
+                    );
+                    let pkg = if clear_jni_exception(env) {
+                        format!("uid:{uid}")
+                    } else {
+                        pkg_res
+                            .ok()
+                            .and_then(|v| v.l().ok())
+                            .and_then(|obj| {
+                                if obj.is_null() {
+                                    None
+                                } else {
+                                    let jstr = JString::from(obj);
+                                    let got = env.get_string(&jstr).ok().map(String::from);
+                                    clear_jni_exception(env);
+                                    got
+                                }
+                            })
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or_else(|| format!("uid:{uid}"))
+                    };
+                    Ok(AppOwner::Known {
+                        uid: uid as u32,
+                        package_name: pkg,
+                    })
+                }
+                _ => Ok(AppOwner::Unknown),
+            }
+        });
+        out.unwrap_or(AppOwner::Unknown)
     }
 }
 
@@ -256,17 +269,18 @@ impl JniCallbacksBridge {
         let Ok(mut env) = self.jvm.attach_current_thread() else {
             return;
         };
-        if let Ok(jstr) = env.new_string(json) {
-            let _ = env.call_method(
-                self.callback_ref.as_obj(),
-                "onEngineEvent",
-                "(Ljava/lang/String;)V",
-                &[JValue::Object(&jstr)],
-            );
-            clear_jni_exception(&mut env);
-        } else {
-            clear_jni_exception(&mut env);
-        }
+        let _ = env.with_local_frame(8, |env| -> jni::errors::Result<()> {
+            if let Ok(jstr) = env.new_string(json) {
+                let _ = env.call_method(
+                    self.callback_ref.as_obj(),
+                    "onEngineEvent",
+                    "(Ljava/lang/String;)V",
+                    &[JValue::Object(&jstr)],
+                );
+            }
+            clear_jni_exception(env);
+            Ok(())
+        });
     }
 }
 
@@ -295,9 +309,10 @@ impl EventSink for ReadyForwardSink {
 }
 
 fn read_jstring(env: &mut JNIEnv<'_>, s: &JString<'_>) -> Result<String, String> {
-    let java_str = env
-        .get_string(s)
-        .map_err(|e| format!("JNI string read error: {e}"))?;
+    let java_str = env.get_string(s).map_err(|e| {
+        clear_jni_exception(env);
+        format!("JNI string read error: {e}")
+    })?;
     Ok(java_str.into())
 }
 
@@ -415,14 +430,20 @@ pub extern "system" fn Java_org_bootfi_android_nativebridge_NativeEngine_nativeS
 
     let outcome = catch_unwind(AssertUnwindSafe(|| -> Result<SessionId, String> {
         let cfg_str = read_jstring(&mut env, &config_json)?;
-        let sec_str = read_jstring(&mut env, &secrets_json)?;
+        let mut sec_str = read_jstring(&mut env, &secrets_json)?;
         let pkg_str = read_jstring(&mut env, &own_package)?;
 
-        let raw_profile: ProfileConfig =
-            serde_json::from_str(&cfg_str).map_err(|e| format!("Invalid profile JSON: {e}"))?;
+        let raw_profile: ProfileConfig = match serde_json::from_str(&cfg_str) {
+            Ok(p) => p,
+            Err(e) => {
+                sec_str.zeroize();
+                return Err(format!("Invalid profile JSON: {e}"));
+            }
+        };
         let profile = strip_own_package_from_allow_list(&raw_profile, &pkg_str);
         let report = validate_profile(&profile, &pkg_str);
         if !report.valid {
+            sec_str.zeroize();
             let msg = report
                 .errors
                 .first()
@@ -430,8 +451,10 @@ pub extern "system" fn Java_org_bootfi_android_nativebridge_NativeEngine_nativeS
                 .unwrap_or_else(|| "Profile validation failed".to_string());
             return Err(msg);
         }
+        let secrets_res = serde_json::from_str::<SecretBundle>(&sec_str);
+        sec_str.zeroize();
         let secrets: SecretBundle =
-            serde_json::from_str(&sec_str).map_err(|e| format!("Invalid secrets JSON: {e}"))?;
+            secrets_res.map_err(|e| format!("Invalid secrets JSON: {e}"))?;
 
         let jvm = env
             .get_java_vm()
@@ -550,14 +573,21 @@ pub extern "system" fn Java_org_bootfi_android_nativebridge_NativeEngine_nativeU
 ) -> JString<'local> {
     let outcome = catch_unwind(AssertUnwindSafe(|| -> Result<u64, String> {
         let cfg_str = read_jstring(&mut env, &config_json)?;
-        let sec_str = read_jstring(&mut env, &secrets_json)?;
+        let mut sec_str = read_jstring(&mut env, &secrets_json)?;
         let pkg_str = read_jstring(&mut env, &own_package)?;
 
-        let raw_profile: ProfileConfig =
-            serde_json::from_str(&cfg_str).map_err(|e| format!("Invalid profile JSON: {e}"))?;
+        let raw_profile: ProfileConfig = match serde_json::from_str(&cfg_str) {
+            Ok(p) => p,
+            Err(e) => {
+                sec_str.zeroize();
+                return Err(format!("Invalid profile JSON: {e}"));
+            }
+        };
         let profile = strip_own_package_from_allow_list(&raw_profile, &pkg_str);
+        let secrets_res = serde_json::from_str::<SecretBundle>(&sec_str);
+        sec_str.zeroize();
         let secrets: SecretBundle =
-            serde_json::from_str(&sec_str).map_err(|e| format!("Invalid secrets JSON: {e}"))?;
+            secrets_res.map_err(|e| format!("Invalid secrets JSON: {e}"))?;
 
         let sess = lookup_session(session_id as u64)?;
         sess.runtime
@@ -632,8 +662,27 @@ pub extern "system" fn Java_org_bootfi_android_nativebridge_NativeEngine_nativeS
         sess_arc
             .runtime
             .block_on(sess_arc.handle.stop(Duration::from_secs(2)));
-        if let Ok(sess) = Arc::try_unwrap(sess_arc) {
-            sess.runtime.shutdown_timeout(Duration::from_secs(1));
+        match Arc::try_unwrap(sess_arc) {
+            Ok(sess) => sess.runtime.shutdown_timeout(Duration::from_secs(1)),
+            Err(shared_arc) => {
+                let _ = std::thread::spawn(move || {
+                    let deadline = std::time::Instant::now() + Duration::from_secs(1);
+                    let mut cur = shared_arc;
+                    while std::time::Instant::now() < deadline {
+                        match Arc::try_unwrap(cur) {
+                            Ok(sess) => {
+                                sess.runtime.shutdown_timeout(Duration::from_secs(1));
+                                return;
+                            }
+                            Err(again) => {
+                                cur = again;
+                                std::thread::sleep(Duration::from_millis(20));
+                            }
+                        }
+                    }
+                    drop(cur);
+                });
+            }
         }
         true
     }));
@@ -697,13 +746,16 @@ pub extern "system" fn Java_org_bootfi_android_nativebridge_NativeEngine_nativeP
         let Ok(node_str) = read_jstring(&mut env, &node_json) else {
             return ProbeNodeResponse::err(false, None, "Invalid node JSON string");
         };
-        let Ok(sec_str) = read_jstring(&mut env, &secrets_json) else {
+        let Ok(mut sec_str) = read_jstring(&mut env, &secrets_json) else {
             return ProbeNodeResponse::err(false, None, "Invalid secrets JSON string");
         };
         let Ok(node) = serde_json::from_str::<NodeConfig>(&node_str) else {
+            sec_str.zeroize();
             return ProbeNodeResponse::err(false, None, "Malformed node configuration");
         };
-        let Ok(secrets) = serde_json::from_str::<SecretBundle>(&sec_str) else {
+        let secrets_res = serde_json::from_str::<SecretBundle>(&sec_str);
+        sec_str.zeroize();
+        let Ok(secrets) = secrets_res else {
             return ProbeNodeResponse::err(false, None, "Malformed secrets bundle");
         };
         let Ok(jvm) = env.get_java_vm() else {
@@ -751,9 +803,11 @@ pub extern "system" fn Java_org_bootfi_android_nativebridge_NativeEngine_nativeC
     _env: JNIEnv<'local>,
     _class: JClass<'local>,
 ) {
-    if let Some(flag) = diag_cancel_slot().lock().as_ref() {
-        flag.store(true, Ordering::Relaxed);
-    }
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if let Some(flag) = diag_cancel_slot().lock().as_ref() {
+            flag.store(true, Ordering::Relaxed);
+        }
+    }));
 }
 
 fn execute_diagnostics_jni<'local>(
@@ -762,6 +816,7 @@ fn execute_diagnostics_jni<'local>(
     secrets_json: Option<JString<'local>>,
     callbacks: JObject<'local>,
 ) -> JString<'local> {
+    let mut created_cancel_flag: Option<Arc<AtomicBool>> = None;
     let res = catch_unwind(AssertUnwindSafe(|| -> AvailabilityDiagReport {
         let Ok(req_str) = read_jstring(&mut env, &request_json) else {
             return diag_error_report(AvailabilityDiagMode::Quick, "Invalid request JSON string");
@@ -774,10 +829,12 @@ fn execute_diagnostics_jni<'local>(
         };
         let secrets = match secrets_json {
             Some(sj) => {
-                let Ok(sec_str) = read_jstring(&mut env, &sj) else {
+                let Ok(mut sec_str) = read_jstring(&mut env, &sj) else {
                     return diag_error_report(req.mode, "Invalid secrets JSON string");
                 };
-                match serde_json::from_str::<SecretBundle>(&sec_str) {
+                let parsed = serde_json::from_str::<SecretBundle>(&sec_str);
+                sec_str.zeroize();
+                match parsed {
                     Ok(bundle) => bundle,
                     Err(_) => return diag_error_report(req.mode, "Malformed secrets bundle"),
                 }
@@ -800,6 +857,7 @@ fn execute_diagnostics_jni<'local>(
             }
         });
         let cancel_flag = Arc::new(AtomicBool::new(false));
+        created_cancel_flag = Some(Arc::clone(&cancel_flag));
         {
             let mut slot = diag_cancel_slot().lock();
             if let Some(prev) = slot.replace(Arc::clone(&cancel_flag)) {
@@ -811,10 +869,11 @@ fn execute_diagnostics_jni<'local>(
             .enable_all()
             .build()
         else {
-            *diag_cancel_slot().lock() = None;
+            clear_diag_cancel_if_same(&cancel_flag);
             return diag_error_report(mode, "Diagnostics runtime init failed");
         };
 
+        let flag_for_clear = Arc::clone(&cancel_flag);
         let report = rt.block_on(async move {
             if secrets.secrets.is_empty() {
                 run_availability_diagnostics_with_progress(&req, protector, Some(sink), cancel_flag)
@@ -830,12 +889,14 @@ fn execute_diagnostics_jni<'local>(
                 .await
             }
         });
-        *diag_cancel_slot().lock() = None;
+        clear_diag_cancel_if_same(&flag_for_clear);
         report
     }));
 
     let report = res.unwrap_or_else(|_| {
-        *diag_cancel_slot().lock() = None;
+        if let Some(ref flag) = created_cancel_flag {
+            clear_diag_cancel_if_same(flag);
+        }
         diag_error_report(
             AvailabilityDiagMode::Quick,
             "native panic prevented during availability diagnostics",
@@ -957,6 +1018,9 @@ async fn resolve_host_ips_protected_doh(
     protector: &SharedProtector,
 ) -> Vec<IpAddr> {
     if let Ok(ip) = host.parse::<IpAddr>() {
+        if is_private_or_lan_ip(ip) {
+            return Vec::new();
+        }
         return vec![ip];
     }
     const PRIMARY_DOH: [([u8; 4], &str); 4] = [
@@ -2136,8 +2200,22 @@ async fn probe_node_async(
                 .as_deref()
                 .and_then(|r| secrets.get(r))
                 .map(|v| v.expose());
+            let s3_secret = xd
+                .s3_secret_key_ref
+                .as_deref()
+                .and_then(|r| secrets.get(r))
+                .map(|v| v.expose());
             let tls = TlsClientProfile::default();
-            match probe_xdrive_relay(xd, token, &tls, timeout, Arc::clone(&protector)).await {
+            match probe_xdrive_relay_with_secrets(
+                xd,
+                token,
+                s3_secret,
+                &tls,
+                timeout,
+                Arc::clone(&protector),
+            )
+            .await
+            {
                 Ok(rtt_ms) => ProbeNodeResponse {
                     ok: true,
                     rtt_ms: Some(rtt_ms),
@@ -2146,7 +2224,7 @@ async fn probe_node_async(
                     ipv4: true,
                     ipv6: xd.allow_ipv6,
                     encrypted: true,
-                    remote_dns: false,
+                    remote_dns: true,
                     failure_class: None,
                     error: None,
                     service_checks: Vec::new(),
@@ -2184,7 +2262,14 @@ async fn probe_node_async(
                 .as_deref()
                 .and_then(|r| secrets.get(r))
                 .map(|v| v.expose());
-            match probe_proxy_pool(pp, token, timeout, protector.as_ref()).await {
+            let vless_uuid = pp
+                .vless_uuid_ref
+                .as_deref()
+                .and_then(|r| secrets.get(r))
+                .map(|v| v.expose());
+            match probe_proxy_pool_with_secrets(pp, token, vless_uuid, timeout, protector.as_ref())
+                .await
+            {
                 Ok(rtt_ms) => ProbeNodeResponse {
                     ok: true,
                     rtt_ms: Some(rtt_ms),
@@ -2230,6 +2315,11 @@ async fn probe_node_async(
                 .as_deref()
                 .and_then(|r| secrets.get(r))
                 .map(|s| s.expose());
+            let encrypted = !h2.insecure
+                || h2
+                    .pin_sha256_hex
+                    .as_deref()
+                    .is_some_and(|p| !p.trim().is_empty());
             let tls = TlsClientProfile::default();
             match bootfi_transport::probe_hysteria2(h2, pw, sal, &tls, timeout, protector.as_ref())
                 .await
@@ -2241,6 +2331,38 @@ async fn probe_node_async(
                     udp: h2.udp_enabled,
                     ipv4: true,
                     ipv6: h2.allow_ipv6,
+                    encrypted,
+                    remote_dns: true,
+                    failure_class: None,
+                    error: None,
+                    service_checks: Vec::new(),
+                },
+                Err(e) => ProbeNodeResponse::err(encrypted, Some(e.failure_class()), e.to_string()),
+            }
+        }
+        NodeKind::Warp(w) => {
+            let priv_key = w
+                .private_key_ref
+                .as_deref()
+                .and_then(|r| secrets.get(r))
+                .map(|s| s.expose());
+            let tls = TlsClientProfile::default();
+            match bootfi_transport::probe_warp_node(
+                w,
+                priv_key,
+                &tls,
+                timeout.min(Duration::from_millis(3000)),
+                protector.as_ref(),
+            )
+            .await
+            {
+                Ok(rtt) => ProbeNodeResponse {
+                    ok: true,
+                    rtt_ms: Some(rtt),
+                    tcp: w.mode == bootfi_model::WarpMode::WireGuardAwg,
+                    udp: w.udp_enabled,
+                    ipv4: w.local_ipv4.is_some() || w.mode == bootfi_model::WarpMode::MasqueH3,
+                    ipv6: w.allow_ipv6 || w.local_ipv6.is_some(),
                     encrypted: true,
                     remote_dns: true,
                     failure_class: None,
@@ -2248,45 +2370,6 @@ async fn probe_node_async(
                     service_checks: Vec::new(),
                 },
                 Err(e) => ProbeNodeResponse::err(true, Some(e.failure_class()), e.to_string()),
-            }
-        }
-        NodeKind::Warp(w) => {
-            let sa_res = format!("{}:{}", w.endpoint_host.trim(), w.endpoint_port)
-                .parse::<std::net::SocketAddr>();
-            match sa_res {
-                Ok(sa) => {
-                    let found = bootfi_transport::scan_warp_endpoints(
-                        &[sa],
-                        timeout.min(Duration::from_millis(2000)),
-                        Arc::clone(&protector),
-                    )
-                    .await;
-                    if let Some((_, rtt)) = found.first() {
-                        ProbeNodeResponse {
-                            ok: true,
-                            rtt_ms: Some(*rtt),
-                            tcp: true,
-                            udp: w.udp_enabled,
-                            ipv4: w.local_ipv4.is_some()
-                                || w.mode == bootfi_model::WarpMode::MasqueH3,
-                            ipv6: w.allow_ipv6 || w.local_ipv6.is_some(),
-                            encrypted: true,
-                            remote_dns: true,
-                            failure_class: None,
-                            error: None,
-                            service_checks: Vec::new(),
-                        }
-                    } else {
-                        ProbeNodeResponse::err(
-                            true,
-                            Some(FailureClass::NodeUnavailable),
-                            "WARP endpoint did not respond to probe".to_string(),
-                        )
-                    }
-                }
-                Err(e) => {
-                    ProbeNodeResponse::err(true, Some(FailureClass::NodeUnavailable), e.to_string())
-                }
             }
         }
         NodeKind::TrustTunnel(tt) => {
@@ -2371,7 +2454,11 @@ async fn probe_node_async(
                 .and_then(|r| secrets.get(r))
                 .map(|s| s.expose());
             let tls = TlsClientProfile::default();
-            let enc = sfu.peer_pubkey_hex.is_some();
+            let enc = sfu
+                .peer_pubkey_hex
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()));
             match bootfi_transport::probe_webrtc_sfu(sfu, tok, &tls, timeout, protector.as_ref())
                 .await
             {
@@ -2397,7 +2484,10 @@ async fn probe_node_async(
                 .map(|s| s.expose())
                 .unwrap_or_default();
             let tls = TlsClientProfile::default();
-            let encrypted = v.tls || v.reality_public_key_b64.is_some();
+            let encrypted = v.tls
+                || v.reality_public_key_b64
+                    .as_deref()
+                    .is_some_and(|k| !k.trim().is_empty());
             match bootfi_transport::probe_vless(v, uuid_str, &tls, timeout, Arc::clone(&protector))
                 .await
             {
@@ -2470,18 +2560,15 @@ pub extern "system" fn Java_org_bootfi_android_nativebridge_NativeEngine_nativeV
     pubkey_hex: JString<'local>,
 ) -> jni::sys::jboolean {
     let ok = catch_unwind(AssertUnwindSafe(|| -> bool {
-        let Ok(payload) = env.get_string(&payload_utf8) else {
+        let Ok(payload_str) = read_jstring(&mut env, &payload_utf8) else {
             return false;
         };
-        let Ok(sig) = env.get_string(&signature_hex) else {
+        let Ok(sig_str) = read_jstring(&mut env, &signature_hex) else {
             return false;
         };
-        let Ok(pk) = env.get_string(&pubkey_hex) else {
+        let Ok(pk_str) = read_jstring(&mut env, &pubkey_hex) else {
             return false;
         };
-        let payload_str: String = payload.into();
-        let sig_str: String = sig.into();
-        let pk_str: String = pk.into();
         bootfi_transport::verify_ed25519_bootstrap(payload_str.as_bytes(), &sig_str, &pk_str)
     }))
     .unwrap_or(false);

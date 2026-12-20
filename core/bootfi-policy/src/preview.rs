@@ -228,11 +228,92 @@ pub fn preview_route_with_engine(
     };
     let (flow, ctx, fam) = synthetic_flow_and_ctx(req);
 
+    // Run mandatory policy/guard evaluation first so LAN, IPv6, captive-portal, explicit block,
+    // and UnknownOwnerFailClosed cannot be masked by a DomainProfile shortcut.
+    if let PolicyDecision::Block { reason } =
+        evaluate_policy(profile, &flow, &owner, network, ctx, req.now_ms)
+    {
+        if matches!(
+            reason,
+            DecisionReason::LanBlockedByPolicy
+                | DecisionReason::NoIpv6SupportOnRoute
+                | DecisionReason::CaptivePortalBlocked
+                | DecisionReason::ExplicitAppBlock
+                | DecisionReason::UnknownOwnerFailClosed
+        ) {
+            return PreviewRouteResponse {
+                preview_schema_version: SUPPORTED_PREVIEW_SCHEMA_VERSION,
+                ok: true,
+                error: None,
+                scope_status,
+                policy_decision: "block".to_string(),
+                eligible_node_ids: Vec::new(),
+                selected_node_id: None,
+                reason_code: reason_code(reason).to_string(),
+                evidence: if from_live_session {
+                    "session_policy".to_string()
+                } else {
+                    "policy_only_not_observed".to_string()
+                },
+                policy_version,
+                network_generation: network.generation,
+                profile_revision: profile.revision,
+                limitations,
+                matched_profile_id: None,
+                matched_rule_id: None,
+                effective_dns: None,
+                precedence_winner: Some("safety_block".to_string()),
+            };
+        }
+    }
+
     if let Some(ref domain) = req.domain {
         let winner = resolve_precedence_for_flow(profile, &owner, Some(domain), flow.dst_ip);
         match winner {
             PrecedenceWinner::DomainProfile(dm) => {
                 let eff_dns = describe_domain_effective_dns(dm.rule);
+                let target_node_id: Option<String> = match &dm.rule.action {
+                    DomainRouteAction::Node { node_id } => Some(node_id.clone()),
+                    DomainRouteAction::Auto => dm.binding.and_then(|rb| rb.proxy_node_id.clone()),
+                    _ => None,
+                };
+                if let Some(ref nid) = target_node_id {
+                    let cands = vec![nid.clone()];
+                    let sel = route_engine.select_route_readonly(&RouteQuery {
+                        candidates: &cands,
+                        proto: flow.proto,
+                        requested_family: fam,
+                        quality: profile.default_rule.quality,
+                        auto_routing: profile.auto_routing,
+                        allow_v6_to_v4_fallback: true,
+                        now_ms: req.now_ms,
+                    });
+                    if sel.action == DecisionAction::Block {
+                        return PreviewRouteResponse {
+                            preview_schema_version: SUPPORTED_PREVIEW_SCHEMA_VERSION,
+                            ok: true,
+                            error: None,
+                            scope_status,
+                            policy_decision: "block".to_string(),
+                            eligible_node_ids: cands,
+                            selected_node_id: None,
+                            reason_code: reason_code(sel.reason).to_string(),
+                            evidence: if from_live_session {
+                                "session_health_snapshot".to_string()
+                            } else {
+                                "domain_policy_only".to_string()
+                            },
+                            policy_version,
+                            network_generation: network.generation,
+                            profile_revision: profile.revision,
+                            limitations,
+                            matched_profile_id: Some(dm.profile_id.to_string()),
+                            matched_rule_id: Some(dm.rule.id.clone()),
+                            effective_dns: Some(eff_dns),
+                            precedence_winner: Some("domain_profile".to_string()),
+                        };
+                    }
+                }
                 let (decision_str, selected, reason_str) = match &dm.rule.action {
                     DomainRouteAction::Block => {
                         ("block".to_string(), None, "domain_rule_blocked".to_string())

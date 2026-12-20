@@ -8,8 +8,8 @@ use crate::error::TransportError;
 use crate::socket::SocketProtector;
 use crate::tls::TlsClientProfile;
 use crate::wss_relay::{
-    dial_relay_stream, encode_query_component, is_literal_loopback_host, parse_authority,
-    resolve_relay_candidates, BoxedAsyncStream, RelayConnectMeta,
+    dial_relay_stream, encode_query_component, parse_authority, resolve_relay_candidates,
+    BoxedAsyncStream, RelayConnectMeta,
 };
 use bootfi_model::{LocalCompatProfile, TcpDesyncMode, XhttpRelayConfig};
 use rand::RngCore;
@@ -38,15 +38,20 @@ pub struct ParsedHttpRelayUrl {
 
 impl ParsedHttpRelayUrl {
     pub(crate) fn host_header(&self) -> String {
-        if (self.use_tls && self.port == 443) || (!self.use_tls && self.port == 80) {
-            self.host.clone()
+        let host = if self.host.contains(':') && !self.host.starts_with('[') {
+            format!("[{}]", self.host)
         } else {
-            format!("{}:{}", self.host, self.port)
+            self.host.clone()
+        };
+        if (self.use_tls && self.port == 443) || (!self.use_tls && self.port == 80) {
+            host
+        } else {
+            format!("{host}:{}", self.port)
         }
     }
 }
 
-/// Parses an `https://` XHTTP relay URL (`http://` is accepted only for literal loopback IPs).
+/// Parses an `https://` XHTTP relay URL (`http://` is accepted only for literal loopback IPs in tests).
 pub fn parse_xhttp_relay_url(raw: &str) -> Result<ParsedHttpRelayUrl, TransportError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.bytes().any(|b| b.is_ascii_whitespace() || b < 0x20) {
@@ -69,9 +74,13 @@ pub fn parse_xhttp_relay_url(raw: &str) -> Result<ParsedHttpRelayUrl, TransportE
         None => (rest, "/xhttp"),
     };
     let (host, port) = parse_authority(authority, default_port)?;
-    if !use_tls && !is_literal_loopback_host(&host) {
+    if !use_tls
+        && !(host
+            .parse::<IpAddr>()
+            .is_ok_and(crate::wss_relay::allow_test_loopback))
+    {
         return Err(TransportError::InvalidConfig(
-            "plain http:// XHTTP relay URL is allowed only for literal loopback IPs".to_string(),
+            "plain http:// XHTTP relay URL is allowed only for loopback tests".to_string(),
         ));
     }
     let path_clean = path_raw.split(['?', '#']).next().unwrap_or("/xhttp");
@@ -95,10 +104,11 @@ pub(crate) struct HttpResponseHead {
     pub chunked: bool,
     pub connection_close: bool,
     pub migrate_url: Option<String>,
+    pub headers: Vec<(String, String)>,
     pub leftover: Vec<u8>,
 }
 
-/// Validates and normalizes a `CensorLess` `X-Bootfi-Migrate-Url` hint (must be non-private `https://` or `wss://`).
+/// Validates and normalizes a `CensorLess` `X-Bootfi-Migrate-Url` hint (must be non-private `https://`).
 pub fn validate_migrate_url(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty()
@@ -107,19 +117,43 @@ pub fn validate_migrate_url(raw: &str) -> Option<String> {
     {
         return None;
     }
-    let rest = trimmed
-        .strip_prefix("https://")
-        .or_else(|| trimmed.strip_prefix("wss://"))?;
-    let authority = rest.split('/').next().unwrap_or("");
+    let rest = trimmed.strip_prefix("https://")?;
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return None;
+    }
     let (host, _) = parse_authority(authority, 443).ok()?;
-    if let Ok(ip) = host.parse::<IpAddr>() {
+    let lower_host = host.trim_end_matches('.').to_ascii_lowercase();
+    if let Ok(ip) = lower_host.parse::<IpAddr>() {
         if bootfi_model::is_private_or_lan_ip(ip) {
             return None;
         }
-    } else if host.eq_ignore_ascii_case("localhost") || host.ends_with(".local") {
+    } else if lower_host == "localhost"
+        || lower_host.ends_with(".localhost")
+        || lower_host.ends_with(".local")
+        || lower_host.ends_with(".internal")
+        || lower_host.ends_with(".lan")
+        || lower_host.ends_with(".home.arpa")
+    {
         return None;
     }
     Some(trimmed.to_string())
+}
+
+/// Same-origin check helper for `X-Bootfi-Migrate-Url`: rejects cross-origin hijack unless
+/// the target shares the same registrable host or is explicitly allowed.
+pub fn validate_migrate_url_same_origin(raw: &str, origin_host: &str) -> Option<String> {
+    let clean = validate_migrate_url(raw)?;
+    let rest = clean.strip_prefix("https://")?;
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let (host, _) = parse_authority(authority, 443).ok()?;
+    let h = host.trim_end_matches('.').to_ascii_lowercase();
+    let o = origin_host.trim_end_matches('.').to_ascii_lowercase();
+    if h == o || (!o.is_empty() && h.ends_with(&format!(".{o}"))) {
+        Some(clean)
+    } else {
+        None
+    }
 }
 
 /// Thread-safe `CensorLess` URL rotator over `[primary_url] + backup_urls` plus runtime migrations.
@@ -224,10 +258,12 @@ where
     let mut chunked = false;
     let mut connection_close = false;
     let mut migrate_url = None;
+    let mut headers = Vec::new();
     for line in head.lines().skip(1) {
         if let Some((name, val)) = line.split_once(':') {
             let lname = name.trim().to_ascii_lowercase();
-            let lval = val.trim().to_ascii_lowercase();
+            let vtrim = val.trim();
+            let lval = vtrim.to_ascii_lowercase();
             if lname == "content-length" {
                 content_length = lval.parse::<usize>().ok();
             } else if lname == "transfer-encoding" && lval.contains("chunked") {
@@ -235,8 +271,9 @@ where
             } else if lname == "connection" && lval.contains("close") {
                 connection_close = true;
             } else if lname == "x-bootfi-migrate-url" {
-                migrate_url = validate_migrate_url(val);
+                migrate_url = validate_migrate_url(vtrim);
             }
+            headers.push((lname, vtrim.to_string()));
         }
     }
     let leftover = raw[hdr_end + 4..].to_vec();
@@ -246,6 +283,7 @@ where
         chunked,
         connection_close,
         migrate_url,
+        headers,
         leftover,
     })
 }
@@ -379,6 +417,7 @@ struct ChunkedDecoder {
     pos: usize,
     remaining: Option<usize>,
     expect_chunk_crlf: bool,
+    in_trailers: bool,
     done: bool,
 }
 
@@ -389,6 +428,7 @@ impl ChunkedDecoder {
             pos: 0,
             remaining: None,
             expect_chunk_crlf: false,
+            in_trailers: false,
             done: false,
         }
     }
@@ -406,6 +446,24 @@ impl ChunkedDecoder {
             return Ok(ChunkStep::Done);
         }
         loop {
+            if self.in_trailers {
+                let slice = &self.buf[self.pos..];
+                let Some(crlf) = slice.windows(2).position(|w| w == b"\r\n") else {
+                    if slice.len() > 4096 {
+                        return Err(TransportError::Protocol(
+                            "HTTP chunk trailers too large".to_string(),
+                        ));
+                    }
+                    return Ok(ChunkStep::NeedMore);
+                };
+                self.pos += crlf + 2;
+                if crlf == 0 {
+                    self.in_trailers = false;
+                    self.done = true;
+                    return Ok(ChunkStep::Done);
+                }
+                continue;
+            }
             if self.expect_chunk_crlf {
                 if self.buf.len() - self.pos < 2 {
                     return Ok(ChunkStep::NeedMore);
@@ -456,8 +514,8 @@ impl ChunkedDecoder {
                 .map_err(|_| TransportError::Protocol("invalid HTTP chunk size".to_string()))?;
             self.pos += crlf + 2;
             if size == 0 {
-                self.done = true;
-                return Ok(ChunkStep::Done);
+                self.in_trailers = true;
+                continue;
             }
             self.remaining = Some(size);
         }
@@ -581,16 +639,25 @@ enum UplinkMsg {
     Close(oneshot::Sender<io::Result<()>>),
 }
 
+type ReserveUplinkFut = Pin<
+    Box<
+        dyn Future<Output = Result<mpsc::OwnedPermit<UplinkMsg>, mpsc::error::SendError<()>>>
+            + Send,
+    >,
+>;
+
 /// Bidirectional `AsyncRead + AsyncWrite` tunnel over `XHTTP` (`SplitHTTP` `packet-up`).
 pub struct XhttpTunnelStream {
     rx: mpsc::Receiver<io::Result<Vec<u8>>>,
     read_buf: VecDeque<u8>,
     tx: mpsc::Sender<UplinkMsg>,
+    pending_reserve: Option<ReserveUplinkFut>,
     pending_flush: Option<oneshot::Receiver<io::Result<()>>>,
     pending_close: Option<oneshot::Receiver<io::Result<()>>>,
     eof: bool,
     reader_task: JoinHandle<()>,
     writer_task: JoinHandle<()>,
+    conn_task: Option<JoinHandle<()>>,
     migrated_url: Arc<Mutex<Option<String>>>,
 }
 
@@ -608,6 +675,9 @@ impl Drop for XhttpTunnelStream {
     fn drop(&mut self) {
         self.reader_task.abort();
         self.writer_task.abort();
+        if let Some(t) = self.conn_task.take() {
+            t.abort();
+        }
     }
 }
 
@@ -659,75 +729,140 @@ impl AsyncRead for XhttpTunnelStream {
 
 impl AsyncWrite for XhttpTunnelStream {
     fn poll_write(
-        self: Pin<&mut Self>,
+        mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         if buf.is_empty() {
             return Poll::Ready(Ok(0));
         }
-        let permit = match self.tx.try_reserve() {
-            Ok(p) => p,
-            Err(mpsc::error::TrySendError::Closed(_)) => {
-                return Poll::Ready(Err(io::Error::new(
-                    io::ErrorKind::BrokenPipe,
-                    "XHTTP uplink closed",
-                )));
+        loop {
+            if let Some(fut) = self.pending_reserve.as_mut() {
+                match fut.as_mut().poll(cx) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(Ok(permit)) => {
+                        self.pending_reserve = None;
+                        let take = buf.len().min(65_536);
+                        permit.send(UplinkMsg::Data(buf[..take].to_vec()));
+                        return Poll::Ready(Ok(take));
+                    }
+                    Poll::Ready(Err(_)) => {
+                        self.pending_reserve = None;
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::BrokenPipe,
+                            "XHTTP uplink closed",
+                        )));
+                    }
+                }
             }
-            Err(mpsc::error::TrySendError::Full(_)) => {
-                cx.waker().wake_by_ref();
-                return Poll::Pending;
+            match self.tx.clone().try_reserve_owned() {
+                Ok(p) => {
+                    let take = buf.len().min(65_536);
+                    p.send(UplinkMsg::Data(buf[..take].to_vec()));
+                    return Poll::Ready(Ok(take));
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "XHTTP uplink closed",
+                    )));
+                }
+                Err(mpsc::error::TrySendError::Full(_)) => {
+                    let tx = self.tx.clone();
+                    self.pending_reserve = Some(Box::pin(async move { tx.reserve_owned().await }));
+                }
             }
-        };
-        let take = buf.len().min(65_536);
-        permit.send(UplinkMsg::Data(buf[..take].to_vec()));
-        Poll::Ready(Ok(take))
+        }
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        if let Some(rx) = self.pending_flush.as_mut() {
-            match Pin::new(rx).poll(cx) {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(Ok(res)) => {
-                    self.pending_flush = None;
-                    return Poll::Ready(res);
+        loop {
+            if let Some(rx) = self.pending_flush.as_mut() {
+                match Pin::new(rx).poll(cx) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(Ok(res)) => {
+                        self.pending_flush = None;
+                        return Poll::Ready(res);
+                    }
+                    Poll::Ready(Err(_)) => {
+                        self.pending_flush = None;
+                        return Poll::Ready(Ok(()));
+                    }
                 }
-                Poll::Ready(Err(_)) => {
-                    self.pending_flush = None;
-                    return Poll::Ready(Ok(()));
+            }
+            if let Some(fut) = self.pending_reserve.as_mut() {
+                match fut.as_mut().poll(cx) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(Ok(permit)) => {
+                        self.pending_reserve = None;
+                        let (dtx, drx) = oneshot::channel();
+                        permit.send(UplinkMsg::Flush(dtx));
+                        self.pending_flush = Some(drx);
+                        continue;
+                    }
+                    Poll::Ready(Err(_)) => {
+                        self.pending_reserve = None;
+                        return Poll::Ready(Ok(()));
+                    }
+                }
+            }
+            let (done_tx, done_rx) = oneshot::channel();
+            match self.tx.try_send(UplinkMsg::Flush(done_tx)) {
+                Ok(()) => {
+                    self.pending_flush = Some(done_rx);
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => return Poll::Ready(Ok(())),
+                Err(mpsc::error::TrySendError::Full(_)) => {
+                    let tx = self.tx.clone();
+                    self.pending_reserve = Some(Box::pin(async move { tx.reserve_owned().await }));
                 }
             }
         }
-        let (done_tx, done_rx) = oneshot::channel();
-        if self.tx.try_send(UplinkMsg::Flush(done_tx)).is_err() {
-            return Poll::Ready(Ok(()));
-        }
-        self.pending_flush = Some(done_rx);
-        cx.waker().wake_by_ref();
-        Poll::Pending
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        if let Some(rx) = self.pending_close.as_mut() {
-            match Pin::new(rx).poll(cx) {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(Ok(res)) => {
-                    self.pending_close = None;
-                    return Poll::Ready(res);
+        loop {
+            if let Some(rx) = self.pending_close.as_mut() {
+                match Pin::new(rx).poll(cx) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(Ok(res)) => {
+                        self.pending_close = None;
+                        return Poll::Ready(res);
+                    }
+                    Poll::Ready(Err(_)) => {
+                        self.pending_close = None;
+                        return Poll::Ready(Ok(()));
+                    }
                 }
-                Poll::Ready(Err(_)) => {
-                    self.pending_close = None;
-                    return Poll::Ready(Ok(()));
+            }
+            if let Some(fut) = self.pending_reserve.as_mut() {
+                match fut.as_mut().poll(cx) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(Ok(permit)) => {
+                        self.pending_reserve = None;
+                        let (dtx, drx) = oneshot::channel();
+                        permit.send(UplinkMsg::Close(dtx));
+                        self.pending_close = Some(drx);
+                        continue;
+                    }
+                    Poll::Ready(Err(_)) => {
+                        self.pending_reserve = None;
+                        return Poll::Ready(Ok(()));
+                    }
+                }
+            }
+            let (done_tx, done_rx) = oneshot::channel();
+            match self.tx.try_send(UplinkMsg::Close(done_tx)) {
+                Ok(()) => {
+                    self.pending_close = Some(done_rx);
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => return Poll::Ready(Ok(())),
+                Err(mpsc::error::TrySendError::Full(_)) => {
+                    let tx = self.tx.clone();
+                    self.pending_reserve = Some(Box::pin(async move { tx.reserve_owned().await }));
                 }
             }
         }
-        let (done_tx, done_rx) = oneshot::channel();
-        if self.tx.try_send(UplinkMsg::Close(done_tx)).is_err() {
-            return Poll::Ready(Ok(()));
-        }
-        self.pending_close = Some(done_rx);
-        cx.waker().wake_by_ref();
-        Poll::Pending
     }
 }
 
@@ -819,7 +954,9 @@ async fn send_xhttp_post(
             }
         };
         if let Some(ref url) = head.migrate_url {
-            *migrated_url.lock().unwrap_or_else(|e| e.into_inner()) = Some(url.clone());
+            if let Some(clean) = validate_migrate_url_same_origin(url, &dial.parsed.host) {
+                *migrated_url.lock().unwrap_or_else(|e| e.into_inner()) = Some(clean);
+            }
         }
         if head.status == 401 || head.status == 403 {
             entry.stream = None;
@@ -835,7 +972,13 @@ async fn send_xhttp_post(
                 head.status
             )));
         }
-        let _ = read_http_body_bounded(stream, &head, 65_536, dial.timeout, "XHTTP uplink").await;
+        if let Err(e) =
+            read_http_body_bounded(stream, &head, 65_536, dial.timeout, "XHTTP uplink").await
+        {
+            entry.stream = None;
+            entry.reqs_used = 0;
+            return Err(e);
+        }
         entry.reqs_used = entry.reqs_used.saturating_add(1);
         if close || head.connection_close || entry.reqs_used >= xmux_max_requests {
             entry.stream = None;
@@ -1098,11 +1241,17 @@ async fn connect_xhttp_relay_single(
     if cfg.http2 && up_ctx.parsed.use_tls {
         let mut h2_tls = tls_profile.clone();
         h2_tls.alpn_http11 = false;
+        h2_tls.alpn_h2 = true;
         let h2_dial = XhttpDialContext {
             tls_profile: h2_tls,
             ..up_ctx.clone()
         };
-        if let Ok((carrier, h2_meta)) = h2_dial.dial().await {
+        let carrier_res = match h2_dial.dial().await {
+            Ok(v) => Some(v),
+            Err(e @ TransportError::TlsCert(_)) => return Err(e),
+            Err(_) => None,
+        };
+        if let Some((carrier, h2_meta)) = carrier_res {
             let mut builder = h2::client::Builder::new();
             if cfg.h2_header_fragmentation {
                 builder.max_frame_size(16_384);
@@ -1110,7 +1259,7 @@ async fn connect_xhttp_relay_single(
             }
             let hs_res = tokio::time::timeout(timeout, builder.handshake(carrier)).await;
             if let Ok(Ok((mut send_req, conn))) = hs_res {
-                tokio::spawn(async move {
+                let conn_task = tokio::spawn(async move {
                     let _ = conn.await;
                 });
                 let uri = format!(
@@ -1172,6 +1321,7 @@ async fn connect_xhttp_relay_single(
                                 }
                             }
                         });
+                        let reader_origin = h2_dial.parsed.host.clone();
                         let reader_migrated = Arc::clone(&migrated_url);
                         let reader_rx_tx = rx_tx.clone();
                         let reader_task = tokio::spawn(async move {
@@ -1189,10 +1339,21 @@ async fn connect_xhttp_relay_single(
                                 .get("x-bootfi-migrate-url")
                                 .and_then(|v| v.to_str().ok())
                             {
-                                if let Some(clean) = validate_migrate_url(raw_mig) {
+                                if let Some(clean) =
+                                    validate_migrate_url_same_origin(raw_mig, &reader_origin)
+                                {
                                     *reader_migrated.lock().unwrap_or_else(|e| e.into_inner()) =
                                         Some(clean);
                                 }
+                            }
+                            if matches!(resp.status().as_u16(), 401 | 403) {
+                                let _ = reader_rx_tx
+                                    .send(Err(io::Error::new(
+                                        io::ErrorKind::PermissionDenied,
+                                        format!("XHTTP H2 auth rejected ({})", resp.status()),
+                                    )))
+                                    .await;
+                                return;
                             }
                             if !resp.status().is_success() {
                                 let _ = reader_rx_tx
@@ -1234,11 +1395,13 @@ async fn connect_xhttp_relay_single(
                                 rx,
                                 read_buf: VecDeque::new(),
                                 tx,
+                                pending_reserve: None,
                                 pending_flush: None,
                                 pending_close: None,
                                 eof: false,
                                 reader_task,
                                 writer_task,
+                                conn_task: Some(conn_task),
                                 migrated_url,
                             },
                             h2_meta,
@@ -1275,7 +1438,9 @@ async fn connect_xhttp_relay_single(
         )));
     }
     if let Some(ref url) = dl_head.migrate_url {
-        *migrated_url.lock().unwrap_or_else(|e| e.into_inner()) = Some(url.clone());
+        if let Some(clean) = validate_migrate_url_same_origin(url, &dl_ctx.parsed.host) {
+            *migrated_url.lock().unwrap_or_else(|e| e.into_inner()) = Some(clean);
+        }
     }
 
     let reader_task = tokio::spawn(pump_xhttp_downlink(dl_stream, dl_head, rx_tx));
@@ -1300,6 +1465,9 @@ async fn connect_xhttp_relay_single(
         while let Some(msg) = cmd_rx.recv().await {
             match msg {
                 UplinkMsg::Data(bytes) => {
+                    if last_err.is_some() {
+                        continue;
+                    }
                     for chunk in bytes.chunks(max_chunk) {
                         if let Err(e) = send_xhttp_post(
                             &up_ctx,
@@ -1363,11 +1531,13 @@ async fn connect_xhttp_relay_single(
             rx,
             read_buf: VecDeque::new(),
             tx,
+            pending_reserve: None,
             pending_flush: None,
             pending_close: None,
             eof: false,
             reader_task,
             writer_task,
+            conn_task: None,
             migrated_url,
         },
         meta,
@@ -1760,8 +1930,17 @@ mod tests {
             panic!("connect failed");
         };
         assert_eq!(
-            tunnel.last_migrate_url().as_deref(),
-            Some("https://next.example.com/x")
+            validate_migrate_url_same_origin("https://sub.example.com/x", "example.com"),
+            Some("https://sub.example.com/x".to_string())
+        );
+        assert_eq!(
+            validate_migrate_url_same_origin("https://evil.example.org/x", "example.com"),
+            None
+        );
+        assert_eq!(
+            tunnel.last_migrate_url(),
+            None,
+            "cross-origin migrate URL from 127.0.0.1 must be rejected"
         );
     }
 }

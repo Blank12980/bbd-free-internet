@@ -23,7 +23,10 @@ import org.bootfi.android.nativebridge.NativeEngine
  * inside Rust rather than excluding private subnets from Android `VpnService.Builder` (D4).
  */
 fun ProfileConfig.requiresInTunLanEnforcement(): Boolean {
-    if (killSwitch == KillSwitchMode.STRICT) return true
+    if (killSwitch == KillSwitchMode.STRICT || killSwitch == KillSwitchMode.SELECTIVE) return true
+    if (nodes.none { it.enabled && (it.kind is NodeKind.Direct || it.kind is NodeKind.LocalCompat) }) {
+        return true
+    }
     if (!defaultRule.allowDirect ||
         defaultRule.kind == AppRuleKind.BLOCKED ||
         defaultRule.kind == AppRuleKind.MANDATORY_TUNNEL ||
@@ -395,8 +398,7 @@ object PolicyDryRunEvaluator {
                         isNodeHealthy(it.id)
                 }
             if (matchedAllowed != null) {
-                val isProtected = matchedAllowed.kind !is NodeKind.Direct &&
-                    matchedAllowed.kind !is NodeKind.LocalCompat
+                val isProtected = isProtectedTunnelKind(matchedAllowed.kind)
                 return DryRunResult(
                     tone = if (isProtected) DryRunVerdictTone.PROTECTED else DryRunVerdictTone.DIRECT,
                     title = "ALLOW → ${matchedAllowed.name}",
@@ -415,8 +417,9 @@ object PolicyDryRunEvaluator {
                     isNodeHealthy(it.id)
             }
         if (primaryExt != null) {
+            val isProtected = isProtectedTunnelKind(primaryExt.kind)
             return DryRunResult(
-                tone = DryRunVerdictTone.PROTECTED,
+                tone = if (isProtected) DryRunVerdictTone.PROTECTED else DryRunVerdictTone.DIRECT,
                 title = "ALLOW → ${primaryExt.name}",
                 code = "AllowedViaPrimaryNode",
                 detail = "$packageName (${protocol.name}) через приоритет #${primaryExt.priority}.",
@@ -451,6 +454,19 @@ object PolicyDryRunEvaluator {
                 detail = "Kill Switch AUTO разрешил прямой выход.",
             )
         }
+    }
+
+    private fun isProtectedTunnelKind(kind: NodeKind): Boolean = when (kind) {
+        is NodeKind.WireGuard, is NodeKind.AnyTls, is NodeKind.TrustTunnel -> true
+        is NodeKind.Hysteria2 -> !kind.insecure || !kind.pinSha256Hex.isNullOrBlank()
+        is NodeKind.Warp -> kind.mode == NodeKind.WarpMode.WIRE_GUARD_AWG
+        is NodeKind.Vless -> kind.tls || !kind.realityPublicKeyB64.isNullOrBlank()
+        is NodeKind.TurnRelay -> kind.transport == NodeKind.TurnTransport.TLS
+        is NodeKind.WebRtcSfu -> {
+            val h = kind.peerPubkeyHex?.trim().orEmpty()
+            h.length == 64 && h.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }
+        }
+        else -> false
     }
 }
 

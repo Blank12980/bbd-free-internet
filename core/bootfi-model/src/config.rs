@@ -649,11 +649,26 @@ impl NodeKind {
     /// Returns true if this path provides an encrypted tunnel to an external trusted node.
     pub fn is_protected_tunnel(&self) -> bool {
         match self {
-            Self::WireGuard(_) | Self::Hysteria2(_) | Self::Warp(_) | Self::AnyTls(_) => true,
-            Self::TrustTunnel(_) => true,
-            Self::Vless(v) => v.tls || v.reality_public_key_b64.is_some(),
+            Self::WireGuard(_) | Self::AnyTls(_) | Self::TrustTunnel(_) => true,
+            Self::Hysteria2(h) => {
+                !h.insecure
+                    || h.pin_sha256_hex
+                        .as_deref()
+                        .is_some_and(|p| !p.trim().is_empty())
+            }
+            Self::Warp(w) => w.mode == WarpMode::WireGuardAwg,
+            Self::Vless(v) => {
+                v.tls
+                    || v.reality_public_key_b64
+                        .as_deref()
+                        .is_some_and(|k| !k.trim().is_empty())
+            }
             Self::TurnRelay(t) => matches!(t.transport, TurnTransport::Tls),
-            Self::WebRtcSfu(s) => s.peer_pubkey_hex.is_some(),
+            Self::WebRtcSfu(s) => s
+                .peer_pubkey_hex
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit())),
             _ => false,
         }
     }
@@ -964,7 +979,7 @@ pub struct HttpsProxyConfig {
     pub username: Option<String>,
     pub password_ref: Option<SecretRef>,
     pub allow_ipv6: bool,
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub allow_classical_curves_fallback: bool,
     /// RFC 9298 over authenticated HTTPS. Never inferred from ordinary CONNECT.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]

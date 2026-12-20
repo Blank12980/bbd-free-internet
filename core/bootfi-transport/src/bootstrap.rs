@@ -35,24 +35,65 @@ pub fn verify_ed25519_bootstrap(payload: &[u8], signature_hex: &str, pubkey_hex:
     if payload.is_empty() || payload.len() > 65_536 {
         return false;
     }
-    let Ok(sig) = hex::decode(signature_hex.trim()) else {
-        return false;
-    };
-    let Ok(pk) = hex::decode(pubkey_hex.trim()) else {
-        return false;
-    };
-    if sig.len() != 64 || pk.len() != 32 {
+    let sig_hex = signature_hex.trim();
+    let pk_hex = pubkey_hex.trim();
+    if sig_hex.len() != 128
+        || pk_hex.len() != 64
+        || !sig_hex.bytes().all(|b| b.is_ascii_hexdigit())
+        || !pk_hex.bytes().all(|b| b.is_ascii_hexdigit())
+    {
         return false;
     }
+    let Ok(sig) = hex::decode(sig_hex) else {
+        return false;
+    };
+    let Ok(pk) = hex::decode(pk_hex) else {
+        return false;
+    };
     UnparsedPublicKey::new(&ED25519, &pk)
         .verify(payload, &sig)
         .is_ok()
+}
+
+/// Envelope header parsed from domain-separated v2 signed bootstrap payloads.
+#[derive(Debug, Deserialize)]
+struct BootstrapEnvelopeV2 {
+    seq: u64,
+    expires_at_ms: u64,
+}
+
+/// Verifies a domain-separated Ed25519 bootstrap payload with expiry and monotonic anti-replay `seq`.
+/// Returns `Some(seq)` when the signature is valid, unexpired (`now_ms <= expires_at_ms`), and `seq > last_seq`.
+pub fn verify_ed25519_bootstrap_v2(
+    domain: &str,
+    payload: &[u8],
+    signature_hex: &str,
+    pubkey_hex: &str,
+    now_ms: u64,
+    last_seq: u64,
+) -> Option<u64> {
+    if domain.is_empty() || payload.is_empty() || payload.len() > 65_536 {
+        return None;
+    }
+    let mut framed = Vec::with_capacity(domain.len() + 1 + payload.len());
+    framed.extend_from_slice(domain.as_bytes());
+    framed.push(0);
+    framed.extend_from_slice(payload);
+    if !verify_ed25519_bootstrap(&framed, signature_hex, pubkey_hex) {
+        return None;
+    }
+    let env: BootstrapEnvelopeV2 = serde_json::from_slice(payload).ok()?;
+    if env.seq <= last_seq || now_ms > env.expires_at_ms {
+        return None;
+    }
+    Some(env.seq)
 }
 
 /// Filters candidate bootstrap channels by user consent and local availability.
 pub fn select_bootstrap_channels(
     allow_dns_tunnel: bool,
     allow_unified_push: bool,
+    allow_cf_edge: bool,
     local_orbot_port: Option<u16>,
 ) -> Vec<BootstrapChannel> {
     DEFAULT_BOOTSTRAP_CASCADE
@@ -61,10 +102,9 @@ pub fn select_bootstrap_channels(
         .filter(|ch| match ch {
             BootstrapChannel::DnsTunnel => allow_dns_tunnel,
             BootstrapChannel::UnifiedPushCache => allow_unified_push,
-            BootstrapChannel::LocalOrbotSocks5 => local_orbot_port.is_some(),
-            BootstrapChannel::DohWithDesync
-            | BootstrapChannel::CfEdge
-            | BootstrapChannel::WebTunnel => true,
+            BootstrapChannel::CfEdge => allow_cf_edge,
+            BootstrapChannel::LocalOrbotSocks5 => matches!(local_orbot_port, Some(p) if p > 0),
+            BootstrapChannel::DohWithDesync | BootstrapChannel::WebTunnel => true,
         })
         .collect()
 }
@@ -93,7 +133,7 @@ mod tests {
 
     #[test]
     fn bootstrap_cascade_respects_user_consents() {
-        let minimal = select_bootstrap_channels(false, false, None);
+        let minimal = select_bootstrap_channels(false, false, true, None);
         assert_eq!(
             minimal,
             vec![
@@ -102,7 +142,12 @@ mod tests {
                 BootstrapChannel::WebTunnel,
             ]
         );
-        let full = select_bootstrap_channels(true, true, Some(9050));
+        let no_cf = select_bootstrap_channels(false, false, false, Some(0));
+        assert_eq!(
+            no_cf,
+            vec![BootstrapChannel::DohWithDesync, BootstrapChannel::WebTunnel,]
+        );
+        let full = select_bootstrap_channels(true, true, true, Some(9050));
         assert_eq!(full.len(), 6);
     }
 }

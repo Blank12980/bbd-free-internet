@@ -16,6 +16,7 @@ pub struct TlsClientProfile {
     pub classical_curves_only: bool,
     pub extra_roots_pem: Vec<Vec<u8>>,
     pub alpn_http11: bool,
+    pub alpn_h2: bool,
 }
 
 static BASE_ROOT_STORE: OnceLock<RootCertStore> = OnceLock::new();
@@ -57,7 +58,7 @@ fn load_android_system_certs(store: &mut RootCertStore) {
     }
 }
 
-fn base_root_store() -> &'static RootCertStore {
+pub(crate) fn base_root_store() -> &'static RootCertStore {
     BASE_ROOT_STORE.get_or_init(|| {
         let mut roots = RootCertStore::empty();
         if cfg!(target_os = "android") {
@@ -93,7 +94,9 @@ pub fn build_tls_client_config(
         .map_err(|e| TransportError::InvalidConfig(e.to_string()))?
         .with_root_certificates(roots)
         .with_no_client_auth();
-    if profile.alpn_http11 {
+    if profile.alpn_h2 {
+        config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    } else if profile.alpn_http11 {
         config.alpn_protocols = vec![b"http/1.1".to_vec()];
     }
 

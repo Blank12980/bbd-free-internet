@@ -1514,7 +1514,7 @@ fn try_pop_ws_event(
                     return Ok(None);
                 }
                 hdr_len = 10;
-                u64::from_be_bytes([
+                let payload_len_u64 = u64::from_be_bytes([
                     read_buf[2],
                     read_buf[3],
                     read_buf[4],
@@ -1523,7 +1523,14 @@ fn try_pop_ws_event(
                     read_buf[7],
                     read_buf[8],
                     read_buf[9],
-                ]) as usize
+                ]);
+                if payload_len_u64 > 8 * 1024 * 1024 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "WS frame exceeds 8 MiB bound",
+                    ));
+                }
+                payload_len_u64 as usize
             }
         };
         if payload_len > 8 * 1024 * 1024 {
@@ -1556,6 +1563,12 @@ fn try_pop_ws_event(
             0x09 => return Ok(Some(TelegramWsEvent::Ping(payload))),
             0x0a => continue,
             0x01 | 0x02 => {
+                if frag_buf.len().saturating_add(payload.len()) > 8 * 1024 * 1024 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "WS fragmented message exceeds 8 MiB bound",
+                    ));
+                }
                 frag_buf.extend_from_slice(&payload);
                 if fin {
                     *expecting_cont = false;
@@ -1564,6 +1577,12 @@ fn try_pop_ws_event(
                 *expecting_cont = true;
             }
             0x00 if *expecting_cont => {
+                if frag_buf.len().saturating_add(payload.len()) > 8 * 1024 * 1024 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "WS fragmented message exceeds 8 MiB bound",
+                    ));
+                }
                 frag_buf.extend_from_slice(&payload);
                 if fin {
                     *expecting_cont = false;

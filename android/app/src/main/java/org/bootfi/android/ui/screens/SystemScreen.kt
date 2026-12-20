@@ -546,6 +546,12 @@ private fun SettingsHubMenu(
         state.privacyConsents.autoCheckUpdates,
         state.privacyConsents.backgroundAutoTuneProbes,
         state.privacyConsents.allowExternalCfProxyRelay,
+        state.privacyConsents.allowSignedWasmTransports,
+        state.privacyConsents.allowExternalProxyScrapers,
+        state.privacyConsents.allowDnsTunneling,
+        state.privacyConsents.allowUnifiedPushBootstrap,
+        state.privacyConsents.allowExternalUrnetworkSdk,
+        state.privacyConsents.allowAnonymousTelemetry,
     ).count { it }
     Column {
         SettingsHubRow(

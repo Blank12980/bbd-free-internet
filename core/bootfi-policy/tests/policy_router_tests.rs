@@ -1562,3 +1562,222 @@ fn unanswered_voice_flows_are_not_success_and_use_only_approved_udp_reserves() {
     policy.notify_network_change(7);
     assert_eq!(policy.select_route(&query).action, first);
 }
+
+#[test]
+fn bug_wave1_policy_router_preview_clock_regressions() {
+    // BUG-029: DomainProfilesFirst must not bypass MandatoryNode / MandatoryTunnel / default Blocked.
+    let mut prof = ProfileConfig {
+        kill_switch: KillSwitchMode::Selective,
+        rule_precedence: RulePrecedenceMode::DomainProfilesFirst,
+        nodes: vec![
+            NodeConfig::direct_default(),
+            wg_node("wg1", 10, false),
+            wg_node("wg2", 20, false),
+        ],
+        domain_profiles: vec![DomainProfileConfig {
+            id: "dp".into(),
+            name: "DP".into(),
+            description: String::new(),
+            enabled: true,
+            builtin: false,
+            strategy_chain: vec![],
+            rules: vec![DomainServiceRule {
+                id: "r_direct".into(),
+                label: "Direct".into(),
+                enabled: true,
+                domains: vec!["example.com".into()],
+                cidrs: vec![],
+                action: DomainRouteAction::Direct,
+                dns_policy: DomainDnsPolicy::CleanDoh,
+                block_quic_443: false,
+                udp_voice_compat: false,
+                telegram_ws_bridge: false,
+                probes: vec![],
+                resolved_binding: None,
+                resolved_by_host: Default::default(),
+            }],
+        }],
+        ..Default::default()
+    };
+    prof.app_rules.insert(
+        "com.strict".into(),
+        AppRule {
+            kind: AppRuleKind::MandatoryNode,
+            quality: QualityProfile::Default,
+            allow_direct: false,
+            allowed_nodes: vec!["wg1".into()],
+            dns_override: None,
+        },
+    );
+    let owner = AppOwner::Known {
+        uid: 10050,
+        package_name: "com.strict".into(),
+    };
+    let ip = IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34));
+    assert!(matches!(
+        resolve_precedence_for_flow(&prof, &owner, Some("example.com"), ip),
+        PrecedenceWinner::AppRule { .. }
+    ));
+
+    // default_rule = Blocked blocks even when no explicit app rule exists.
+    prof.default_rule.kind = AppRuleKind::Blocked;
+    let other_owner = AppOwner::Known {
+        uid: 10051,
+        package_name: "com.other".into(),
+    };
+    assert!(matches!(
+        resolve_precedence_for_flow(&prof, &other_owner, Some("example.com"), ip),
+        PrecedenceWinner::SafetyBlock(DecisionReason::ExplicitAppBlock)
+    ));
+
+    // BUG-035: Unknown UDP DNS port 53 must not be hijacked into LocalCompat.
+    let mut compat_prof = ProfileConfig {
+        kill_switch: KillSwitchMode::AutoDirectAllowed,
+        ..Default::default()
+    };
+    compat_prof.nodes.push(NodeConfig {
+        id: "lc".into(),
+        name: "LC".into(),
+        enabled: true,
+        priority: 1,
+        kind: NodeKind::LocalCompat(LocalCompatProfile {
+            udp_voice_compat: true,
+            ..Default::default()
+        }),
+    });
+    let dns_53 = FlowKey {
+        proto: TransportProto::Udp,
+        src_ip: IpAddr::V4(Ipv4Addr::new(198, 18, 0, 1)),
+        src_port: 50000,
+        dst_ip: IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)),
+        dst_port: 53,
+    };
+    let dec = evaluate_policy(
+        &compat_prof,
+        &dns_53,
+        &AppOwner::Unknown,
+        &NetworkState::default(),
+        FlowContext::default(),
+        1000,
+    );
+    if let PolicyDecision::AllowCandidates { primary_reason, .. } = dec {
+        assert_ne!(primary_reason, DecisionReason::LocalCompatSelected);
+    }
+
+    // BUG-055: NeedsFix is never cleared by Healthy or overwritten by Cooldown/blackhole.
+    let nodes = vec![wg_node("wg1", 10, false)];
+    let mut engine = RouteEngine::new(1, 1, 1, &nodes);
+    engine.record_outcome(&RouteOutcome {
+        node_id: "wg1",
+        session_id: 1,
+        net_gen: 1,
+        policy_ver: 1,
+        proto: TransportProto::Tcp,
+        family: IpFamily::V4,
+        quality: QualityProfile::Default,
+        sample: None,
+        failure: Some(FailureClass::Auth),
+        now_ms: 1000,
+    });
+    assert_eq!(
+        engine.node_health("wg1"),
+        Some(NodeHealthState::NeedsFix {
+            reason: FailureClass::Auth
+        })
+    );
+    engine.record_outcome(&RouteOutcome {
+        node_id: "wg1",
+        session_id: 1,
+        net_gen: 1,
+        policy_ver: 1,
+        proto: TransportProto::Tcp,
+        family: IpFamily::V4,
+        quality: QualityProfile::Default,
+        sample: None,
+        failure: None,
+        now_ms: 2000,
+    });
+    assert_eq!(
+        engine.node_health("wg1"),
+        Some(NodeHealthState::NeedsFix {
+            reason: FailureClass::Auth
+        })
+    );
+    engine.record_flow_transfer(&FlowTransferStats {
+        node_id: "wg1",
+        session_id: 1,
+        net_gen: 1,
+        policy_ver: 1,
+        up_bytes: 32_768,
+        down_bytes: 0,
+        is_one_way: false,
+        now_ms: 3000,
+    });
+    assert_eq!(
+        engine.node_health("wg1"),
+        Some(NodeHealthState::NeedsFix {
+            reason: FailureClass::Auth
+        })
+    );
+    let mut reset = std::collections::BTreeSet::new();
+    reset.insert("wg1".to_string());
+    engine.update_policy_with_changed_nodes(2, &nodes, &reset);
+    assert_eq!(engine.node_health("wg1"), Some(NodeHealthState::Unknown));
+
+    // BUG-056: preview_route_with_engine checks NeedsFix even for DomainRouteAction::Node.
+    let mut prev_prof = ProfileConfig {
+        kill_switch: KillSwitchMode::Selective,
+        nodes: vec![wg_node("wg1", 10, false)],
+        domain_profiles: vec![DomainProfileConfig {
+            id: "dp".into(),
+            name: "DP".into(),
+            description: String::new(),
+            enabled: true,
+            builtin: false,
+            strategy_chain: vec![],
+            rules: vec![DomainServiceRule {
+                id: "r_wg1".into(),
+                label: "WG1".into(),
+                enabled: true,
+                domains: vec!["example.com".into()],
+                cidrs: vec![],
+                action: DomainRouteAction::Node {
+                    node_id: "wg1".into(),
+                },
+                dns_policy: DomainDnsPolicy::CleanDoh,
+                block_quic_443: false,
+                udp_voice_compat: false,
+                telegram_ws_bridge: false,
+                probes: vec![],
+                resolved_binding: None,
+                resolved_by_host: Default::default(),
+            }],
+        }],
+        ..Default::default()
+    };
+    prev_prof.nodes[0].enabled = false;
+    let req = PreviewRouteRequest {
+        preview_schema_version: SUPPORTED_PREVIEW_SCHEMA_VERSION,
+        source: PreviewSource::DraftProfile,
+        own_package_name: "org.bootfi.android".into(),
+        owner: PreviewOwnerKind::KnownApp {
+            package_name: "com.app".into(),
+            installed: true,
+        },
+        proto: TransportProto::Tcp,
+        destination: PreviewDestinationKind::PublicV4,
+        dst_port: Some(443),
+        now_ms: 1000,
+        profile: Some(prev_prof.clone()),
+        network: NetworkState::default(),
+        domain: Some("example.com".into()),
+    };
+    let resp = preview_route_static(&req, &prev_prof);
+    assert_eq!(resp.policy_decision, "block");
+
+    // BUG-071: SystemClock is monotonic.
+    let c = SystemClock;
+    let t1 = c.now_ms();
+    let t2 = c.now_ms();
+    assert!(t2 >= t1);
+}

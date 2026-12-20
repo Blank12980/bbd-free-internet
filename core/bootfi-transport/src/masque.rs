@@ -22,6 +22,23 @@ pub struct UdpTunnel<S> {
     timeout: Duration,
 }
 
+fn validate_sni(sni: &str) -> Result<String, TransportError> {
+    let t = sni.trim();
+    if let Ok(IpAddr::V6(ip)) = t.parse::<IpAddr>() {
+        return Ok(format!("[{ip}]"));
+    }
+    if !t.is_empty()
+        && t.len() <= 253
+        && t.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+    {
+        return Ok(t.to_owned());
+    }
+    Err(TransportError::InvalidConfig(
+        "invalid MASQUE authority/SNI".into(),
+    ))
+}
+
 fn request(
     host: &str,
     port: u16,
@@ -223,8 +240,8 @@ impl H3UdpTunnel {
                     return Ok(body);
                 }
             }
-            match tokio::time::timeout(self.timeout, self.stream.recv_data()).await {
-                Ok(Ok(Some(mut chunk))) => {
+            match self.stream.recv_data().await {
+                Ok(Some(mut chunk)) => {
                     while chunk.has_remaining() {
                         let s = chunk.chunk();
                         self.incoming.extend_from_slice(s);
@@ -232,22 +249,17 @@ impl H3UdpTunnel {
                         chunk.advance(n);
                     }
                 }
-                Ok(Ok(None)) => {
+                Ok(None) => {
                     return Err(io::Error::new(
                         io::ErrorKind::UnexpectedEof,
                         "H3 UDP tunnel closed",
                     )
                     .into());
                 }
-                Ok(Err(e)) => {
+                Err(e) => {
                     return Err(TransportError::Protocol(format!(
                         "CONNECT-UDP H3 read failed: {e}"
                     )));
-                }
-                Err(_) => {
-                    return Err(TransportError::Timeout(
-                        "CONNECT-UDP H3 read timed out".into(),
-                    ));
                 }
             }
         }
@@ -269,6 +281,7 @@ pub async fn connect_udp_h3(
             "invalid MASQUE H3 destination".into(),
         ));
     }
+    let sni_authority = validate_sni(sni)?;
     let bind_addr: SocketAddr = if addr.is_ipv4() {
         "0.0.0.0:0"
             .parse()
@@ -283,28 +296,35 @@ pub async fn connect_udp_h3(
     let ep = crate::socket::create_protected_quinn_endpoint(bind_addr, client_cfg, protector)?;
     let conn = tokio::time::timeout(
         timeout,
-        ep.connect(addr, sni)
+        ep.connect(addr, sni.trim())
             .map_err(|e| TransportError::InvalidConfig(format!("MASQUE H3 connect: {e}")))?,
     )
     .await
     .map_err(|_| TransportError::Timeout("MASQUE H3 handshake timed out".into()))?
-    .map_err(|e| TransportError::Protocol(format!("MASQUE H3 handshake failed: {e}")))?;
+    .map_err(crate::hysteria2::classify_quinn_connect_error)?;
 
-    let (mut driver, mut send_req) = h3::client::new(h3_quinn::Connection::new(conn.clone()))
-        .await
-        .map_err(|e| TransportError::Protocol(format!("MASQUE H3 init failed: {e}")))?;
+    let (mut driver, mut send_req) = tokio::time::timeout(
+        timeout,
+        h3::client::builder()
+            .enable_extended_connect(true)
+            .build::<_, _, bytes::Bytes>(h3_quinn::Connection::new(conn.clone())),
+    )
+    .await
+    .map_err(|_| TransportError::Timeout("MASQUE H3 init timed out".into()))?
+    .map_err(|e| TransportError::Protocol(format!("MASQUE H3 init failed: {e}")))?;
     tokio::spawn(async move {
         let _ = std::future::poll_fn(|cx| driver.poll_close(cx)).await;
     });
 
     let ip_enc = target.ip().to_string().replace(':', "%3A");
     let uri = format!(
-        "https://{sni}/.well-known/masque/udp/{ip_enc}/{}/",
+        "https://{sni_authority}/.well-known/masque/udp/{ip_enc}/{}/",
         target.port()
     );
     let mut req_b = http::Request::builder()
         .method(http::Method::CONNECT)
         .uri(&uri)
+        .extension(h3::ext::Protocol::CONNECT_UDP)
         .header("capsule-protocol", "?1");
     if let Some((user, pass)) = auth {
         let tok = base64::engine::general_purpose::STANDARD.encode(format!("{user}:{pass}"));
@@ -321,6 +341,12 @@ pub async fn connect_udp_h3(
         .await
         .map_err(|_| TransportError::Timeout("MASQUE H3 resp timed out".into()))?
         .map_err(|e| TransportError::Protocol(format!("MASQUE H3 resp failed: {e}")))?;
+    if matches!(resp.status().as_u16(), 401 | 407) {
+        return Err(TransportError::Auth(format!(
+            "MASQUE H3 CONNECT-UDP auth rejected (HTTP {})",
+            resp.status()
+        )));
+    }
     if !resp.status().is_success() {
         return Err(TransportError::Protocol(format!(
             "MASQUE H3 CONNECT-UDP rejected (HTTP {})",

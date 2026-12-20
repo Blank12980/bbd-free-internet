@@ -17,6 +17,7 @@ use crate::tls::TlsClientProfile;
 use crate::varint;
 use blake2::{Blake2b, Digest};
 use bytes::{Bytes, BytesMut};
+use parking_lot::Mutex;
 use quinn::udp::{RecvMeta, Transmit};
 use quinn::{AsyncUdpSocket, Runtime, UdpPoller};
 use rand::RngCore;
@@ -24,7 +25,7 @@ use ring::digest::{digest, SHA256};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{DigitallySignedStruct, SignatureScheme};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::io::{self, IoSliceMut};
 use std::net::{IpAddr, SocketAddr};
@@ -116,8 +117,11 @@ pub struct SalamanderUdpSocket {
     canonical_peer: SocketAddr,
     hop_ports: Vec<u16>,
     hop_cursor: AtomicUsize,
+    last_hop: Mutex<Instant>,
     salamander_key: Option<Vec<u8>>,
 }
+
+const HOP_INTERVAL: Duration = Duration::from_secs(20);
 
 impl fmt::Debug for SalamanderUdpSocket {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -129,6 +133,23 @@ impl fmt::Debug for SalamanderUdpSocket {
     }
 }
 
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn disable_udp_gro(sock: &std::net::UdpSocket) {
+    use std::os::unix::io::AsRawFd;
+    const UDP_GRO: libc::c_int = 104;
+    let zero: libc::c_int = 0;
+    let fd = sock.as_raw_fd();
+    unsafe {
+        let _ = libc::setsockopt(
+            fd,
+            libc::IPPROTO_UDP,
+            UDP_GRO,
+            (&zero as *const libc::c_int).cast(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        );
+    }
+}
+
 impl SalamanderUdpSocket {
     pub fn wrap(
         std_udp: std::net::UdpSocket,
@@ -136,6 +157,8 @@ impl SalamanderUdpSocket {
         hop_ports: Vec<u16>,
         salamander_key: Option<Vec<u8>>,
     ) -> io::Result<Arc<Self>> {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        disable_udp_gro(&std_udp);
         let rt = quinn::TokioRuntime;
         let inner = rt.wrap_udp_socket(std_udp)?;
         Ok(Arc::new(Self {
@@ -147,6 +170,7 @@ impl SalamanderUdpSocket {
                 hop_ports
             },
             hop_cursor: AtomicUsize::new(0),
+            last_hop: Mutex::new(Instant::now()),
             salamander_key,
         }))
     }
@@ -156,12 +180,17 @@ impl SalamanderUdpSocket {
             return self.canonical_peer.port();
         }
         let next = self.hop_cursor.fetch_add(1, Ordering::Relaxed) + 1;
+        *self.last_hop.lock() = Instant::now();
         self.hop_ports[next % self.hop_ports.len()]
     }
 
     fn current_hop_addr(&self, dest: SocketAddr) -> SocketAddr {
         if self.hop_ports.len() <= 1 || dest.ip() != self.canonical_peer.ip() {
             return dest;
+        }
+        if self.last_hop.lock().elapsed() >= HOP_INTERVAL {
+            let port = self.advance_hop_port();
+            return SocketAddr::new(dest.ip(), port);
         }
         let idx = self.hop_cursor.load(Ordering::Relaxed) % self.hop_ports.len();
         SocketAddr::new(dest.ip(), self.hop_ports[idx])
@@ -214,7 +243,12 @@ impl AsyncUdpSocket for SalamanderUdpSocket {
             }
             if let Some(ref key) = self.salamander_key {
                 let raw_len = meta[i].len.min(bufs[i].len());
-                if let Some(plain) = salamander_deobfuscate(key, &bufs[i][..raw_len]) {
+                let stride = if meta[i].stride > 0 && meta[i].stride < raw_len {
+                    meta[i].stride
+                } else {
+                    raw_len
+                };
+                if let Some(plain) = salamander_deobfuscate(key, &bufs[i][..stride]) {
                     let plen = plain.len();
                     bufs[i][..plen].copy_from_slice(&plain);
                     meta[i].len = plen;
@@ -353,6 +387,21 @@ impl ServerCertVerifier for AcceptAnyCertVerifier {
     }
 }
 
+pub(crate) fn classify_quinn_connect_error(err: quinn::ConnectionError) -> TransportError {
+    let msg = err.to_string();
+    let is_cert = msg.contains("certificate")
+        || msg.contains("UnknownIssuer")
+        || msg.contains("NotValidForName")
+        || msg.contains("Expired")
+        || msg.contains("InvalidCertificate")
+        || msg.contains("pin mismatch");
+    if is_cert {
+        TransportError::TlsCert(msg)
+    } else {
+        TransportError::Protocol(format!("QUIC handshake failed: {msg}"))
+    }
+}
+
 pub(crate) fn build_quic_client_config(
     alpn: &[&[u8]],
     pin_sha256_hex: Option<&str>,
@@ -387,13 +436,9 @@ pub(crate) fn build_quic_client_config(
             .with_custom_certificate_verifier(Arc::new(AcceptAnyCertVerifier { provider }))
             .with_no_client_auth()
     } else {
-        let mut root_store =
-            rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        let mut root_store = crate::tls::base_root_store().clone();
         for pem in &tls_profile.extra_roots_pem {
-            let mut cursor = std::io::Cursor::new(pem);
-            for cert in rustls_pki_types::pem::PemObject::pem_reader_iter(&mut cursor).flatten() {
-                let _ = root_store.add(cert);
-            }
+            crate::tls::load_pem_certs_into(&mut root_store, pem);
         }
         rustls::ClientConfig::builder_with_provider(provider)
             .with_protocol_versions(&[&rustls::version::TLS13])
@@ -436,33 +481,103 @@ fn encode_hy2_tcp_req(addr: &str) -> Vec<u8> {
     out
 }
 
-fn encode_hy2_udp_datagram(session_id: u32, packet_id: u16, addr: &str, payload: &[u8]) -> Vec<u8> {
+fn encode_hy2_udp_fragment(
+    session_id: u32,
+    packet_id: u16,
+    frag_id: u8,
+    frag_count: u8,
+    addr: &str,
+    payload: &[u8],
+) -> Vec<u8> {
     let ab = addr.as_bytes();
     let mut out = Vec::with_capacity(12 + ab.len() + payload.len());
     out.extend_from_slice(&session_id.to_be_bytes());
     out.extend_from_slice(&packet_id.to_be_bytes());
-    out.push(0); // frag_id
-    out.push(1); // frag_count
+    out.push(frag_id);
+    out.push(frag_count);
     varint::put(&mut out, ab.len() as u32);
     out.extend_from_slice(ab);
     out.extend_from_slice(payload);
     out
 }
 
+#[cfg(test)]
 fn decode_hy2_udp_datagram(raw: &[u8], expected_session: u32) -> Option<Vec<u8>> {
-    if raw.len() < 9 {
-        return None;
+    let mut r = FragReassembler::default();
+    r.push(raw, expected_session)
+}
+
+type FragEntry = (u8, usize, Instant, Vec<Option<Vec<u8>>>);
+
+#[derive(Default)]
+struct FragReassembler {
+    inflight: HashMap<u16, FragEntry>,
+}
+
+impl FragReassembler {
+    fn push(&mut self, raw: &[u8], expected_session: u32) -> Option<Vec<u8>> {
+        if raw.len() < 9 {
+            return None;
+        }
+        let sid = u32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]]);
+        if sid != expected_session {
+            return None;
+        }
+        let pkt_id = u16::from_be_bytes([raw[4], raw[5]]);
+        let frag_id = raw[6];
+        let frag_count = raw[7];
+        if frag_count == 0 || frag_id >= frag_count || frag_count > 64 {
+            return None;
+        }
+        let mut cur = &raw[8..];
+        let addr_len = usize::try_from(varint::take(&mut cur)?).ok()?;
+        if cur.len() < addr_len {
+            return None;
+        }
+        let payload = &cur[addr_len..];
+        if frag_count == 1 {
+            return Some(payload.to_vec());
+        }
+        let now = Instant::now();
+        self.inflight
+            .retain(|_, (_, _, ts, _)| now.saturating_duration_since(*ts) < Duration::from_secs(5));
+        if self.inflight.len() >= 16 && !self.inflight.contains_key(&pkt_id) {
+            if let Some(oldest) = self
+                .inflight
+                .iter()
+                .min_by_key(|(_, (_, _, ts, _))| *ts)
+                .map(|(k, _)| *k)
+            {
+                self.inflight.remove(&oldest);
+            }
+        }
+        let entry = self
+            .inflight
+            .entry(pkt_id)
+            .or_insert_with(|| (frag_count, 0, now, vec![None; usize::from(frag_count)]));
+        if entry.0 != frag_count {
+            self.inflight.remove(&pkt_id);
+            return None;
+        }
+        if entry.1.saturating_add(payload.len()) > 65_536 {
+            self.inflight.remove(&pkt_id);
+            return None;
+        }
+        let idx = usize::from(frag_id);
+        if entry.3[idx].is_none() {
+            entry.1 = entry.1.saturating_add(payload.len());
+            entry.3[idx] = Some(payload.to_vec());
+        }
+        if entry.3.iter().all(Option::is_some) {
+            let (_, total, _, parts) = self.inflight.remove(&pkt_id)?;
+            let mut full = Vec::with_capacity(total);
+            for p in parts.into_iter().flatten() {
+                full.extend_from_slice(&p);
+            }
+            return Some(full);
+        }
+        None
     }
-    let sid = u32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]]);
-    if sid != expected_session {
-        return None;
-    }
-    let mut cur = &raw[8..];
-    let addr_len = varint::take(&mut cur)? as usize;
-    if cur.len() < addr_len {
-        return None;
-    }
-    Some(cur[addr_len..].to_vec())
 }
 
 /// Duplex TCP stream over a single Hysteria2 QUIC bidirectional stream.
@@ -526,15 +641,45 @@ pub struct Hysteria2UdpTunnel {
     session_id: u32,
     next_pkt_id: AtomicU16,
     target_addr: String,
+    reassembler: Mutex<FragReassembler>,
 }
 
 impl Hysteria2UdpTunnel {
     pub fn send(&self, payload: &[u8]) -> Result<(), TransportError> {
         let pkt_id = self.next_pkt_id.fetch_add(1, Ordering::Relaxed);
-        let dgram = encode_hy2_udp_datagram(self.session_id, pkt_id, &self.target_addr, payload);
-        self.conn
-            .send_datagram(Bytes::from(dgram))
-            .map_err(|e| TransportError::Protocol(format!("Hysteria2 UDP send failed: {e}")))
+        let hdr_overhead = 12 + self.target_addr.len();
+        let max_dgram = self.conn.max_datagram_size().unwrap_or(1200);
+        if hdr_overhead + payload.len() <= max_dgram {
+            let dgram =
+                encode_hy2_udp_fragment(self.session_id, pkt_id, 0, 1, &self.target_addr, payload);
+            return self
+                .conn
+                .send_datagram(Bytes::from(dgram))
+                .map_err(|e| TransportError::Protocol(format!("Hysteria2 UDP send failed: {e}")));
+        }
+        let max_chunk = max_dgram.saturating_sub(hdr_overhead).max(1);
+        let chunks: Vec<&[u8]> = payload.chunks(max_chunk).collect();
+        if chunks.len() > 64 {
+            return Err(TransportError::MtuExceeded {
+                size: payload.len(),
+                mtu: max_chunk.saturating_mul(64).min(usize::from(u16::MAX)) as u16,
+            });
+        }
+        let frag_count = chunks.len() as u8;
+        for (i, chunk) in chunks.into_iter().enumerate() {
+            let dgram = encode_hy2_udp_fragment(
+                self.session_id,
+                pkt_id,
+                i as u8,
+                frag_count,
+                &self.target_addr,
+                chunk,
+            );
+            self.conn
+                .send_datagram(Bytes::from(dgram))
+                .map_err(|e| TransportError::Protocol(format!("Hysteria2 UDP send failed: {e}")))?;
+        }
+        Ok(())
     }
 
     pub async fn recv(&self) -> Result<Vec<u8>, TransportError> {
@@ -543,7 +688,8 @@ impl Hysteria2UdpTunnel {
                 self.conn.read_datagram().await.map_err(|e| {
                     TransportError::Protocol(format!("Hysteria2 UDP recv failed: {e}"))
                 })?;
-            if let Some(payload) = decode_hy2_udp_datagram(&raw, self.session_id) {
+            let maybe = self.reassembler.lock().push(&raw, self.session_id);
+            if let Some(payload) = maybe {
                 return Ok(payload);
             }
         }
@@ -555,21 +701,15 @@ async fn resolve_hy2_addr(
     port: u16,
     allow_ipv6: bool,
     timeout: Duration,
+    protector: &dyn SocketProtector,
 ) -> Result<SocketAddr, TransportError> {
-    if let Ok(ip) = host.trim().parse::<IpAddr>() {
-        return Ok(SocketAddr::new(ip, port));
-    }
-    let addrs = tokio::time::timeout(timeout, tokio::net::lookup_host((host.trim(), port)))
-        .await
-        .map_err(|_| TransportError::Timeout("Hysteria2 DNS lookup timed out".to_string()))??;
-    for sa in addrs {
-        if sa.is_ipv4() || allow_ipv6 {
-            return Ok(sa);
-        }
-    }
-    Err(TransportError::Protocol(
-        "Hysteria2 host resolved to no usable addresses".to_string(),
-    ))
+    crate::wss_relay::resolve_public_host_protected(host, port, allow_ipv6, timeout, protector)
+        .await?
+        .into_iter()
+        .next()
+        .ok_or_else(|| {
+            TransportError::Protocol("Hysteria2 host resolved to no usable addresses".to_string())
+        })
 }
 
 async fn connect_and_auth_hy2(
@@ -587,7 +727,7 @@ async fn connect_and_auth_hy2(
     ),
     TransportError,
 > {
-    let remote = resolve_hy2_addr(&cfg.host, cfg.port, cfg.allow_ipv6, timeout).await?;
+    let remote = resolve_hy2_addr(&cfg.host, cfg.port, cfg.allow_ipv6, timeout, protector).await?;
     let bind_addr: SocketAddr = if remote.is_ipv4() {
         "0.0.0.0:0"
             .parse()
@@ -625,12 +765,16 @@ async fn connect_and_auth_hy2(
     )
     .await
     .map_err(|_| TransportError::Timeout("Hysteria2 QUIC handshake timed out".to_string()))?
-    .map_err(|e| TransportError::Protocol(format!("Hysteria2 QUIC handshake failed: {e}")))?;
+    .map_err(classify_quinn_connect_error)?;
 
     // HTTP/3 authentication handshake: POST https://hysteria/auth -> status 233.
-    let (mut driver, mut send_req) = h3::client::new(h3_quinn::Connection::new(conn.clone()))
-        .await
-        .map_err(|e| TransportError::Protocol(format!("Hysteria2 H3 client init failed: {e}")))?;
+    let (mut driver, mut send_req) = tokio::time::timeout(
+        timeout,
+        h3::client::new(h3_quinn::Connection::new(conn.clone())),
+    )
+    .await
+    .map_err(|_| TransportError::Timeout("Hysteria2 H3 client init timed out".to_string()))?
+    .map_err(|e| TransportError::Protocol(format!("Hysteria2 H3 client init failed: {e}")))?;
     tokio::spawn(async move {
         let _ = std::future::poll_fn(|cx| driver.poll_close(cx)).await;
     });
@@ -654,9 +798,9 @@ async fn connect_and_auth_hy2(
         .await
         .map_err(|_| TransportError::Timeout("Hysteria2 auth send timed out".to_string()))?
         .map_err(|e| TransportError::Protocol(format!("Hysteria2 auth send failed: {e}")))?;
-    stream
-        .finish()
+    tokio::time::timeout(timeout, stream.finish())
         .await
+        .map_err(|_| TransportError::Timeout("Hysteria2 auth finish timed out".to_string()))?
         .map_err(|e| TransportError::Protocol(format!("Hysteria2 auth finish failed: {e}")))?;
     let resp = tokio::time::timeout(timeout, stream.recv_response())
         .await
@@ -708,13 +852,21 @@ pub async fn connect_hysteria2_tcp(
             let status = raw[0];
             let mut cur = &raw[1..];
             if let Some(msg_len) = varint::take(&mut cur) {
-                let msg_len = msg_len as usize;
+                let Ok(msg_len) = usize::try_from(msg_len) else {
+                    return Err(TransportError::Protocol(
+                        "Hysteria2 TCP msg_len overflow".to_string(),
+                    ));
+                };
                 if cur.len() >= msg_len {
                     let msg_bytes = &cur[..msg_len];
                     let after_msg = &cur[msg_len..];
                     let mut c2 = after_msg;
                     if let Some(pad_len) = varint::take(&mut c2) {
-                        let pad_len = pad_len as usize;
+                        let Ok(pad_len) = usize::try_from(pad_len) else {
+                            return Err(TransportError::Protocol(
+                                "Hysteria2 TCP pad_len overflow".to_string(),
+                            ));
+                        };
                         if c2.len() >= pad_len {
                             if status != 0 {
                                 let msg = String::from_utf8_lossy(msg_bytes);
@@ -782,6 +934,7 @@ pub async fn connect_hysteria2_udp(
         session_id,
         next_pkt_id: AtomicU16::new(0),
         target_addr: format_target_addr(target),
+        reassembler: Mutex::new(FragReassembler::default()),
     })
 }
 
@@ -834,12 +987,18 @@ mod tests {
 
     #[test]
     fn hy2_udp_datagram_roundtrip_filters_session() {
-        let d = encode_hy2_udp_datagram(77, 3, "1.1.1.1:53", b"dnsq");
+        let d = encode_hy2_udp_fragment(77, 3, 0, 1, "1.1.1.1:53", b"dnsq");
         assert_eq!(
             decode_hy2_udp_datagram(&d, 77).as_deref(),
             Some(&b"dnsq"[..])
         );
         assert_eq!(decode_hy2_udp_datagram(&d, 78), None);
+        // Multi-fragment reassembly out-of-order.
+        let mut r = FragReassembler::default();
+        let f1 = encode_hy2_udp_fragment(9, 10, 1, 2, "1.1.1.1:53", b"world");
+        let f0 = encode_hy2_udp_fragment(9, 10, 0, 2, "1.1.1.1:53", b"hello ");
+        assert!(r.push(&f1, 9).is_none());
+        assert_eq!(r.push(&f0, 9).as_deref(), Some(&b"hello world"[..]));
     }
 
     #[tokio::test]

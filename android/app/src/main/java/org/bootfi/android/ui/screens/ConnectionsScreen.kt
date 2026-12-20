@@ -328,22 +328,26 @@ fun ConnectionsScreen(
                             )
                             val nodeMissingKey = when (val k = node.kind) {
                                 is NodeKind.WireGuard -> k.privateKeyRef in state.missingSecretRefs ||
-                                    ProfileSchemaCodec.isUnboundImportRef(k.privateKeyRef)
+                                    ProfileSchemaCodec.isUnboundImportRef(k.privateKeyRef) ||
+                                    (k.presharedKeyRef != null && k.presharedKeyRef in state.missingSecretRefs)
                                 is NodeKind.Socks5 -> k.passwordRef != null && k.passwordRef in state.missingSecretRefs
                                 is NodeKind.HttpProxy -> k.passwordRef != null && k.passwordRef in state.missingSecretRefs
                                 is NodeKind.HttpsProxy -> k.passwordRef != null && k.passwordRef in state.missingSecretRefs
                                 is NodeKind.WssRelay -> k.authTokenRef != null && k.authTokenRef in state.missingSecretRefs
                                 is NodeKind.Vless -> k.uuidRef in state.missingSecretRefs
-                                is NodeKind.Hysteria2 -> k.passwordRef in state.missingSecretRefs
+                                is NodeKind.Hysteria2 -> k.passwordRef in state.missingSecretRefs ||
+                                    (k.salamanderPasswordRef != null && k.salamanderPasswordRef in state.missingSecretRefs)
                                 is NodeKind.Warp -> k.privateKeyRef != null && k.privateKeyRef in state.missingSecretRefs
                                 is NodeKind.TrustTunnel -> k.passwordRef != null && k.passwordRef in state.missingSecretRefs
                                 is NodeKind.AnyTls -> k.passwordRef in state.missingSecretRefs
                                 is NodeKind.TurnRelay -> k.passwordRef in state.missingSecretRefs
                                 is NodeKind.WebRtcSfu -> k.authTokenRef != null && k.authTokenRef in state.missingSecretRefs
                                 is NodeKind.XhttpRelay -> k.authTokenRef != null && k.authTokenRef in state.missingSecretRefs
-                                is NodeKind.XdriveRelay -> k.authTokenRef != null && k.authTokenRef in state.missingSecretRefs
+                                is NodeKind.XdriveRelay -> (k.authTokenRef != null && k.authTokenRef in state.missingSecretRefs) ||
+                                    (k.s3SecretKeyRef != null && k.s3SecretKeyRef in state.missingSecretRefs)
                                 is NodeKind.WasmTransport -> k.authTokenRef != null && k.authTokenRef in state.missingSecretRefs
-                                is NodeKind.ProxyPool -> k.authTokenRef != null && k.authTokenRef in state.missingSecretRefs
+                                is NodeKind.ProxyPool -> (k.authTokenRef != null && k.authTokenRef in state.missingSecretRefs) ||
+                                    (k.vlessUuidRef != null && k.vlessUuidRef in state.missingSecretRefs)
                                 is NodeKind.DnsTunnel -> false
                                 else -> false
                             }
@@ -995,6 +999,8 @@ private fun NodeEditorSheetContent(
         is NodeKind.Socks5 -> k.username.orEmpty()
         is NodeKind.HttpProxy -> k.username.orEmpty()
         is NodeKind.HttpsProxy -> k.username.orEmpty()
+        is NodeKind.TurnRelay -> k.username
+        is NodeKind.TrustTunnel -> k.username.orEmpty()
         else -> ""
     }
     val initPwRef = when (val k = initial?.kind) {
@@ -1638,6 +1644,15 @@ private fun NodeEditorSheetContent(
                 label = { Text("UUID (secret)") },
                 supportingText = { Text(uuidStatusText, style = BootfiMonoStyle, color = colors.fgMuted) },
                 textStyle = BootfiMonoStyle,
+                visualTransformation = if (showSecret) VisualTransformation.None else PasswordVisualTransformation(),
+                trailingIcon = {
+                    IconButton(onClick = { showSecret = !showSecret }) {
+                        Icon(
+                            imageVector = if (showSecret) Icons.Outlined.VisibilityOff else Icons.Outlined.Visibility,
+                            contentDescription = null,
+                        )
+                    }
+                },
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth(),
             )
@@ -1720,8 +1735,38 @@ private fun NodeEditorSheetContent(
         } else if (type == NewNodeType.HYSTERIA2) {
             OutlinedTextField(value = hy2Host, onValueChange = { hy2Host = it }, label = { Text("Host / IP") }, singleLine = true, modifier = Modifier.fillMaxWidth())
             OutlinedTextField(value = hy2Port, onValueChange = { hy2Port = it }, label = { Text("Port") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-            OutlinedTextField(value = password, onValueChange = { password = it }, label = { Text("Password (secret)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-            OutlinedTextField(value = hy2Salamander, onValueChange = { hy2Salamander = it }, label = { Text("Salamander password (optional)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+            OutlinedTextField(
+                value = password,
+                onValueChange = { password = it },
+                label = { Text("Password (secret)") },
+                visualTransformation = if (showSecret) VisualTransformation.None else PasswordVisualTransformation(),
+                trailingIcon = {
+                    IconButton(onClick = { showSecret = !showSecret }) {
+                        Icon(
+                            imageVector = if (showSecret) Icons.Outlined.VisibilityOff else Icons.Outlined.Visibility,
+                            contentDescription = null,
+                        )
+                    }
+                },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth(),
+            )
+            OutlinedTextField(
+                value = hy2Salamander,
+                onValueChange = { hy2Salamander = it },
+                label = { Text("Salamander password (optional)") },
+                visualTransformation = if (showSecret) VisualTransformation.None else PasswordVisualTransformation(),
+                trailingIcon = {
+                    IconButton(onClick = { showSecret = !showSecret }) {
+                        Icon(
+                            imageVector = if (showSecret) Icons.Outlined.VisibilityOff else Icons.Outlined.Visibility,
+                            contentDescription = null,
+                        )
+                    }
+                },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth(),
+            )
             OutlinedTextField(value = hy2PortHop, onValueChange = { hy2PortHop = it }, label = { Text("Port hopping (e.g. 20000-20099)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
             OutlinedTextField(value = hy2Sni, onValueChange = { hy2Sni = it }, label = { Text("SNI") }, singleLine = true, modifier = Modifier.fillMaxWidth())
             OutlinedTextField(value = hy2Pin, onValueChange = { hy2Pin = it }, label = { Text("Cert SHA-256 Pin (64 hex, optional)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
@@ -1779,7 +1824,22 @@ private fun NodeEditorSheetContent(
             }
             OutlinedTextField(value = warpHost, onValueChange = { warpHost = it }, label = { Text("Endpoint Host / Anycast IP") }, singleLine = true, modifier = Modifier.fillMaxWidth())
             OutlinedTextField(value = warpPort, onValueChange = { warpPort = it }, label = { Text("Endpoint Port") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-            OutlinedTextField(value = password, onValueChange = { password = it }, label = { Text("Private Key (base64, optional for MASQUE)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+            OutlinedTextField(
+                value = password,
+                onValueChange = { password = it },
+                label = { Text("Private Key (base64, optional for MASQUE)") },
+                visualTransformation = if (showSecret) VisualTransformation.None else PasswordVisualTransformation(),
+                trailingIcon = {
+                    IconButton(onClick = { showSecret = !showSecret }) {
+                        Icon(
+                            imageVector = if (showSecret) Icons.Outlined.VisibilityOff else Icons.Outlined.Visibility,
+                            contentDescription = null,
+                        )
+                    }
+                },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth(),
+            )
             OutlinedTextField(value = warpPeerPub, onValueChange = { warpPeerPub = it }, label = { Text("Peer Public Key (base64)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
             OutlinedTextField(value = warpClientId, onValueChange = { warpClientId = it }, label = { Text("Client ID (base64)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
             OutlinedTextField(value = warpV4, onValueChange = { warpV4 = it }, label = { Text("Local IPv4 CIDR") }, singleLine = true, modifier = Modifier.fillMaxWidth())
@@ -1789,7 +1849,22 @@ private fun NodeEditorSheetContent(
             OutlinedTextField(value = ttPort, onValueChange = { ttPort = it }, label = { Text("Port") }, singleLine = true, modifier = Modifier.fillMaxWidth())
             OutlinedTextField(value = ttSni, onValueChange = { ttSni = it }, label = { Text("SNI") }, singleLine = true, modifier = Modifier.fillMaxWidth())
             OutlinedTextField(value = username, onValueChange = { username = it }, label = { Text("Username (optional)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-            OutlinedTextField(value = password, onValueChange = { password = it }, label = { Text("Password (optional)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+            OutlinedTextField(
+                value = password,
+                onValueChange = { password = it },
+                label = { Text("Password (optional)") },
+                visualTransformation = if (showSecret) VisualTransformation.None else PasswordVisualTransformation(),
+                trailingIcon = {
+                    IconButton(onClick = { showSecret = !showSecret }) {
+                        Icon(
+                            imageVector = if (showSecret) Icons.Outlined.VisibilityOff else Icons.Outlined.Visibility,
+                            contentDescription = null,
+                        )
+                    }
+                },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth(),
+            )
             FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 NodeKind.TrustTunnelProtocol.entries.forEach { p ->
                     QuietChip(label = p.name, selected = ttProto == p, onClick = { ttProto = p })
@@ -1800,14 +1875,44 @@ private fun NodeEditorSheetContent(
             OutlinedTextField(value = atHost, onValueChange = { atHost = it }, label = { Text("Host / IP") }, singleLine = true, modifier = Modifier.fillMaxWidth())
             OutlinedTextField(value = atPort, onValueChange = { atPort = it }, label = { Text("Port") }, singleLine = true, modifier = Modifier.fillMaxWidth())
             OutlinedTextField(value = atSni, onValueChange = { atSni = it }, label = { Text("SNI") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-            OutlinedTextField(value = password, onValueChange = { password = it }, label = { Text("Password (secret)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+            OutlinedTextField(
+                value = password,
+                onValueChange = { password = it },
+                label = { Text("Password (secret)") },
+                visualTransformation = if (showSecret) VisualTransformation.None else PasswordVisualTransformation(),
+                trailingIcon = {
+                    IconButton(onClick = { showSecret = !showSecret }) {
+                        Icon(
+                            imageVector = if (showSecret) Icons.Outlined.VisibilityOff else Icons.Outlined.Visibility,
+                            contentDescription = null,
+                        )
+                    }
+                },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth(),
+            )
             OutlinedTextField(value = atPad, onValueChange = { atPad = it }, label = { Text("Padding scheme (optional, e.g. 0=30-60)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
             QuietSwitchRow(title = "UDP relay (UoT)", checked = atUdp, onCheckedChange = { atUdp = it })
         } else if (type == NewNodeType.TURN_RELAY) {
             OutlinedTextField(value = turnHost, onValueChange = { turnHost = it }, label = { Text("TURN Host / IP") }, singleLine = true, modifier = Modifier.fillMaxWidth())
             OutlinedTextField(value = turnPort, onValueChange = { turnPort = it }, label = { Text("Port (3478 / 5349)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
             OutlinedTextField(value = username, onValueChange = { username = it }, label = { Text("Username") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-            OutlinedTextField(value = password, onValueChange = { password = it }, label = { Text("Password (secret)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+            OutlinedTextField(
+                value = password,
+                onValueChange = { password = it },
+                label = { Text("Password (secret)") },
+                visualTransformation = if (showSecret) VisualTransformation.None else PasswordVisualTransformation(),
+                trailingIcon = {
+                    IconButton(onClick = { showSecret = !showSecret }) {
+                        Icon(
+                            imageVector = if (showSecret) Icons.Outlined.VisibilityOff else Icons.Outlined.Visibility,
+                            contentDescription = null,
+                        )
+                    }
+                },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth(),
+            )
             OutlinedTextField(value = turnPeer, onValueChange = { turnPeer = it }, label = { Text("Peer Addr (ip:port)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
             OutlinedTextField(value = turnSni, onValueChange = { turnSni = it }, label = { Text("SNI (for TLS)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
             FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -1817,7 +1922,22 @@ private fun NodeEditorSheetContent(
             }
         } else if (type == NewNodeType.WEBRTC_SFU) {
             OutlinedTextField(value = sfuUrl, onValueChange = { sfuUrl = it }, label = { Text("Signaling URL (wss://...)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-            OutlinedTextField(value = password, onValueChange = { password = it }, label = { Text("Auth Token (optional)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+            OutlinedTextField(
+                value = password,
+                onValueChange = { password = it },
+                label = { Text("Auth Token (optional)") },
+                visualTransformation = if (showSecret) VisualTransformation.None else PasswordVisualTransformation(),
+                trailingIcon = {
+                    IconButton(onClick = { showSecret = !showSecret }) {
+                        Icon(
+                            imageVector = if (showSecret) Icons.Outlined.VisibilityOff else Icons.Outlined.Visibility,
+                            contentDescription = null,
+                        )
+                    }
+                },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth(),
+            )
             OutlinedTextField(value = sfuPubkey, onValueChange = { sfuPubkey = it }, label = { Text("Peer X25519 Pubkey (64 hex, optional)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
             OutlinedTextField(value = sfuPacing, onValueChange = { sfuPacing = it }, label = { Text("Frame pacing ms (0 = off)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
             FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -2234,7 +2354,7 @@ private fun NodeEditorSheetContent(
                             }
                             val salRef = if (hy2Salamander.isNotBlank()) "${id}_sal" else initHy2?.salamanderPasswordRef
                             if (hy2Salamander.isNotBlank() && salRef != null) secrets[salRef] = hy2Salamander.trim()
-                            NodeKind.Hysteria2(
+                            (initHy2 ?: NodeKind.Hysteria2(host = h, port = p, passwordRef = pwRef)).copy(
                                 host = h,
                                 port = p,
                                 portHopping = hy2PortHop.trim().ifEmpty { null },
@@ -2255,7 +2375,7 @@ private fun NodeEditorSheetContent(
                             }
                             val privRef = if (password.isNotBlank()) "${id}_priv" else initWarp?.privateKeyRef
                             if (password.isNotBlank() && privRef != null) secrets[privRef] = password.trim()
-                            NodeKind.Warp(
+                            (initWarp ?: NodeKind.Warp(endpointHost = h, endpointPort = p)).copy(
                                 mode = warpMode,
                                 endpointHost = h,
                                 endpointPort = p,
@@ -2265,7 +2385,6 @@ private fun NodeEditorSheetContent(
                                 localIpv4 = warpV4.trim().ifEmpty { null },
                                 localIpv6 = warpV6.trim().ifEmpty { null },
                                 allowIpv6 = allowIpv6,
-                                udpEnabled = true,
                             )
                         }
                         NewNodeType.TRUST_TUNNEL -> {
@@ -2275,7 +2394,7 @@ private fun NodeEditorSheetContent(
                                 validationError = "TrustTunnel requires host and valid port"
                                 return@Button
                             }
-                            NodeKind.TrustTunnel(
+                            (initTt ?: NodeKind.TrustTunnel(host = h, port = p)).copy(
                                 host = h,
                                 port = p,
                                 sni = ttSni.trim().ifEmpty { h },
@@ -2294,7 +2413,7 @@ private fun NodeEditorSheetContent(
                                 validationError = "AnyTLS requires host, valid port, and password"
                                 return@Button
                             }
-                            NodeKind.AnyTls(
+                            (initAnyTls ?: NodeKind.AnyTls(host = h, port = p, passwordRef = pwRef)).copy(
                                 host = h,
                                 port = p,
                                 sni = atSni.trim().ifEmpty { h },
@@ -2312,7 +2431,7 @@ private fun NodeEditorSheetContent(
                                 validationError = "VLESS requires host, valid port, and UUID"
                                 return@Button
                             }
-                            NodeKind.Vless(
+                            (initVless ?: NodeKind.Vless(host = h, port = p, uuidRef = uuidRef)).copy(
                                 host = h,
                                 port = p,
                                 uuidRef = uuidRef,
@@ -2320,7 +2439,6 @@ private fun NodeEditorSheetContent(
                                 xhttpMode = vlessXhttpMode,
                                 path = vlessPath.trim().ifEmpty { null },
                                 hostHeader = vlessHostHeader.trim().ifEmpty { null },
-                                tls = true,
                                 sni = vlessSni.trim().ifEmpty { h },
                                 fingerprint = vlessFp,
                                 sniPushOut = vlessSniPushOut,
@@ -2337,7 +2455,7 @@ private fun NodeEditorSheetContent(
                                 validationError = "XHTTP URL must start with https://"
                                 return@Button
                             }
-                            NodeKind.XhttpRelay(
+                            (initXhttp ?: NodeKind.XhttpRelay(url = u)).copy(
                                 url = u,
                                 downloadUrl = xhttpDownloadUrl.trim().ifEmpty { null },
                                 sniOverride = sniOverride.trim().ifEmpty { null },
@@ -2356,7 +2474,7 @@ private fun NodeEditorSheetContent(
                                 validationError = "XDRIVE templates must start with https://"
                                 return@Button
                             }
-                            NodeKind.XdriveRelay(
+                            (initXdrive ?: NodeKind.XdriveRelay(putUrlTemplate = p, getUrlTemplate = g)).copy(
                                 putUrlTemplate = p,
                                 getUrlTemplate = g,
                                 deleteUrlTemplate = xdriveDelTmpl.trim().ifEmpty { null },
@@ -2375,7 +2493,12 @@ private fun NodeEditorSheetContent(
                                 validationError = "W.A.T.E.R. requires upstream URL, module, signature, and pinned signer key"
                                 return@Button
                             }
-                            NodeKind.WasmTransport(
+                            (initWasm ?: NodeKind.WasmTransport(
+                                upstreamUrl = up,
+                                moduleBase64 = wasmModuleB64.trim(),
+                                signatureHex = wasmSigHex.trim(),
+                                trustedSignerPubkeysHex = keys,
+                            )).copy(
                                 upstreamUrl = up,
                                 moduleBase64 = wasmModuleB64.trim(),
                                 signatureHex = wasmSigHex.trim(),
@@ -2392,7 +2515,7 @@ private fun NodeEditorSheetContent(
                                 validationError = "ProxyPool source URL must start with https://"
                                 return@Button
                             }
-                            NodeKind.ProxyPool(
+                            (initPool ?: NodeKind.ProxyPool(sourceUrl = src)).copy(
                                 sourceUrl = src,
                                 poolKind = poolKind,
                                 workerUrl = poolWorkerUrl.trim().ifEmpty { null },
@@ -2410,7 +2533,11 @@ private fun NodeEditorSheetContent(
                                 validationError = "DNS Tunnel requires domain, resolver, and 64-hex X25519 pubkey"
                                 return@Button
                             }
-                            NodeKind.DnsTunnel(
+                            (initDnsTun ?: NodeKind.DnsTunnel(
+                                domain = dom,
+                                resolver = res,
+                                serverPubkeyHex = pk,
+                            )).copy(
                                 domain = dom,
                                 resolver = res,
                                 transport = dnsTunTransport,

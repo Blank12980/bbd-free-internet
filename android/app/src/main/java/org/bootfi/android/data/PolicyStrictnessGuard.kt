@@ -2,10 +2,13 @@ package org.bootfi.android.data
 
 import org.bootfi.android.model.AppRule
 import org.bootfi.android.model.AppRuleKind
+import org.bootfi.android.model.CaptivePortalPolicy
 import org.bootfi.android.model.DnsConfig
 import org.bootfi.android.model.DnsFallbackMode
+import org.bootfi.android.model.DomainRouteAction
 import org.bootfi.android.model.KillSwitchMode
 import org.bootfi.android.model.LanPolicy
+import org.bootfi.android.model.NodeKind
 import org.bootfi.android.model.ProfileConfig
 import org.bootfi.android.model.ProfileDifferenceItem
 import org.bootfi.android.model.ScopeConfig
@@ -97,7 +100,97 @@ object PolicyStrictnessGuard {
             )
         }
 
+        if (captivePortalRank(candidate.captivePortalPolicy) < captivePortalRank(baseline.captivePortalPolicy)) {
+            out += ProfileDifferenceItem(
+                section = "privacy",
+                fieldKey = "captive_portal_policy",
+                currentValue = baseline.captivePortalPolicy::class.simpleName.orEmpty(),
+                candidateValue = candidate.captivePortalPolicy::class.simpleName.orEmpty(),
+                affectsPrivacy = true,
+            )
+        }
+
+        for ((pkg, baseRule) in baseline.appRules) {
+            val baseDns = baseRule.dnsOverride ?: continue
+            val candDns = candidate.appRules[pkg]?.dnsOverride
+            if (candDns == null || dnsWeakened(candDns, baseDns)) {
+                out += ProfileDifferenceItem(
+                    section = "dns",
+                    fieldKey = "app_rules.$pkg.dns_override",
+                    currentValue = describeDns(baseDns),
+                    candidateValue = candDns?.let(::describeDns) ?: "none",
+                    affectsPrivacy = true,
+                )
+            }
+        }
+
+        val candProfilesById = candidate.domainProfiles.associateBy { it.id }
+        for (baseProf in baseline.domainProfiles) {
+            if (!baseProf.enabled) continue
+            val candProf = candProfilesById[baseProf.id] ?: continue
+            if (!candProf.enabled) continue
+            val candRulesById = candProf.rules.associateBy { it.id }
+            for (baseDr in baseProf.rules) {
+                if (baseDr.enabled && baseDr.action is DomainRouteAction.Block) {
+                    val candDr = candRulesById[baseDr.id]
+                    if (candDr != null && (!candDr.enabled || candDr.action !is DomainRouteAction.Block)) {
+                        out += ProfileDifferenceItem(
+                            section = "domain_profiles",
+                            fieldKey = "domain.${baseDr.id}",
+                            currentValue = "Block",
+                            candidateValue = if (!candDr.enabled) "Disabled" else candDr.action::class.simpleName.orEmpty(),
+                            affectsPrivacy = true,
+                        )
+                    }
+                }
+            }
+        }
+
+        val baseNodesById = baseline.nodes.associateBy { it.id }
+        for (candNode in candidate.nodes) {
+            val baseNode = baseNodesById[candNode.id] ?: continue
+            val basePlain = when (val k = baseNode.kind) {
+                is NodeKind.Socks5 -> k.allowInsecurePlaintextAuth
+                is NodeKind.HttpProxy -> k.allowInsecurePlaintextAuth
+                else -> false
+            }
+            val candPlain = when (val k = candNode.kind) {
+                is NodeKind.Socks5 -> k.allowInsecurePlaintextAuth
+                is NodeKind.HttpProxy -> k.allowInsecurePlaintextAuth
+                else -> false
+            }
+            if (!basePlain && candPlain) {
+                out += ProfileDifferenceItem(
+                    section = "nodes",
+                    fieldKey = "nodes.${candNode.id}.allow_insecure_plaintext_auth",
+                    currentValue = "false",
+                    candidateValue = "true",
+                    affectsPrivacy = true,
+                )
+            }
+            val baseHy2Insecure = (baseNode.kind as? NodeKind.Hysteria2)?.let {
+                it.insecure && it.pinSha256Hex.isNullOrBlank()
+            } ?: false
+            val candHy2Insecure = (candNode.kind as? NodeKind.Hysteria2)?.let {
+                it.insecure && it.pinSha256Hex.isNullOrBlank()
+            } ?: false
+            if (!baseHy2Insecure && candHy2Insecure) {
+                out += ProfileDifferenceItem(
+                    section = "nodes",
+                    fieldKey = "nodes.${candNode.id}.insecure",
+                    currentValue = "false",
+                    candidateValue = "true",
+                    affectsPrivacy = true,
+                )
+            }
+        }
+
         return out
+    }
+
+    private fun captivePortalRank(policy: CaptivePortalPolicy): Int = when (policy) {
+        CaptivePortalPolicy.BlockUntilUserAction -> 1
+        is CaptivePortalPolicy.TemporaryBypass -> 0
     }
 
     fun hasAnyRelaxation(candidate: ProfileConfig, baseline: ProfileConfig): Boolean =
