@@ -40,6 +40,22 @@ object BootfiErrorTranslator {
                     val ratio = text.removePrefix("partial:").trim()
                     "Partial access ($ratio services)"
                 }
+                text == "no_selected_targets" ->
+                    "No eligible targets for check (rate-limited or none configured)"
+                text == "policy_apply_failed" ->
+                    "Could not apply settings; previous configuration kept"
+                text == "diagnostics_busy" ->
+                    "Another diagnostic check is already running"
+                text.startsWith("HTTP proxy auth error") || text.contains("407") ->
+                    "Proxy sign-in requested (HTTP 407)"
+                text == "HTTP 429" || text.startsWith("HTTP 429 ") ->
+                    "Service rate-limited requests (HTTP 429)"
+                text == "HTTP 401" || text.startsWith("HTTP 401 ") ->
+                    "Authentication requested (HTTP 401)"
+                text == "HTTP 403" || text.startsWith("HTTP 403 ") ->
+                    "Access denied (HTTP 403)"
+                text.startsWith("HTTP 5") && !text.contains("GitHub", ignoreCase = true) && !text.contains("downloading", ignoreCase = true) ->
+                    "Service returned an error ($text)"
                 else -> text
             }
         }
@@ -92,13 +108,47 @@ object BootfiErrorTranslator {
             text == "Failed to check GitHub Releases" -> "Не удалось проверить обновления на GitHub"
             text == "Download failed" -> "Сбой загрузки файла обновления"
             text.startsWith("HTTP ") -> {
+                val isGitHub = text.contains("GitHub", ignoreCase = true) ||
+                    text.contains("downloading", ignoreCase = true)
                 when {
-                    text.contains("403") || text.contains("429") ->
+                    isGitHub && (text.contains("403") || text.contains("429")) ->
                         "Ограничение запросов GitHub (лимит API), попробуйте позже"
-                    text.contains("404") -> "Релиз или файл обновления не найден (HTTP 404)"
-                    else -> "Ошибка сервера GitHub (${text.substringBefore("from").substringBefore("downloading").trim()})"
+                    isGitHub && text.contains("404") ->
+                        "Релиз или файл обновления не найден (HTTP 404)"
+                    isGitHub ->
+                        "Ошибка сервера GitHub (${text.substringBefore("from").substringBefore("downloading").trim()})"
+                    text.contains("429") ->
+                        "Сервис ограничил частоту запросов (HTTP 429)"
+                    text.contains("407") || text.contains("proxy auth", ignoreCase = true) ->
+                        "Прокси запрашивает вход (HTTP 407)"
+                    text.contains("401") ->
+                        "Требуется авторизация (HTTP 401)"
+                    text.contains("403") ->
+                        "Доступ отклонён (HTTP 403)"
+                    text.startsWith("HTTP 5") ->
+                        "Сервис вернул ошибку ($text)"
+                    else ->
+                        "Ответ сервиса: $text"
                 }
             }
+            text.startsWith("Unexpected HTTP status") -> {
+                val code = text.removePrefix("Unexpected HTTP status").trim()
+                "Неожиданный код ответа HTTP ($code)"
+            }
+            text == "Truncated or missing HTTP response headers" ->
+                "Ответ оборвался до завершения заголовков HTTP"
+            text.startsWith("Incomplete HTTP body") -> {
+                val tail = text.removePrefix("Incomplete HTTP body").trim()
+                "Неполное тело ответа HTTP $tail".trim()
+            }
+            text == "Redirect to a possible block page" ->
+                "Перенаправление на возможную страницу блокировки"
+            text == "no_selected_targets" ->
+                "Нет доступных целей для проверки (лимит сервера или пустое правило)"
+            text == "policy_apply_failed" ->
+                "Не удалось применить настройки; сохранён предыдущий вариант"
+            text == "diagnostics_busy" ->
+                "Уже выполняется другая проверка"
             text.startsWith("No APK asset published") -> "В выбранном релизе отсутствует APK-файл"
             text.startsWith("Missing SHA256SUMS.txt") -> "В релизе отсутствует файл контрольных сумм SHA256SUMS.txt"
             text.startsWith("No SHA-256 entry for") -> "В SHA256SUMS.txt не найдена контрольная сумма APK"

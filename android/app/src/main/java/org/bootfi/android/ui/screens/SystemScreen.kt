@@ -2460,7 +2460,13 @@ private fun AvailabilityTargetRow(
         ServiceCheckStatus.GEO_BLOCKED -> "geo_block" to SemanticTone.WARNING
         ServiceCheckStatus.WAF_BLOCKED -> "waf_block" to SemanticTone.WARNING
         ServiceCheckStatus.BOTH_PATH_AND_GEO_BLOCKED -> "dpi+geo" to SemanticTone.BLOCKED
-        ServiceCheckStatus.SERVICE_UNAVAILABLE -> stringResource(R.string.avail_status_outage) to SemanticTone.WARNING
+        ServiceCheckStatus.SERVICE_UNAVAILABLE -> when (target.httpStatus) {
+            429 -> stringResource(R.string.tune_rate)
+            407 -> stringResource(R.string.tune_proxy_auth)
+            401 -> stringResource(R.string.tune_auth)
+            in 400..499 -> stringResource(R.string.tune_denied)
+            else -> stringResource(R.string.avail_status_outage)
+        } to SemanticTone.WARNING
         ServiceCheckStatus.NETWORK_OFFLINE -> stringResource(R.string.avail_status_offline) to SemanticTone.NEUTRAL
     }
 
@@ -2477,6 +2483,9 @@ private fun AvailabilityTargetRow(
         }
         target.httpStatus?.let { code ->
             add(if (target.httpDpiRedirect) "HTTP $code!" else "HTTP $code")
+        }
+        target.retryAfter?.takeIf { it.isNotBlank() }?.let { ra ->
+            add("Retry-After: $ra")
         }
         target.bodyProbeKb?.let { kb -> add("${kb}KB") }
         for (probe in target.quicProbes) {

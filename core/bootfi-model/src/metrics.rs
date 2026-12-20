@@ -28,6 +28,7 @@ pub enum EngineEventKind {
         action: DecisionAction,
         reason: DecisionReason,
     },
+    ServiceHealthChanged,
     NodeHealthChanged {
         node_id: NodeId,
         health: NodeHealthState,
@@ -113,6 +114,9 @@ pub struct DnsRuntimeStatus {
 /// Observed runtime health for a single classified service category (`youtube`, `telegram`, `discord`, `whatsapp`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ServiceRuntimeHealth {
+    /// Useful data delivered by a reserve, separate from primary-path successes.
+    #[serde(default)]
+    pub fallback_success_count: u64,
     #[serde(default)]
     pub success_count: u64,
     #[serde(default)]

@@ -162,6 +162,7 @@ data class NetworkKnowledgeEntryV2(
     @SerialName("resolved_service_strategies") val resolvedServiceStrategies: Map<String, ResolvedDomainStrategy> = emptyMap(),
     @SerialName("working_smart_dns") val workingSmartDns: List<String> = emptyList(),
     val confidence: NetworkConfidence = NetworkConfidence.SIMILAR_HYPOTHESIS,
+    @SerialName("tuning_context") val tuningContext: String? = null,
 )
 
 @Serializable

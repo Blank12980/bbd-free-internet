@@ -35,6 +35,14 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import org.bootfi.android.ui.components.serviceLabel
+import org.bootfi.android.ui.components.serviceMessage
+import org.bootfi.android.ui.components.serviceTone
+import org.bootfi.android.model.DomainRouteAction
+import org.bootfi.android.service.ProbeLimits
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.repeatOnLifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -50,6 +58,8 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -100,6 +110,7 @@ fun HomeScreen(
     onProbeAllNodes: () -> Unit,
     onRetryNetworkCheck: () -> Unit,
     onRetuneStrategiesNow: () -> Unit,
+    onCheckService: (String, String?) -> Unit,
     onCancelAutoTune: () -> Unit,
     onRestoreAutonomousMode: () -> Unit,
     onNavigateApps: () -> Unit,
@@ -368,6 +379,7 @@ fun HomeScreen(
                     HomeAutoTuneSection(
                         state = state,
                         onRetuneStrategiesNow = onRetuneStrategiesNow,
+                        onCheckService = onCheckService,
                         onCancelAutoTune = onCancelAutoTune,
                         onRestoreAutonomousMode = onRestoreAutonomousMode,
                         onNavigateNetworkSettings = onNavigateNetworkSettings,
@@ -578,7 +590,8 @@ fun HomeScreen(
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun HomeAutoTuneSection(
+internal fun HomeAutoTuneSection(
+    onCheckService: (String, String?) -> Unit,
     state: MainUiState,
     onRetuneStrategiesNow: () -> Unit,
     onCancelAutoTune: () -> Unit,
@@ -592,7 +605,7 @@ private fun HomeAutoTuneSection(
     val colors = LocalBootfiColors.current
     val auto = state.service.autoTune
     val isManual = state.strategyControlMode == StrategyControlMode.MANUAL
-    var sheetBadge by remember { mutableStateOf<AutoTuneServiceBadge?>(null) }
+    var sheetKey by remember { mutableStateOf<Pair<String?, String>?>(null) }
 
     val transportLabel = when (state.service.networkState.transport.lowercase()) {
         "wifi" -> stringResource(R.string.net_transport_wifi)
@@ -604,10 +617,6 @@ private fun HomeAutoTuneSection(
         .sortedBy { it.priority }
         .firstOrNull { it.enabled && it.kind is NodeKind.LocalCompat }
         ?.kind as? NodeKind.LocalCompat
-    val activeStrategyName = (auto.activeGlobalMode.takeIf { auto.services.isNotEmpty() }
-        ?: primaryCompat?.desyncMode
-        ?: TcpDesyncMode.AUTO).name
-
     val services: List<AutoTuneServiceBadge> = if (auto.services.isNotEmpty()) {
         auto.services
     } else {
@@ -617,49 +626,72 @@ private fun HomeAutoTuneSection(
             profile = state.profile,
         )
     }
-    val allServicesIpBlocked = services.isNotEmpty() && services.all { it.status == "ip_block" }
-
-    val isProbingNow = auto.phase == AutoTunePhase.PROBING || state.availabilityDiagRunning != null
-    val effectivePhase = when {
-        isManual -> AutoTunePhase.MANUAL_OVERRIDE
-        isProbingNow -> AutoTunePhase.PROBING
-        else -> auto.phase
+    val sheetBadge = services.firstOrNull { sheetKey == (it.profileId to it.category) }
+    val retryBadge = services.firstOrNull { it.category == auto.retryService && it.profileId == auto.retryProfile }
+    val retryName = retryBadge?.let { serviceLabel(it, auto.retryRole) }
+    val isProbingNow = auto.phase == AutoTunePhase.PROBING || state.availabilityDiagRunning != null || auto.pendingApply
+    val deadline = auto.retryDeadlineMonoMs
+    val portal = state.service.networkState.captivePortal
+    val waiting = !isProbingNow && deadline != null
+    val paused = auto.pauseReason in setOf("user", "reverted", "revert_failed")
+    val context = LocalContext.current
+    val (badgeLabel, badgeTone) = when {
+        isProbingNow -> R.string.autotune_badge_probing to SemanticTone.DIRECT
+        isManual -> R.string.autotune_badge_manual to SemanticTone.NEUTRAL
+        paused -> R.string.tune_pause to SemanticTone.NEUTRAL
+        waiting -> R.string.autotune_badge_retry to SemanticTone.WARNING
+        portal || auto.phase == AutoTunePhase.OFFLINE -> R.string.autotune_badge_offline to SemanticTone.WARNING
+        auto.phase == AutoTunePhase.PARTIAL || services.any { it.runtimeDegraded } ->
+            R.string.autotune_badge_partial to SemanticTone.WARNING
+        auto.phase == AutoTunePhase.APPLIED -> R.string.autotune_badge_auto to SemanticTone.PROTECTED
+        else -> R.string.autotune_badge_auto to SemanticTone.NEUTRAL
     }
-    val (badgeLabel, badgeTone) = when (effectivePhase) {
-        AutoTunePhase.MANUAL_OVERRIDE -> stringResource(R.string.autotune_badge_manual) to SemanticTone.WARNING
-        AutoTunePhase.PROBING -> stringResource(R.string.autotune_badge_probing) to SemanticTone.DIRECT
-        AutoTunePhase.APPLIED, AutoTunePhase.RESTORED_CACHE -> stringResource(R.string.autotune_badge_auto) to SemanticTone.PROTECTED
-        AutoTunePhase.PARTIAL -> if (allServicesIpBlocked) {
-            stringResource(R.string.autotune_badge_ip_block) to SemanticTone.BLOCKED
-        } else {
-            stringResource(R.string.autotune_badge_partial) to SemanticTone.WARNING
+    val nonConfirmed = services.filter { !it.confirmed || it.runtimeDegraded }
+    val singleCauseHeadline = if (auto.phase == AutoTunePhase.PARTIAL && auto.retryHttpCode == null && nonConfirmed.isNotEmpty()) {
+        when {
+            nonConfirmed.all { it.status == "proxy_auth" } -> R.string.tune_proxy_auth
+            nonConfirmed.all { it.status == "auth" } -> R.string.tune_auth
+            nonConfirmed.all { it.status == "denied" } -> R.string.tune_denied
+            nonConfirmed.all { it.status == "rate_limit" } -> R.string.tune_rate
+            nonConfirmed.all { it.status == "outage" } -> R.string.tune_server
+            nonConfirmed.all { it.status == "mitm" } -> R.string.tune_cert
+            else -> null
         }
-        AutoTunePhase.DEGRADED_RETRY -> stringResource(R.string.autotune_badge_retry) to SemanticTone.WARNING
-        AutoTunePhase.OFFLINE -> stringResource(R.string.autotune_badge_offline) to SemanticTone.BLOCKED
-        else -> stringResource(R.string.autotune_badge_auto) to SemanticTone.NEUTRAL
-    }
-    val headline = when (effectivePhase) {
-        AutoTunePhase.MANUAL_OVERRIDE -> stringResource(R.string.autotune_phase_manual)
-        AutoTunePhase.PROBING -> stringResource(R.string.autotune_phase_probing_fmt, transportLabel)
-        AutoTunePhase.APPLIED -> stringResource(R.string.autotune_phase_applied_fmt, transportLabel, activeStrategyName)
-        AutoTunePhase.PARTIAL -> if (allServicesIpBlocked) {
-            stringResource(R.string.autotune_phase_ip_block_fmt, transportLabel)
-        } else {
-            stringResource(R.string.autotune_phase_partial_fmt, transportLabel, activeStrategyName)
-        }
-        AutoTunePhase.RESTORED_CACHE -> stringResource(R.string.autotune_phase_cached_fmt, transportLabel, activeStrategyName)
-        AutoTunePhase.DEGRADED_RETRY -> stringResource(R.string.autotune_phase_degraded_fmt, transportLabel)
-        AutoTunePhase.OFFLINE -> stringResource(R.string.autotune_phase_offline)
-        AutoTunePhase.EXTERNAL_PROXY -> stringResource(R.string.autotune_phase_external, transportLabel)
-        AutoTunePhase.IDLE -> if (
-            state.service.runState == VpnRunState.RUNNING ||
-            state.service.runState == VpnRunState.DEGRADED_BLOCKING ||
-            state.service.runState == VpnRunState.RECONFIGURING
-        ) {
-            stringResource(R.string.autotune_phase_idle_running, transportLabel)
-        } else {
-            stringResource(R.string.autotune_phase_idle, transportLabel)
-        }
+    } else null
+    val headline = when {
+        portal -> stringResource(R.string.tune_portal)
+        auto.pendingApply -> stringResource(R.string.tune_apply)
+        auto.pauseReason == "network" -> stringResource(R.string.tune_new_network)
+        isProbingNow && retryName != null -> stringResource(R.string.tune_service_retry, retryName)
+        isProbingNow -> stringResource(R.string.tune_checking)
+        auto.pauseReason == "revert_failed" || auto.currentStage == "policy_apply_failed" ->
+            stringResource(R.string.tune_failed_apply)
+        auto.pauseReason == "reverted" -> stringResource(R.string.tune_reverted)
+        paused -> stringResource(R.string.tune_paused)
+        auto.pauseReason == "budget" -> stringResource(R.string.tune_budget)
+        auto.pauseReason == "power" -> stringResource(R.string.tune_power)
+        auto.pauseReason == "disabled" -> stringResource(R.string.tune_background)
+        auto.currentStage == "no_selected_targets" -> stringResource(R.string.tune_limit_later)
+        auto.pauseReason == "demand" -> stringResource(R.string.tune_demand)
+        auto.pauseReason == "exhausted" -> stringResource(R.string.tune_exhausted)
+        auto.retryHttpCode == 429 -> stringResource(R.string.tune_rate)
+        auto.retryHttpCode in 500..599 -> stringResource(R.string.tune_server)
+        waiting && retryName != null -> retryName + " · " + stringResource(R.string.tune_problem)
+        waiting -> stringResource(R.string.tune_wait_retry)
+        isManual -> stringResource(R.string.autotune_phase_manual)
+        auto.currentStage == "rollback" -> stringResource(R.string.tune_rollback)
+        auto.phase == AutoTunePhase.OFFLINE -> stringResource(R.string.tune_wait_network)
+        auto.phase == AutoTunePhase.EXTERNAL_PROXY -> stringResource(R.string.autotune_phase_external, transportLabel)
+        auto.phase == AutoTunePhase.RESTORED_CACHE -> stringResource(R.string.tune_cached)
+        singleCauseHeadline != null -> stringResource(singleCauseHeadline)
+        auto.lastReport?.summary?.whitelistActive == true && auto.phase == AutoTunePhase.PARTIAL ->
+            stringResource(R.string.tune_restricted)
+        auto.phase == AutoTunePhase.PARTIAL -> stringResource(R.string.tune_partial)
+        auto.phase == AutoTunePhase.APPLIED -> stringResource(R.string.tune_checked)
+        auto.phase == AutoTunePhase.IDLE && auto.currentStage.isNotBlank() && auto.currentStage != "cancelled" ->
+            stringResource(R.string.tune_incomplete)
+        state.service.sessionId != null -> stringResource(R.string.autotune_phase_idle_running, transportLabel)
+        else -> stringResource(R.string.autotune_phase_idle, transportLabel)
     }
 
     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -731,14 +763,34 @@ private fun HomeAutoTuneSection(
                     text = headline,
                     style = MaterialTheme.typography.bodyMedium,
                     color = colors.fg,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f, fill = false),
+                    modifier = Modifier.weight(1f, fill = false).semantics { liveRegion = LiveRegionMode.Polite },
                 )
             }
-            InlineStatusTag(text = badgeLabel, tone = badgeTone)
+            InlineStatusTag(text = stringResource(badgeLabel), tone = badgeTone)
         }
 
+        if (waiting) {
+            val lifecycle = LocalLifecycleOwner.current.lifecycle
+            var now by remember(deadline) { mutableLongStateOf(android.os.SystemClock.elapsedRealtime()) }
+            LaunchedEffect(deadline, lifecycle) {
+                lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+                    do {
+                        now = android.os.SystemClock.elapsedRealtime()
+                        if (now < deadline) delay(minOf(1_000L, deadline - now))
+                    } while (now < deadline)
+                }
+            }
+            val seconds = (deadline - now + 999L).coerceAtLeast(0L) / 1_000L
+            val remaining = if (seconds >= 60) android.text.format.DateUtils.formatElapsedTime(seconds)
+                else stringResource(R.string.tune_probe_seconds, seconds)
+            val caption = when {
+                seconds <= 0 -> stringResource(R.string.tune_pending)
+                auto.retryAttempt > 0 -> stringResource(R.string.tune_attempt, auto.retryAttempt, auto.retryLimit, remaining)
+                else -> stringResource(R.string.tune_retry, remaining)
+            }
+            Text(listOfNotNull(retryName?.takeIf { auto.retryHttpCode != null }, caption).joinToString(" · "),
+                color = colors.fgMuted, style = MaterialTheme.typography.bodyMedium)
+        }
         if (isProbingNow) {
             val stageLabel = when (auto.currentStage) {
                 "doh" -> stringResource(R.string.autotune_stage_doh)
@@ -748,7 +800,7 @@ private fun HomeAutoTuneSection(
                 "verify_only" -> stringResource(R.string.autotune_stage_verify)
                 "external_nodes", "proxy_relay" -> stringResource(R.string.autotune_stage_external_nodes)
                 "cf_proxy" -> stringResource(R.string.autotune_stage_cf_proxy)
-                "done" -> stringResource(R.string.autotune_stage_done)
+                "done" -> stringResource(R.string.tune_checking)
                 "cancelled" -> stringResource(R.string.autotune_stage_cancelled)
                 else -> stringResource(R.string.autotune_stage_direct)
             }
@@ -792,58 +844,10 @@ private fun HomeAutoTuneSection(
             verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
             services.forEach { svc ->
-                val svcOutage = svc.status == "outage" || svc.rootCause == BlockRootCause.SERVICE_OUTAGE
-                val svcBlocked = !svcOutage && (
-                    svc.status.contains("block") ||
-                        svc.status.startsWith("dpi_") ||
-                        svc.status == "dns_poison" ||
-                        svc.status == "mitm" ||
-                        svc.status == "offline"
-                    )
-                val svcRuntimeDegraded = !svc.isProbing && !svcOutage && !svcBlocked && svc.runtimeDegraded
-                val svcPassing = !svc.isProbing && !svcOutage && !svcBlocked && !svcRuntimeDegraded && (
-                    svc.status == "ok" ||
-                        svc.status == "ws" ||
-                        svc.status == "proxy" ||
-                        svc.status == "wss_relay" ||
-                        svc.strategy != null ||
-                        (svc.status != "probing" && svc.status != "cancelled")
-                    )
-                val svcTone = when {
-                    svc.isProbing -> SemanticTone.DIRECT
-                    svcOutage || svcRuntimeDegraded -> SemanticTone.WARNING
-                    svcBlocked -> SemanticTone.BLOCKED
-                    svcPassing -> SemanticTone.PROTECTED
-                    else -> SemanticTone.NEUTRAL
-                }
-                val isSelected = sheetBadge?.category == svc.category
-                val causeSuffix = svc.rootCause
-                    ?.takeIf { it != BlockRootCause.NONE }
-                    ?.let { cause ->
-                        when (cause) {
-                            BlockRootCause.NONE -> ""
-                            BlockRootCause.DNS_POISONED -> " · dns"
-                            BlockRootCause.PATH_DPI_TLS -> " · dpi"
-                            BlockRootCause.PATH_DPI_16K_THROTTLE -> " · 16k"
-                            BlockRootCause.PATH_IP_BLOCKED -> " · ip"
-                            BlockRootCause.PATH_CERT_MITM -> " · mitm"
-                            BlockRootCause.SERVICE_GEO_BLOCKED -> " · geo"
-                            BlockRootCause.SERVICE_WAF_CHALLENGE -> " · waf"
-                            BlockRootCause.BOTH_PATH_AND_SERVICE -> " · dpi+geo"
-                            BlockRootCause.SERVICE_OUTAGE -> " · 5xx"
-                            BlockRootCause.NETWORK_OFFLINE -> " · offline"
-                        }
-                    }
-                    .orEmpty()
-                val chipText = when {
-                    svc.isProbing -> "${svc.label}: ${stringResource(R.string.autotune_svc_probing)}"
-                    svcRuntimeDegraded -> "${svc.label} ⚠ ${stringResource(R.string.autotune_badge_runtime_degraded)}"
-                    svcOutage -> "${svc.label} ! ${stringResource(R.string.avail_status_outage)}"
-                    svc.rttMs != null && svcPassing -> "${svc.label} ✓ ${svc.status} · ${svc.rttMs}ms"
-                    svcPassing && svc.status != "auto" && svc.status != "ws+auto" -> "${svc.label} ✓ ${svc.status}"
-                    svcBlocked -> "${svc.label} ✗ ${svc.status}$causeSuffix"
-                    else -> "${svc.label}: ${svc.status}"
-                }
+                val svcRuntimeDegraded = svc.runtimeDegraded
+                val svcTone = serviceTone(svc)
+                val isSelected = sheetBadge == svc
+                val chipText = serviceLabel(svc) + " · " + serviceMessage(svc)
                 Row(
                     modifier = Modifier
                         .heightIn(min = 38.dp)
@@ -865,7 +869,7 @@ private fun HomeAutoTuneSection(
                             RoundedCornerShape(8.dp),
                         )
                         .clickable {
-                            sheetBadge = svc
+                            sheetKey = svc.profileId to svc.category
                         }
                         .padding(horizontal = 9.dp, vertical = 6.dp),
                     horizontalArrangement = Arrangement.spacedBy(5.dp),
@@ -890,14 +894,37 @@ private fun HomeAutoTuneSection(
         }
 
         sheetBadge?.let { activeBadge ->
+            val matchingRule = state.profile.domainProfiles
+                .firstOrNull { it.id == activeBadge.profileId }
+                ?.rules
+                ?.firstOrNull { it.id == activeBadge.category }
+            val routeLabel = when (val action = matchingRule?.action) {
+                is DomainRouteAction.Node -> state.profile.nodes.firstOrNull { it.id == action.nodeId }?.name ?: action.nodeId
+                is DomainRouteAction.Direct -> "direct"
+                is DomainRouteAction.Block -> "block"
+                is DomainRouteAction.DpiDesync -> action.mode.name.lowercase()
+                is DomainRouteAction.SmartDns -> "smart_dns"
+                else -> (auto.activeCategoryModes[activeBadge.category] ?: primaryCompat?.desyncMode ?: TcpDesyncMode.AUTO).name.lowercase()
+            }
+            val probeHosts = matchingRule?.probes?.map { it.host }.orEmpty()
+            val reportHosts = (auto.lastReport ?: state.availabilityDiagReport)?.targets.orEmpty()
+                .filter { (it.serviceId ?: it.category) == activeBadge.category && (it.profileId == null || it.profileId == activeBadge.profileId) }
+                .map { it.host }
+            val hostLimited = ProbeLimits.shared.hasActiveDeadline(
+                (probeHosts + reportHosts).distinct(),
+                android.os.SystemClock.elapsedRealtime(),
+            )
             ServiceDetailSheet(
                 badge = activeBadge,
-                configuredMode = primaryCompat?.desyncMode ?: TcpDesyncMode.AUTO,
+                configuredMode = auto.activeCategoryModes[activeBadge.category] ?: primaryCompat?.desyncMode ?: TcpDesyncMode.AUTO,
+                configuredRouteLabel = routeLabel,
                 lastReport = auto.lastReport ?: state.availabilityDiagReport,
                 lastUpdatedMs = auto.lastUpdatedMs,
-                onRunCheckOnce = onRetuneStrategiesNow,
+                onRunCheckOnce = { onCheckService(activeBadge.role ?: activeBadge.category, activeBadge.profileId) },
+                checkEnabled = !isProbingNow && !portal && !hostLimited &&
+                    !(waiting && auto.retryHttpCode == 429 && retryBadge == activeBadge),
                 onOpenNetworkSettings = onNavigateNetworkSettings,
-                onDismiss = { sheetBadge = null },
+                onDismiss = { sheetKey = null },
             )
         }
 
@@ -931,19 +958,8 @@ private fun HomeAutoTuneSection(
             }
         }
 
-        if (!isProbingNow && allServicesIpBlocked) {
-            val canOneTapCf = !state.privacyConsents.allowExternalCfProxyRelay
-            QuietAlertStrip(
-                title = stringResource(R.string.home_all_ip_block_title),
-                body = stringResource(R.string.home_all_ip_block_body),
-                tone = SemanticTone.BLOCKED,
-                actionLabel = stringResource(
-                    if (canOneTapCf) R.string.home_cf_proxy_enable_action else R.string.home_tg_ip_block_action,
-                ),
-                onAction = if (canOneTapCf) onEnableCfProxyAndRetune else onNavigateNetworkSettings,
-            )
-        } else if (!isProbingNow &&
-            services.any { it.category == "telegram" && it.status == "ip_block" } &&
+        if (!isProbingNow &&
+            services.any { it.category == "telegram" && it.rootCause == BlockRootCause.PATH_IP_BLOCKED } &&
             primaryCompat?.telegramWsRelayUrl.isNullOrBlank()
         ) {
             val canOneTapCf = !state.privacyConsents.allowExternalCfProxyRelay
@@ -958,45 +974,39 @@ private fun HomeAutoTuneSection(
             )
         }
 
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            if (isProbingNow) {
-                val stopCheckDesc = stringResource(R.string.autotune_action_stop)
-                TextButton(
-                    onClick = onCancelAutoTune,
-                    modifier = Modifier
-                        .heightIn(min = 44.dp)
-                        .semantics { contentDescription = stopCheckDesc },
-                ) {
-                    Text(stopCheckDesc, color = colors.errFg)
+        FlowRow(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            when {
+                portal -> TextButton(onClick = {
+                    runCatching {
+                        val intent = Intent(Settings.ACTION_WIFI_SETTINGS).apply {
+                            if (context !is android.app.Activity) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        }
+                        context.startActivity(intent)
+                    }
+                }) { Text(stringResource(R.string.tune_sign_in)) }
+                isProbingNow -> TextButton(onClick = onCancelAutoTune) { Text(stringResource(R.string.autotune_action_stop)) }
+                isManual -> TextButton(onClick = onRestoreAutonomousMode) {
+                    Text(stringResource(R.string.autotune_action_restore_auto))
                 }
-            } else if (isManual) {
-                TextButton(
-                    onClick = onRestoreAutonomousMode,
-                    modifier = Modifier.heightIn(min = 44.dp),
-                ) {
-                    Text(stringResource(R.string.autotune_action_restore_auto), color = colors.accentFg)
-                }
-            } else {
-                TextButton(
-                    onClick = onRetuneStrategiesNow,
-                    modifier = Modifier.heightIn(min = 44.dp),
-                ) {
-                    Text(stringResource(R.string.autotune_action_retune), color = colors.accentFg)
+                else -> {
+                    if (!waiting || auto.retryHttpCode == null) {
+                        TextButton(onClick = {
+                            val role = auto.retryRole
+                            if (role != null && (waiting || paused)) onCheckService(role, auto.retryProfile)
+                            else onRetuneStrategiesNow()
+                        }) {
+                            Text(stringResource(when {
+                                paused -> R.string.tune_resume
+                                waiting -> R.string.tune_try
+                                else -> R.string.tune_all
+                            }))
+                        }
+                    }
+                    if (waiting) TextButton(onClick = onCancelAutoTune) { Text(stringResource(R.string.tune_pause)) }
                 }
             }
-            TextButton(
-                onClick = onNavigateNetworkSettings,
-                modifier = Modifier.heightIn(min = 44.dp),
-            ) {
+            TextButton(onClick = onNavigateNetworkSettings) {
                 Text(stringResource(R.string.autotune_action_configure), color = colors.fgMuted)
-            }
-            Spacer(Modifier.weight(1f))
-            auto.lastRunElapsedMs?.let { ms ->
-                Text("${ms}ms", style = BootfiMonoStyle, color = colors.fgMuted)
             }
         }
     }

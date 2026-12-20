@@ -30,11 +30,13 @@ class ServiceController(private val context: Context) {
         }
     }
 
-    fun triggerAutoTuneNow() {
+    fun triggerAutoTuneNow(role: String? = null, pack: String? = null) {
         if (BootfiVpnService.globalState.value.sessionId != null) {
             context.startService(
                 Intent(context, BootfiVpnService::class.java)
-                    .setAction(BootfiVpnService.ACTION_AUTOTUNE_NOW),
+                    .setAction(BootfiVpnService.ACTION_AUTOTUNE_NOW)
+                    .putExtra(BootfiVpnService.EXTRA_ROLE, role)
+                    .putExtra(BootfiVpnService.EXTRA_PACK, pack),
             )
         }
     }

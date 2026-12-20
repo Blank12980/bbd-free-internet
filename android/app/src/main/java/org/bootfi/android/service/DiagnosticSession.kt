@@ -1,0 +1,48 @@
+package org.bootfi.android.service
+
+import android.os.SystemClock
+import kotlinx.serialization.encodeToString
+import org.bootfi.android.data.BootfiJson
+import org.bootfi.android.model.AvailabilityDiagReportDto
+import org.bootfi.android.model.AvailabilityDiagRequestDto
+import org.bootfi.android.nativebridge.NativeCallbacks
+import org.bootfi.android.nativebridge.NativeEngine
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.locks.ReentrantLock
+
+/** The JNI cancellation handle is process-wide. Serialize callers on their IO workers. */
+internal class DiagnosticSession {
+    fun cancel() = synchronized(ownership) {
+        if (active === this) NativeEngine.nativeCancelDiagnostics()
+    }
+
+    fun run(
+        request: AvailabilityDiagRequestDto,
+        secrets: String,
+        callbacks: NativeCallbacks,
+        current: () -> Boolean,
+    ): String {
+        fun stopped(reason: String) = BootfiJson.encodeToString(AvailabilityDiagReportDto(mode = request.mode, error = reason))
+        if (!gate.tryLock(10, TimeUnit.SECONDS)) return stopped("diagnostics_busy")
+        try {
+            if (!current()) return stopped("cancelled")
+            val selected = ProbeLimits.shared.select(request, null, SystemClock.elapsedRealtime())
+                ?: return stopped("no_selected_targets")
+            synchronized(ownership) { active = this }
+            if (!current()) return stopped("cancelled")
+            val raw = NativeEngine.nativeRunDiagnosticsWithSecrets(BootfiJson.encodeToString(selected), secrets, callbacks)
+            val report = BootfiJson.decodeFromString<AvailabilityDiagReportDto>(raw)
+            ProbeLimits.shared.observe(report, SystemClock.elapsedRealtime(), System.currentTimeMillis())
+            return raw
+        } finally {
+            synchronized(ownership) { active = null }
+            gate.unlock()
+        }
+    }
+
+    companion object {
+        private val gate = ReentrantLock(true)
+        private val ownership = Any()
+        private var active: DiagnosticSession? = null
+    }
+}

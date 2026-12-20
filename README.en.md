@@ -22,6 +22,10 @@
 
 ### What AutoTune checks
 
+Tap a service on Home to see the result for each address and run a focused check. If the profile defines a separate probe for a feature such as Discord Gateway, BootFI checks that feature directly. Use **Check all** for a full run. Switching an automatically selected route keeps established connections open.
+
+When a retry is scheduled, Home shows the time remaining and a pause button. Manual checks respect server cooldowns. Without permission to run in the background, BootFI waits for you to start a check. On public Wi-Fi, complete sign-in first. Restoring your own settings pauses AutoTune until you resume it or reconnect the VPN.
+
 BootFI checks TLS and service responses when comparing IPv4 and IPv6 addresses. Six early ClientHello split variants are available. Discord Gateway readiness requires a valid Hello. Voice health uses observed two-way UDP traffic. A successful page or thumbnail check cannot establish video playback quality.
 
 Full diagnostics can test QUIC v1 and v2 when the target permits QUIC probes and UDP/443. `UDP` and `VN` indicate a reply without a verified connection. `TLS ✓` confirms certificate verification. `HTTP/3` shows a recognized status code. `?` indicates insufficient evidence.

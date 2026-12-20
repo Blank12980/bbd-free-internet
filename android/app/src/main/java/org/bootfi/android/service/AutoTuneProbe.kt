@@ -47,6 +47,7 @@ internal class AutoTuneProbe(
     private val launch: SchedulerEffect.LaunchProbe,
     networkKey: String?,
     controlMode: StrategyControlMode = StrategyControlMode.AUTONOMOUS,
+    private val nowMono: () -> Long = { 0L },
 ) {
     private val effective = EffectiveConfigurationResolver.resolve(
         userProfile = profile,
@@ -68,14 +69,23 @@ internal class AutoTuneProbe(
             val request = AutonomousStrategyPlanner.buildDiagnosticsRequest(
                 effective, consents, compat, mode, learned?.desyncMode, penalties,
             )
-            val report = diagnose(request)
+            val selected = ProbeLimits.shared.select(request, launch.scope, nowMono())
+                ?: return AutoTuneResult.from(AvailabilityDiagReportDto(mode = mode, error = "no_selected_targets"), mode)
+            val report = diagnose(selected)
             if (!isCurrent()) return null
             return AutoTuneResult.from(report, mode)
         }
 
+        if (launch.scope != null && launch.scope.host != null && !launch.isOneShotManual &&
+            launch.scope.host.let { ProbeLimits.shared.deadline(it, nowMono()) } != null
+        ) return null
         if (learned != null && !launch.requireFullSearch) {
             val verification = pass(AvailabilityDiagMode.VERIFY_ONLY) ?: return null
-            if (verification.outcome != ProbeOutcome.PARTIAL) return verification
+            if (verification.outcome != ProbeOutcome.PARTIAL ||
+                verification.report.targets.any { it.httpStatus == 429 || it.retryAfter != null } ||
+                verification.report.targets.none { AutonomousStrategyPlanner.isBlockedStatus(it.status) &&
+                    it.status != ServiceCheckStatus.CERT_MITM && it.status != ServiceCheckStatus.WAF_BLOCKED }
+            ) return verification
         }
         return pass(AvailabilityDiagMode.FULL)
     }
@@ -93,20 +103,65 @@ internal class AutoTuneResult private constructor(
         operationId = launch.operationId,
         context = launch.context,
         baseInternetOk = report.summary.baseInternetOk,
-        effectiveBlockedCount = blocked,
+        effectiveBlockedCount = if (report.summary.whitelistActive ||
+            report.targets.any { it.status == ServiceCheckStatus.SERVICE_UNAVAILABLE } ||
+            !hasWorkingService
+        ) blocked.coerceAtLeast(1) else blocked,
         isCancelled = outcome == ProbeOutcome.CANCELLED,
         diagnosticError = outcome == ProbeOutcome.ERROR,
         minSuccessCooldownMs = if (outcome == ProbeOutcome.VERIFIED) 5 * 60_000L
             else AutoTuneScheduler.MIN_RETRY_AFTER_FINISH_MS,
     )
 
-    fun learn(profile: ProfileConfig, previous: LearnedNetworkStrategy?, nowMs: Long): LearnedNetworkStrategy? {
+    fun learn(
+        profile: ProfileConfig,
+        previous: LearnedNetworkStrategy?,
+        nowMs: Long,
+        scope: ProbeScope? = null,
+    ): LearnedNetworkStrategy? {
         if (outcome == ProbeOutcome.ERROR || outcome == ProbeOutcome.CANCELLED || outcome == ProbeOutcome.OFFLINE) return null
         // The reference endpoint and a remote service outage prove no working route.
         if (!hasWorkingService) return null
+        // A service homepage provides no evidence for an unmapped streaming or media endpoint.
+        if (scope != null && scope.role != scope.service && scope.host == null) return null
+        val measured = AutonomousStrategyPlanner.buildLearnedAndNodesFromReport(profile, report, nowMs).second
+        if (scope != null) {
+            val selected = report.targets.filter { scope.matches(it) && it.passed() }
+            if (selected.isEmpty()) return null
+            val key = "${scope.profile}:${scope.service}"
+            val hosts = selected.map { it.host.lowercase() }.toSet()
+            val bindings = measured.resolvedServiceStrategies.filterKeys { binding ->
+                (scope.host == null && binding == key) ||
+                    (binding.startsWith("$key@") && binding.substringAfter('@') in hosts)
+            }.toMutableMap()
+            if (scope.host != null) {
+                measured.resolvedServiceStrategies[key]?.let { bindings.putIfAbsent("$key@${scope.host}", it) }
+            }
+            val baseline = previous ?: LearnedNetworkStrategy(
+                org.bootfi.android.model.TcpDesyncMode.AUTO, updatedAtMs = nowMs,
+            )
+            return baseline.copy(
+                categoryModes = baseline.categoryModes + measured.categoryModes.filterKeys {
+                    it in hosts || (scope.host == null && it == scope.service)
+                },
+                resolvedServiceStrategies = baseline.resolvedServiceStrategies + bindings,
+                preferredAddresses = baseline.preferredAddresses + measured.preferredAddresses,
+                serviceStatuses = if (scope.host == null) baseline.serviceStatuses + measured.serviceStatuses
+                    else baseline.serviceStatuses,
+                elapsedMs = report.elapsedMs,
+            )
+        }
         if (outcome == ProbeOutcome.VERIFIED) {
-            return requireNotNull(previous).copy(
-                updatedAtMs = nowMs,
+            val prior = requireNotNull(previous)
+            val verifiedKeys = report.targets.filter { it.passed() }.flatMap {
+                val service = "${it.profileId}:${it.serviceId ?: it.category}"
+                listOf(service, "$service@${it.host.lowercase()}")
+            }.toSet()
+            return prior.copy(
+                resolvedServiceStrategies = prior.resolvedServiceStrategies +
+                    measured.resolvedServiceStrategies.filterKeys { it in verifiedKeys },
+                updatedAtMs = if (report.targets.any { it.status == ServiceCheckStatus.SERVICE_UNAVAILABLE })
+                    prior.updatedAtMs else nowMs,
                 preferredAddresses = AutonomousStrategyPlanner.verifiedAddresses(report),
                 elapsedMs = report.elapsedMs,
                 directOkCount = report.summary.directOkCount,
@@ -115,7 +170,6 @@ internal class AutoTuneResult private constructor(
                 serviceStatuses = AutonomousStrategyPlanner.summarizeCategoryStatuses(report),
             )
         }
-        val measured = AutonomousStrategyPlanner.buildLearnedAndNodesFromReport(profile, report, nowMs).second
         if (previous == null) return measured
         // A partial outage cannot invalidate a sibling's binding or a known-good reserve.
         val unresolved = report.targets.filter {

@@ -8,7 +8,10 @@ internal class AutoTuneHealth {
     private var previous = emptyMap<String, ServiceRuntimeHealthDto>()
     private val streaks = mutableMapOf<String, Int>()
     private val penalties = mutableMapOf<String, LinkedHashMap<String, Long>>()
-    private var knownBlocked: Set<String> = emptySet()
+    private val blockedUntil = mutableMapOf<String, Long>()
+    private val firstFailure = mutableMapOf<String, Long>()
+    private val degradedRoles = mutableSetOf<String>()
+    private val recoveryProgress = mutableMapOf<String, Int>()
 
     private fun align(current: AutoTuneContextFingerprint) {
         if (context == current) return
@@ -16,15 +19,24 @@ internal class AutoTuneHealth {
         previous = emptyMap()
         streaks.clear()
         penalties.clear()
-        knownBlocked = emptySet()
+        blockedUntil.clear()
+        firstFailure.clear()
+        degradedRoles.clear()
+        recoveryProgress.clear()
     }
 
-    fun setKnownBlocked(current: AutoTuneContextFingerprint, categories: Set<String>) {
+    fun setKnownBlocked(
+        current: AutoTuneContextFingerprint,
+        categories: Set<String>,
+        untilMs: Long = AutoTuneScheduler.PARTIAL_SUPPRESS_MS,
+    ) {
         align(current)
-        knownBlocked = categories.map { it.substringBefore('.').lowercase() }.toSet()
-        if (knownBlocked.isNotEmpty()) {
-            streaks.keys.removeAll { it.substringBefore('.').lowercase() in knownBlocked }
-            penalties.keys.removeAll { it.substringBefore('.').lowercase() in knownBlocked }
+        blockedUntil.keys.retainAll(categories)
+        for (key in categories) {
+            blockedUntil[key] = untilMs
+            streaks.remove(key)
+            firstFailure.remove(key)
+            penalties.remove(key)
         }
     }
 
@@ -34,6 +46,11 @@ internal class AutoTuneHealth {
         nowMs: Long,
     ): AutonomousStrategyPlanner.ServiceHealthEvaluation {
         align(current)
+        blockedUntil.entries.removeAll { it.value <= nowMs }
+        firstFailure.entries.removeAll { (role, start) ->
+            (nowMs - start !in 0L..20_000L || role !in health).also { if (it) streaks.remove(role) }
+        }
+        val stalls = health.filter { (role, sample) -> sample.stallCount > (previous[role]?.stallCount ?: 0) }.keys
         val delta = AutonomousStrategyPlanner.evaluateServiceHealthDeltas(previous, health)
         streaks.keys.retainAll(health.keys)
         for ((category, counters) in health) {
@@ -43,43 +60,77 @@ internal class AutoTuneHealth {
             ) streaks.remove(category)
         }
         previous = health
-        val recoveredBases = delta.recoveredCategories
-            .map { it.substringBefore('.').lowercase() }
-            .toSet()
-        if (recoveredBases.isNotEmpty() && knownBlocked.isNotEmpty()) {
-            knownBlocked = knownBlocked - recoveredBases
-        }
-        for (category in delta.recoveredCategories) {
-            streaks.remove(category)
-            penalties.remove(category)
-        }
-        for ((category, failures) in delta.failuresByCategory) {
-            val baseCategory = category.substringBefore('.').lowercase()
-            if (baseCategory in knownBlocked) continue
-            val limit = AutoTuneScheduler.DEGRADATION_FAILURE_THRESHOLD
-            streaks[category] = ((streaks[category] ?: 0) + failures.coerceAtMost(limit)).coerceAtMost(limit)
-            if (category.endsWith(".voice")) continue
-            for (name in delta.newlyPenalized[category].orEmpty()) {
-                val recent = penalties.getOrPut(category) { linkedMapOf() }
+        fun suppressed(role: String) = role in blockedUntil
+        fun recordPenalty(role: String) {
+            if (role.endsWith(".voice") || suppressed(role)) return
+            for (name in delta.newlyPenalized[role].orEmpty()) {
+                val recent = penalties.getOrPut(role) { linkedMapOf() }
                 recent.remove(name)
                 recent[name] = nowMs
                 if (recent.size > MAX_PENALTIES) recent.remove(recent.keys.first())
             }
         }
+        val confirmedRecovered = linkedSetOf<String>()
+        for (category in delta.recoveredCategories) {
+            if (category in degradedRoles) {
+                val total = (recoveryProgress[category] ?: 0) +
+                    (delta.successCountByRole[category] ?: 1).coerceAtLeast(1)
+                if (total >= RECOVERY_CONFIRM_TRANSFERS) {
+                    degradedRoles.remove(category)
+                    recoveryProgress.remove(category)
+                    blockedUntil.remove(category)
+                    firstFailure.remove(category)
+                    streaks.remove(category)
+                    penalties.remove(category)
+                    confirmedRecovered.add(category)
+                } else {
+                    recoveryProgress[category] = total
+                    firstFailure.remove(category)
+                    streaks.remove(category)
+                }
+            } else {
+                blockedUntil.remove(category)
+                firstFailure.remove(category)
+                streaks.remove(category)
+                penalties.remove(category)
+                confirmedRecovered.add(category)
+            }
+        }
+        for (category in delta.reserveRoles) {
+            recordPenalty(category)
+        }
+        for ((category, failures) in delta.failuresByCategory) {
+            if (suppressed(category)) continue
+            if (category !in streaks) firstFailure[category] = nowMs
+            val limit = AutoTuneScheduler.DEGRADATION_FAILURE_THRESHOLD
+            streaks[category] = ((streaks[category] ?: 0) + failures.coerceAtMost(limit)).coerceAtMost(limit)
+            if (category.endsWith(".voice")) continue
+            recordPenalty(category)
+        }
         // Only fresh observations trigger decisions. A healthy unrelated service
         // must neither clear a pending retry nor repeat a previously consumed signal.
         // Voice transport quality is handled by the UDP route selector. A TLS sweep
         // cannot establish whether an encrypted call is healthy.
+        val affected = delta.degradedCategories.filter { role ->
+            !suppressed(role) && !role.endsWith(".voice") && ((streaks[role] ?: 0) >= 2 || role in stalls)
+        }.toSet()
+        for (role in affected) {
+            degradedRoles.add(role)
+            recoveryProgress.remove(role)
+        }
         val active = streaks.keys.map { it.substringBefore('.') }.toSet()
         val degraded = delta.degradedCategories
+            .filterNot(::suppressed)
             .map { it.substringBefore('.') }
-            .filter { it.lowercase() !in knownBlocked }
             .toSet()
         return delta.copy(
             degradedCategories = degraded,
-            recoveredCategories = delta.recoveredCategories.map { it.substringBefore('.') }.toSet() - active,
+            affectedRoles = affected,
+            recoveredRoles = delta.recoveredCategories,
+            confirmedRecoveredRoles = confirmedRecovered,
+            recoveredCategories = confirmedRecovered.map { it.substringBefore('.') }.toSet() - active,
             schedulerFailures = streaks.filterKeys {
-                !it.endsWith(".voice") && it.substringBefore('.').lowercase() !in knownBlocked
+                !it.endsWith(".voice") && !suppressed(it)
             }.values.maxOrNull() ?: 0,
         )
     }
@@ -92,11 +143,16 @@ internal class AutoTuneHealth {
     }
 
     fun onApplied(current: AutoTuneContextFingerprint) {
-        if (current == context) streaks.clear()
+        if (current == context) {
+            streaks.clear()
+            degradedRoles.clear()
+            recoveryProgress.clear()
+        }
     }
 
     private companion object {
         const val MAX_PENALTIES = 6
         const val PENALTY_TTL_MS = 30 * 60_000L
+        const val RECOVERY_CONFIRM_TRANSFERS = 2
     }
 }

@@ -18,6 +18,9 @@ pub enum AvailabilityDiagMode {
 /// Request payload passed from Kotlin UI through JNI into the native diagnostics runner.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct AvailabilityDiagRequest {
+    /// A bounded retry of a selected rule. Never silently fall back to default targets.
+    #[serde(default)]
+    pub focused: bool,
     #[serde(default)]
     pub mode: AvailabilityDiagMode,
     #[serde(default)]
@@ -108,6 +111,8 @@ pub struct ServiceTargetReport {
     pub tls_rtt_ms: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub http_status: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_after: Option<String>,
     #[serde(default)]
     pub http_dpi_redirect: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -275,6 +280,7 @@ mod tests {
                 tcp_rtt_ms: Some(28),
                 tls_ok: Some(false),
                 tls_rtt_ms: None,
+                retry_after: None,
                 http_status: Some(301),
                 http_dpi_redirect: false,
                 body_probe_kb: Some(20),

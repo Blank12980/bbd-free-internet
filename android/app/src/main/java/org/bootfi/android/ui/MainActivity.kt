@@ -778,6 +778,7 @@ fun BootfiAppRoot(
                                     onProbeAllNodes = vm::probeAllNodes,
                                     onRetryNetworkCheck = vm::refreshNetworkCheck,
                                     onRetuneStrategiesNow = vm::triggerAutoTuneNow,
+                                    onCheckService = { role, pack -> vm.triggerAutoTuneNow(role = role, pack = pack) },
                                     onCancelAutoTune = vm::cancelAutoTuneNow,
                                     onRestoreAutonomousMode = { vm.setStrategyControlMode(StrategyControlMode.AUTONOMOUS) },
                                     onNavigateApps = { showManualAppsScreen = true },

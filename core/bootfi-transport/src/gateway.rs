@@ -109,6 +109,7 @@ pub(crate) async fn probe<S: AsyncRead + AsyncWrite + Unpin>(
         ),
     };
     L7ProbeOutcome {
+        retry_after: None,
         ok: http_status == Some(101),
         http_status,
         root_cause,

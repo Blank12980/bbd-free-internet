@@ -35,6 +35,8 @@ data class SchedulerState(
     val lastOperationId: Long = 0L,
     val pendingIsOneShotManual: Boolean = false,
     val degradedFailureStreak: Int = 0,
+    val interruptedRetry: RetryReason? = null,
+    val runningScope: ProbeScope? = null,
 ) {
     val retryScheduled: Boolean get() = retryReason != null
 }
@@ -52,6 +54,7 @@ sealed interface SchedulerEvent {
         val isMetered: Boolean = false,
         val externalCooldownUntilMonoMs: Long = 0L,
         val initialPartialStreak: Int = 0,
+        val scope: ProbeScope? = null,
     ) : SchedulerEvent
 
     data class DegradedObserved(
@@ -84,6 +87,8 @@ sealed interface SchedulerEvent {
         val diagnosticError: Boolean = false,
     ) : SchedulerEvent
 
+    data object PauseScope : SchedulerEvent
+
     data class Invalidate(
         val reason: String,
     ) : SchedulerEvent
@@ -95,6 +100,7 @@ sealed interface SchedulerEffect {
         val context: AutoTuneContextFingerprint,
         val isOneShotManual: Boolean,
         val requireFullSearch: Boolean,
+        val scope: ProbeScope? = null,
     ) : SchedulerEffect
 
     data class ScheduleRetryTimer(
@@ -174,37 +180,58 @@ object AutoTuneScheduler {
                 if (seeded.retryScheduled && !fromTimer) effects += SchedulerEffect.CancelRetryTimer
                 return seeded.copy(phase = AutoTunePhase.IDLE, retryReason = null)
             }
+            // Scoped probes own a separate, bounded retry budget. A suspended
+            // global timer is restored after the probe, even on a failed manual check.
+            val scoped = signal.scope != null
             val degraded = seeded.degradedFailureStreak >= DEGRADATION_FAILURE_THRESHOLD
-            if (!manual && !degraded && !fromTimer && now < seeded.partialSuppressUntilMonoMs) {
+            if (!scoped && !manual && !degraded && !fromTimer && now < seeded.partialSuppressUntilMonoMs) {
                 return seeded.copy(phase = AutoTunePhase.PARTIAL, retryReason = null)
             }
-            if (!manual && signal.hasFreshCache && !degraded && !seeded.retryScheduled && seeded.retriesInWindow == 0) {
+            if (!scoped && !manual && signal.hasFreshCache && !degraded && !seeded.retryScheduled && seeded.retriesInWindow == 0) {
                 return seeded.copy(phase = AutoTunePhase.RESTORED_CACHE)
             }
-            if (!manual && seeded.retriesInWindow > budget.maxRetriesPerWindow &&
+            if (!scoped && !manual && seeded.retriesInWindow > budget.maxRetriesPerWindow &&
                 now - seeded.windowStartedMonoMs < budget.windowMs
             ) return seeded
 
-            if (!manual && now < seeded.nextRetryAllowedMonoMs) {
+            if (!scoped && !manual && now < seeded.nextRetryAllowedMonoMs) {
                 if (seeded.retryScheduled && !fromTimer) return seeded
                 val reason = seeded.retryReason ?: if (degraded) RetryReason.DEGRADATION else RetryReason.EVALUATION
                 effects += SchedulerEffect.ScheduleRetryTimer(seeded.nextRetryAllowedMonoMs - now, seeded.nextRetryAllowedMonoMs)
                 return seeded.copy(phase = AutoTunePhase.DEGRADED_RETRY, retryReason = reason)
             }
             if (seeded.retryScheduled && !fromTimer) effects += SchedulerEffect.CancelRetryTimer
-            effects += SchedulerEffect.LaunchProbe(nextOperationId, ctx, manual, requireFullSearch = manual || degraded)
+            effects += SchedulerEffect.LaunchProbe(nextOperationId, ctx, manual, requireFullSearch = manual || degraded || scoped, scope = signal.scope)
             return seeded.copy(
                 phase = AutoTunePhase.PROBING,
                 activeOperationId = nextOperationId,
                 lastOperationId = nextOperationId,
                 operationStartedMonoMs = now,
                 pendingIsOneShotManual = manual,
+                interruptedRetry = seeded.retryReason.takeIf { manual || scoped },
+                runningScope = signal.scope,
                 retryReason = null,
             )
         }
 
         val next = when (event) {
             is SchedulerEvent.Invalidate -> stop(AutoTunePhase.IDLE, null)
+            SchedulerEvent.PauseScope -> if (state.runningScope == null) state else {
+                effects += SchedulerEffect.CancelActiveProbe
+                val deadline = if (state.nextRetryAllowedMonoMs > now) {
+                    state.nextRetryAllowedMonoMs
+                } else {
+                    now + MIN_RETRY_AFTER_FINISH_MS
+                }
+                if (state.interruptedRetry != null) {
+                    effects += SchedulerEffect.ScheduleRetryTimer(deadline - now, deadline)
+                }
+                state.copy(
+                    phase = AutoTunePhase.IDLE, activeOperationId = null, runningScope = null,
+                    pendingIsOneShotManual = false, interruptedRetry = null,
+                    retryReason = state.interruptedRetry, nextRetryAllowedMonoMs = deadline,
+                )
+            }
             is SchedulerEvent.SignalEvaluate -> evaluate(event)
             is SchedulerEvent.TimerFired -> {
                 if (!state.retryScheduled || state.activeContext != event.context) return state to emptyList()
@@ -267,8 +294,35 @@ object AutoTuneScheduler {
             activeOperationId = null,
             operationFinishedMonoMs = now,
             pendingIsOneShotManual = false,
+            interruptedRetry = null,
+            runningScope = null,
         )
         if (event.isCancelled) return finished.copy(phase = AutoTunePhase.IDLE)
+        if (state.runningScope != null || (manual && state.interruptedRetry != null &&
+                (event.diagnosticError || !event.baseInternetOk))) {
+            val publish = event.baseInternetOk && !event.diagnosticError
+            val partial = event.effectiveBlockedCount > 0 || now < state.partialSuppressUntilMonoMs
+            if (publish) effects += SchedulerEffect.PublishOutcome(event.operationId, event.context, partial)
+            val reason = state.interruptedRetry
+            val deadline = when {
+                reason == null -> state.nextRetryAllowedMonoMs
+                state.nextRetryAllowedMonoMs > now -> state.nextRetryAllowedMonoMs
+                else -> maxOf(state.operationStartedMonoMs + MIN_RETRY_AFTER_START_MS, now + MIN_RETRY_AFTER_FINISH_MS)
+            }
+            if (reason != null) effects += SchedulerEffect.ScheduleRetryTimer(deadline - now, deadline)
+            return finished.copy(
+                phase = when {
+                    reason != null && !event.baseInternetOk && !event.diagnosticError -> AutoTunePhase.OFFLINE
+                    reason != null -> AutoTunePhase.DEGRADED_RETRY
+                    !event.baseInternetOk && !event.diagnosticError -> AutoTunePhase.OFFLINE
+                    event.diagnosticError -> AutoTunePhase.IDLE
+                    partial -> AutoTunePhase.PARTIAL
+                    else -> AutoTunePhase.APPLIED
+                },
+                retryReason = reason,
+                nextRetryAllowedMonoMs = deadline,
+            )
+        }
         val earliest = state.operationStartedMonoMs + MIN_RETRY_AFTER_START_MS
         if (!event.baseInternetOk || event.diagnosticError) {
             val phase = if (event.diagnosticError) AutoTunePhase.DEGRADED_RETRY else AutoTunePhase.OFFLINE
@@ -336,7 +390,7 @@ internal class NetworkPartialCooldownRegistry {
         entries[key] = Entry(
             suppressUntilMonoMs = suppressUntilMonoMs,
             consecutivePartialCount = consecutivePartialCount.coerceAtLeast(1),
-            blockedCategories = blockedCategories.map { it.substringBefore('.').lowercase() }.toSet(),
+            blockedCategories = blockedCategories.map { it.lowercase() }.toSet(),
         )
     }
 

@@ -1,5 +1,7 @@
 package org.bootfi.android.service
 
+import kotlinx.serialization.encodeToString
+import org.bootfi.android.data.BootfiJson
 import org.bootfi.android.data.DomainProfileDefaults
 import org.bootfi.android.data.LearnedNetworkStrategy
 import org.bootfi.android.data.ProfileSanitizer
@@ -17,6 +19,7 @@ import org.bootfi.android.model.NodeConfig
 import org.bootfi.android.model.NodeKind
 import org.bootfi.android.model.PrivacyConsentState
 import org.bootfi.android.model.ProfileConfig
+import org.bootfi.android.model.ResolvedDomainStrategy
 import org.bootfi.android.model.ServiceCheckStatus
 import org.bootfi.android.model.ServiceRuntimeHealthDto
 import org.bootfi.android.model.ServiceTargetReportDto
@@ -73,6 +76,11 @@ object AutonomousStrategyPlanner {
         val schedulerFailures: Int = 0,
         val schedulerSuccesses: Int = 0,
         val failuresByCategory: Map<String, Int> = emptyMap(),
+        val affectedRoles: Set<String> = emptySet(),
+        val recoveredRoles: Set<String> = emptySet(),
+        val confirmedRecoveredRoles: Set<String> = emptySet(),
+        val successCountByRole: Map<String, Int> = emptyMap(),
+        val reserveRoles: Set<String> = emptySet(),
     )
 
     fun evaluateServiceHealthDeltas(
@@ -83,6 +91,7 @@ object AutonomousStrategyPlanner {
         val recovered = linkedSetOf<String>()
         val penalized = linkedMapOf<String, MutableList<String>>()
         val failures = linkedMapOf<String, Int>()
+        val successCounts = linkedMapOf<String, Int>()
         var totalCleanSuccess = 0L
 
         for ((cat, cur) in curHealth) {
@@ -92,12 +101,12 @@ object AutonomousStrategyPlanner {
                 cur.failureCount >= it.failureCount && cur.stallCount >= it.stallCount &&
                     cur.fallbackCount >= it.fallbackCount && cur.successCount >= it.successCount
             } ?: ServiceRuntimeHealthDto()
+            val reserves = (cur.fallbackSuccessCount - prev.fallbackSuccessCount).coerceAtLeast(0L)
             val dBad = maxOf(
                 cur.failureCount - prev.failureCount,
                 cur.stallCount - prev.stallCount,
-                cur.fallbackCount - prev.fallbackCount,
             )
-            val dSucc = cur.successCount - prev.successCount
+            val dSucc = cur.successCount - prev.successCount + reserves
             val isDegraded = dBad > 0L && (dBad / 2 >= dSucc ||
                 cur.consecutiveFailures >= AutoTuneScheduler.DEGRADATION_FAILURE_THRESHOLD)
             if (isDegraded) {
@@ -108,10 +117,19 @@ object AutonomousStrategyPlanner {
                     penalized.getOrPut(cat) { mutableListOf() }.add(badTok)
                 }
                 failures[cat] = dBad.coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
-            } else if (dSucc > 0L && cur.consecutiveFailures == 0) {
-                recovered.add(cat)
-                totalCleanSuccess = (totalCleanSuccess + dSucc.coerceAtMost(Int.MAX_VALUE.toLong()))
-                    .coerceAtMost(Int.MAX_VALUE.toLong())
+            } else {
+                if (reserves > 0L) {
+                    cur.lastFailedStrategy?.takeIf { it.isNotBlank() }?.let { badTok ->
+                        penalized.getOrPut(cat) { mutableListOf() }.add(badTok)
+                    }
+                }
+                if (dSucc > 0L && cur.consecutiveFailures == 0) {
+                    recovered.add(cat)
+                    val inc = dSucc.coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+                    successCounts[cat] = inc
+                    totalCleanSuccess = (totalCleanSuccess + inc.toLong())
+                        .coerceAtMost(Int.MAX_VALUE.toLong())
+                }
             }
         }
 
@@ -120,6 +138,10 @@ object AutonomousStrategyPlanner {
             recoveredCategories = recovered,
             newlyPenalized = penalized,
             failuresByCategory = failures,
+            successCountByRole = successCounts,
+            reserveRoles = curHealth.filter { (key, cur) ->
+                cur.fallbackSuccessCount > (prevHealth[key]?.fallbackSuccessCount ?: 0L)
+            }.keys,
             schedulerFailures = failures.values.maxOrNull() ?: 0,
             schedulerSuccesses = if (degraded.isNotEmpty()) 0 else totalCleanSuccess.toInt(),
         )
@@ -220,12 +242,29 @@ object AutonomousStrategyPlanner {
         return (nowMs - learned.updatedAtMs) >= CACHE_FRESH_TTL_MS
     }
 
+    internal fun tuningContext(profile: ProfileConfig, consentRevision: Long): String {
+        // Store only a digest, not a second copy of probes or node credentials.
+        val payload = "$consentRevision:" + BootfiJson.encodeToString(profile)
+        val hash = java.security.MessageDigest.getInstance("SHA-256").digest(payload.toByteArray())
+        return java.util.Base64.getEncoder().encodeToString(hash)
+    }
+
+    internal fun isPassingStatusToken(status: String?, binding: ResolvedDomainStrategy?): Boolean = when {
+        status != null -> status in setOf("ok", "ws", "proxy", "wss_relay", "bypass", "smart_dns", "working") ||
+            TcpDesyncMode.entries.any { it != TcpDesyncMode.AUTO && it.name.equals(status, ignoreCase = true) }
+        binding != null -> binding.rootCause == BlockRootCause.NONE
+        else -> false
+    }
+
     internal fun coversActiveServices(learned: LearnedNetworkStrategy, profile: ProfileConfig): Boolean =
         DomainProfileDefaults.enforceExternalNodeGate(profile).domainProfiles.all { pack ->
             !pack.enabled || pack.rules.all { rule ->
                 !rule.enabled || rule.action is DomainRouteAction.Block ||
                     (rule.probes.isEmpty() && rule.domains.isEmpty()) ||
-                    rule.id in learned.serviceStatuses || "${pack.id}:${rule.id}" in learned.resolvedServiceStrategies
+                    isPassingStatusToken(
+                        learned.serviceStatuses["${pack.id}:${rule.id}"] ?: learned.serviceStatuses[rule.id],
+                        learned.resolvedServiceStrategies["${pack.id}:${rule.id}"],
+                    )
             }
         }
 
@@ -272,6 +311,7 @@ object AutonomousStrategyPlanner {
     fun applyProgressEvent(
         current: AutoTuneSnapshot,
         ev: DiagProgressEventDto,
+        mode: AvailabilityDiagMode? = null,
     ): AutoTuneSnapshot {
         val baseBadges = if (current.services.isEmpty()) {
             CORE_CATEGORIES.map { (cat, label) ->
@@ -286,21 +326,34 @@ object AutonomousStrategyPlanner {
             current.services
         }
 
+        val nextPass = current.currentStage == "done" && ev.stage != "done" && ev.stage != "cancelled"
+        val pass = if (nextPass) current.progressPass + 1 else current.progressPass
+        val raw = ev.progressPct.coerceIn(0, 100)
+        val percent = when {
+            mode == AvailabilityDiagMode.VERIFY_ONLY -> raw * 35 / 100
+            mode == AvailabilityDiagMode.FULL && pass > 0 -> 35 + raw * 60 / 100
+            mode == AvailabilityDiagMode.FULL -> raw * 95 / 100
+            else -> raw.coerceAtMost(99)
+        }
+        val offset = if (nextPass) current.probingElapsedMs else current.lastPassElapsedMs
         val targetCat = ev.category?.trim()?.lowercase()
-        val updatedBadges = baseBadges.map { badge ->
+        val updatedBadges = baseBadges.map { saved ->
+            val badge = if (nextPass && !saved.confirmed) saved.copy(
+                status = "probing", isProbing = true, strategy = null, rootCause = BlockRootCause.NONE,
+            ) else saved
             if (targetCat == null && ev.stage == "done") {
                 if (badge.isProbing || badge.status == "probing") {
-                    badge.copy(isProbing = false, status = "blocked")
+                    badge.copy(isProbing = false, status = "unchecked", confirmed = false)
                 } else {
                     badge.copy(isProbing = false)
                 }
             } else if (targetCat == null && ev.stage == "cancelled") {
                 if (badge.isProbing || badge.status == "probing") {
-                    badge.copy(isProbing = false, status = "cancelled")
+                    badge.copy(isProbing = false, status = "cancelled", confirmed = false)
                 } else {
                     badge
                 }
-            } else if (targetCat == badge.category) {
+            } else if (targetCat == badge.category && (ev.profileId == null || badge.profileId == null || ev.profileId == badge.profileId)) {
                 val isTgWsTarget = isTelegramWsProgressEvent(ev)
                 val hasConcreteBypass = !isTgWsTarget &&
                     badge.strategy != null &&
@@ -325,6 +378,7 @@ object AutonomousStrategyPlanner {
                         } else {
                             badge.copy(
                                 status = if (isTgWs) "ws" else "ok",
+                                confirmed = true,
                                 strategy = if (isTgWs) "ws_direct" else "direct",
                                 rttMs = ev.rttMs ?: badge.rttMs,
                                 isProbing = false,
@@ -341,6 +395,7 @@ object AutonomousStrategyPlanner {
                         } else {
                             badge.copy(
                                 status = strat,
+                                confirmed = true,
                                 strategy = strat,
                                 rttMs = ev.rttMs ?: badge.rttMs,
                                 isProbing = false,
@@ -353,6 +408,7 @@ object AutonomousStrategyPlanner {
                     "ok_via_smart_dns" -> {
                         badge.copy(
                             status = "smart_dns",
+                            confirmed = true,
                             strategy = ev.strategy ?: "smart_dns",
                             rttMs = ev.rttMs ?: badge.rttMs,
                             isProbing = false,
@@ -364,6 +420,7 @@ object AutonomousStrategyPlanner {
                     "ok_via_proxy" -> {
                         badge.copy(
                             status = "proxy",
+                            confirmed = true,
                             strategy = ev.strategy ?: "user_proxy",
                             rttMs = ev.rttMs ?: badge.rttMs,
                             isProbing = false,
@@ -375,6 +432,7 @@ object AutonomousStrategyPlanner {
                     "ok_via_relay" -> {
                         badge.copy(
                             status = "wss_relay",
+                            confirmed = true,
                             strategy = ev.strategy ?: "wss_relay",
                             rttMs = ev.rttMs ?: badge.rttMs,
                             isProbing = false,
@@ -392,6 +450,7 @@ object AutonomousStrategyPlanner {
                         } else {
                             badge.copy(
                                 status = "probing",
+                                confirmed = false,
                                 isProbing = true,
                                 detail = ev.detail ?: badge.detail,
                                 profileId = ev.profileId ?: badge.profileId,
@@ -405,12 +464,22 @@ object AutonomousStrategyPlanner {
                         if (hasSettledPassing || alreadyBlocked) {
                             badge.copy(isProbing = false)
                         } else {
+                            val token = when (parsedRootCause) {
+                                BlockRootCause.SERVICE_RATE_LIMITED -> "rate_limit"
+                                BlockRootCause.SERVICE_ACCESS_DENIED ->
+                                    if (ev.detail?.contains("407") == true ||
+                                        ev.detail?.contains("proxy", ignoreCase = true) == true
+                                    ) "proxy_auth" else "denied"
+                                else -> "outage"
+                            }
                             badge.copy(
-                                status = "outage",
+                                status = token,
+                                confirmed = false,
                                 isProbing = false,
                                 detail = ev.detail ?: badge.detail,
                                 profileId = ev.profileId ?: badge.profileId,
-                                rootCause = BlockRootCause.SERVICE_OUTAGE,
+                                rootCause = parsedRootCause.takeIf { it != BlockRootCause.NONE }
+                                    ?: BlockRootCause.SERVICE_OUTAGE,
                             )
                         }
                     }
@@ -431,6 +500,7 @@ object AutonomousStrategyPlanner {
                         } else if (parsedRootCause == BlockRootCause.SERVICE_OUTAGE) {
                             badge.copy(
                                 status = "outage",
+                                confirmed = false,
                                 isProbing = false,
                                 detail = ev.detail ?: badge.detail,
                                 profileId = ev.profileId ?: badge.profileId,
@@ -444,6 +514,7 @@ object AutonomousStrategyPlanner {
                                     BlockRootCause.BOTH_PATH_AND_SERVICE -> "both_block"
                                     else -> "blocked"
                                 },
+                                confirmed = false,
                                 isProbing = false,
                                 detail = ev.detail ?: badge.detail,
                                 profileId = ev.profileId ?: badge.profileId,
@@ -461,9 +532,11 @@ object AutonomousStrategyPlanner {
         return current.copy(
             phase = if (ev.stage == "cancelled") AutoTunePhase.IDLE else current.phase,
             services = updatedBadges,
-            progressPct = ev.progressPct.coerceIn(0, 100),
+            progressPass = pass,
+            lastPassElapsedMs = offset,
+            progressPct = maxOf(current.progressPct, percent),
             currentStage = ev.stage.ifBlank { current.currentStage },
-            probingElapsedMs = ev.elapsedMs.coerceAtLeast(current.probingElapsedMs),
+            probingElapsedMs = (offset + ev.elapsedMs).coerceAtLeast(current.probingElapsedMs),
         )
     }
 
@@ -486,11 +559,20 @@ object AutonomousStrategyPlanner {
         status == ServiceCheckStatus.OK_VIA_RELAY ||
         status == ServiceCheckStatus.OK_VIA_SMART_DNS
 
+    fun unavailableCount(report: AvailabilityDiagReportDto): Int =
+        serviceTargets(report).values.count { !it.passed() }
+
     /** One representative per service drives both the badge and the scheduler decision. */
     internal fun serviceTargets(report: AvailabilityDiagReportDto): Map<String, ServiceTargetReportDto> =
         report.targets.filter { it.category != "reference" }
             .groupBy { it.serviceId ?: it.category }
-            .mapValues { (category, targets) -> requireNotNull(pickBestTargetForCategory(category, targets)) }
+            .flatMap { (category, targets) ->
+                val packs = targets.groupBy { it.profileId }
+                packs.map { (pack, group) ->
+                    val key = if (packs.size > 1) "$pack:$category" else category
+                    key to requireNotNull(pickBestTargetForCategory(category, group))
+                }
+            }.toMap()
 
     fun effectiveBlockedCount(report: AvailabilityDiagReportDto): Int =
         serviceTargets(report).values.count { isBlockedStatus(it.status) }
@@ -523,11 +605,16 @@ object AutonomousStrategyPlanner {
         val statuses = summarizeCategoryStatuses(report)
         val nextCats = summary.recommendedCategoryModes
         val directOnlyCategories = statuses
-            .filter { (cat, st) -> (st == "ok" || st == "ws") && cat !in nextCats }
+            .filter { (cat, st) ->
+                val base = cat.substringAfter(':')
+                (st == "ok" || st == "ws") && base !in nextCats && cat !in nextCats
+            }
             .keys
+            .map { it.substringAfter(':') }
+            .toSet()
         // Only service categories vote on the global fallback. Host-specific
         // overrides must not turn one service into several votes.
-        val tunedCategories = statuses.keys.count { it in nextCats }
+        val tunedCategories = statuses.keys.count { it in nextCats || it.substringAfter(':') in nextCats }
         val nextGlobal = when {
             effBlocked > 0 -> TcpDesyncMode.AUTO
             tunedCategories < directOnlyCategories.size -> TcpDesyncMode.AUTO
@@ -591,14 +678,12 @@ object AutonomousStrategyPlanner {
             .flatMap { dp ->
                 dp.rules.filter { it.enabled }.map { rule -> dp to rule }
             }
-            .distinctBy { (_, rule) -> rule.id }
+            .distinctBy { (dp, rule) -> dp.id to rule.id }
 
         if (activeDomainServices.isNotEmpty()) {
             return activeDomainServices.map { (dp, rule) ->
                 val matchingTargets = report?.targets?.filter {
-                    (it.profileId == dp.id && it.serviceId == rule.id) ||
-                        it.serviceId == rule.id ||
-                        it.category == rule.id
+                    (it.profileId == null || it.profileId == dp.id) && (it.serviceId ?: it.category) == rule.id
                 }.orEmpty()
                 val best = pickBestTargetForCategory(rule.id, matchingTargets)
                 if (best != null) {
@@ -606,6 +691,9 @@ object AutonomousStrategyPlanner {
                         category = rule.id,
                         label = rule.label,
                         status = statusTokenForTarget(best),
+                        confirmed = best.passed(),
+                        httpCode = best.httpStatus,
+                        role = ProbeScope.from(best)?.role,
                         strategy = best.bestDesync ?: best.winningMethod?.name?.lowercase(),
                         rttMs = best.tlsRttMs ?: best.tcpRttMs,
                         isProbing = false,
@@ -626,7 +714,10 @@ object AutonomousStrategyPlanner {
                 } else {
                     val learnedBinding = learned?.resolvedServiceStrategies?.get("${dp.id}:${rule.id}")
                         ?: rule.resolvedBinding
-                    val cachedStatus = learned?.serviceStatuses?.get(rule.id)
+                    val cachedStatus = learned?.serviceStatuses?.get("${dp.id}:${rule.id}")
+                        ?: learned?.serviceStatuses?.get(rule.id)
+                    val cachedConfirmed = learned != null && learned.updatedAtMs > 0L &&
+                        isPassingStatusToken(cachedStatus, learnedBinding)
                     val statusToken = when {
                         cachedStatus != null && cachedStatus != "smart_dns" -> cachedStatus
                         learnedBinding != null -> when (learnedBinding.method) {
@@ -662,6 +753,8 @@ object AutonomousStrategyPlanner {
                         category = rule.id,
                         label = rule.label,
                         status = statusToken,
+                        confirmed = cachedConfirmed,
+                        checkedAtMs = learned?.updatedAtMs?.takeIf { it > 0L },
                         strategy = learnedBinding?.desyncMode?.name?.lowercase()
                             ?: learned?.categoryModes?.get(rule.id)?.name?.lowercase(),
                         rttMs = learnedBinding?.rttMs,
@@ -685,6 +778,8 @@ object AutonomousStrategyPlanner {
                     category = cat,
                     label = label,
                     status = statusTokenForTarget(fromReport),
+                    confirmed = fromReport.passed(),
+                    httpCode = fromReport.httpStatus,
                     strategy = fromReport.bestDesync,
                     rttMs = fromReport.tlsRttMs ?: fromReport.tcpRttMs,
                     isProbing = false,
@@ -703,6 +798,8 @@ object AutonomousStrategyPlanner {
                 )
             } else {
                 val cachedStatus = learned?.serviceStatuses?.get(cat)
+                val cachedConfirmed = learned != null && learned.updatedAtMs > 0L &&
+                    isPassingStatusToken(cachedStatus, null)
                 val configuredCatMode = primaryCompat?.sniStrategyMap?.get(cat)
                     ?: learned?.categoryModes?.get(cat)
                 val fallbackMode = (configuredCatMode ?: primaryCompat?.desyncMode ?: TcpDesyncMode.AUTO)
@@ -714,6 +811,8 @@ object AutonomousStrategyPlanner {
                     category = cat,
                     label = label,
                     status = statusToken,
+                    confirmed = cachedConfirmed,
+                    checkedAtMs = learned?.updatedAtMs?.takeIf { it > 0L },
                     strategy = configuredCatMode?.name?.lowercase(),
                     rttMs = null,
                     isProbing = false,
@@ -750,7 +849,13 @@ object AutonomousStrategyPlanner {
         ServiceCheckStatus.GEO_BLOCKED -> "geo_block"
         ServiceCheckStatus.WAF_BLOCKED -> "waf_block"
         ServiceCheckStatus.BOTH_PATH_AND_GEO_BLOCKED -> "both_block"
-        ServiceCheckStatus.SERVICE_UNAVAILABLE -> "outage"
+        ServiceCheckStatus.SERVICE_UNAVAILABLE -> when (target.httpStatus) {
+            429 -> "rate_limit"
+            407 -> "proxy_auth"
+            401 -> "auth"
+            in 400..499 -> "denied"
+            else -> "outage"
+        }
         ServiceCheckStatus.NETWORK_OFFLINE -> "offline"
     }
 
@@ -766,6 +871,9 @@ object AutonomousStrategyPlanner {
             "service_waf_challenge" -> BlockRootCause.SERVICE_WAF_CHALLENGE
             "both_path_and_service" -> BlockRootCause.BOTH_PATH_AND_SERVICE
             "service_outage" -> BlockRootCause.SERVICE_OUTAGE
+            "service_access_denied" -> BlockRootCause.SERVICE_ACCESS_DENIED
+            "service_rate_limited" -> BlockRootCause.SERVICE_RATE_LIMITED
+            "inconclusive" -> BlockRootCause.INCONCLUSIVE
             "network_offline" -> BlockRootCause.NETWORK_OFFLINE
             else -> BlockRootCause.NONE
         }
@@ -778,17 +886,17 @@ object AutonomousStrategyPlanner {
         if (targets.isEmpty()) return null
         if (category == "telegram") {
             val wsTargets = targets.filter { isTelegramWsReportTarget(it) }
-            val wsPassing = wsTargets.firstOrNull { !isBlockedStatus(it.status) }
+            val wsPassing = wsTargets.firstOrNull { it.passed() }
             if (wsPassing != null) return wsPassing
             val transportTargets = targets.filter { isTelegramTransportTarget(it) }
-            val transportPassing = transportTargets.firstOrNull { !isBlockedStatus(it.status) }
+            val transportPassing = transportTargets.firstOrNull { it.passed() }
             if (transportPassing != null) return transportPassing
-            if (transportTargets.isNotEmpty() && transportTargets.all { isBlockedStatus(it.status) }) {
+            if (transportTargets.isNotEmpty()) {
                 return wsTargets.firstOrNull() ?: transportTargets.first()
             }
             return targets.minByOrNull { targetPriority(it.status) }
         }
-        val criticalBlocked = targets.filter { isCriticalServiceTarget(it) && isBlockedStatus(it.status) }
+        val criticalBlocked = targets.filter { isCriticalServiceTarget(it) && !it.passed() }
         if (criticalBlocked.isNotEmpty()) {
             return criticalBlocked.minByOrNull { targetPriority(it.status) }
         }
@@ -797,8 +905,7 @@ object AutonomousStrategyPlanner {
         if (blockedTargets.isNotEmpty() && bypassTargets.isEmpty()) {
             return blockedTargets.minByOrNull { targetPriority(it.status) }
         }
-        targets.firstOrNull { isCriticalServiceTarget(it) && it.status == ServiceCheckStatus.SERVICE_UNAVAILABLE }
-            ?.let { return it }
+        targets.firstOrNull { it.status == ServiceCheckStatus.SERVICE_UNAVAILABLE }?.let { return it }
         if (bypassTargets.isNotEmpty()) {
             return bypassTargets.minByOrNull { targetPriority(it.status) }
         }
@@ -853,11 +960,6 @@ object AutonomousStrategyPlanner {
         }.toSet()
 
     internal fun blockedCategoriesFromReport(report: AvailabilityDiagReportDto): Set<String> =
-        report.targets
-            .filter { it.category.isNotBlank() }
-            .groupBy { it.category.substringBefore('.').lowercase() }
-            .mapNotNull { (category, targets) ->
-                val best = pickBestTargetForCategory(category, targets)
-                if (best != null && isBlockedStatus(best.status)) category else null
-            }.toSet()
+        report.targets.filter { it.category != "reference" && isBlockedStatus(it.status) }
+            .map { ProbeScope.from(it)?.role ?: it.category }.toSet()
 }

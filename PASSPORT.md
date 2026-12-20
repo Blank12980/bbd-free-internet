@@ -98,7 +98,7 @@ cargo test -p bootfi-transport dns::bindings
 .\android\gradlew.bat -p android :app:testDebugUnitTest --tests "*AutoTune*" --tests "*mobileDesyncModes*"
 ```
 
-В `connectedDebugAndroidTest` входит `AutoTuneNativeTest`. Тест передаёт запрос через JNI и отклоняет защиту сокетов до подключения, чтобы проверить сценарий недоступности сети без зависимости от внешних сервисов.
+В `connectedDebugAndroidTest` тест `AutoTuneControlsTest` проверяет адресный повтор, паузу, возобновление и ограничение сервера на главном экране. В набор также входит `AutoTuneNativeTest`. Тест передаёт запрос через JNI и отклоняет защиту сокетов до подключения, чтобы проверить сценарий недоступности сети без зависимости от внешних сервисов.
 
 ## Соглашения по разработке
 

@@ -123,6 +123,10 @@ import org.bootfi.android.nativebridge.NativeCallbacks
 import org.bootfi.android.nativebridge.NativeEngine
 import org.bootfi.android.service.AutonomousStrategyPlanner
 import org.bootfi.android.service.BootfiVpnService
+import org.bootfi.android.service.AutoTuneResult
+import org.bootfi.android.service.DiagnosticSession
+import org.bootfi.android.service.ProbeLimits
+import org.bootfi.android.service.ProbeScope
 import org.bootfi.android.service.AutoTuneScheduler
 import org.bootfi.android.service.NetworkMonitor
 import org.bootfi.android.service.NetworkPartialCooldownRegistry
@@ -195,6 +199,9 @@ data class CalibrationUiState(
     val calibratedCellularAtMs: Long? = null,
     val wifiSummary: String? = null,
     val cellularSummary: String? = null,
+    val wifiHealthy: Boolean = false,
+    val cellularHealthy: Boolean = false,
+    val partialPendingLabels: List<String> = emptyList(),
     val activeNetworkKind: PhysicalNetworkKind = PhysicalNetworkKind.NONE,
     val errorMessage: String? = null,
 )
@@ -423,6 +430,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private var timedSkelJob: Job? = null
     private var importJob: Job? = null
+    private val localProbeSeq = AtomicLong()
+    private val localDiagnostics = DiagnosticSession()
+    private var beforeLocalAutoTune: AutoTuneSnapshot? = null
+    private val calibrationSeq = AtomicLong()
+    private val calibrationDiagnostics = DiagnosticSession()
     private var calibrationJob: Job? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
     private var importCancelSignal: CancellationSignal? = null
@@ -1722,7 +1734,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val updated = profileRepo.updatePrivacyConsents { it.copy(backgroundAutoTuneProbes = enabled) }
         _privacyConsents.value = updated
         if (!enabled) {
-            cancelAutoTuneNow()
+            if (BootfiVpnService.globalState.value.sessionId != null) {
+                controller.syncStrategyControlMode()
+            } else {
+                cancelAutoTuneNow()
+            }
         } else if (BootfiVpnService.globalState.value.sessionId != null &&
             _strategyControlMode.value == StrategyControlMode.AUTONOMOUS
         ) {
@@ -1813,22 +1829,26 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun revertAutoTuneOverride() {
+        val sessionActive = BootfiVpnService.globalState.value.sessionId != null
         _localRuntimeOverlay.value = null
-        qualityHistoryStore.record(
-            category = QualityEventCategory.OVERRIDE,
-            outcome = "reverted",
-            reasonCode = "user_action",
-            retention = _privacyConsents.value.historyRetention,
-            nowMs = System.currentTimeMillis(),
-        )
-        _qualityHistory.value = qualityHistoryStore.list(
-            _privacyConsents.value.historyRetention,
-            System.currentTimeMillis(),
-        )
-        if (BootfiVpnService.globalState.value.sessionId != null) {
+        if (!sessionActive) {
+            cancelAutoTuneNow()
+            _localAutoTuneOverride.value = null
+            qualityHistoryStore.record(
+                category = QualityEventCategory.OVERRIDE,
+                outcome = "reverted",
+                reasonCode = "user_action",
+                retention = _privacyConsents.value.historyRetention,
+                nowMs = System.currentTimeMillis(),
+            )
+            _qualityHistory.value = qualityHistoryStore.list(
+                _privacyConsents.value.historyRetention,
+                System.currentTimeMillis(),
+            )
+            pushToast(appStr(R.string.override_reverted_toast), tone = ToastTone.OK)
+        } else {
             controller.revertAutoTuneOverride()
         }
-        pushToast(appStr(R.string.override_reverted_toast), tone = ToastTone.OK)
     }
 
     fun promoteAutoTuneOverrideToProfile() {
@@ -2339,6 +2359,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             it.copy(lastActiveProbeMs = System.currentTimeMillis())
         }
         _privacyConsents.value = updatedConsent
+        val seq = localProbeSeq.incrementAndGet()
         _availabilityDiagRunning.value = mode
         viewModelScope.launch(Dispatchers.IO) {
             val delayMs = _dev.value.artificialDelayMs
@@ -2374,11 +2395,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
             var diagErr: String? = null
             val raw = runCatching {
-                NativeEngine.nativeRunDiagnosticsWithSecrets(
-                    BootfiJson.encodeToString(req),
-                    secretsJson,
-                    callbacks,
-                )
+                localDiagnostics.run(req, secretsJson, callbacks) { localProbeSeq.get() == seq }
             }.getOrElse { err ->
                 diagErr = err.message ?: err.javaClass.simpleName
                 android.util.Log.w("MainViewModel", "Native diagnostics call failed ($mode): $diagErr", err)
@@ -2396,6 +2413,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 mode = mode,
                 error = diagErr ?: appStr(R.string.avail_diag_failed),
             )
+            if (localProbeSeq.get() != seq) return@launch
             _availabilityDiagReport.value = parsed
             _availabilityDiagRunning.value = null
             if (parsed.ok) {
@@ -2518,26 +2536,30 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun cancelAutoTuneNow() {
-        if (BootfiVpnService.globalState.value.sessionId != null) {
+        if (_availabilityDiagRunning.value == null && BootfiVpnService.globalState.value.sessionId != null) {
             controller.cancelAutoTuneNow()
             return
         }
-        runCatching { NativeEngine.nativeCancelDiagnostics() }
+        localProbeSeq.incrementAndGet()
+        runCatching { localDiagnostics.cancel() }.onFailure { android.util.Log.w("MainViewModel", "Cancel failed", it) }
         _availabilityDiagRunning.value = null
-        _localAutoTuneOverride.value = _localAutoTuneOverride.value?.let { cur ->
-            cur.copy(
-                phase = AutoTunePhase.IDLE,
-                currentStage = "cancelled",
-                progressPct = 0,
-                services = cur.services.map { it.copy(isProbing = false) },
-            )
-        }
+        val restore = beforeLocalAutoTune ?: _localAutoTuneOverride.value
+        beforeLocalAutoTune = null
+        _localAutoTuneOverride.value = restore?.copy(
+            phase = AutoTunePhase.IDLE,
+            currentStage = "cancelled",
+            pauseReason = "user",
+            progressPct = 0,
+            services = restore.services.map {
+                it.copy(isProbing = false, status = if (it.status == "probing") "unchecked" else it.status)
+            },
+        )
     }
 
-    fun triggerAutoTuneNow(consentConfirmed: Boolean = false) {
+    fun triggerAutoTuneNow(consentConfirmed: Boolean = false, role: String? = null, pack: String? = null) {
         if (!consentConfirmed && !_privacyConsents.value.backgroundAutoTuneProbes) {
             _pendingProbeConsent.value = AvailabilityDiagMode.FULL to {
-                triggerAutoTuneNow(consentConfirmed = true)
+                triggerAutoTuneNow(consentConfirmed = true, role = role, pack = pack)
             }
             return
         }
@@ -2546,21 +2568,26 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
         _privacyConsents.value = updatedConsent
         if (BootfiVpnService.globalState.value.sessionId != null) {
-            controller.triggerAutoTuneNow()
+            controller.triggerAutoTuneNow(role, pack)
             return
         }
         if (_availabilityDiagRunning.value != null) return
+        val scope = role?.let { ProbeScope.forRole(_profile.value, it, pack) ?: return }
+        val seq = localProbeSeq.incrementAndGet()
+        val old = _localAutoTuneOverride.value
+        beforeLocalAutoTune = old
         _availabilityDiagRunning.value = AvailabilityDiagMode.FULL
         _localAutoTuneOverride.value = AutoTuneSnapshot(
             controlMode = _strategyControlMode.value,
             phase = AutoTunePhase.PROBING,
-            services = AutonomousStrategyPlanner.buildServiceBadges(
-                report = null,
-                learned = null,
-                profile = _profile.value,
-                isProbing = true,
-            ),
+            services = old?.services.orEmpty().ifEmpty {
+                AutonomousStrategyPlanner.buildServiceBadges(null, null, _profile.value)
+            }.map { badge ->
+                if (scope == null || (badge.profileId == scope.profile && badge.category == scope.service))
+                    badge.copy(isProbing = true) else badge
+            },
             progressPct = 4,
+            retryService = scope?.service, retryRole = scope?.role, retryProfile = scope?.profile,
             currentStage = "doh",
             learnedNetworksCount = _learnedNetworksCount.value,
         )
@@ -2593,6 +2620,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
                 override fun getPackageForUid(uid: Int): String = ""
                 override fun onEngineEvent(eventJson: String) {
+                    if (localProbeSeq.get() != seq) return
                     val prog = runCatching {
                         BootfiJson.decodeFromString<DiagProgressEventDto>(eventJson)
                     }.getOrNull() ?: return
@@ -2600,7 +2628,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         _localAutoTuneOverride.value?.let { cur ->
                             if (cur.phase == AutoTunePhase.PROBING) {
                                 _localAutoTuneOverride.value =
-                                    AutonomousStrategyPlanner.applyProgressEvent(cur, prog)
+                                    AutonomousStrategyPlanner.applyProgressEvent(cur, prog, AvailabilityDiagMode.FULL)
                             }
                         }
                     }
@@ -2608,11 +2636,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
             var diagErr: String? = null
             val raw = runCatching {
-                NativeEngine.nativeRunDiagnosticsWithSecrets(
-                    BootfiJson.encodeToString(req),
-                    secretsJson,
-                    callbacks,
-                )
+                val selected = ProbeLimits.shared.select(req, scope, SystemClock.elapsedRealtime())
+                if (selected == null) {
+                    BootfiJson.encodeToString(AvailabilityDiagReportDto(mode = req.mode, error = "no_selected_targets"))
+                } else localDiagnostics.run(selected, secretsJson, callbacks) { localProbeSeq.get() == seq }
             }.getOrElse { err ->
                 diagErr = err.message ?: err.javaClass.simpleName
                 android.util.Log.w("MainViewModel", "Native auto-tune diagnostics call failed: $diagErr", err)
@@ -2626,12 +2653,23 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         null
                     }
             }
+            if (localProbeSeq.get() != seq) return@launch
             _availabilityDiagRunning.value = null
+            beforeLocalAutoTune = null
+            if (profileSnap != _profile.value || consentsSnap.consentRevision != _privacyConsents.value.consentRevision ||
+                BootfiVpnService.globalState.value.sessionId != null
+            ) {
+                _localAutoTuneOverride.value = null
+                return@launch
+            }
             if (parsed == null) {
                 _localAutoTuneOverride.value = _localAutoTuneOverride.value?.copy(
                     phase = AutoTunePhase.IDLE,
+                    currentStage = "incomplete",
                     progressPct = 0,
-                    services = _localAutoTuneOverride.value?.services?.map { it.copy(isProbing = false) }.orEmpty(),
+                    services = _localAutoTuneOverride.value?.services?.map {
+                        it.copy(isProbing = false, status = if (it.status == "probing") "unchecked" else it.status)
+                    }.orEmpty(),
                 )
                 pushToast(
                     title = appStr(R.string.avail_diag_title),
@@ -2648,7 +2686,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     lastRunElapsedMs = parsed.elapsedMs,
                     progressPct = 0,
                     currentStage = "cancelled",
-                    services = _localAutoTuneOverride.value?.services?.map { it.copy(isProbing = false) }.orEmpty(),
+                    services = _localAutoTuneOverride.value?.services?.map {
+                        it.copy(isProbing = false, status = if (it.status == "probing") "unchecked" else it.status)
+                    }.orEmpty(),
                 )
                 pushToast(appStr(R.string.autotune_stage_cancelled), tone = ToastTone.NEUTRAL)
             } else if (!parsed.ok) {
@@ -2657,8 +2697,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     lastReport = parsed,
                     lastRunElapsedMs = parsed.elapsedMs,
                     progressPct = 0,
-                    currentStage = "done",
-                    services = _localAutoTuneOverride.value?.services?.map { it.copy(isProbing = false) }.orEmpty(),
+                    currentStage = parsed.error ?: "incomplete",
+                    services = _localAutoTuneOverride.value?.services?.map {
+                        it.copy(isProbing = false, status = if (it.status == "probing") "unchecked" else it.status)
+                    }.orEmpty(),
                 )
                 pushToast(
                     title = appStr(R.string.avail_diag_title),
@@ -2688,28 +2730,32 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     tone = ToastTone.WARN,
                 )
             } else {
-                _availabilityDiagReport.value = parsed
+                val visible = if (scope == null) parsed else parsed.copy(
+                    targets = old?.lastReport?.targets.orEmpty().filter { !scope.matches(it) } + parsed.targets,
+                )
+                _availabilityDiagReport.value = visible
                 val nowMs = System.currentTimeMillis()
-                if (_strategyControlMode.value == StrategyControlMode.AUTONOMOUS &&
-                    (AutonomousStrategyPlanner.hasManagedLocalCompat(_profile.value) ||
-                        AutonomousStrategyPlanner.hasDomainProfilesToCalibrate(_profile.value))
+                val netKey = resolveCurrentNetworkStrategyKey()
+                val configKey = AutonomousStrategyPlanner.tuningContext(profileSnap, consentsSnap.consentRevision)
+                val previous = if (netKey != null && consentsSnap.rememberNetworkStrategies)
+                    profileRepo.loadLearnedNetworkStrategy(netKey)?.takeIf { it.tuningContext == configKey } else null
+                val learned = AutoTuneResult.from(parsed, AvailabilityDiagMode.FULL)
+                    .learn(profileSnap, previous, nowMs, scope)?.copy(tuningContext = configKey)
+                if (_strategyControlMode.value == StrategyControlMode.AUTONOMOUS && learned != null &&
+                    (AutonomousStrategyPlanner.hasManagedLocalCompat(profileSnap) ||
+                        AutonomousStrategyPlanner.hasDomainProfilesToCalibrate(profileSnap))
                 ) {
-                    val (_, learned) = AutonomousStrategyPlanner.buildLearnedAndNodesFromReport(
-                        profile = _profile.value,
-                        report = parsed,
-                        nowMs = nowMs,
-                    )
-                    val netKey = resolveCurrentNetworkStrategyKey()
                     val consentsNow = _privacyConsents.value
                     if (netKey != null) {
                         knowledgeStore.put(
                             entry = NetworkKnowledgeEntryV2(
                                 networkKey = netKey,
+                                tuningContext = learned.tuningContext,
                                 desyncMode = learned.desyncMode,
                                 categoryModes = learned.categoryModes,
                                 tcpMss = learned.tcpMss,
                                 telegramDcIps = learned.telegramDcIps,
-                                updatedAtMs = nowMs,
+                                updatedAtMs = learned.updatedAtMs,
                                 elapsedMs = parsed.elapsedMs.toLong(),
                                 directOkCount = learned.directOkCount,
                                 bypassOkCount = learned.bypassOkCount,
@@ -2762,7 +2808,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         strategyControlMode = _strategyControlMode.value,
                         currentNetworkGeneration = BootfiVpnService.globalState.value.networkState.generation,
                     ).runtimeProfile
-                    val effBlocked = AutonomousStrategyPlanner.effectiveBlockedCount(parsed)
+                    val effBlocked = AutonomousStrategyPlanner.unavailableCount(visible)
                     if (netKey != null) {
                         val cooldownKey = NetworkPartialCooldownRegistry.Key(
                             netKey,
@@ -2793,10 +2839,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         phase = if (effBlocked == 0) AutoTunePhase.APPLIED else AutoTunePhase.PARTIAL,
                         activeGlobalMode = learned.desyncMode,
                         activeCategoryModes = learned.categoryModes,
-                        services = AutonomousStrategyPlanner.buildServiceBadges(parsed, learned, resolvedProfile),
+                        services = AutonomousStrategyPlanner.buildServiceBadges(visible, learned, resolvedProfile),
                         lastRunElapsedMs = parsed.elapsedMs,
                         lastUpdatedMs = nowMs,
-                        lastReport = parsed,
+                        lastReport = visible,
                         learnedNetworksCount = _learnedNetworksCount.value,
                         progressPct = 100,
                         currentStage = "done",
@@ -2812,14 +2858,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         tone = if (effBlocked == 0) ToastTone.OK else ToastTone.WARN,
                     )
                 } else {
-                    val effBlocked = AutonomousStrategyPlanner.effectiveBlockedCount(parsed)
+                    val effBlocked = AutonomousStrategyPlanner.unavailableCount(visible)
                     _localAutoTuneOverride.value = _localAutoTuneOverride.value?.copy(
                         phase = if (effBlocked == 0) AutoTunePhase.APPLIED else AutoTunePhase.PARTIAL,
-                        lastReport = parsed,
+                        lastReport = visible,
                         lastRunElapsedMs = parsed.elapsedMs,
                         progressPct = 100,
                         currentStage = "done",
-                        services = _localAutoTuneOverride.value?.services?.map { it.copy(isProbing = false) }.orEmpty(),
+                        services = AutonomousStrategyPlanner.buildServiceBadges(visible, previous, profileSnap),
                     )
                     val s = parsed.summary
                     pushToast(
@@ -2830,7 +2876,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             s.bypassOkCount,
                             s.blockedCount,
                         ),
-                        tone = if (s.blockedCount == 0) ToastTone.OK else ToastTone.WARN,
+                        tone = if (effBlocked == 0) ToastTone.OK else ToastTone.WARN,
                     )
                 }
             }
@@ -2838,6 +2884,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun clearLearnedNetworkStrategies() {
+        cancelAutoTuneNow()
+        cancelNetworkCalibration()
+        _localRuntimeOverlay.value = null
+        _localAutoTuneOverride.value = null
+        BootfiVpnService.partialCooldownRegistry.clearAll()
+        controller.revertAutoTuneOverride()
         profileRepo.clearLearnedNetworkStrategies()
         knowledgeStore.clearAll()
         _learnedNetworksCount.value = 0
@@ -3543,7 +3595,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun cancelNetworkCalibration() {
-        runCatching { NativeEngine.nativeCancelDiagnostics() }
+        calibrationSeq.incrementAndGet()
+        runCatching { calibrationDiagnostics.cancel() }.onFailure { android.util.Log.w("MainViewModel", "Cancel failed", it) }
         calibrationJob?.cancel()
         calibrationJob = null
         val cur = _calibration.value
@@ -3553,7 +3606,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             stage = "cancelled",
             services = cur.services.map { badge ->
                 if (badge.isProbing || badge.status == "probing") {
-                    badge.copy(isProbing = false, status = "cancelled")
+                    badge.copy(isProbing = false, status = "unchecked", confirmed = false)
                 } else {
                     badge
                 }
@@ -3587,6 +3640,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             activeNetworkKind = phys.kind,
             errorMessage = null,
         )
+        val seq = calibrationSeq.incrementAndGet()
         calibrationJob = viewModelScope.launch(Dispatchers.IO) {
             val profileSnap = DomainProfileDefaults.enforceExternalNodeGate(overrideProfile ?: _profile.value)
             val consentsSnap = overrideConsents ?: _privacyConsents.value
@@ -3604,6 +3658,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 is SecretExportResult.Ok -> BootfiJson.encodeToString(exp.bundle)
                 is SecretExportResult.Incomplete -> "{}"
             }
+            var calPass = 0
+            var calOffsetMs = 0
+            var calElapsedMs = 0
             val callbacks = object : NativeCallbacks {
                 override fun protectSocket(fd: Int): Boolean =
                     BootfiVpnService.protectSocketIfRunning(fd)
@@ -3622,14 +3679,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         BootfiJson.decodeFromString<DiagProgressEventDto>(eventJson)
                     }.getOrNull() ?: return
                     if (prog.event == "diag_progress") {
+                        if (calibrationSeq.get() != seq) return
                         val curCal = _calibration.value
                         val tempSnap = AutoTuneSnapshot(
                             phase = AutoTunePhase.PROBING,
                             services = curCal.services,
                             progressPct = curCal.progressPct,
                             currentStage = curCal.stage,
+                            progressPass = calPass,
+                            lastPassElapsedMs = calOffsetMs,
+                            probingElapsedMs = calElapsedMs,
                         )
-                        val updatedSnap = AutonomousStrategyPlanner.applyProgressEvent(tempSnap, prog)
+                        val updatedSnap = AutonomousStrategyPlanner.applyProgressEvent(tempSnap, prog, mode)
+                        calPass = updatedSnap.progressPass
+                        calOffsetMs = updatedSnap.lastPassElapsedMs
+                        calElapsedMs = updatedSnap.probingElapsedMs
                         _calibration.value = curCal.copy(
                             progressPct = updatedSnap.progressPct,
                             stage = updatedSnap.currentStage,
@@ -3640,11 +3704,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
             var nativeErr: String? = null
             val raw = runCatching {
-                NativeEngine.nativeRunDiagnosticsWithSecrets(
-                    BootfiJson.encodeToString(req),
-                    secretsJson,
-                    callbacks,
-                )
+                calibrationDiagnostics.run(req, secretsJson, callbacks) { calibrationSeq.get() == seq }
             }.getOrElse { err ->
                 nativeErr = err.message ?: err.javaClass.simpleName
                 null
@@ -3656,32 +3716,25 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         null
                     }
             }
+            if (seq != calibrationSeq.get()) return@launch
             val nowMs = System.currentTimeMillis()
+            val currentNetwork = detectPhysicalNetworkNow()
+            if (phys.kind != currentNetwork.kind || phys.networkKey != currentNetwork.networkKey ||
+                (overrideProfile == null && profileSnap != DomainProfileDefaults.enforceExternalNodeGate(_profile.value))
+            ) {
+                _calibration.value = _calibration.value.copy(inProgress = false, errorMessage = appStr(R.string.tune_wait_link))
+                withContext(Dispatchers.Main) { onFinished?.invoke(false) }
+                return@launch
+            }
             if (parsed != null && parsed.ok) {
                 _availabilityDiagReport.value = parsed
-                val resolvedMap = parsed.summary.resolvedServiceStrategies
-                if (resolvedMap.isNotEmpty() && overrideProfile == null) {
-                    val updatedDomainProfiles = profileSnap.domainProfiles.map { dp ->
-                        dp.copy(
-                            rules = dp.rules.map { r ->
-                                val res = resolvedMap["${dp.id}:${r.id}"]
-                                if (res != null) r.copy(resolvedBinding = res) else r
-                            },
-                        )
-                    }
-                    withContext(Dispatchers.Main) {
-                        applyProfileUpdate(_profile.value.copy(domainProfiles = updatedDomainProfiles))
-                    }
-                }
-                val (_, learned) = AutonomousStrategyPlanner.buildLearnedAndNodesFromReport(
-                    profile = profileSnap,
-                    report = parsed,
-                    nowMs = nowMs,
+                val learned = AutoTuneResult.from(parsed, mode).learn(profileSnap, null, nowMs)?.copy(
+                    tuningContext = AutonomousStrategyPlanner.tuningContext(profileSnap, consentsSnap.consentRevision),
                 )
                 val netKey = phys.networkKey
                     ?: NetworkStrategyKey.fromNetworkState(phys.transport, phys.dnsServers)
                 val remember = consentsSnap.rememberNetworkStrategies
-                if (netKey != null) {
+                if (netKey != null && learned != null && mode == AvailabilityDiagMode.FULL && overrideProfile == null) {
                     val updatedConsents = profileRepo.updatePrivacyConsents {
                         it.copy(lastActiveProbeMs = nowMs)
                     }
@@ -3690,6 +3743,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     knowledgeStore.put(
                         entry = NetworkKnowledgeEntryV2(
                             networkKey = netKey,
+                            tuningContext = learned.tuningContext,
                             desyncMode = learned.desyncMode,
                             categoryModes = learned.categoryModes,
                             tcpMss = learned.tcpMss,
@@ -3718,22 +3772,35 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     profile = profileSnap,
                     isProbing = false,
                 )
-                val okServices = finalBadges.count { b ->
-                    b.status !in setOf("blocked", "offline", "dpi_tls", "dpi_16k", "ip_block", "dns_block", "mitm", "geo_block", "waf_block", "both_block", "cancelled", "probing")
+                val okServices = finalBadges.count { it.confirmed }
+                val uncheckedServices = finalBadges.count {
+                    !it.confirmed && it.status in setOf("unchecked", "cancelled", "auto", "ws+auto")
                 }
-                val netSummary = if (!parsed.summary.baseInternetOk) {
-                    appStr(R.string.avail_status_offline)
-                } else {
-                    "$okServices/${finalBadges.size} · ${(parsed.elapsedMs / 100) / 10.0}s"
+                val failedServices = (finalBadges.size - okServices - uncheckedServices).coerceAtLeast(0)
+                val healthy = parsed.summary.baseInternetOk && okServices > 0 && okServices == finalBadges.size
+                val netSummary = when {
+                    !parsed.summary.baseInternetOk -> appStr(R.string.avail_status_offline)
+                    healthy -> appStr(R.string.tune_checks_complete, okServices, finalBadges.size)
+                    else -> buildList {
+                        add(appStr(R.string.tune_checks_complete, okServices, finalBadges.size))
+                        if (failedServices > 0) add(appStr(R.string.tune_summary_failed_fmt, failedServices))
+                        if (uncheckedServices > 0) add(appStr(R.string.tune_summary_unchecked_fmt, uncheckedServices))
+                    }.joinToString(" · ")
                 }
+                val pendingLabels = if (!healthy && parsed.summary.baseInternetOk) {
+                    finalBadges.filter { !it.confirmed }.map { it.label }
+                } else emptyList()
                 _calibration.value = _calibration.value.copy(
                     inProgress = false,
                     progressPct = 100,
                     stage = "done",
                     services = finalBadges,
                     lastReport = parsed,
-                    calibratedWifiAtMs = if (phys.kind == PhysicalNetworkKind.WIFI) nowMs else _calibration.value.calibratedWifiAtMs,
-                    calibratedCellularAtMs = if (phys.kind == PhysicalNetworkKind.CELLULAR) nowMs else _calibration.value.calibratedCellularAtMs,
+                    wifiHealthy = if (phys.kind == PhysicalNetworkKind.WIFI) healthy else _calibration.value.wifiHealthy,
+                    cellularHealthy = if (phys.kind == PhysicalNetworkKind.CELLULAR) healthy else _calibration.value.cellularHealthy,
+                    partialPendingLabels = pendingLabels,
+                    calibratedWifiAtMs = if (healthy && phys.kind == PhysicalNetworkKind.WIFI) nowMs else _calibration.value.calibratedWifiAtMs,
+                    calibratedCellularAtMs = if (healthy && phys.kind == PhysicalNetworkKind.CELLULAR) nowMs else _calibration.value.calibratedCellularAtMs,
                     wifiSummary = if (phys.kind == PhysicalNetworkKind.WIFI) netSummary else _calibration.value.wifiSummary,
                     cellularSummary = if (phys.kind == PhysicalNetworkKind.CELLULAR) netSummary else _calibration.value.cellularSummary,
                     activeNetworkKind = phys.kind,
@@ -3748,9 +3815,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             parsed.summary.bypassOkCount,
                             parsed.summary.blockedCount,
                         ),
-                        tone = if (parsed.summary.blockedCount == 0) ToastTone.OK else ToastTone.WARN,
+                        tone = if (healthy) ToastTone.OK else ToastTone.WARN,
                     )
-                    onFinished?.invoke(true)
+                    onFinished?.invoke(healthy)
                 }
             } else {
                 val errText = nativeErr

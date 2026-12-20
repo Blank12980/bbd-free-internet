@@ -76,6 +76,7 @@ impl From<&DomainProbeSpec> for L7ProbeSpec {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct L7ProbeOutcome {
+    pub retry_after: Option<String>,
     pub ok: bool,
     pub http_status: Option<u16>,
     pub body_kb: u32,
@@ -92,23 +93,20 @@ pub fn classify_l7_http_response(
     spec: &L7ProbeSpec,
     eof_or_close: bool,
 ) -> L7ProbeOutcome {
-    let body_kb = ((raw.len() + 512) / 1024) as u32;
     let Some(hdr_end) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
         return L7ProbeOutcome {
+            retry_after: None,
             ok: false,
             http_status: None,
-            body_kb,
-            stalled_16k: eof_or_close && !raw.is_empty(),
+            body_kb: 0,
+            stalled_16k: false,
             http_dpi_redirect: false,
-            root_cause: if spec.check_body_20kb {
-                BlockRootCause::PathDpi16kThrottle
-            } else {
-                BlockRootCause::PathDpiTls
-            },
+            root_cause: BlockRootCause::Inconclusive,
             detail: "Truncated or missing HTTP response headers".to_string(),
         };
     };
-
+    let body_len = raw.len() - hdr_end - 4;
+    let body_kb = ((body_len + 512) / 1024) as u32;
     let head = String::from_utf8_lossy(&raw[..hdr_end]);
     let head_lower = head.to_ascii_lowercase();
     let status = head
@@ -139,6 +137,7 @@ pub fn classify_l7_http_response(
                 || body_str_lower.contains("cf-challenge")))
     {
         return L7ProbeOutcome {
+            retry_after: None,
             ok: false,
             http_status: status,
             body_kb,
@@ -149,19 +148,34 @@ pub fn classify_l7_http_response(
         };
     }
 
-    // 2. Check remote server-side 5xx outage (distinguishable from DPI block and device offline)
-    if status.is_some_and(|s| (500..=599).contains(&s)) {
+    // A server deadline takes precedence over an interrupted error body.
+    if matches!(status, Some(429 | 500..=599)) {
+        let delay = head.lines().skip(1).find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            let value = value.trim();
+            (name.eq_ignore_ascii_case("retry-after")
+                && !value.is_empty()
+                && value.len() <= 40
+                && value
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b' ' | b',' | b':')))
+            .then(|| value.to_owned())
+        });
         return L7ProbeOutcome {
+            retry_after: delay,
             ok: false,
             http_status: status,
             body_kb,
             stalled_16k: false,
             http_dpi_redirect: false,
-            root_cause: BlockRootCause::ServiceOutage,
-            detail: format!("Remote service error (HTTP {})", status.unwrap_or(503)),
+            root_cause: if status == Some(429) {
+                BlockRootCause::ServiceRateLimited
+            } else {
+                BlockRootCause::ServiceOutage
+            },
+            detail: format!("HTTP {}", status.unwrap_or_default()),
         };
     }
-
     // 3. Check explicit and built-in geo-block markers in body & redirect Location
     let matches_custom_geo = spec.geo_block_markers.iter().any(|m| {
         let ml = m.trim().to_ascii_lowercase();
@@ -172,17 +186,36 @@ pub fn classify_l7_http_response(
     let matches_default_geo = DEFAULT_GEO_MARKERS.iter().any(|m| {
         body_str_lower.contains(m) || location_lower.as_deref().is_some_and(|l| l.contains(m))
     });
+    let redirect = location_lower
+        .as_deref()
+        .filter(|_| matches!(status, Some(300..=399)));
+    let (redirect_host, path) = redirect
+        .map(|loc| {
+            let value = loc.split(['?', '#']).next().unwrap_or_default();
+            let absolute = value
+                .strip_prefix("https://")
+                .or_else(|| value.strip_prefix("http://"))
+                .or_else(|| value.strip_prefix("//"));
+            match absolute {
+                Some(rest) => {
+                    let (authority, p) = rest.split_once('/').unwrap_or((rest, ""));
+                    let host = authority
+                        .split_once(':')
+                        .map_or(authority, |(h, _)| h)
+                        .trim_end_matches('.');
+                    (Some(host), p.trim_matches('/'))
+                }
+                None => (None, value.trim_matches('/')),
+            }
+        })
+        .unwrap_or((None, ""));
+    let path_has = |names: &[&str]| path.split('/').any(|seg| names.contains(&seg));
     let geo_redirect = spec.check_geo_block
-        && status.is_some_and(|s| (300..=399).contains(&s))
-        && location_lower.as_deref().is_some_and(|loc| {
-            loc.contains("/unavailable")
-                || loc.contains("unsupported")
-                || loc.contains("geo")
-                || (expected_host.contains("gemini.google.com") && loc.contains("/faq"))
-        });
-
+        && (path_has(&["unavailable", "unsupported", "geo", "geo-blocked"])
+            || (expected_host.eq_ignore_ascii_case("gemini.google.com") && path_has(&["faq"])));
     if matches_custom_geo || matches_default_geo || geo_redirect || status == Some(451) {
         return L7ProbeOutcome {
+            retry_after: None,
             ok: false,
             http_status: status,
             body_kb,
@@ -193,89 +226,69 @@ pub fn classify_l7_http_response(
         };
     }
 
-    // 3. Check ISP DPI HTTP redirect (when not a normal CDN/same-host/auth redirect)
-    if let Some(ref loc) = location_lower {
-        if status.is_some_and(|s| (300..=399).contains(&s))
-            && (loc.contains("warning")
-                || loc.contains("block")
-                || loc.contains("zapret")
-                || loc.contains("eais")
-                || loc.contains("rkn"))
-        {
-            return L7ProbeOutcome {
-                ok: false,
-                http_status: status,
-                body_kb,
-                stalled_16k: false,
-                http_dpi_redirect: true,
-                root_cause: BlockRootCause::PathDpiTls,
-                detail: "ISP block page redirect detected".to_string(),
-            };
-        }
-    }
-
-    // 4. Generic 403 geo-block when check_geo_block is requested and 403 is not explicitly allowed
-    if spec.check_geo_block && status == Some(403) && !spec.ok_http_statuses.contains(&403) {
+    let isp_redirect_labels = ["warning", "block", "zapret", "eais", "rkn"];
+    let cross_origin_isp_host = redirect_host.is_some_and(|rh| {
+        !rh.is_empty()
+            && !rh.eq_ignore_ascii_case(expected_host.trim_end_matches('.'))
+            && rh
+                .split('.')
+                .any(|label| isp_redirect_labels.contains(&label))
+    });
+    if path_has(&isp_redirect_labels) || cross_origin_isp_host {
         return L7ProbeOutcome {
+            retry_after: None,
             ok: false,
             http_status: status,
             body_kb,
             stalled_16k: false,
-            http_dpi_redirect: false,
-            root_cause: BlockRootCause::ServiceGeoBlocked,
-            detail: "HTTP 403 region/access refusal".to_string(),
+            http_dpi_redirect: true,
+            root_cause: BlockRootCause::PathDpiTls,
+            detail: "Redirect to a possible block page".to_owned(),
         };
     }
-
-    // 5. Check 16-20 KB body transfer completion when requested
-    if spec.check_body_20kb {
-        let done = evaluate_http_body_probe_completion(raw, L7_PROBE_CAP_BYTES, eof_or_close);
-        if done != Some(true) {
-            return L7ProbeOutcome {
-                ok: false,
-                http_status: status,
-                body_kb,
-                stalled_16k: true,
-                http_dpi_redirect: false,
-                root_cause: BlockRootCause::PathDpi16kThrottle,
-                detail: format!("Body stalled at {body_kb} KB (16KB throttle)"),
-            };
-        }
-    }
-
-    // 6. Check HTTP status acceptance
-    let status_ok = match status {
+    let accepted = match status {
         Some(code) if !spec.ok_http_statuses.is_empty() => spec.ok_http_statuses.contains(&code),
-        Some(code) => (200..=404).contains(&code),
+        Some(code) => (200..400).contains(&code),
         None => false,
     };
-
-    if status_ok {
-        L7ProbeOutcome {
-            ok: true,
-            http_status: status,
-            body_kb,
-            stalled_16k: false,
-            http_dpi_redirect: false,
-            root_cause: BlockRootCause::None,
-            detail: format!("L7 HTTP {} OK", status.unwrap_or(200)),
-        }
-    } else {
-        L7ProbeOutcome {
+    if !accepted {
+        return L7ProbeOutcome {
+            retry_after: None,
             ok: false,
             http_status: status,
             body_kb,
             stalled_16k: false,
             http_dpi_redirect: false,
-            root_cause: if matches!(status, Some(401 | 407 | 429)) {
-                BlockRootCause::ServiceOutage
-            } else if spec.check_geo_block {
-                BlockRootCause::ServiceGeoBlocked
+            root_cause: if matches!(status, Some(400..=499)) {
+                BlockRootCause::ServiceAccessDenied
             } else {
-                BlockRootCause::PathDpiTls
+                BlockRootCause::Inconclusive
             },
-            detail: format!("Unexpected HTTP status {:?}", status),
-        }
+            detail: format!("Unexpected HTTP status {status:?}"),
+        };
+    }
+    let complete = !spec.check_body_20kb
+        || evaluate_http_body_probe_completion(raw, L7_PROBE_CAP_BYTES, eof_or_close) == Some(true);
+    let stalled_16k = !complete && (15_360..=17_408).contains(&body_len);
+    L7ProbeOutcome {
+        retry_after: None,
+        ok: complete,
+        http_status: status,
+        body_kb,
+        stalled_16k,
+        http_dpi_redirect: false,
+        root_cause: if complete {
+            BlockRootCause::None
+        } else if stalled_16k {
+            BlockRootCause::PathDpi16kThrottle
+        } else {
+            BlockRootCause::Inconclusive
+        },
+        detail: if complete {
+            format!("L7 HTTP {} OK", status.unwrap_or_default())
+        } else {
+            format!("Incomplete HTTP body after {body_len} bytes")
+        },
     }
 }
 
@@ -307,12 +320,13 @@ where
         .is_err()
     {
         return L7ProbeOutcome {
+            retry_after: None,
             ok: false,
             http_status: None,
             body_kb: 0,
             stalled_16k: false,
             http_dpi_redirect: false,
-            root_cause: BlockRootCause::PathDpiTls,
+            root_cause: BlockRootCause::Inconclusive,
             detail: "HTTP request write timed out".to_string(),
         };
     }
@@ -345,12 +359,13 @@ where
         if rem.is_zero() {
             if raw.is_empty() {
                 return L7ProbeOutcome {
+                    retry_after: None,
                     ok: false,
                     http_status: None,
                     body_kb: 0,
                     stalled_16k: false,
                     http_dpi_redirect: false,
-                    root_cause: BlockRootCause::PathDpiTls,
+                    root_cause: BlockRootCause::Inconclusive,
                     detail: "L7 HTTP response timed out".to_string(),
                 };
             }
@@ -369,12 +384,13 @@ where
             Ok(Err(e)) => {
                 if raw.is_empty() {
                     return L7ProbeOutcome {
+                        retry_after: None,
                         ok: false,
                         http_status: None,
                         body_kb: 0,
                         stalled_16k: false,
                         http_dpi_redirect: false,
-                        root_cause: BlockRootCause::PathDpiTls,
+                        root_cause: BlockRootCause::Inconclusive,
                         detail: format!("L7 read failed ({e})"),
                     };
                 }
@@ -384,12 +400,13 @@ where
             Err(_) => {
                 if raw.is_empty() {
                     return L7ProbeOutcome {
+                        retry_after: None,
                         ok: false,
                         http_status: None,
                         body_kb: 0,
                         stalled_16k: false,
                         http_dpi_redirect: false,
-                        root_cause: BlockRootCause::PathDpiTls,
+                        root_cause: BlockRootCause::Inconclusive,
                         detail: "L7 HTTP read timed out".to_string(),
                     };
                 }
@@ -706,13 +723,20 @@ pub struct ExternalProbeSuccess {
 }
 
 /// Classified failure from trying an external proxy or WSS relay node so the lock-picker can
-/// tell apart Layer 1 (outer unreachable), Layer 2 (outer TLS/DPI), and Layer 3 (inner geo/WAF).
+/// tell apart Layer 1 (outer unreachable), Layer 2 (outer TLS/DPI), proxy auth, and Layer 3 (inner response).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExternalProbeError {
     OuterUnreachable(String),
+    OuterAuth(String),
     OuterTlsOrDpi(String),
     InnerGeoBlocked(String),
     InnerWafBlocked(String),
+    InnerServiceResponse {
+        http_status: Option<u16>,
+        retry_after: Option<String>,
+        root_cause: BlockRootCause,
+        detail: String,
+    },
     InnerOther(String),
 }
 
@@ -720,9 +744,11 @@ impl ExternalProbeError {
     pub fn into_message(self) -> String {
         match self {
             Self::OuterUnreachable(m)
+            | Self::OuterAuth(m)
             | Self::OuterTlsOrDpi(m)
             | Self::InnerGeoBlocked(m)
             | Self::InnerWafBlocked(m)
+            | Self::InnerServiceResponse { detail: m, .. }
             | Self::InnerOther(m) => m,
         }
     }
@@ -745,6 +771,14 @@ fn classify_inner_l7_err(outcome: &L7ProbeOutcome) -> ExternalProbeError {
         BlockRootCause::ServiceWafChallenge => {
             ExternalProbeError::InnerWafBlocked(outcome.detail.clone())
         }
+        BlockRootCause::ServiceRateLimited
+        | BlockRootCause::ServiceOutage
+        | BlockRootCause::ServiceAccessDenied => ExternalProbeError::InnerServiceResponse {
+            http_status: outcome.http_status,
+            retry_after: outcome.retry_after.clone(),
+            root_cause: outcome.root_cause,
+            detail: outcome.detail.clone(),
+        },
         _ => ExternalProbeError::InnerOther(outcome.detail.clone()),
     }
 }
@@ -752,9 +786,8 @@ fn classify_inner_l7_err(outcome: &L7ProbeOutcome) -> ExternalProbeError {
 fn classify_outer_transport_err(err: TransportError) -> ExternalProbeError {
     match err {
         TransportError::Timeout(m) => ExternalProbeError::OuterTlsOrDpi(m),
-        TransportError::TlsCert(m) | TransportError::Auth(m) => {
-            ExternalProbeError::OuterUnreachable(m)
-        }
+        TransportError::Auth(m) => ExternalProbeError::OuterAuth(m),
+        TransportError::TlsCert(m) => ExternalProbeError::OuterUnreachable(m),
         TransportError::Io(e)
             if matches!(
                 e.kind(),
@@ -894,6 +927,9 @@ pub async fn probe_target_via_external_node_layered(
                     .await
                     {
                         Ok(s) => (s, None),
+                        Err(e @ TransportError::Auth(_)) => {
+                            return Err(ExternalProbeError::OuterAuth(e.to_string()));
+                        }
                         Err(first_err) if allow_outer_desync_cascade => {
                             let strat = DesyncStrategy::RawSplitSni;
                             let s = http_connect_with_compat(
@@ -986,6 +1022,9 @@ pub async fn probe_target_via_external_node_layered(
                     .await
                     {
                         Ok(t) => tunnel_opt = Some((Box::new(t), Some(strat))),
+                        Err(e @ TransportError::Auth(_)) => {
+                            return Err(ExternalProbeError::OuterAuth(e.to_string()));
+                        }
                         Err(e @ TransportError::TlsCert(_)) => {
                             return Err(ExternalProbeError::OuterUnreachable(e.to_string()));
                         }
@@ -1004,6 +1043,9 @@ pub async fn probe_target_via_external_node_layered(
                     .await
                     {
                         Ok(t) => tunnel_opt = Some((Box::new(t), None)),
+                        Err(e @ TransportError::Auth(_)) => {
+                            return Err(ExternalProbeError::OuterAuth(e.to_string()));
+                        }
                         Err(e @ TransportError::TlsCert(_)) => {
                             return Err(ExternalProbeError::OuterUnreachable(e.to_string()));
                         }
@@ -1027,6 +1069,11 @@ pub async fn probe_target_via_external_node_layered(
                                         Ok(t) => {
                                             tunnel_opt = Some((Box::new(t), Some(strat)));
                                             break;
+                                        }
+                                        Err(e @ TransportError::Auth(_)) => {
+                                            return Err(ExternalProbeError::OuterAuth(
+                                                e.to_string(),
+                                            ));
                                         }
                                         Err(e @ TransportError::TlsCert(_)) => {
                                             return Err(ExternalProbeError::OuterUnreachable(
@@ -1652,7 +1699,14 @@ mod tests {
             let denied =
                 classify_l7_http_response(raw.as_bytes(), "api.example", &other_spec, true);
             assert!(!denied.ok);
-            assert_eq!(denied.root_cause, BlockRootCause::ServiceOutage);
+            assert_eq!(
+                denied.root_cause,
+                if code == 429 {
+                    BlockRootCause::ServiceRateLimited
+                } else {
+                    BlockRootCause::ServiceAccessDenied
+                }
+            );
         }
 
         let geo_403 = b"HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\n\r\n{\"error\":{\"code\":\"unsupported_country_region_territory\"}}";
@@ -1806,6 +1860,131 @@ mod tests {
         let err_out =
             classify_l7_http_response(unexpected_418, "mmg.whatsapp.net", &mmg_spec, true);
         assert!(!err_out.ok);
-        assert_eq!(err_out.root_cause, BlockRootCause::PathDpiTls);
+        assert_eq!(err_out.root_cause, BlockRootCause::ServiceAccessDenied);
+    }
+
+    #[test]
+    fn weak_evidence_cannot_prove_interference() {
+        let mut spec = L7ProbeSpec {
+            http_path: "/".into(),
+            ok_http_statuses: vec![200, 302],
+            geo_block_markers: vec![],
+            check_geo_block: true,
+            check_body_20kb: false,
+        };
+        for path in ["/geology", "/unblock", "/faq?q=blocked"] {
+            let raw = format!("HTTP/1.1 302 Found\r\nLocation: {path}\r\n\r\n");
+            assert!(classify_l7_http_response(raw.as_bytes(), "test.example", &spec, true).ok);
+        }
+        let denied = classify_l7_http_response(
+            b"HTTP/1.1 403 Forbidden\r\n\r\n",
+            "test.example",
+            &spec,
+            true,
+        );
+        assert!(!denied.ok);
+        assert_ne!(denied.root_cause, BlockRootCause::ServiceGeoBlocked);
+        spec.check_body_20kb = true;
+        for code in [429, 503] {
+            let raw = format!(
+                "HTTP/1.1 {code} Busy\r\nReTrY-AfTeR: 120\r\nContent-Length: 30000\r\n\r\nabc"
+            );
+            let out = classify_l7_http_response(raw.as_bytes(), "test.example", &spec, true);
+            assert!(!out.ok && !out.stalled_16k);
+            assert_eq!(out.retry_after.as_deref(), Some("120"));
+            assert_eq!(
+                out.root_cause,
+                if code == 429 {
+                    BlockRootCause::ServiceRateLimited
+                } else {
+                    BlockRootCause::ServiceOutage
+                }
+            );
+        }
+        for raw in [
+            "HTTP/1.1 20",
+            "HTTP/1.1 200 OK\r\nContent-Length: 30000\r\n\r\nabc",
+        ] {
+            let out = classify_l7_http_response(raw.as_bytes(), "test.example", &spec, true);
+            assert!(!out.ok && !out.stalled_16k);
+            assert_ne!(out.root_cause, BlockRootCause::PathDpi16kThrottle);
+        }
+    }
+
+    #[test]
+    fn redirects_and_external_errors_preserve_auth_and_server_limits() {
+        let spec = L7ProbeSpec {
+            http_path: "/".into(),
+            ok_http_statuses: vec![200, 302],
+            geo_block_markers: vec![],
+            check_geo_block: true,
+            check_body_20kb: false,
+        };
+        let nested_geo =
+            b"HTTP/1.1 302 Found\r\nLocation: https://service.example/ru/unavailable\r\n\r\n";
+        assert_eq!(
+            classify_l7_http_response(nested_geo, "service.example", &spec, true).root_cause,
+            BlockRootCause::ServiceGeoBlocked
+        );
+        let isp_host = b"HTTP/1.1 302 Found\r\nLocation: http://warning.isp.example/\r\n\r\n";
+        let isp_out = classify_l7_http_response(isp_host, "service.example", &spec, true);
+        assert!(isp_out.http_dpi_redirect);
+        assert_eq!(isp_out.root_cause, BlockRootCause::PathDpiTls);
+
+        let same_host_login =
+            b"HTTP/1.1 302 Found\r\nLocation: https://service.example/accounts/login\r\n\r\n";
+        assert!(classify_l7_http_response(same_host_login, "service.example", &spec, true).ok);
+
+        assert_eq!(
+            classify_outer_transport_err(TransportError::Auth("HTTP proxy auth error: 407".into())),
+            ExternalProbeError::OuterAuth("HTTP proxy auth error: 407".into())
+        );
+
+        let rate_out = classify_l7_http_response(
+            b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 120\r\n\r\n",
+            "api.example",
+            &spec,
+            true,
+        );
+        assert_eq!(
+            classify_inner_l7_err(&rate_out),
+            ExternalProbeError::InnerServiceResponse {
+                http_status: Some(429),
+                retry_after: Some("120".into()),
+                root_cause: BlockRootCause::ServiceRateLimited,
+                detail: "HTTP 429".into(),
+            }
+        );
+        let auth_out = classify_l7_http_response(
+            b"HTTP/1.1 401 Unauthorized\r\n\r\n",
+            "api.example",
+            &L7ProbeSpec {
+                ok_http_statuses: vec![200],
+                ..spec.clone()
+            },
+            true,
+        );
+        assert!(matches!(
+            classify_inner_l7_err(&auth_out),
+            ExternalProbeError::InnerServiceResponse {
+                http_status: Some(401),
+                root_cause: BlockRootCause::ServiceAccessDenied,
+                ..
+            }
+        ));
+        let outage_out = classify_l7_http_response(
+            b"HTTP/1.1 503 Service Unavailable\r\n\r\n",
+            "api.example",
+            &spec,
+            true,
+        );
+        assert!(matches!(
+            classify_inner_l7_err(&outage_out),
+            ExternalProbeError::InnerServiceResponse {
+                http_status: Some(503),
+                root_cause: BlockRootCause::ServiceOutage,
+                ..
+            }
+        ));
     }
 }

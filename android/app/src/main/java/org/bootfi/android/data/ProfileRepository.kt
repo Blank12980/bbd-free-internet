@@ -159,6 +159,7 @@ data class LearnedNetworkStrategy(
     @SerialName("whitelist_active") val whitelistActive: Boolean = false,
     @SerialName("layered_unlock_count") val layeredUnlockCount: Int = 0,
     @kotlinx.serialization.Transient val preferredAddresses: Map<String, List<String>> = emptyMap(),
+    @SerialName("tuning_context") val tuningContext: String? = null,
 )
 
 /**

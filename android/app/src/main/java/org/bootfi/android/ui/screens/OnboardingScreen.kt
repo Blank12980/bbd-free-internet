@@ -29,6 +29,8 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import org.bootfi.android.ui.components.serviceMessage
+import org.bootfi.android.ui.components.serviceTone
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -338,7 +340,8 @@ fun OnboardingScreen(
                     ) {
                         StatusDot(
                             tone = when {
-                                cal.wifiSummary != null -> SemanticTone.PROTECTED
+                                cal.wifiHealthy -> SemanticTone.PROTECTED
+                                cal.wifiSummary != null -> SemanticTone.WARNING
                                 phys.kind == PhysicalNetworkKind.WIFI -> SemanticTone.DIRECT
                                 else -> SemanticTone.NEUTRAL
                             },
@@ -353,7 +356,7 @@ fun OnboardingScreen(
                             Text(
                                 text = cal.wifiSummary ?: stringResource(R.string.onb_autotune_not_done),
                                 style = BootfiMonoStyle,
-                                color = if (cal.wifiSummary != null) colors.okFg else colors.fgMuted,
+                                color = if (cal.wifiHealthy) colors.okFg else if (cal.wifiSummary != null) colors.warnFg else colors.fgMuted,
                             )
                         }
                     }
@@ -376,7 +379,8 @@ fun OnboardingScreen(
                     ) {
                         StatusDot(
                             tone = when {
-                                cal.cellularSummary != null -> SemanticTone.PROTECTED
+                                cal.cellularHealthy -> SemanticTone.PROTECTED
+                                cal.cellularSummary != null -> SemanticTone.WARNING
                                 phys.kind == PhysicalNetworkKind.CELLULAR -> SemanticTone.DIRECT
                                 else -> SemanticTone.NEUTRAL
                             },
@@ -391,7 +395,7 @@ fun OnboardingScreen(
                             Text(
                                 text = cal.cellularSummary ?: stringResource(R.string.onb_autotune_not_done),
                                 style = BootfiMonoStyle,
-                                color = if (cal.cellularSummary != null) colors.okFg else colors.fgMuted,
+                                color = if (cal.cellularHealthy) colors.okFg else if (cal.cellularSummary != null) colors.warnFg else colors.fgMuted,
                             )
                         }
                     }
@@ -472,6 +476,17 @@ fun OnboardingScreen(
                     )
                 }
 
+                if (!cal.inProgress && cal.partialPendingLabels.isNotEmpty()) {
+                    QuietAlertStrip(
+                        title = stringResource(R.string.onb_partial_title),
+                        body = stringResource(
+                            R.string.onb_partial_body_fmt,
+                            cal.partialPendingLabels.joinToString(", "),
+                        ),
+                        tone = SemanticTone.WARNING,
+                    )
+                }
+
                 // Live interactive per-service status chips
                 if (cal.services.isNotEmpty()) {
                     FlowRow(
@@ -480,37 +495,8 @@ fun OnboardingScreen(
                         verticalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
                         cal.services.forEach { svc ->
-                            val svcOutage = svc.status == "outage" || svc.rootCause == BlockRootCause.SERVICE_OUTAGE
-                            val svcBlocked = !svcOutage && (
-                                svc.status.contains("block") ||
-                                    svc.status.startsWith("dpi_") ||
-                                    svc.status == "dns_poison" ||
-                                    svc.status == "mitm" ||
-                                    svc.status == "offline"
-                                )
-                            val svcPassing = !svc.isProbing && !svcOutage && !svcBlocked && (
-                                svc.status == "ok" ||
-                                    svc.status == "ws" ||
-                                    svc.status == "proxy" ||
-                                    svc.status == "wss_relay" ||
-                                    svc.strategy != null ||
-                                    (svc.status != "probing" && svc.status != "cancelled")
-                                )
-                            val svcTone = when {
-                                svc.isProbing -> SemanticTone.DIRECT
-                                svcOutage -> SemanticTone.WARNING
-                                svcBlocked -> SemanticTone.BLOCKED
-                                svcPassing -> SemanticTone.PROTECTED
-                                else -> SemanticTone.NEUTRAL
-                            }
-                            val text = when {
-                                svc.isProbing -> "${svc.label}: ${stringResource(R.string.autotune_svc_probing)}"
-                                svcOutage -> "${svc.label} ! ${stringResource(R.string.avail_status_outage)}"
-                                svc.rttMs != null && svcPassing -> "${svc.label} ✓ ${svc.status} · ${svc.rttMs}ms"
-                                svcPassing && svc.status != "auto" && svc.status != "ws+auto" -> "${svc.label} ✓ ${svc.status}"
-                                svcBlocked -> "${svc.label} ✗ ${svc.status}"
-                                else -> "${svc.label}: ${svc.status}"
-                            }
+                            val svcTone = serviceTone(svc)
+                            val text = svc.label + " · " + serviceMessage(svc)
                             Row(
                                 modifier = Modifier
                                     .heightIn(min = 36.dp)

@@ -607,7 +607,7 @@ class AutoTuneAndNetworkLayerTests {
             DiagProgressEventDto(stage = "done", progressPct = 100),
         )
         assertFalse(afterDone.services.any { it.isProbing })
-        assertEquals("blocked", afterDone.services.first { it.category == "youtube" }.status)
+        assertEquals("unchecked", afterDone.services.first { it.category == "youtube" }.status)
     }
 
     @Test

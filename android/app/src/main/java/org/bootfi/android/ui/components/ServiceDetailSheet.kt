@@ -19,6 +19,8 @@ import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalConfiguration
@@ -36,6 +38,52 @@ import org.bootfi.android.ui.theme.LocalBootfiColors
 import java.text.DateFormat
 import java.util.Date
 
+@Composable
+internal fun serviceLabel(badge: AutoTuneServiceBadge, role: String? = badge.role): String {
+    val part = when (role?.substringAfterLast('.')) {
+        "video" -> R.string.tune_role_video
+        "thumbnail" -> R.string.tune_role_thumb
+        "media" -> R.string.tune_role_media
+        "chat" -> R.string.tune_role_chat
+        "voice" -> R.string.tune_role_voice
+        "api", "gateway" -> R.string.tune_role_api
+        else -> return badge.label
+    }
+    return badge.label + " · " + stringResource(part)
+}
+
+internal fun serviceTone(badge: AutoTuneServiceBadge): SemanticTone = when {
+    badge.isProbing -> SemanticTone.DIRECT
+    badge.runtimeDegraded -> SemanticTone.WARNING
+    badge.confirmed -> SemanticTone.PROTECTED
+    badge.status in setOf("outage", "rate_limit", "auth", "proxy_auth", "denied", "mitm", "offline") ||
+        badge.status.contains("block") ||
+        badge.status.startsWith("dpi_") -> SemanticTone.WARNING
+    else -> SemanticTone.NEUTRAL
+}
+
+@Composable
+internal fun serviceMessage(badge: AutoTuneServiceBadge): String = stringResource(
+    when {
+        badge.isProbing -> R.string.autotune_svc_probing
+        badge.runtimeDegraded -> R.string.tune_problem
+        badge.usingReserve -> R.string.tune_reserve
+        badge.status == "working" && badge.confirmed -> R.string.tune_confirmed
+        badge.confirmed -> R.string.tune_checked
+        badge.status == "rate_limit" || badge.httpCode == 429 -> R.string.tune_rate
+        badge.status == "auth" -> R.string.tune_auth
+        badge.status == "proxy_auth" -> R.string.tune_proxy_auth
+        badge.status == "denied" -> R.string.tune_denied
+        badge.status == "outage" -> R.string.tune_server
+        badge.status == "route_checked" -> R.string.tune_wait_confirm
+        badge.status == "mitm" -> R.string.tune_cert
+        badge.status == "offline" -> R.string.tune_wait_network
+        badge.rootCause == BlockRootCause.INCONCLUSIVE -> R.string.tune_unknown
+        badge.status.contains("block") || badge.status.startsWith("dpi_") -> R.string.tune_problem
+        else -> R.string.tune_unchecked
+    },
+)
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ServiceDetailSheet(
@@ -44,6 +92,8 @@ fun ServiceDetailSheet(
     lastReport: AvailabilityDiagReportDto?,
     lastUpdatedMs: Long?,
     onRunCheckOnce: () -> Unit,
+    checkEnabled: Boolean = true,
+    configuredRouteLabel: String? = null,
     onOpenNetworkSettings: () -> Unit,
     onDismiss: () -> Unit,
 ) {
@@ -51,7 +101,10 @@ fun ServiceDetailSheet(
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val isRussian = LocalConfiguration.current.locales[0].language.equals("ru", ignoreCase = true)
 
-    val targets = lastReport?.targets?.filter { it.category == badge.category }.orEmpty()
+    val targets = lastReport?.targets.orEmpty().filter {
+        (it.serviceId ?: it.category) == badge.category && (it.profileId == null || it.profileId == badge.profileId)
+    }.sortedBy { org.bootfi.android.service.AutonomousStrategyPlanner.isBlockedStatus(it.status).not() &&
+        it.status != ServiceCheckStatus.SERVICE_UNAVAILABLE }
     val passedTargets = targets.count {
         it.status == ServiceCheckStatus.OK_DIRECT ||
             it.status == ServiceCheckStatus.OK_WITH_DESYNC ||
@@ -59,9 +112,9 @@ fun ServiceDetailSheet(
             it.status == ServiceCheckStatus.OK_VIA_PROXY ||
             it.status == ServiceCheckStatus.OK_VIA_RELAY
     }
-    val updatedLabel = lastUpdatedMs?.let {
+    val updatedLabel = (badge.checkedAtMs ?: lastUpdatedMs)?.takeIf { it > 0 }?.let {
         DateFormat.getTimeInstance(DateFormat.SHORT).format(Date(it))
-    } ?: stringResource(R.string.privacy_last_unknown)
+    } ?: stringResource(R.string.tune_unchecked)
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -72,11 +125,12 @@ fun ServiceDetailSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
                 .padding(horizontal = 18.dp, vertical = 10.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             Text(
-                text = "${badge.label} · ${badge.status}",
+                text = serviceLabel(badge) + " · " + serviceMessage(badge),
                 style = MaterialTheme.typography.titleMedium,
                 color = colors.fg,
             )
@@ -99,12 +153,38 @@ fun ServiceDetailSheet(
                     style = MaterialTheme.typography.bodyMedium,
                     color = colors.fg,
                 )
-                targets.take(4).forEach { target ->
-                    val causeHint = target.rootCause.takeIf { it != BlockRootCause.NONE }
-                        ?.let { " · cause=${it.name.lowercase()}" }.orEmpty()
-                    val codeHint = target.httpStatus?.let { " · HTTP $it" }.orEmpty()
+                targets.forEach { target ->
+                    val statusText = when (target.status) {
+                        ServiceCheckStatus.OK_DIRECT -> stringResource(R.string.avail_status_direct)
+                        ServiceCheckStatus.OK_WITH_DESYNC -> target.bestDesync ?: "bypass"
+                        ServiceCheckStatus.OK_VIA_SMART_DNS -> target.smartDnsId ?: "smart_dns"
+                        ServiceCheckStatus.OK_VIA_PROXY -> "proxy"
+                        ServiceCheckStatus.OK_VIA_RELAY -> "relay"
+                        ServiceCheckStatus.SERVICE_UNAVAILABLE -> when (target.httpStatus) {
+                            429 -> stringResource(R.string.tune_rate)
+                            407 -> stringResource(R.string.tune_proxy_auth)
+                            401 -> stringResource(R.string.tune_auth)
+                            in 400..499 -> stringResource(R.string.tune_denied)
+                            else -> stringResource(R.string.avail_status_outage)
+                        }
+                        ServiceCheckStatus.CERT_MITM -> stringResource(R.string.tune_cert)
+                        ServiceCheckStatus.NETWORK_OFFLINE -> stringResource(R.string.tune_wait_network)
+                        else -> target.status.name.lowercase()
+                    }
+                    val meta = buildList {
+                        add(statusText)
+                        target.resolvedIp?.let { add(it) }
+                        (target.tlsRttMs ?: target.tcpRttMs)?.let { add("${it}ms") }
+                        target.httpStatus?.let { add("HTTP $it") }
+                        target.retryAfter?.takeIf { it.isNotBlank() }?.let {
+                            add(stringResource(R.string.tune_retry_after_fmt, it))
+                        }
+                        target.rootCause.takeIf { it != BlockRootCause.NONE }?.let {
+                            add(it.name.lowercase())
+                        }
+                    }.joinToString(" · ")
                     Text(
-                        text = "• ${target.label}: ${target.status.name.lowercase()}$causeHint$codeHint",
+                        text = "• ${target.label}: $meta",
                         style = BootfiMonoStyle,
                         color = colors.fgMuted,
                     )
@@ -113,11 +193,7 @@ fun ServiceDetailSheet(
 
             if (badge.rootCause != BlockRootCause.NONE) {
                 Text(
-                    text = if (badge.rootCause == BlockRootCause.SERVICE_OUTAGE) {
-                        stringResource(R.string.service_root_cause_outage)
-                    } else {
-                        stringResource(R.string.svc_detail_root_cause_fmt, badge.rootCause.name.lowercase())
-                    },
+                    text = serviceMessage(badge),
                     style = BootfiMonoStyle,
                     color = colors.warnFg,
                 )
@@ -126,7 +202,7 @@ fun ServiceDetailSheet(
             Text(
                 text = stringResource(
                     R.string.svc_detail_configured_fmt,
-                    configuredMode.name.lowercase(),
+                    configuredRouteLabel ?: configuredMode.name.lowercase(),
                     badge.strategy ?: badge.status,
                 ),
                 style = MaterialTheme.typography.bodySmall,
@@ -152,6 +228,7 @@ fun ServiceDetailSheet(
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 Button(
+                    enabled = checkEnabled && !badge.isProbing,
                     onClick = {
                         onDismiss()
                         onRunCheckOnce()
@@ -160,7 +237,7 @@ fun ServiceDetailSheet(
                     colors = ButtonDefaults.buttonColors(containerColor = colors.accent, contentColor = colors.onAccent),
                     modifier = Modifier.weight(1f).heightIn(min = 48.dp),
                 ) {
-                    Text(stringResource(R.string.svc_detail_check_once))
+                    Text(stringResource(R.string.tune_check_service_fmt, serviceLabel(badge)))
                 }
                 OutlinedButton(
                     onClick = {

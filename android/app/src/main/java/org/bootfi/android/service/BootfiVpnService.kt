@@ -4,9 +4,11 @@ import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
+import android.content.BroadcastReceiver
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.ServiceInfo
 import android.net.ConnectivityManager
 import android.net.IpPrefix
@@ -20,6 +22,7 @@ import android.os.SystemClock
 import android.service.quicksettings.TileService
 import android.util.Log
 import androidx.core.app.NotificationCompat
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -121,6 +124,14 @@ data class ServiceSnapshot(
 private sealed class VpnCommand(val commandId: Long) {
     class Start(commandId: Long) : VpnCommand(commandId)
     class Stop(commandId: Long, val revokedBySystem: Boolean) : VpnCommand(commandId)
+    class ApplyAutoTune(
+        commandId: Long,
+        val candidate: AutoTuneRuntimeOverlay,
+        val launch: SchedulerEffect.LaunchProbe,
+        val sequence: Long,
+        val result: CompletableDeferred<Boolean>,
+    ) : VpnCommand(commandId)
+    class RevertAutoTune(commandId: Long, val sessionId: Long?) : VpnCommand(commandId)
     class ReloadPolicy(commandId: Long) : VpnCommand(commandId)
     class NetworkTunReconcile(commandId: Long) : VpnCommand(commandId)
 }
@@ -171,6 +182,26 @@ class BootfiVpnService : VpnService() {
 
     @Volatile
     private var retryTuneJob: Job? = null
+    private val diagnosticsSession = DiagnosticSession()
+    private val recovery = ServiceRecovery()
+    private var recoveryJob: Job? = null
+    private var networkSettleJob: Job? = null
+    private var pausedContext: AutoTuneContextFingerprint? = null
+    @Volatile private var heldForSession = false
+    @Volatile private var beforeProbe: AutoTuneSnapshot? = null
+    private val healthRefreshRequested = AtomicBoolean()
+    @Volatile private var powerSave = false
+    private val powerSaveReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action != PowerManager.ACTION_POWER_SAVE_MODE_CHANGED) return
+            val saver = isPowerSaveMode()
+            if (powerSave != saver) {
+                powerSave = saver
+                if (activeSessionId != null) scheduleAutonomousTune(false)
+            }
+        }
+    }
+    private var powerSaveReceiverRegistered = false
     private val autoTuneMutex = Mutex()
     private val autoTuneSeq = AtomicLong(0L)
     private val autoTuneOpCounter = AtomicLong(0L)
@@ -179,6 +210,7 @@ class BootfiVpnService : VpnService() {
 
     private val runtimeHealthLock = Any()
     private val runtimeHealth = AutoTuneHealth()
+    private val routeTrials = RouteTrials()
 
     @Volatile
     private var currentAutoOverlay: AutoTuneRuntimeOverlay? = null
@@ -239,6 +271,19 @@ class BootfiVpnService : VpnService() {
         knowledgeStore = BootfiSharedStores.knowledgeStore(applicationContext)
         historyStore = BootfiSharedStores.qualityHistoryStore(applicationContext)
         createNotificationChannel()
+        powerSave = isPowerSaveMode()
+        runCatching {
+            val filter = IntentFilter(PowerManager.ACTION_POWER_SAVE_MODE_CHANGED)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                registerReceiver(powerSaveReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
+            } else {
+                @Suppress("DEPRECATION")
+                registerReceiver(powerSaveReceiver, filter)
+            }
+            powerSaveReceiverRegistered = true
+        }.onFailure { err ->
+            Log.w("BootfiVpnService", "Could not register power-save receiver", err)
+        }
 
         when (val loadRes = profileRepo.loadState(secretStore)) {
             is ProfileLoadResult.Ready -> {
@@ -263,6 +308,61 @@ class BootfiVpnService : VpnService() {
                 when (cmd) {
                     is VpnCommand.Start -> handleStartCommand(cmd)
                     is VpnCommand.Stop -> handleStopCommand(cmd)
+                    is VpnCommand.ApplyAutoTune -> {
+                        if (cmd.result.isActive && !heldForSession &&
+                            isCurrentProbe(cmd.launch, cmd.candidate.networkKey, cmd.sequence)
+                        ) {
+                            val previous = currentAutoOverlay
+                            currentAutoOverlay = cmd.candidate
+                            val applied = handleReloadCommand(automatic = true)
+                            val valid = cmd.result.isActive && !heldForSession &&
+                                (currentAutoOverlay == cmd.candidate || currentAutoOverlay == null) &&
+                                isCurrentProbe(cmd.launch, cmd.candidate.networkKey, cmd.sequence)
+                            if (!applied || !valid) {
+                                if (currentAutoOverlay == cmd.candidate || currentAutoOverlay == null) {
+                                    currentAutoOverlay = previous
+                                }
+                                if (applied) handleReloadCommand(automatic = true)
+                            }
+                            cmd.result.complete(applied && valid)
+                        } else {
+                            cmd.result.complete(false)
+                        }
+                    }
+                    is VpnCommand.RevertAutoTune -> if (heldForSession && cmd.sessionId == activeSessionId) {
+                        val previous = currentAutoOverlay
+                        currentAutoOverlay = null
+                        val reverted = activeSessionId == null || handleReloadCommand(automatic = true)
+                        if (!reverted) currentAutoOverlay = previous
+                        val userProfile = if (reverted) loadNormalizedReadyProfile() else null
+                        val userCompat = userProfile?.nodes?.sortedBy { it.priority }
+                            ?.firstNotNullOfOrNull { it.kind as? NodeKind.LocalCompat }
+                        historyStore.record(
+                            category = QualityEventCategory.OVERRIDE,
+                            outcome = if (reverted) "reverted" else "revert_failed",
+                            reasonCode = "user_action",
+                            retention = profileRepo.getPrivacyConsents().historyRetention,
+                            nowMs = System.currentTimeMillis(),
+                        )
+                        updateGlobalState { cur ->
+                            cur.copy(
+                                autoTune = cur.autoTune.copy(
+                                    phase = if (reverted) AutoTunePhase.IDLE else cur.autoTune.phase,
+                                    activeGlobalMode = if (reverted) userCompat?.desyncMode ?: TcpDesyncMode.AUTO else cur.autoTune.activeGlobalMode,
+                                    activeCategoryModes = if (reverted) userCompat?.sniStrategyMap.orEmpty() else cur.autoTune.activeCategoryModes,
+                                    services = if (reverted && userProfile != null) {
+                                        AutonomousStrategyPlanner.buildServiceBadges(null, null, userProfile)
+                                    } else cur.autoTune.services,
+                                    lastReport = if (reverted) null else cur.autoTune.lastReport,
+                                    pendingApply = false,
+                                    pauseReason = if (reverted) "reverted" else "revert_failed",
+                                ),
+                                activeAutoOverride = currentAutoOverlay,
+                                effectiveDiffs = if (reverted) emptyList() else cur.effectiveDiffs,
+                                historySyncSeq = cur.historySyncSeq + 1L,
+                            )
+                        }
+                    }
                     is VpnCommand.ReloadPolicy -> handleReloadCommand()
                     is VpnCommand.NetworkTunReconcile -> handleNetworkTunReconcile()
                 }
@@ -307,38 +407,39 @@ class BootfiVpnService : VpnService() {
                 commandChannel.trySend(VpnCommand.ReloadPolicy(commandSeq.incrementAndGet()))
             }
             ACTION_AUTOTUNE_NOW -> {
-                scheduleAutonomousTune(forceProbe = true)
+                serviceScope.launch { requestServiceCheck(intent) }
             }
             ACTION_CANCEL_AUTOTUNE -> {
                 cancelAutonomousTune()
             }
             ACTION_SYNC_STRATEGY_MODE -> {
                 if (activeSessionId != null) {
+                    val consents = profileRepo.getPrivacyConsents()
+                    val mode = profileRepo.getStrategyControlMode()
+                    if (!consents.backgroundAutoTuneProbes || mode == StrategyControlMode.MANUAL) {
+                        synchronized(schedulerLock) {
+                            pausedContext = null
+                            if (!schedulerState.pendingIsOneShotManual) {
+                                recoveryJob?.cancel()
+                                recoveryJob = null
+                                recovery.align(null)
+                                autoTuneSeq.incrementAndGet()
+                                runCatching { diagnosticsSession.cancel() }
+                                autoTuneJob?.cancel()
+                                autoTuneJob = null
+                            }
+                        }
+                    } else {
+                        synchronized(schedulerLock) { pausedContext = null }
+                    }
                     scheduleAutonomousTune(forceProbe = false)
                 } else {
                     syncAutoTuneSnapshotIdle()
                 }
             }
             ACTION_REVERT_AUTOTUNE_OVERRIDE -> {
-                currentAutoOverlay = null
-                val retention = profileRepo.getPrivacyConsents().historyRetention
-                historyStore.record(
-                    category = QualityEventCategory.OVERRIDE,
-                    outcome = "reverted",
-                    reasonCode = "user_action",
-                    retention = retention,
-                    nowMs = System.currentTimeMillis(),
-                )
-                updateGlobalState {
-                    it.copy(
-                        activeAutoOverride = null,
-                        effectiveDiffs = emptyList(),
-                        historySyncSeq = it.historySyncSeq + 1L,
-                    )
-                }
-                if (activeSessionId != null) {
-                    commandChannel.trySend(VpnCommand.ReloadPolicy(commandSeq.incrementAndGet()))
-                }
+                cancelAutonomousTune(revert = true)
+                commandChannel.trySend(VpnCommand.RevertAutoTune(commandSeq.incrementAndGet(), activeSessionId))
             }
             ACTION_START, null -> {
                 cancelPendingStart.set(false)
@@ -370,6 +471,10 @@ class BootfiVpnService : VpnService() {
     override fun onDestroy() {
         cancelPendingStart.set(true)
         activeInstance = null
+        if (powerSaveReceiverRegistered) {
+            runCatching { unregisterReceiver(powerSaveReceiver) }
+            powerSaveReceiverRegistered = false
+        }
         synchronized(schedulerLock) {
             schedulerState = AutoTuneScheduler.reduce(
                 state = schedulerState,
@@ -379,7 +484,7 @@ class BootfiVpnService : VpnService() {
             ).first
         }
         autoTuneSeq.incrementAndGet()
-        runCatching { NativeEngine.nativeCancelDiagnostics() }
+        runCatching { diagnosticsSession.cancel() }
         diagPollJob?.cancel()
         periodicHealthJob?.cancel()
         autoTuneJob?.cancel()
@@ -797,12 +902,20 @@ class BootfiVpnService : VpnService() {
         periodicHealthJob?.cancel()
         periodicHealthJob = null
         autoTuneSeq.incrementAndGet()
-        runCatching { NativeEngine.nativeCancelDiagnostics() }
+        runCatching { diagnosticsSession.cancel() }
         autoTuneJob?.cancel()
         autoTuneJob = null
         retryTuneJob?.cancel()
         retryTuneJob = null
+        networkSettleJob?.cancel()
         synchronized(schedulerLock) {
+            recoveryJob?.cancel()
+            recovery.align(null)
+            pausedContext = null
+            routeTrials.clear()
+            heldForSession = false
+            currentAutoOverlay = null
+            beforeProbe = null
             schedulerState = AutoTuneScheduler.reduce(
                 state = schedulerState,
                 event = SchedulerEvent.Invalidate("session_stopped"),
@@ -846,7 +959,7 @@ class BootfiVpnService : VpnService() {
         }
     }
 
-    private fun handleReloadCommand() {
+    private fun handleReloadCommand(automatic: Boolean = false): Boolean {
         val sid = activeSessionId
         val readyProfileRaw = loadReadyProfileForVpn().getOrElse { err ->
             val reason = (err as? VpnPreflightException)?.stopReason ?: VpnStopReason.RECOVERY_REQUIRED
@@ -858,7 +971,7 @@ class BootfiVpnService : VpnService() {
                     applyStatus = applyTracker.snapshot(),
                 )
             }
-            return
+            return false
         }
         val consents = profileRepo.getPrivacyConsents()
         val netGenNow = networkMonitor?.state?.value?.generation ?: 1L
@@ -881,7 +994,7 @@ class BootfiVpnService : VpnService() {
                     effectiveDiffs = effective.diffs,
                 )
             }
-            return
+            return false
         }
 
         applyTracker.onDesiredProfileChanged(readyProfileRaw, serviceRunning = true)
@@ -895,7 +1008,7 @@ class BootfiVpnService : VpnService() {
                     applyStatus = applyTracker.snapshot(),
                 )
             }
-            return
+            return false
         }
 
         val action = TunRebuildClassifier.classify(
@@ -976,12 +1089,15 @@ class BootfiVpnService : VpnService() {
                             applyStatus = applyTracker.snapshot(),
                         )
                     }
+                    return false
                 }
             }
             TunReconfigAction.REBUILD_TUN -> {
+                // A background measurement must never tear down a live TUN.
+                if (automatic) return false
                 if (prepare(this) != null) {
                     stopSessionInternal(revokedBySystem = true, stopServiceAfter = true)
-                    return
+                    return false
                 }
                 lifecycleState = lifecycleState.copy(runState = VpnRunState.RECONFIGURING)
                 updateForegroundNotificationIfChanged(
@@ -993,6 +1109,7 @@ class BootfiVpnService : VpnService() {
                 startSessionInternal(commandSeq.incrementAndGet(), readyProfile, secJson, isReconfigure = true)
             }
         }
+        return true
     }
 
     private fun handleNetworkTunReconcile() {
@@ -1020,6 +1137,11 @@ class BootfiVpnService : VpnService() {
             while (isActive && activeSessionId != null) {
                 val intervalMs = if (uiSubscriberCount.get() > 0) 2_500L else 15_000L
                 delay(intervalMs)
+                val saver = isPowerSaveMode()
+                if (powerSave != saver) {
+                    powerSave = saver
+                    scheduleAutonomousTune(false)
+                }
                 refreshDiagnostics()
             }
         }
@@ -1163,25 +1285,50 @@ class BootfiVpnService : VpnService() {
             retention = retention,
             nowMs = System.currentTimeMillis(),
         )
+        val changed = globalState.value.networkState.generation != dto.generation
+        if (changed) currentAutoOverlay = null
+        val sid = activeSessionId
         updateGlobalState {
             it.copy(
                 networkState = dto,
-                autoTune = AutoTuneSnapshot(controlMode = it.autoTune.controlMode),
+                autoTune = if (!changed) it.autoTune else AutoTuneSnapshot(
+                    controlMode = it.autoTune.controlMode, networkTransport = dto.transport,
+                    phase = if (dto.captivePortal || dto.transport == "none") AutoTunePhase.OFFLINE else AutoTunePhase.IDLE,
+                    pauseReason = when {
+                        heldForSession -> it.autoTune.pauseReason
+                        sid != null && dto.transport != "none" && !dto.captivePortal -> "network"
+                        else -> null
+                    },
+                ),
                 isAlwaysOn = isAlwaysOn,
                 isLockdownEnabled = isLockdownEnabled,
-                activeAutoOverride = null,
-                effectiveDiffs = emptyList(),
+                activeAutoOverride = if (changed) null else it.activeAutoOverride,
+                effectiveDiffs = if (changed) emptyList() else it.effectiveDiffs,
                 historySyncSeq = it.historySyncSeq + 1L,
             )
         }
         if (underlying != null && ownedTun?.hasOpenOriginal() == true) {
             runCatching { setUnderlyingNetworks(underlying) }
         }
-        val sid = activeSessionId ?: return
+        if (sid == null) {
+            syncAutoTuneSnapshotIdle()
+            return
+        }
+        networkSettleJob?.cancel()
+        synchronized(schedulerLock) {
+            if (schedulerState.activeContext?.networkGeneration != dto.generation) {
+                recoveryJob?.cancel()
+                recovery.align(null)
+                dispatchScheduler(SchedulerEvent.Invalidate("network_changed"))
+            }
+        }
         NativeEngine.nativeNotifyNetworkChange(sid, BootfiJson.encodeToString(dto))
         refreshDiagnostics()
         commandChannel.trySend(VpnCommand.NetworkTunReconcile(commandSeq.incrementAndGet()))
-        scheduleAutonomousTune(forceProbe = false)
+        networkSettleJob = serviceScope.launch {
+            if (!dto.captivePortal && dto.transport != "none") delay(1_200L)
+            if (activeSessionId == sid && isActive) scheduleAutonomousTune(false)
+        }
     }
 
     private fun isPowerSaveMode(): Boolean =
@@ -1212,9 +1359,13 @@ class BootfiVpnService : VpnService() {
     ): LearnedNetworkStrategy? {
         if (netKey == null) return null
         val knownV2 = knowledgeStore.get(netKey, consents.rememberNetworkStrategies, nowMs)
+        val profile = loadNormalizedReadyProfile() ?: return null
+        val key = AutonomousStrategyPlanner.tuningContext(profile, consents.consentRevision)
+        if (knownV2 != null && knownV2.tuningContext != key) return null
         return knownV2?.let {
             LearnedNetworkStrategy(
                 desyncMode = it.desyncMode,
+                tuningContext = key,
                 categoryModes = it.categoryModes,
                 tcpMss = it.tcpMss,
                 telegramDcIps = it.telegramDcIps,
@@ -1229,7 +1380,7 @@ class BootfiVpnService : VpnService() {
             )
         } ?: if (consents.rememberNetworkStrategies) {
             profileRepo.loadLearnedNetworkStrategy(netKey)?.takeIf {
-                it.updatedAtMs > 0 && nowMs - it.updatedAtMs in 0 until NetworkKnowledgeStore.PERSISTENT_MAX_AGE_MS
+                it.tuningContext == key && it.updatedAtMs > 0 && nowMs - it.updatedAtMs in 0 until NetworkKnowledgeStore.PERSISTENT_MAX_AGE_MS
             }
         } else {
             null
@@ -1245,14 +1396,18 @@ class BootfiVpnService : VpnService() {
         learned: LearnedNetworkStrategy?,
         nowMs: Long,
     ): ProfileConfig {
-        val candidate = learned?.overlay(
+        val existing = currentAutoOverlay?.takeIf {
+            it.networkGeneration == net.generation && it.networkKey == netKey && it.profileId == profile.profileId &&
+                it.userRevision == profile.revision && it.consentRevision == consents.consentRevision &&
+                it.source == AutoTuneOverlaySource.MEASURED_NOW
+        }
+        val candidate = existing ?: learned?.overlay(
             buildAutoTuneContext(profile, consents, net), netKey, AutoTuneOverlaySource.SIMILAR_NETWORK_HYPOTHESIS, nowMs,
         )
         val effective = EffectiveConfigurationResolver.resolve(profile, consents, candidate, controlMode, net.generation)
         val next = effective.activeOverlay
         val previous = currentAutoOverlay
-        if (previous?.copy(appliedAtMs = 0L, source = AutoTuneOverlaySource.SIMILAR_NETWORK_HYPOTHESIS) !=
-            next?.copy(appliedAtMs = 0L)
+        if (previous?.copy(appliedAtMs = 0L) != next?.copy(appliedAtMs = 0L)
         ) {
             currentAutoOverlay = next
             commandChannel.trySend(VpnCommand.ReloadPolicy(commandSeq.incrementAndGet()))
@@ -1283,7 +1438,7 @@ class BootfiVpnService : VpnService() {
             when (eff) {
                 SchedulerEffect.CancelActiveProbe -> {
                     autoTuneSeq.incrementAndGet()
-                    runCatching { NativeEngine.nativeCancelDiagnostics() }
+                    runCatching { diagnosticsSession.cancel() }
                     autoTuneJob?.cancel()
                     autoTuneJob = null
                 }
@@ -1341,6 +1496,7 @@ class BootfiVpnService : VpnService() {
                     ),
                 )
             }
+            reconsiderRecovery()
         }
     }
 
@@ -1362,7 +1518,8 @@ class BootfiVpnService : VpnService() {
         }
         val phase = when {
             controlMode == StrategyControlMode.MANUAL -> AutoTunePhase.MANUAL_OVERRIDE
-            !AutonomousStrategyPlanner.hasManagedLocalCompat(profile) -> AutoTunePhase.EXTERNAL_PROXY
+            !AutonomousStrategyPlanner.hasManagedLocalCompat(profile) &&
+                !AutonomousStrategyPlanner.hasDomainProfilesToCalibrate(profile) -> AutoTunePhase.EXTERNAL_PROXY
             else -> AutoTunePhase.IDLE
         }
         val learnedCount = knowledgeStore.count(consents.rememberNetworkStrategies, System.currentTimeMillis())
@@ -1386,26 +1543,148 @@ class BootfiVpnService : VpnService() {
         }
     }
 
-    private fun cancelAutonomousTune() {
-        dispatchScheduler(SchedulerEvent.Invalidate("user_cancelled"))
-        updateGlobalState { cur ->
-            cur.copy(
-                autoTune = cur.autoTune.copy(
-                    phase = if (cur.autoTune.services.any {
-                            it.strategy != null || it.status == "ok" || it.status == "ws"
-                        }
-                    ) {
-                        AutoTunePhase.PARTIAL
-                    } else {
-                        AutoTunePhase.IDLE
+    /** Re-evaluate the nearest deadline after a health event, user action or completed job. */
+    private fun reconsiderRecovery(manual: ProbeScope? = null) {
+        val net = networkMonitor?.state?.value ?: globalState.value.networkState
+        if (activeSessionId == null) return
+        val profile = loadNormalizedReadyProfile() ?: return
+        val consents = profileRepo.getPrivacyConsents()
+        val context = buildAutoTuneContext(profile, consents, net)
+        val manualMode = profileRepo.getStrategyControlMode() == StrategyControlMode.MANUAL
+        val background = !manualMode && consents.backgroundAutoTuneProbes && !isPowerSaveMode()
+        val online = net.transport != "none" && (net.hasIpv4 || net.hasIpv6) && !net.captivePortal
+        val now = SystemClock.elapsedRealtime()
+        synchronized(schedulerLock) {
+            if (context.sessionId != activeSessionId || schedulerState.activeContext?.let { it != context } == true) return
+            recovery.align(context)
+            if (manual != null) recovery.demand(manual, now, manual = true)
+            recoveryJob?.cancel()
+            recoveryJob = null
+            if (schedulerState.activeOperationId != null || !online || heldForSession || pausedContext == context) return
+            val candidate = recovery.next(now, net.isMetered, manual)
+            if (candidate != null && (background || manual == candidate.scope) && candidate.deadline <= now) {
+                if (recovery.start(candidate, now)) {
+                    val event = SchedulerEvent.SignalEvaluate(
+                        "service", context, true, false, background, false, manualMode,
+                        isOneShotManual = manual == candidate.scope, isMetered = net.isMetered,
+                        scope = candidate.scope,
+                    )
+                    val (_, effects) = dispatchScheduler(event)
+                    if (effects.none { it is SchedulerEffect.LaunchProbe }) recovery.abandon()
+                    else return
+                }
+            }
+            val next = if (background) recovery.next(now, net.isMetered) else null
+            val global = schedulerState.nextRetryAllowedMonoMs.takeIf { schedulerState.retryScheduled }
+            // Exhaustion closes the retry series. Revisit the budget once at the
+            // boundary rather than drifting to the next 15-minute monitor tick.
+            val checkpoint = maxOf(
+                schedulerState.nextRetryAllowedMonoMs, schedulerState.partialSuppressUntilMonoMs,
+            ).takeIf {
+                background && !schedulerState.retryScheduled &&
+                    schedulerState.retriesInWindow > SchedulerBudget().maxRetriesPerWindow
+            }
+            val wake = listOfNotNull(next?.deadline, checkpoint).minOrNull()
+            if (wake != null) {
+                recoveryJob = serviceScope.launch {
+                    while (isActive && SystemClock.elapsedRealtime() < wake) {
+                        delay((wake - SystemClock.elapsedRealtime()).coerceAtLeast(50L))
+                    }
+                    if (!isActive || activeSessionId != context.sessionId ||
+                        (networkMonitor?.state?.value ?: globalState.value.networkState).generation != context.networkGeneration
+                    ) return@launch
+                    if (checkpoint == wake) scheduleAutonomousTune(false) else reconsiderRecovery()
+                }
+            }
+            val soonest = listOfNotNull(global, wake).minOrNull()
+            val task = next?.takeIf { it.deadline == soonest }
+            val paused = recovery.pausedScope.takeIf { soonest == null }
+            val visibleScope = task?.scope ?: paused
+            updateGlobalState { cur ->
+                val auto = cur.autoTune
+                cur.copy(autoTune = auto.copy(
+                    retryDeadlineMonoMs = soonest,
+                    nextRetryAtMs = soonest?.let { System.currentTimeMillis() + (it - now).coerceAtLeast(0) },
+                    retryAttempt = task?.attempt ?: 0,
+                    retryLimit = task?.maximum ?: 0,
+                    retryService = visibleScope?.service,
+                    retryProfile = visibleScope?.profile,
+                    retryRole = visibleScope?.role,
+                    retryHttpCode = task?.httpCode,
+                    pauseReason = when {
+                        paused != null -> "user"
+                        !background && !manualMode && consents.backgroundAutoTuneProbes -> "power"
+                        !consents.backgroundAutoTuneProbes && !manualMode -> "disabled"
+                        checkpoint != null && soonest == checkpoint -> "budget"
+                        recovery.hasDeferred && soonest == null -> "demand"
+                        recovery.hasExhausted(now) && soonest == null -> "exhausted"
+                        else -> null
                     },
+                ))
+            }
+        }
+    }
+
+    private fun requestServiceCheck(intent: Intent) {
+        val role = intent.getStringExtra(EXTRA_ROLE)
+        val pack = intent.getStringExtra(EXTRA_PACK)
+        val profile = loadNormalizedReadyProfile() ?: return
+        val requested = role?.let { ProbeScope.forRole(profile, it, pack) ?: return }
+        val scope = synchronized(schedulerLock) {
+            pausedContext = null
+            heldForSession = false
+            if (requested == null) recovery.resumeAll()
+            recovery.pausedScope?.takeIf { it.role == role && it.profile == pack } ?: requested
+        }
+        if (scope == null) scheduleAutonomousTune(true) else reconsiderRecovery(scope)
+    }
+
+    private fun cancelAutonomousTune(revert: Boolean = false) {
+        synchronized(schedulerLock) {
+            val snap = globalState.value.autoTune
+            val scope = schedulerState.runningScope ?: recovery.next(
+                SystemClock.elapsedRealtime(), globalState.value.networkState.isMetered,
+            )?.scope?.takeIf { snap.retryService == it.service && snap.retryProfile == it.profile }
+            autoTuneSeq.incrementAndGet()
+            if (revert) {
+                heldForSession = true
+                routeTrials.clear()
+            }
+            recoveryJob?.cancel()
+            recoveryJob = null
+            if (scope != null && !revert) recovery.pause(scope) else {
+                pausedContext = schedulerState.activeContext
+                recovery.align(null)
+            }
+            val running = schedulerState.activeOperationId != null
+            if (scope != null && !revert && running) {
+                dispatchScheduler(SchedulerEvent.PauseScope)
+            } else if (scope == null || revert) {
+                val context = schedulerState.activeContext
+                dispatchScheduler(SchedulerEvent.Invalidate("user_cancelled"))
+                schedulerState = schedulerState.copy(activeContext = context)
+            }
+            val restore = beforeProbe.takeIf { running && it?.networkKey == snap.networkKey } ?: snap
+            beforeProbe = null
+            updateGlobalState { cur ->
+                cur.copy(autoTune = restore.copy(
+                    phase = AutoTunePhase.IDLE,
                     currentStage = "cancelled",
                     nextRetryAtMs = null,
+                    retryDeadlineMonoMs = null,
+                    pendingApply = revert,
                     progressPct = 0,
-                    services = cur.autoTune.services.map { it.copy(isProbing = false) },
-                ),
-            )
+                    pauseReason = if (revert) "reverting" else "user",
+                    retryService = scope?.service,
+                    retryProfile = scope?.profile,
+                    retryRole = scope?.role,
+                    services = restore.services.map { badge ->
+                        badge.copy(isProbing = false, status = if (badge.status == "probing") "unchecked" else badge.status)
+                    },
+                ))
+            }
         }
+        if (!revert) reconsiderRecovery()
     }
 
     private fun scheduleAutonomousTune(forceProbe: Boolean) {
@@ -1415,6 +1694,14 @@ class BootfiVpnService : VpnService() {
         val netKey = NetworkStrategyKey.fromNetworkState(net.transport, net.dnsServers)
         val consents = profileRepo.getPrivacyConsents()
         val nowMs = System.currentTimeMillis()
+        val ctx = buildAutoTuneContext(profile, consents, net)
+        synchronized(schedulerLock) {
+            if (heldForSession || (!forceProbe && pausedContext == ctx)) return
+            recovery.align(ctx)
+            if (schedulerState.activeContext == ctx && schedulerState.activeOperationId != null &&
+                (forceProbe || (controlMode == StrategyControlMode.AUTONOMOUS && consents.backgroundAutoTuneProbes && !isPowerSaveMode()))
+            ) return
+        }
         val learnedCount = knowledgeStore.count(consents.rememberNetworkStrategies, nowMs)
             .coerceAtLeast(profileRepo.listLearnedNetworkStrategies().size)
         val primaryCompat = profile.nodes.sortedBy { it.priority }.firstNotNullOfOrNull {
@@ -1464,10 +1751,8 @@ class BootfiVpnService : VpnService() {
             NetworkPartialCooldownRegistry.Key(it, profile.profileId, profile.revision, consents.consentRevision)
         }
         val activeCooldown = cooldownKey?.let { partialCooldownRegistry.activeEntry(it, SystemClock.elapsedRealtime()) }
-        val knownBlocked = activeCooldown?.blockedCategories.orEmpty() +
-            AutonomousStrategyPlanner.blockedCategoriesFromStatuses(learned?.serviceStatuses.orEmpty())
         synchronized(runtimeHealthLock) {
-            runtimeHealth.setKnownBlocked(context, knownBlocked)
+            runtimeHealth.setKnownBlocked(context, activeCooldown?.blockedCategories.orEmpty(), activeCooldown?.suppressUntilMonoMs ?: 0L)
         }
         val event = SchedulerEvent.SignalEvaluate(
             reason = if (forceProbe) "manual_force_probe" else "evaluate",
@@ -1509,10 +1794,11 @@ class BootfiVpnService : VpnService() {
                 ),
             )
         }
+        reconsiderRecovery()
     }
 
     private fun isCurrentProbe(launch: SchedulerEffect.LaunchProbe, netKey: String?, seq: Long): Boolean {
-        if (seq != autoTuneSeq.get()) return false
+        if (heldForSession || seq != autoTuneSeq.get()) return false
         val net = networkMonitor?.state?.value ?: globalState.value.networkState
         val consents = profileRepo.getPrivacyConsents()
         if (!launch.isOneShotManual && (!consents.backgroundAutoTuneProbes ||
@@ -1521,6 +1807,26 @@ class BootfiVpnService : VpnService() {
         val profile = loadNormalizedReadyProfile() ?: return false
         return netKey == NetworkStrategyKey.fromNetworkState(net.transport, net.dnsServers) &&
             buildAutoTuneContext(profile, consents, net) == launch.context && seq == autoTuneSeq.get()
+    }
+
+    private suspend fun applyMeasured(
+        candidate: LearnedNetworkStrategy,
+        launch: SchedulerEffect.LaunchProbe,
+        netKey: String?,
+        sequence: Long,
+        now: Long,
+    ): Boolean {
+        val overlay = candidate.overlay(launch.context, netKey, AutoTuneOverlaySource.MEASURED_NOW, now)
+        val ack = CompletableDeferred<Boolean>()
+        updateGlobalState { cur ->
+            if (sequence != autoTuneSeq.get()) cur else cur.copy(autoTune = cur.autoTune.copy(pendingApply = true))
+        }
+        val command = VpnCommand.ApplyAutoTune(commandSeq.incrementAndGet(), overlay, launch, sequence, ack)
+        return try {
+            commandChannel.trySend(command).isSuccess && withTimeoutOrNull(10_000L) { ack.await() } == true
+        } finally {
+            ack.cancel()
+        }
     }
 
     private fun launchAutonomousProbe(launch: SchedulerEffect.LaunchProbe) {
@@ -1536,14 +1842,21 @@ class BootfiVpnService : VpnService() {
                     return@launch
                 }
                 val nowMs = System.currentTimeMillis()
-                val learned = loadLearnedForNetwork(netKey, consents, nowMs)
+                val saved = loadLearnedForNetwork(netKey, consents, nowMs)
+                val learned = currentAutoOverlay?.takeIf {
+                    it.networkKey == netKey && it.networkGeneration == net.generation && it.profileId == profile.profileId &&
+                        it.userRevision == profile.revision && it.consentRevision == consents.consentRevision
+                }?.let { saved?.copy(preferredAddresses = it.preferredAddresses) } ?: saved
                 val penalties = synchronized(runtimeHealthLock) {
                     runtimeHealth.snapshot(launch.context, SystemClock.elapsedRealtime())
                 }
                 val controlMode = profileRepo.getStrategyControlMode()
-                val probe = AutoTuneProbe(profile, consents, learned, penalties, launch, netKey, controlMode)
+                val probe = AutoTuneProbe(profile, consents, learned, penalties, launch, netKey, controlMode, SystemClock::elapsedRealtime)
                 val previous = globalState.value.autoTune.takeIf { it.networkKey == netKey } ?: AutoTuneSnapshot()
+                beforeProbe = previous
+                val started = SystemClock.elapsedRealtime()
                 updateGlobalState { cur ->
+                    if (autoTuneSeq.get() != mySeq) return@updateGlobalState cur
                     cur.copy(
                         autoTune = previous.copy(
                             controlMode = controlMode,
@@ -1552,7 +1865,17 @@ class BootfiVpnService : VpnService() {
                             networkKey = netKey,
                             activeGlobalMode = probe.compat.desyncMode,
                             activeCategoryModes = probe.compat.sniStrategyMap,
-                            services = AutonomousStrategyPlanner.buildServiceBadges(null, learned, profile, isProbing = true),
+                            services = previous.services.ifEmpty {
+                                AutonomousStrategyPlanner.buildServiceBadges(null, learned, profile)
+                            }.map { badge ->
+                                val selected = launch.scope == null || (launch.scope.profile == badge.profileId &&
+                                    launch.scope.service == badge.category)
+                                if (selected) badge.copy(isProbing = true, role = launch.scope?.role) else badge
+                            },
+                            progressPass = 0, lastPassElapsedMs = 0,
+                            retryDeadlineMonoMs = null, retryService = launch.scope?.service,
+                            retryRole = launch.scope?.role, retryProfile = launch.scope?.profile,
+                            retryHttpCode = null, pauseReason = null, pendingApply = false,
                             progressPct = 4,
                             currentStage = "doh",
                             probingElapsedMs = 0,
@@ -1560,7 +1883,44 @@ class BootfiVpnService : VpnService() {
                         ),
                     )
                 }
-                val result = autoTuneMutex.withLock {
+                // A fresh runtime failure is stronger evidence than another synthetic pass.
+                // Undo only the new route for that role before allowing further trials.
+                val repair = launch.scope
+                if (repair != null && learned != null && netKey != null && !launch.isOneShotManual &&
+                    controlMode == StrategyControlMode.AUTONOMOUS && isCurrentProbe(launch, netKey, mySeq)
+                ) {
+                    val fallback = synchronized(schedulerLock) {
+                        if (recovery.active?.attempt == 0) {
+                            routeTrials.regression(launch.context, repair, learned, SystemClock.elapsedRealtime())
+                        } else null
+                    }
+                    if (fallback != null && applyMeasured(fallback, launch, netKey, mySeq, nowMs)) {
+                        if (!isActive || !isCurrentProbe(launch, netKey, mySeq)) return@launch
+                        synchronized(schedulerLock) {
+                            if (mySeq != autoTuneSeq.get()) return@launch
+                            saveLearnedStrategy(netKey, fallback, consents.rememberNetworkStrategies)
+                            recovery.abandon()
+                            dispatchScheduler(SchedulerEvent.ProbeCompleted(launch.operationId, launch.context, true, 1, false))
+                            updateGlobalState { cur ->
+                                cur.copy(autoTune = previous.copy(
+                                    phase = AutoTunePhase.PARTIAL,
+                                    activeCategoryModes = fallback.categoryModes,
+                                    currentStage = "rollback",
+                                    services = previous.services.map { badge ->
+                                        if (badge.profileId != repair.profile || badge.category != repair.service) badge
+                                        else badge.copy(confirmed = false, status = "route_checked", isProbing = false,
+                                            runtimeDegraded = false, usingReserve = false, role = repair.role)
+                                    },
+                                ))
+                            }
+                        }
+                        return@launch
+                    }
+                }
+                val measured = autoTuneMutex.withLock {
+                    if (launch.scope == null) {
+                        ProbeLimits.shared.started(SystemClock.elapsedRealtime())
+                    }
                     probe.run(
                         isCurrent = { isActive && isCurrentProbe(launch, netKey, mySeq) },
                         diagnose = { request ->
@@ -1571,17 +1931,45 @@ class BootfiVpnService : VpnService() {
                 } ?: return@launch
 
                 val finishedAt = System.currentTimeMillis()
-                val updated = result.learn(profile, learned, finishedAt)
+                val rawCandidate = measured.learn(profile, learned, finishedAt, launch.scope)?.copy(
+                    tuningContext = AutonomousStrategyPlanner.tuningContext(profile, consents.consentRevision),
+                )
+                val candidate = if (rawCandidate != null && learned != null) {
+                    synchronized(schedulerLock) {
+                        routeTrials.stabilize(
+                            launch.context,
+                            learned,
+                            rawCandidate,
+                            measured.report,
+                            SystemClock.elapsedRealtime(),
+                        )
+                    }
+                } else rawCandidate
                 if (!isActive || !isCurrentProbe(launch, netKey, mySeq)) return@launch
+                val applied = if (candidate != null && controlMode == StrategyControlMode.AUTONOMOUS) {
+                    applyMeasured(candidate, launch, netKey, mySeq, finishedAt)
+                } else true
+                if (!isActive || !isCurrentProbe(launch, netKey, mySeq)) return@launch
+                val result = if (applied) measured else AutoTuneResult.from(
+                    measured.report.copy(ok = false, error = "policy_apply_failed"), measured.report.mode,
+                )
+                val updated = candidate.takeIf { applied }
+                val elapsed = (SystemClock.elapsedRealtime() - started).coerceIn(0L, Int.MAX_VALUE.toLong()).toInt()
                 val (nextState, effects) = dispatchScheduler(result.completion(launch))
                 if (effects.any { it is SchedulerEffect.DropStaleResult } || mySeq != autoTuneSeq.get()) return@launch
 
                 val publish = effects.any { it is SchedulerEffect.PublishOutcome }
-                if (publish) {
+                synchronized(schedulerLock) {
+                    if (mySeq != autoTuneSeq.get()) return@launch
+                    recovery.complete(result.report, SystemClock.elapsedRealtime(),
+                        controlMode == StrategyControlMode.AUTONOMOUS && consents.backgroundAutoTuneProbes &&
+                            !isPowerSaveMode())
+                }
+                if (publish && launch.scope == null) {
                     val blockedCats = AutonomousStrategyPlanner.blockedCategoriesFromReport(result.report)
                     synchronized(runtimeHealthLock) {
                         runtimeHealth.onApplied(launch.context)
-                        runtimeHealth.setKnownBlocked(launch.context, blockedCats)
+                        runtimeHealth.setKnownBlocked(launch.context, blockedCats, nextState.partialSuppressUntilMonoMs)
                     }
                     if (netKey != null) {
                         val cooldownKey = NetworkPartialCooldownRegistry.Key(
@@ -1602,24 +1990,39 @@ class BootfiVpnService : VpnService() {
                         }
                     }
                 }
-                if (publish && updated != null) {
-                    if (netKey != null) saveLearnedStrategy(netKey, updated, consents.rememberNetworkStrategies)
-                    val newAddressOrder = updated.preferredAddresses != currentAutoOverlay?.preferredAddresses.orEmpty()
-                    if ((result.outcome != ProbeOutcome.VERIFIED || newAddressOrder) &&
-                        controlMode == StrategyControlMode.AUTONOMOUS
-                    ) {
-                        currentAutoOverlay = updated.overlay(launch.context, netKey, AutoTuneOverlaySource.MEASURED_NOW, finishedAt)
-                        commandChannel.trySend(VpnCommand.ReloadPolicy(commandSeq.incrementAndGet()))
-                    }
+                if (publish && updated != null && netKey != null && controlMode == StrategyControlMode.AUTONOMOUS &&
+                    isCurrentProbe(launch, netKey, mySeq)
+                ) synchronized(schedulerLock) {
+                    if (mySeq != autoTuneSeq.get()) return@launch
+                    saveLearnedStrategy(netKey, updated, consents.rememberNetworkStrategies)
+                    val checked = launch.scope?.let { setOf(it) } ?: result.report.targets.filter { it.passed() }
+                        .mapNotNull { ProbeScope.from(it) }
+                        .map { if (it.service == it.role) it.copy(host = null) else it }
+                        .toSet()
+                    routeTrials.applied(launch.context, learned, updated, checked, SystemClock.elapsedRealtime())
                 }
                 val effective = EffectiveConfigurationResolver.resolve(
                     profile, consents, currentAutoOverlay, controlMode, net.generation,
                 ).runtimeProfile
                 val compat = AutonomousStrategyPlanner.resolveEffectiveProbeCompat(effective, consents)
-                val badges = if (publish) {
-                    AutonomousStrategyPlanner.buildServiceBadges(result.report, updated ?: learned, effective)
-                } else {
-                    AutonomousStrategyPlanner.buildServiceBadges(previous.lastReport?.takeIf { it.ok }, learned, effective)
+                val scope = launch.scope
+                val visibleReport = when {
+                    !publish -> previous.lastReport
+                    scope == null -> result.report
+                    else -> result.report.copy(targets = previous.lastReport?.targets.orEmpty().filter {
+                        it.category != "reference" && !scope.matches(it)
+                    } + result.report.targets)
+                }
+                val badges = if (!publish) previous.services else {
+                    AutonomousStrategyPlanner.buildServiceBadges(visibleReport, updated ?: learned, effective).map { badge ->
+                        val old = previous.services.find { it.profileId == badge.profileId && it.category == badge.category }
+                        when {
+                            scope != null && (scope.profile != badge.profileId || scope.service != badge.category) -> old ?: badge
+                            scope != null && scope.role != scope.service && scope.host == null && badge.confirmed ->
+                                badge.copy(confirmed = false, status = "route_checked", role = scope.role, checkedAtMs = finishedAt)
+                            else -> badge.copy(checkedAtMs = finishedAt)
+                        }
+                    }
                 }
                 historyStore.record(
                     category = QualityEventCategory.PROBES,
@@ -1634,18 +2037,26 @@ class BootfiVpnService : VpnService() {
                     cur.copy(
                         historySyncSeq = cur.historySyncSeq + 1L,
                         autoTune = cur.autoTune.copy(
-                            phase = nextState.phase,
+                            phase = if (scope != null && publish && !nextState.retryScheduled) {
+                                if (badges.any { it.runtimeDegraded || !it.confirmed }) AutoTunePhase.PARTIAL
+                                else AutoTunePhase.APPLIED
+                            } else nextState.phase,
                             activeGlobalMode = compat.desyncMode,
                             activeCategoryModes = compat.sniStrategyMap,
                             services = badges,
-                            lastRunElapsedMs = result.report.elapsedMs,
-                            lastUpdatedMs = updated?.updatedAtMs ?: previous.lastUpdatedMs,
-                            lastReport = result.report,
+                            lastRunElapsedMs = elapsed,
+                            pendingApply = false,
+                            lastUpdatedMs = if (publish) finishedAt else previous.lastUpdatedMs,
+                            lastReport = visibleReport,
                             nextRetryAtMs = nextState.retryWallTime(),
                             learnedNetworksCount = count,
                             progressPct = if (publish || result.outcome == ProbeOutcome.OFFLINE) 100 else 0,
-                            currentStage = if (result.outcome == ProbeOutcome.CANCELLED) "cancelled" else "done",
-                            probingElapsedMs = result.report.elapsedMs,
+                            currentStage = when (result.outcome) {
+                                ProbeOutcome.CANCELLED -> "cancelled"
+                                ProbeOutcome.ERROR -> result.report.error ?: "incomplete"
+                                else -> "done"
+                            },
+                            probingElapsedMs = elapsed,
                             discoveredTelegramDcIps = (updated ?: learned)?.telegramDcIps.orEmpty(),
                             workingSmartDns = (updated ?: learned)?.workingSmartDns.orEmpty(),
                         ),
@@ -1653,6 +2064,10 @@ class BootfiVpnService : VpnService() {
                 }
             } finally {
                 releaseUnfinishedProbe(launch, mySeq)
+                if (mySeq == autoTuneSeq.get() && isActive) {
+                    beforeProbe = null
+                    reconsiderRecovery()
+                }
             }
         }
     }
@@ -1660,16 +2075,24 @@ class BootfiVpnService : VpnService() {
     private fun releaseUnfinishedProbe(launch: SchedulerEffect.LaunchProbe, seq: Long) {
         synchronized(schedulerLock) {
             if (seq != autoTuneSeq.get() || schedulerState.activeOperationId != launch.operationId) return
+            recovery.abandon()
             schedulerState = AutoTuneScheduler.reduce(
                 schedulerState,
                 SchedulerEvent.ProbeCompleted(launch.operationId, launch.context, false, 0, isCancelled = true),
                 SystemClock.elapsedRealtime(),
             ).first
             updateGlobalState { cur ->
+                val base = beforeProbe ?: cur.autoTune
                 cur.copy(
-                    autoTune = cur.autoTune.copy(
+                    autoTune = base.copy(
+                        pendingApply = false,
                         phase = if (currentAutoOverlay == null) AutoTunePhase.IDLE else AutoTunePhase.RESTORED_CACHE,
-                        services = cur.autoTune.services.map { it.copy(isProbing = false) },
+                        services = base.services.map { badge ->
+                            badge.copy(
+                                isProbing = false,
+                                status = if (badge.status == "probing") "unchecked" else badge.status,
+                            )
+                        },
                         currentStage = "cancelled",
                         nextRetryAtMs = null,
                     ),
@@ -1683,6 +2106,7 @@ class BootfiVpnService : VpnService() {
             entry = NetworkKnowledgeEntryV2(
                 networkKey = netKey,
                 desyncMode = learned.desyncMode,
+                tuningContext = learned.tuningContext,
                 categoryModes = learned.categoryModes,
                 tcpMss = learned.tcpMss,
                 telegramDcIps = learned.telegramDcIps,
@@ -1738,6 +2162,7 @@ class BootfiVpnService : VpnService() {
                                 autoTune = AutonomousStrategyPlanner.applyProgressEvent(
                                     cur.autoTune,
                                     prog,
+                                    req.mode,
                                 ),
                             )
                         }
@@ -1746,11 +2171,7 @@ class BootfiVpnService : VpnService() {
             }
         }
         val rawResult = runCatching {
-            NativeEngine.nativeRunDiagnosticsWithSecrets(
-                BootfiJson.encodeToString(req),
-                secretsJson,
-                callbacks,
-            )
+            diagnosticsSession.run(req, secretsJson, callbacks) { mySeq == autoTuneSeq.get() }
         }
         val raw = rawResult.getOrElse { err ->
             Log.w("BootfiVpnService", "Native diagnostics call failed (${req.mode})", err)
@@ -1795,6 +2216,19 @@ class BootfiVpnService : VpnService() {
 
     private fun handleNativeEvent(eventJson: String) {
         val parsed = runCatching { BootfiJson.decodeFromString<EngineEventDto>(eventJson) }.getOrNull()
+        if (parsed?.eventType == "service_health_changed") {
+            if (parsed.sessionId == activeSessionId && healthRefreshRequested.compareAndSet(false, true)) {
+                serviceScope.launch {
+                    try {
+                        delay(300L)
+                        if (parsed.sessionId == activeSessionId) refreshDiagnostics()
+                    } finally {
+                        healthRefreshRequested.set(false)
+                    }
+                }
+            }
+            return
+        }
         updateGlobalState { current ->
             val updatedEvents = if (parsed != null) {
                 (listOf(parsed) + current.recentEvents).take(40)
@@ -1918,10 +2352,11 @@ class BootfiVpnService : VpnService() {
         if (snap.sessionId != activeSessionId || snap.networkGeneration != net.generation ||
             net.transport == "none" || net.captivePortal || (!net.hasIpv4 && !net.hasIpv6)
         ) return
-        val current = globalState.value.autoTune
-        if (current.phase == AutoTunePhase.PROBING || current.phase == AutoTunePhase.OFFLINE) return
+        if (heldForSession) return
         val profile = loadNormalizedReadyProfile() ?: return
-        if (!AutonomousStrategyPlanner.hasManagedLocalCompat(profile)) return
+        if (!AutonomousStrategyPlanner.hasManagedLocalCompat(profile) &&
+            !AutonomousStrategyPlanner.hasDomainProfilesToCalibrate(profile)
+        ) return
         val consents = profileRepo.getPrivacyConsents()
         val context = buildAutoTuneContext(profile, consents, net)
         val health = snap.serviceHealth.ifEmpty {
@@ -1939,34 +2374,63 @@ class BootfiVpnService : VpnService() {
         val delta = synchronized(runtimeHealthLock) {
             runtimeHealth.observe(context, health, SystemClock.elapsedRealtime())
         }
-        if (delta.degradedCategories.isEmpty() && delta.recoveredCategories.isEmpty()) return
+        val confirmedRecovered = delta.confirmedRecoveredRoles
+        if (delta.degradedCategories.isEmpty() && confirmedRecovered.isEmpty() && delta.reserveRoles.isEmpty()) return
+        val automatic = profileRepo.getStrategyControlMode() == StrategyControlMode.AUTONOMOUS &&
+            consents.backgroundAutoTuneProbes
+        val affected = delta.affectedRoles.mapNotNull { ProbeScope.forRole(profile, it) }
+        val now = SystemClock.elapsedRealtime()
+        synchronized(schedulerLock) {
+            if (schedulerState.activeContext != context || pausedContext == context) return
+            recovery.align(context)
+            for (role in confirmedRecovered) {
+                recovery.recovered(role)
+                routeTrials.confirmed(role)
+            }
+            if (automatic) for (scope in affected) recovery.demand(scope, now)
+        }
         updateGlobalState { cur ->
             val badges = cur.autoTune.services.map { badge ->
-                when (badge.category) {
-                    in delta.degradedCategories -> badge.copy(runtimeDegraded = true)
-                    in delta.recoveredCategories -> badge.copy(runtimeDegraded = false)
+                val key = affected.firstOrNull { it.profile == badge.profileId && it.service == badge.category }
+                val recovered = confirmedRecovered.firstOrNull {
+                    it.substringBefore('.') == badge.category && (badge.role == null || it == badge.role)
+                }
+                when {
+                    key != null -> badge.copy(runtimeDegraded = true, role = key.role, usingReserve = false)
+                    recovered != null && badge.category in delta.recoveredCategories -> badge.copy(
+                        runtimeDegraded = false, usingReserve = recovered in delta.reserveRoles, confirmed = true,
+                        role = recovered, status = "working", httpCode = null, checkedAtMs = System.currentTimeMillis(),
+                        rootCause = org.bootfi.android.model.BlockRootCause.NONE,
+                    )
                     else -> badge
                 }
             }
             cur.copy(autoTune = cur.autoTune.copy(services = badges))
         }
+        if (affected.isNotEmpty() || confirmedRecovered.isNotEmpty()) reconsiderRecovery()
+        // Legacy sessions expose node totals only. Keep a conservative, global fallback.
+        if (snap.serviceHealth.isEmpty() && delta.schedulerFailures >= AutoTuneScheduler.DEGRADATION_FAILURE_THRESHOLD) {
+            dispatchScheduler(SchedulerEvent.DegradedObserved(
+                delta.schedulerFailures, delta.schedulerSuccesses, false, context, automatic, !automatic,
+                net.isMetered, delta.schedulerFailures,
+            ))
+        }
+    }
 
-        val (next, effects) = dispatchScheduler(
-            SchedulerEvent.DegradedObserved(
-                independentFailures = delta.schedulerFailures,
-                successes = delta.schedulerSuccesses,
-                isPolicyOrCancelOrOffline = false,
-                context = context,
-                backgroundPermitted = consents.backgroundAutoTuneProbes,
-                isManualMode = profileRepo.getStrategyControlMode() == StrategyControlMode.MANUAL,
-                isMetered = net.isMetered,
-                serviceFailureStreak = delta.schedulerFailures,
-            ),
-        )
-        if (effects.isNotEmpty() && effects.none { it is SchedulerEffect.LaunchProbe }) {
-            updateGlobalState { cur ->
-                cur.copy(autoTune = cur.autoTune.copy(phase = next.phase, nextRetryAtMs = next.retryWallTime()))
+    private fun onUiResumed() {
+        if (activeSessionId == null) return
+        serviceScope.launch {
+            val saver = isPowerSaveMode()
+            if (powerSave != saver) {
+                powerSave = saver
+                scheduleAutonomousTune(false)
+                return@launch
             }
+            val overdue = synchronized(schedulerLock) {
+                schedulerState.retryScheduled &&
+                    SystemClock.elapsedRealtime() >= schedulerState.nextRetryAllowedMonoMs
+            }
+            if (overdue) onAutoTuneRetryTimerFired() else reconsiderRecovery()
         }
     }
 
@@ -2043,6 +2507,8 @@ class BootfiVpnService : VpnService() {
         const val ACTION_START = "org.bootfi.android.ACTION_START"
         const val ACTION_STOP = "org.bootfi.android.ACTION_STOP"
         const val ACTION_RELOAD_POLICY = "org.bootfi.android.ACTION_RELOAD_POLICY"
+        const val EXTRA_ROLE = "autotune.role"
+        const val EXTRA_PACK = "autotune.pack"
         const val ACTION_AUTOTUNE_NOW = "org.bootfi.android.ACTION_AUTOTUNE_NOW"
         const val ACTION_CANCEL_AUTOTUNE = "org.bootfi.android.ACTION_CANCEL_AUTOTUNE"
         const val ACTION_SYNC_STRATEGY_MODE = "org.bootfi.android.ACTION_SYNC_STRATEGY_MODE"
@@ -2055,6 +2521,7 @@ class BootfiVpnService : VpnService() {
 
         fun registerUiSubscriber() {
             uiSubscriberCount.incrementAndGet()
+            activeInstance?.onUiResumed()
         }
 
         fun unregisterUiSubscriber() {

@@ -51,6 +51,9 @@ pub enum BlockRootCause {
     ServiceWafChallenge,
     BothPathAndService,
     ServiceOutage,
+    ServiceRateLimited,
+    ServiceAccessDenied,
+    Inconclusive,
     NetworkOffline,
 }
 

@@ -535,6 +535,7 @@ struct SessionState {
     queue_drop_closed: u64,
     dns_failed_flows: Arc<AtomicU64>,
     service_health: BTreeMap<String, ServiceRuntimeHealth>,
+    last_health_event_ms: BTreeMap<String, u64>,
     protector: SharedProtector,
     owner_resolver: Arc<dyn OwnerResolver>,
     event_sink: Arc<dyn EventSink>,
@@ -6140,6 +6141,32 @@ fn classify_flow_service(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn should_emit_service_health_event(
+    previous_consecutive: u32,
+    current: &ServiceRuntimeHealth,
+    midstream_stall: bool,
+    used_fallback: bool,
+    down_bytes: u64,
+    failure_present: bool,
+    last_emit_ms: Option<u64>,
+    now_ms: u64,
+) -> bool {
+    if previous_consecutive >= 2 && current.consecutive_failures == 0 {
+        return true;
+    }
+    let throttle_ok = last_emit_ms.is_none_or(|prev| now_ms.saturating_sub(prev) >= 5_000);
+    if !throttle_ok {
+        return false;
+    }
+    current.consecutive_failures >= 2
+        || midstream_stall
+        || (used_fallback
+            && !failure_present
+            && down_bytes > 0
+            && current.fallback_success_count <= 2)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn apply_service_health_update(
     map: &mut BTreeMap<String, ServiceRuntimeHealth>,
     service_category: &'static str,
@@ -6172,7 +6199,11 @@ fn apply_service_health_update(
         if let Some(sn) = failed_explicit_strategy.or(strategy_name) {
             entry.last_failed_strategy = Some(sn);
         }
-    } else if down_bytes > 0 && !used_fallback {
+    } else if down_bytes > 0 && used_fallback {
+        entry.fallback_success_count = entry.fallback_success_count.saturating_add(1);
+        entry.consecutive_failures = 0;
+        entry.active_strategy = strategy_name;
+    } else if down_bytes > 0 {
         entry.success_count = entry.success_count.saturating_add(1);
         entry.consecutive_failures = 0;
         if let Some(sn) = strategy_name {
@@ -7719,6 +7750,37 @@ where
     }
 }
 
+/// Only automatic routing hints can change without invalidating established flows.
+/// Compare the rest of the complete profile so new policy fields fail closed.
+fn only_tuning_changed(previous: &ProfileConfig, next: &ProfileConfig) -> bool {
+    if previous.revision != next.revision || previous.profile_id != next.profile_id {
+        return false;
+    }
+    let mut normalized = next.clone();
+    for (new, old) in normalized.nodes.iter_mut().zip(&previous.nodes) {
+        if let (NodeKind::LocalCompat(a), NodeKind::LocalCompat(b)) = (&mut new.kind, &old.kind) {
+            a.desync_mode = b.desync_mode;
+            a.tcp_mss = b.tcp_mss;
+            a.sni_strategy_map.clone_from(&b.sni_strategy_map);
+            a.preferred_addresses.clone_from(&b.preferred_addresses);
+            a.telegram_dc_ips.clone_from(&b.telegram_dc_ips);
+        }
+    }
+    for (new, old) in normalized
+        .domain_profiles
+        .iter_mut()
+        .zip(&previous.domain_profiles)
+    {
+        for (rule, original) in new.rules.iter_mut().zip(&old.rules) {
+            if rule.action == DomainRouteAction::Auto {
+                rule.resolved_binding.clone_from(&original.resolved_binding);
+                rule.resolved_by_host.clone_from(&original.resolved_by_host);
+            }
+        }
+    }
+    &normalized == previous
+}
+
 async fn run_session_loop(
     cfg: BootfiSessionConfig,
     tun: TunHandle,
@@ -7810,6 +7872,7 @@ async fn run_session_loop(
         queue_drop_closed: 0,
         dns_failed_flows: Arc::new(AtomicU64::new(0)),
         service_health: BTreeMap::new(),
+        last_health_event_ms: BTreeMap::new(),
         protector,
         owner_resolver,
         event_sink,
@@ -7851,6 +7914,8 @@ async fn run_session_loop(
                         let now = state.clock.now_ms();
                         let prev_profile = std::mem::replace(&mut state.profile, Arc::new(clean));
                         let prev_secrets = std::mem::replace(&mut state.secrets, *secrets);
+                        let tuning_only = only_tuning_changed(&prev_profile, &state.profile)
+                            && state.secrets.diff_keys(&prev_secrets).is_empty();
                         state.policy_version = new_ver;
                         state.live_context_epoch.fetch_add(1, Ordering::Release);
                         state.route_engine.update_policy(new_ver, &state.profile.nodes);
@@ -7871,7 +7936,7 @@ async fn run_session_loop(
                         let mut changed_nodes: HashSet<NodeId> = HashSet::new();
                         for new_node in &state.profile.nodes {
                             if let Some(old_node) = prev_profile.nodes.iter().find(|o| o.id == new_node.id) {
-                                if old_node.kind != new_node.kind || !new_node.enabled {
+                                if (!tuning_only && old_node.kind != new_node.kind) || !new_node.enabled {
                                     changed_nodes.insert(new_node.id.clone());
                                 }
                             }
@@ -7954,10 +8019,11 @@ async fn run_session_loop(
                             || state.profile.lan_policy != prev_profile.lan_policy
                             || state.profile.scope != prev_profile.scope
                             || state.profile.rule_precedence != prev_profile.rule_precedence
-                            || state.profile.domain_profiles != prev_profile.domain_profiles
+                            || (!tuning_only && state.profile.domain_profiles != prev_profile.domain_profiles)
                             || state.profile.smart_dns_catalog != prev_profile.smart_dns_catalog;
                         if global_tightened || !changed_nodes.is_empty() {
                             state.service_health.clear();
+                            state.last_health_event_ms.clear();
                         }
 
                         let changed_apps: HashSet<String> = state
@@ -8030,6 +8096,7 @@ async fn run_session_loop(
                         state.desync_cache.clear();
                         state.tg_ws_cache.clear();
                         state.service_health.clear();
+                        state.last_health_event_ms.clear();
                         state.proxy_pool_caches.lock().clear();
                         // Tear down WireGuard sockets/flows so endpoints re-resolve & rebind to new link.
                         for (_, entry) in state.wg_tunnels.drain() {
@@ -8192,6 +8259,9 @@ async fn run_session_loop(
                         failure,
                     } => {
                         if epoch!=(state.network.generation,state.policy_version){continue;}
+                        let previous = state.service_health.get(service_category)
+                            .map_or(0, |h| h.consecutive_failures);
+                        let failure_present = failure.is_some();
                         apply_service_health_update(
                             &mut state.service_health,
                             service_category,
@@ -8202,6 +8272,26 @@ async fn run_session_loop(
                             used_fallback,
                             failure,
                         );
+                        // Notify on recovery immediately, and throttle threshold/stall/reserve signals per role.
+                        let now = state.clock.now_ms();
+                        let last_emit = state.last_health_event_ms.get(service_category).copied();
+                        if state.service_health.get(service_category).is_some_and(|h| {
+                            should_emit_service_health_event(
+                                previous,
+                                h,
+                                midstream_stall,
+                                used_fallback,
+                                down_bytes,
+                                failure_present,
+                                last_emit,
+                                now,
+                            )
+                        }) {
+                            state
+                                .last_health_event_ms
+                                .insert(service_category.to_string(), now);
+                            state.emit_event(EngineEventKind::ServiceHealthChanged);
+                        }
                     }
                     TelemetryMsg::UdpNatClosed(key) => {
                         state.udp_nat.remove(&key);
@@ -8905,6 +8995,7 @@ mod tests {
             queue_drop_closed: 0,
             dns_failed_flows: Arc::new(AtomicU64::new(0)),
             service_health: BTreeMap::new(),
+            last_health_event_ms: BTreeMap::new(),
             protector: Arc::new(bootfi_transport::NoopProtector),
             owner_resolver: Arc::new(TestOwner),
             event_sink: Arc::new(TestEventSink),
@@ -8930,6 +9021,43 @@ mod tests {
         assert_eq!(snap.queue_drop_closed, 1);
         assert_eq!(snap.total_up_bytes, 0);
         assert_eq!(snap.total_down_bytes, 0);
+    }
+
+    #[test]
+    fn routing_hints_do_not_invalidate_live_flows_but_policy_changes_do() {
+        let mut old = ProfileConfig::default();
+        old.nodes.push(NodeConfig {
+            id: "local".to_string(),
+            name: "Local".to_string(),
+            enabled: true,
+            priority: 0,
+            kind: NodeKind::LocalCompat(Default::default()),
+        });
+        let mut new = old.clone();
+        if let Some(NodeConfig {
+            kind: NodeKind::LocalCompat(c),
+            ..
+        }) = new.nodes.last_mut()
+        {
+            c.preferred_addresses
+                .insert("test.example".into(), vec![IpAddr::V4(Ipv4Addr::LOCALHOST)]);
+        }
+        assert_ne!(old, new);
+        assert!(only_tuning_changed(&old, &new));
+        new.allow_ipv6 = !old.allow_ipv6;
+        assert!(!only_tuning_changed(&old, &new));
+        new.allow_ipv6 = old.allow_ipv6;
+        new.revision += 1;
+        assert!(!only_tuning_changed(&old, &new));
+        new.revision = old.revision;
+        if let Some(NodeConfig {
+            kind: NodeKind::LocalCompat(c),
+            ..
+        }) = new.nodes.last_mut()
+        {
+            c.telegram_cf_proxy_enabled = !c.telegram_cf_proxy_enabled;
+        }
+        assert!(!only_tuning_changed(&old, &new));
     }
 
     #[test]
@@ -9695,6 +9823,7 @@ mod tests {
         );
         let wa = health.get("whatsapp").cloned().unwrap_or_default();
         assert_eq!(wa.fallback_count, 1);
+        assert_eq!(wa.fallback_success_count, 1);
         assert_eq!(wa.success_count, 0);
         assert_eq!(wa.last_failed_strategy.as_deref(), Some("raw_oob"));
 
@@ -9734,6 +9863,74 @@ mod tests {
             health.get("whatsapp").map(|w| w.consecutive_failures),
             Some(1)
         );
+    }
+
+    #[test]
+    fn service_health_events_throttle_repeated_failures_and_emit_recovery_immediately() {
+        let mut h = ServiceRuntimeHealth {
+            consecutive_failures: 1,
+            ..Default::default()
+        };
+        assert!(!should_emit_service_health_event(
+            0, &h, false, false, 0, true, None, 1_000
+        ));
+
+        h.consecutive_failures = 2;
+        assert!(should_emit_service_health_event(
+            1, &h, false, false, 0, true, None, 2_000
+        ));
+
+        h.consecutive_failures = 3;
+        assert!(!should_emit_service_health_event(
+            2,
+            &h,
+            false,
+            false,
+            0,
+            true,
+            Some(2_000),
+            6_999
+        ));
+        assert!(should_emit_service_health_event(
+            2,
+            &h,
+            false,
+            false,
+            0,
+            true,
+            Some(2_000),
+            7_000
+        ));
+
+        h.consecutive_failures = 0;
+        assert!(should_emit_service_health_event(
+            3,
+            &h,
+            false,
+            false,
+            1_024,
+            false,
+            Some(7_000),
+            7_100
+        ));
+
+        let reserve = ServiceRuntimeHealth {
+            fallback_success_count: 1,
+            ..Default::default()
+        };
+        assert!(should_emit_service_health_event(
+            0, &reserve, false, true, 512, false, None, 10_000
+        ));
+        assert!(!should_emit_service_health_event(
+            0,
+            &reserve,
+            false,
+            true,
+            512,
+            false,
+            Some(10_000),
+            12_000
+        ));
     }
 
     #[test]

@@ -103,6 +103,12 @@ enum class BlockRootCause {
 
     @SerialName("service_outage")
     SERVICE_OUTAGE,
+    @SerialName("service_rate_limited")
+    SERVICE_RATE_LIMITED,
+    @SerialName("service_access_denied")
+    SERVICE_ACCESS_DENIED,
+    @SerialName("inconclusive")
+    INCONCLUSIVE,
 
     @SerialName("network_offline")
     NETWORK_OFFLINE,
@@ -1370,6 +1376,7 @@ data class ServiceRuntimeHealthDto(
     @SerialName("consecutive_failures") val consecutiveFailures: Int = 0,
     @SerialName("active_strategy") val activeStrategy: String? = null,
     @SerialName("last_failed_strategy") val lastFailedStrategy: String? = null,
+    @SerialName("fallback_success_count") val fallbackSuccessCount: Long = 0L,
 )
 
 @Serializable
@@ -1419,6 +1426,7 @@ enum class AvailabilityDiagMode {
 
 @Serializable
 data class AvailabilityDiagRequestDto(
+    val focused: Boolean = false,
     val mode: AvailabilityDiagMode = AvailabilityDiagMode.QUICK,
     @SerialName("compat_profile") val compatProfile: NodeKind.LocalCompat = NodeKind.LocalCompat(),
     @SerialName("domain_profiles") val domainProfiles: List<DomainProfileConfig> = emptyList(),
@@ -1513,6 +1521,7 @@ data class ServiceTargetReportDto(
     @SerialName("tls_rtt_ms") val tlsRttMs: Int? = null,
     @SerialName("http_status") val httpStatus: Int? = null,
     @SerialName("http_dpi_redirect") val httpDpiRedirect: Boolean = false,
+    @SerialName("retry_after") val retryAfter: String? = null,
     @SerialName("body_probe_kb") val bodyProbeKb: Int? = null,
     @SerialName("quic_probes") val quicProbes: List<QuicEvidenceDto> = emptyList(),
     @SerialName("quic_ok") val quicOk: Boolean? = null,
@@ -1672,6 +1681,11 @@ data class AutoTuneServiceBadge(
     val rootCause: BlockRootCause = BlockRootCause.NONE,
     val smartDnsHost: String? = null,
     val runtimeDegraded: Boolean = false,
+    val confirmed: Boolean = false,
+    val usingReserve: Boolean = false,
+    val role: String? = null,
+    val httpCode: Int? = null,
+    val checkedAtMs: Long? = null,
     val lockDiagnosis: LockLayerStateDto? = null,
 )
 
@@ -1687,6 +1701,17 @@ data class AutoTuneSnapshot(
     val lastUpdatedMs: Long = 0L,
     val lastReport: AvailabilityDiagReportDto? = null,
     val nextRetryAtMs: Long? = null,
+    val retryDeadlineMonoMs: Long? = null,
+    val retryAttempt: Int = 0,
+    val retryLimit: Int = 0,
+    val retryService: String? = null,
+    val retryProfile: String? = null,
+    val retryRole: String? = null,
+    val retryHttpCode: Int? = null,
+    val pauseReason: String? = null,
+    val pendingApply: Boolean = false,
+    val progressPass: Int = 0,
+    val lastPassElapsedMs: Int = 0,
     val learnedNetworksCount: Int = 0,
     val progressPct: Int = 0,
     val currentStage: String = "",

@@ -3,6 +3,12 @@ package org.bootfi.android
 import org.bootfi.android.data.BootfiDefaultPresets
 import org.bootfi.android.data.BootfiErrorTranslator
 import org.bootfi.android.data.LearnedNetworkStrategy
+import org.bootfi.android.model.AutoTuneSnapshot
+import org.bootfi.android.model.DiagProgressEventDto
+import org.bootfi.android.service.ProbeLimits
+import org.bootfi.android.service.ProbeScope
+import org.bootfi.android.service.RouteTrials
+import org.bootfi.android.service.ServiceRecovery
 import org.bootfi.android.model.AutoTunePhase
 import org.bootfi.android.model.AvailabilityDiagMode
 import org.bootfi.android.model.AvailabilityDiagReportDto
@@ -375,6 +381,308 @@ class AutoTuneResilienceTests {
     }
 
     @Test
+    fun failedManualCheckPreservesTheAlreadyScheduledBackgroundRetry() {
+        val pending = failed(probing, 2_000)
+        val manual = AutoTuneScheduler.reduce(pending, start.copy(isOneShotManual = true), 30_000).first
+        val result = AutoTuneScheduler.reduce(
+            manual, SchedulerEvent.ProbeCompleted(
+                requireNotNull(manual.activeOperationId), context, false, 0, false, diagnosticError = true,
+            ), 32_000,
+        )
+        assertTrue(result.first.retryScheduled)
+        assertEquals(1, result.first.retriesInWindow)
+        assertEquals(listOf(SchedulerEffect.ScheduleRetryTimer(58_000, 90_000)), result.second)
+    }
+
+    @Test
+    fun noWorkingServiceCannotPublishApplied() {
+        val report = verified.copy(targets = listOf(target.copy(status = ServiceCheckStatus.SERVICE_UNAVAILABLE, httpStatus = 503)))
+        val result = AutoTuneResult.from(report, report.mode)
+        val after = AutoTuneScheduler.reduce(probing, result.completion(launch), 200).first
+        assertEquals(AutoTunePhase.PARTIAL, after.phase)
+        assertFalse(after.retryScheduled)
+    }
+
+    @Test
+    fun independentFailuresExpireBetweenObservations() {
+        val health = AutoTuneHealth()
+        for (i in 1L..6L) {
+            val sample = ServiceRuntimeHealthDto(failureCount = i, consecutiveFailures = i.toInt())
+            assertEquals(1, health.observe(context, mapOf("youtube.video" to sample), i * 600_000).schedulerFailures)
+        }
+    }
+
+    @Test
+    fun serverLimitSurvivesContextChangeAndManualCheckAndOtherServicesStayAvailable() {
+        val limits = ProbeLimits()
+        val queue = ServiceRecovery(limits) { 0 }
+        val rule = requireNotNull(ProbeScope.forRole(profile, "youtube.api"))
+        val limited = target.copy(host = requireNotNull(rule.host), httpStatus = 429,
+            status = ServiceCheckStatus.SERVICE_UNAVAILABLE, retryAfter = "120")
+        val report = verified.copy(targets = listOf(limited))
+        limits.observe(report, now = 1_000, wall = 0)
+        queue.align(context)
+        queue.complete(report, 1_000, true)
+        assertEquals(121_000L, queue.next(2_000, false)?.deadline)
+        queue.align(context.copy(networkGeneration = 12))
+        queue.demand(rule, 5_000, manual = true)
+        val next = requireNotNull(queue.next(5_000, false))
+        assertFalse(queue.start(next, 5_000))
+        assertEquals(121_000L, next.deadline)
+        val request = AutonomousStrategyPlanner.buildDiagnosticsRequest(
+            profile, consent, AutonomousStrategyPlanner.resolveEffectiveProbeCompat(profile, consent), AvailabilityDiagMode.FULL,
+        )
+        assertNull(limits.select(request, rule, 120_999))
+        val other = requireNotNull(limits.select(request, null, 5_000))
+        assertTrue(other.domainProfiles.flatMap { it.rules }.any { it.id == "telegram" })
+        assertFalse(other.domainProfiles.flatMap { it.rules }.flatMap { it.probes }.any { it.host == rule.host })
+        val selected = requireNotNull(limits.select(request, rule, 121_000))
+        assertTrue(selected.focused)
+        assertEquals(rule.host, selected.domainProfiles.single().rules.single().probes.single().host)
+        assertNull(limits.select(request, rule.copy(profile = "removed"), 121_000))
+        assertEquals(60_000L, ProbeLimits.retryDelay("Thu, 1 Jan 1970 00:01:00 GMT", 0L))
+        assertNull(ProbeLimits.retryDelay("-12", 0L))
+        assertNull(ProbeLimits.retryDelay("tomorrow", 0L))
+    }
+
+    @Test
+    fun shortRetriesRespectDemandNeverDuplicateAndStopAfterThreeAttempts() {
+        val queue = ServiceRecovery(ProbeLimits()) { 0 }
+        val scope = ProbeScope("pack_base", "youtube")
+        queue.align(context)
+        repeat(10) { queue.demand(scope, 0) }
+        val first = requireNotNull(queue.next(0, false))
+        assertTrue(queue.start(first, 0))
+        assertFalse(queue.start(first, 0))
+        assertNull(queue.next(0, false))
+        queue.complete(blocked, 2_000, true)
+        assertEquals(7_000L, queue.next(2_000, false)?.deadline)
+        assertTrue(queue.start(requireNotNull(queue.next(7_000, false)), 7_000))
+        queue.complete(blocked, 8_000, true)
+        assertEquals(28_000L, queue.next(8_000, false)?.deadline)
+        assertTrue(queue.start(requireNotNull(queue.next(28_000, false)), 28_000))
+        queue.complete(blocked, 29_000, true)
+        assertEquals(89_000L, queue.next(29_000, false)?.deadline)
+        assertFalse(queue.start(requireNotNull(queue.next(89_000, false)), 89_000))
+        assertTrue(queue.hasDeferred)
+        queue.demand(scope, 90_000)
+        assertTrue(queue.start(requireNotNull(queue.next(90_000, false)), 90_000))
+        queue.complete(blocked, 91_000, true)
+        queue.demand(scope, 92_000)
+        assertNull(queue.next(92_000, false))
+        assertTrue(queue.hasExhausted(92_000))
+    }
+
+    @Test
+    fun meteredBudgetAndServiceRetryNeverOverrideConsentOrServerBackoff() {
+        val limits = ProbeLimits()
+        repeat(3) { limits.started(1_000L + it) }
+        assertEquals(61_000L, limits.nextSlot(9_000, true))
+        assertEquals(9_000L, limits.nextSlot(9_000, false))
+        val queue = ServiceRecovery(limits) { 0L }
+        val unavailable = verified.copy(targets = listOf(
+            target.copy(status = ServiceCheckStatus.SERVICE_UNAVAILABLE, httpStatus = 503),
+        ))
+        queue.align(context)
+        queue.complete(unavailable, 5_000, false)
+        assertNull(queue.next(5_000, false))
+        queue.complete(unavailable, 5_000, true)
+        val task = requireNotNull(queue.next(5_000, false))
+        assertEquals(65_000L, task.deadline)
+        assertTrue(queue.start(task, 65_000))
+        queue.complete(unavailable, 66_000, true)
+        assertEquals(246_000L, queue.next(66_000, false)?.deadline)
+        queue.pause(task.scope)
+        queue.demand(task.scope, 70_000)
+        assertNull(queue.next(70_000, false))
+        queue.demand(task.scope, 72_000, manual = true)
+        queue.recovered("youtube")
+        assertNull(queue.next(72_000, false))
+    }
+
+    @Test
+    fun partialCooldownCannotHoldAnotherRoleOrDiscardItsPreviousBindings() {
+        val partial = AutoTuneScheduler.reduce(probing,
+            SchedulerEvent.ProbeCompleted(launch.operationId, context, true, 1, false), 2_000).first
+        val scope = requireNotNull(ProbeScope.forRole(profile, "discord.gateway"))
+        val (next, effects) = AutoTuneScheduler.reduce(partial, start.copy(scope = scope), 5_000)
+        assertEquals(scope, (effects.single() as SchedulerEffect.LaunchProbe).scope)
+        val result = AutoTuneScheduler.reduce(next, SchedulerEvent.ProbeCompleted(
+            requireNotNull(next.activeOperationId), context, true, 0, false,
+        ), 6_000).first
+        assertEquals(partial.partialSuppressUntilMonoMs, result.partialSuppressUntilMonoMs)
+        assertEquals(AutoTunePhase.PARTIAL, result.phase)
+        val sample = target.copy(host = requireNotNull(scope.host), serviceId = "discord", category = "discord")
+        val gateway = verified.copy(targets = listOf(sample), summary = verified.summary.copy(
+            resolvedServiceStrategies = mapOf("pack_base:discord" to ResolvedDomainStrategy()),
+        ))
+        val merged = requireNotNull(AutoTuneResult.from(gateway, gateway.mode).learn(profile, learned, 800L, scope))
+        assertEquals(learned.updatedAtMs, merged.updatedAtMs)
+        assertEquals(learned.categoryModes, merged.categoryModes)
+        assertTrue("pack_base:youtube" in merged.resolvedServiceStrategies)
+        assertTrue("pack_base:discord@gateway.discord.gg" in merged.resolvedServiceStrategies)
+        assertFalse("pack_base:discord" in merged.resolvedServiceStrategies)
+        assertTrue(AutoTuneScheduler.reduce(partial, start.copy(scope = scope, backgroundPermitted = false), 5_000)
+            .second.none { it is SchedulerEffect.LaunchProbe })
+    }
+
+    @Test
+    fun reserveIsSuccessfulAndOnlyIndependentRecentFailuresTriggerRepair() {
+        val health = AutoTuneHealth()
+        val reserve = ServiceRuntimeHealthDto(fallbackCount = 6, fallbackSuccessCount = 6)
+        val initial = health.observe(context, mapOf("youtube.video" to reserve), 1)
+        assertEquals(0, initial.schedulerFailures)
+        assertEquals(setOf("youtube.video"), initial.reserveRoles)
+        health.setKnownBlocked(context, setOf("youtube.thumbnail"), 2_000)
+        val one = reserve.copy(failureCount = 1, consecutiveFailures = 1)
+        assertTrue(health.observe(context, mapOf("youtube.video" to one), 2).affectedRoles.isEmpty())
+        val two = one.copy(failureCount = 2, consecutiveFailures = 2)
+        assertEquals(setOf("youtube.video"), health.observe(context,
+            mapOf("youtube.video" to two, "youtube.thumbnail" to two), 3).affectedRoles)
+        assertEquals(setOf("youtube.thumbnail"), health.observe(context,
+            mapOf("youtube.thumbnail" to two.copy(failureCount = 4)), 2_001).affectedRoles)
+    }
+
+    @Test
+    fun twoPassProgressIsMonotonicAndUnfinishedTargetsAreNotFailures() {
+        val first = AutonomousStrategyPlanner.applyProgressEvent(AutoTuneSnapshot(),
+            DiagProgressEventDto(stage = "done", progressPct = 100, elapsedMs = 7_000))
+        val next = AutonomousStrategyPlanner.applyProgressEvent(first,
+            DiagProgressEventDto(stage = "doh", progressPct = 6, elapsedMs = 50))
+        val ok = AutonomousStrategyPlanner.applyProgressEvent(next,
+            DiagProgressEventDto(stage = "direct", progressPct = 25, elapsedMs = 1_100, category = "youtube", status = "ok_direct"))
+        assertTrue(first.progressPct < 100)
+        assertTrue(next.progressPct >= first.progressPct)
+        assertEquals(8_100, ok.probingElapsedMs)
+        assertEquals("ok", ok.services.first { it.category == "youtube" }.status)
+    }
+
+    @Test
+    fun manualDiagnosticErrorRestoresOnlyTheInterruptedServiceDeadline() {
+        val queue = ServiceRecovery(ProbeLimits()) { 0 }
+        val scope = ProbeScope("pack_base", "youtube")
+        queue.align(context)
+        queue.demand(scope, 0)
+        assertTrue(queue.start(requireNotNull(queue.next(0, false)), 0))
+        queue.complete(blocked, 2_000, true)
+        queue.demand(scope, 3_000, manual = true)
+        assertTrue(queue.start(requireNotNull(queue.next(3_000, false)), 3_000))
+        val error = AvailabilityDiagReportDto(error = "native_call_failed")
+        queue.complete(error, 4_000, true)
+        assertEquals(7_000L, queue.next(4_000, false)?.deadline)
+        assertEquals(1, queue.next(4_000, false)?.attempt)
+        assertTrue(queue.start(requireNotNull(queue.next(7_000, false)), 7_000))
+        queue.complete(error, 8_000, true)
+        assertEquals(188_000L, queue.next(8_000, false)?.deadline)
+        queue.pause(scope)
+        queue.demand(ProbeScope("pack_base", "telegram"), 9_000)
+        assertEquals("telegram", queue.next(9_000, false)?.scope?.role)
+        assertEquals(scope, queue.pausedScope)
+        queue.demand(scope, 10_000, manual = true)
+        assertNull(queue.pausedScope)
+    }
+
+    @Test
+    fun pausingScopedWorkRetainsTheGlobalRetryAndRejectsLateResults() {
+        val pending = failed(probing, 2_000)
+        val scoped = AutoTuneScheduler.reduce(pending, start.copy(scope = ProbeScope("pack_base", "youtube")), 30_000).first
+        val (paused, effects) = AutoTuneScheduler.reduce(scoped, SchedulerEvent.PauseScope, 32_000)
+        assertNull(paused.activeOperationId)
+        assertTrue(paused.retryScheduled)
+        assertEquals(listOf(SchedulerEffect.CancelActiveProbe, SchedulerEffect.ScheduleRetryTimer(58_000, 90_000)), effects)
+        val late = AutoTuneScheduler.reduce(paused, SchedulerEvent.ProbeCompleted(
+            requireNotNull(scoped.activeOperationId), context, true, 0, false,
+        ), 33_000)
+        assertEquals(paused, late.first)
+        assertTrue(late.second.single() is SchedulerEffect.DropStaleResult)
+    }
+
+    @Test
+    fun verificationReservesProgressForTheSecondPassAndForApplication() {
+        val verified = AutonomousStrategyPlanner.applyProgressEvent(AutoTuneSnapshot(),
+            DiagProgressEventDto(stage = "done", progressPct = 100, elapsedMs = 3_000), AvailabilityDiagMode.VERIFY_ONLY)
+        val next = AutonomousStrategyPlanner.applyProgressEvent(verified,
+            DiagProgressEventDto(stage = "direct", progressPct = 50, elapsedMs = 1_000), AvailabilityDiagMode.FULL)
+        assertEquals(35, verified.progressPct)
+        assertEquals(65, next.progressPct)
+        assertEquals(4_000, next.probingElapsedMs)
+    }
+
+    @Test
+    fun cacheDependsOnProbeHostsAndSettingsAndWebSuccessCannotReconfigureVideo() {
+        val pack = profile.domainProfiles.first { it.rules.any { rule -> rule.probes.isNotEmpty() } }
+        val changed = profile.copy(domainProfiles = profile.domainProfiles.map {
+            if (it != pack) it else it.copy(rules = it.rules.map { rule ->
+                rule.copy(probes = rule.probes.map { probe -> probe.copy(host = "different.example") })
+            })
+        })
+        val key = AutonomousStrategyPlanner.tuningContext(profile, 1)
+        assertFalse(key == AutonomousStrategyPlanner.tuningContext(changed, 1))
+        assertFalse(key == AutonomousStrategyPlanner.tuningContext(profile, 2))
+        val video = ProbeScope("pack_base", "youtube", "youtube.video")
+        assertNull(AutoTuneResult.from(verified, verified.mode).learn(profile, learned, 800L, video))
+    }
+
+    @Test
+    fun unavailabilityOfTheHomepageDoesNotSuppressAnIndependentApi() {
+        val health = AutoTuneHealth()
+        health.setKnownBlocked(context, setOf("youtube"))
+        val delta = health.observe(context, mapOf("youtube.api" to ServiceRuntimeHealthDto(failureCount = 2)), 1_000)
+        assertTrue("youtube.api" in delta.affectedRoles)
+    }
+
+    @Test
+    fun regressionRestoresOnlyTheChangedBindingBeforeRealTrafficConfirmsIt() {
+        val trial = RouteTrials()
+        val scope = ProbeScope("pack_base", "youtube", "youtube.api", "youtubei.googleapis.com")
+        val host = requireNotNull(scope.host)
+        val altered = learned.copy(
+            categoryModes = learned.categoryModes + (host to TcpDesyncMode.MSS_SPLIT),
+            resolvedServiceStrategies = learned.resolvedServiceStrategies + ("pack_base:youtube@$host" to ResolvedDomainStrategy()),
+        )
+        val sibling = altered.copy(categoryModes = altered.categoryModes + ("discord" to TcpDesyncMode.MSS_SPLIT))
+        fun replace() = trial.applied(context, learned, altered, setOf(scope), 1_000)
+        replace()
+        val restored = requireNotNull(trial.regression(context, scope, sibling, 5_000))
+        assertEquals(learned.resolvedServiceStrategies, restored.resolvedServiceStrategies)
+        assertEquals(learned.categoryModes + ("discord" to TcpDesyncMode.MSS_SPLIT), restored.categoryModes)
+        assertNull(trial.regression(context, scope, sibling, 6_000))
+        replace()
+        trial.confirmed("youtube.api")
+        assertNull(trial.regression(context, scope, altered, 2_000))
+        replace()
+        assertNull(trial.regression(context.copy(networkGeneration = 5), scope, altered, 2_000))
+        replace()
+        assertNull(trial.regression(context, scope, altered, 61_000))
+    }
+
+    @Test
+    fun restrictedConnectivityAndMixedServerErrorsAreNeverAllClear() {
+        val restricted = verified.copy(summary = verified.summary.copy(whitelistActive = true))
+        val completed = AutoTuneResult.from(restricted, restricted.mode).completion(launch)
+        assertTrue(completed.effectiveBlockedCount > 0)
+        assertTrue(completed.baseInternetOk)
+        val failure = target.copy(host = "api.example", status = ServiceCheckStatus.SERVICE_UNAVAILABLE, httpStatus = 503)
+        for (targets in listOf(listOf(target, failure), listOf(failure, target))) {
+            val mixed = verified.copy(targets = targets)
+            assertEquals(1, AutonomousStrategyPlanner.unavailableCount(mixed))
+            assertFalse(AutonomousStrategyPlanner.buildServiceBadges(mixed, null, profile)
+                .first { it.category == "youtube" }.confirmed)
+        }
+    }
+
+    @Test
+    fun verifiedReplacementMustNotRenewFailedProxy() {
+        val binding = ResolvedDomainStrategy(DomainStrategyMethod.USER_PROXY, proxyNodeId = "B")
+        val report = verified.copy(summary = verified.summary.copy(
+            resolvedServiceStrategies = mapOf("pack_base:youtube" to binding),
+        ), targets = listOf(target.copy(status = ServiceCheckStatus.OK_VIA_PROXY, proxyNodeId = "B")))
+        val old = learned.copy(resolvedServiceStrategies = mapOf("pack_base:youtube" to binding.copy(proxyNodeId = "A")))
+        val result = AutoTuneResult.from(report, report.mode).learn(profile, old, 600)
+        assertEquals("B", result?.resolvedServiceStrategies?.get("pack_base:youtube")?.proxyNodeId)
+    }
+
+    @Test
     fun coldStartCoalescesSignalsAndManualFailureDoesNotConsumeBackgroundBudget() {
         val coalesced = AutoTuneScheduler.reduce(probing, start, 100)
         assertEquals(probing, coalesced.first)
@@ -416,7 +724,7 @@ class AutoTuneResilienceTests {
     @Test
     fun knownBlockedCategoriesAreExcludedFromDegradationStreaksWhileHealthyDegradationTriggers() {
         val health = AutoTuneHealth()
-        health.setKnownBlocked(context, setOf("telegram", "discord"))
+        health.setKnownBlocked(context, setOf("telegram", "discord.gateway"))
         val blockedFailures = mapOf(
             "telegram" to ServiceRuntimeHealthDto(failureCount = 10, lastFailedStrategy = "raw_oob"),
             "discord.gateway" to ServiceRuntimeHealthDto(failureCount = 8, lastFailedStrategy = "split"),
@@ -538,5 +846,211 @@ class AutoTuneResilienceTests {
         val ru = BootfiErrorTranslator.translateError("carrier_foreign_ip_restricted", isRussian = true)
         assertTrue(en.contains("allowlist", ignoreCase = true))
         assertTrue(ru.contains("белых списков", ignoreCase = true))
+    }
+
+    @Test
+    fun expiredManualDeadlineRecalculatesBackoffAndPartialManualSetsCooldown() {
+        val pending = failed(probing, 2_000)
+        val manual = AutoTuneScheduler.reduce(pending, start.copy(isOneShotManual = true), 95_000).first
+        val afterErr = AutoTuneScheduler.reduce(
+            manual,
+            SchedulerEvent.ProbeCompleted(
+                requireNotNull(manual.activeOperationId), context, true, 0, false, diagnosticError = true,
+            ),
+            97_000,
+        )
+        assertTrue(afterErr.first.retryScheduled)
+        assertEquals(185_000L, afterErr.first.nextRetryAllowedMonoMs)
+        assertEquals(
+            listOf(SchedulerEffect.ScheduleRetryTimer(88_000L, 185_000L)),
+            afterErr.second,
+        )
+
+        val manualPartial = AutoTuneScheduler.reduce(pending, start.copy(isOneShotManual = true), 30_000).first
+        val partialResult = AutoTuneScheduler.reduce(
+            manualPartial,
+            SchedulerEvent.ProbeCompleted(
+                requireNotNull(manualPartial.activeOperationId), context, true, 1, false,
+            ),
+            32_000,
+        )
+        assertEquals(AutoTunePhase.PARTIAL, partialResult.first.phase)
+        assertFalse(partialResult.first.retryScheduled)
+        assertEquals(32_000L + AutoTuneScheduler.PARTIAL_SUPPRESS_MS, partialResult.first.partialSuppressUntilMonoMs)
+    }
+
+    @Test
+    fun serviceRecoveryRecalculatesExpiredManualDeadlineAndTreatsRetryAfterAsLowerBound() {
+        val limits = ProbeLimits()
+        val queue = ServiceRecovery(limits) { 0L }
+        val scope = ProbeScope("pack_base", "youtube")
+        queue.align(context)
+        queue.demand(scope, 0L)
+        assertTrue(queue.start(requireNotNull(queue.next(0L, false)), 0L))
+        queue.complete(blocked, 2_000L, true)
+        queue.demand(scope, 10_000L, manual = true)
+        assertTrue(queue.start(requireNotNull(queue.next(10_000L, false)), 10_000L))
+        queue.complete(AvailabilityDiagReportDto(error = "native_call_failed"), 12_000L, true)
+        val recalc = requireNotNull(queue.next(12_000L, false))
+        assertEquals(12_000L + 180_000L, recalc.deadline)
+        assertEquals(2, recalc.attempt)
+
+        val shortRetryAfter = verified.copy(
+            targets = listOf(
+                target.copy(
+                    host = "short.example",
+                    httpStatus = 503,
+                    status = ServiceCheckStatus.SERVICE_UNAVAILABLE,
+                    retryAfter = "5",
+                ),
+            ),
+        )
+        val q2 = ServiceRecovery(limits) { 0L }
+        q2.align(context)
+        limits.observe(shortRetryAfter, now = 1_000L, wall = 0L)
+        assertTrue(limits.hasActiveDeadline(listOf("short.example"), 2_000L))
+        assertFalse(limits.hasActiveDeadline(listOf("short.example"), 6_001L))
+        q2.complete(shortRetryAfter, 1_000L, true)
+        assertEquals(61_000L, q2.next(1_000L, false)?.deadline)
+    }
+
+    @Test
+    fun routeTrialsStabilizesReplacementAgainstSmallRttFluctuations() {
+        val trial = RouteTrials()
+        val scope = ProbeScope("pack_base", "youtube", "youtube.api", "youtubei.googleapis.com")
+        val host = requireNotNull(scope.host)
+        val oldBinding = ResolvedDomainStrategy(DomainStrategyMethod.DPI_DESYNC, desyncMode = TcpDesyncMode.SPLIT, rttMs = 120)
+        val newBinding = ResolvedDomainStrategy(DomainStrategyMethod.DPI_DESYNC, desyncMode = TcpDesyncMode.MSS_SPLIT, rttMs = 100)
+        val prev = learned.copy(
+            categoryModes = mapOf(host to TcpDesyncMode.SPLIT),
+            resolvedServiceStrategies = mapOf("pack_base:youtube@$host" to oldBinding),
+        )
+        val cand = learned.copy(
+            categoryModes = mapOf(host to TcpDesyncMode.MSS_SPLIT),
+            resolvedServiceStrategies = mapOf("pack_base:youtube@$host" to newBinding),
+        )
+        trial.applied(context, prev, cand, setOf(scope), 1_000L)
+        val similarReport = verified.copy(
+            targets = listOf(
+                target.copy(
+                    host = host,
+                    tlsRttMs = 100,
+                    strategies = listOf(
+                        org.bootfi.android.model.StrategyProbeResultDto(strategy = "split", ok = true, tlsRttMs = 130),
+                        org.bootfi.android.model.StrategyProbeResultDto(strategy = "mss_split", ok = true, tlsRttMs = 100),
+                    ),
+                ),
+            ),
+        )
+        val held = trial.stabilize(context, prev, cand, similarReport, 60_000L)
+        assertEquals(TcpDesyncMode.SPLIT, held.categoryModes[host])
+        assertEquals(oldBinding, held.resolvedServiceStrategies["pack_base:youtube@$host"])
+
+        val afterHold = trial.stabilize(context, prev, cand, similarReport, 122_000L)
+        assertEquals(TcpDesyncMode.MSS_SPLIT, afterHold.categoryModes[host])
+    }
+
+    @Test
+    fun reserveDemotesPrimaryStrategyAndDegradedRecoveryRequiresTwoTransfers() {
+        val health = AutoTuneHealth()
+        val reserve = ServiceRuntimeHealthDto(
+            fallbackCount = 1,
+            fallbackSuccessCount = 1,
+            lastFailedStrategy = "raw_oob",
+        )
+        val reserveObs = health.observe(context, mapOf("youtube.video" to reserve), 1_000L)
+        assertEquals(0, reserveObs.schedulerFailures)
+        assertTrue("youtube.video" in reserveObs.reserveRoles)
+        assertTrue("raw_oob" in health.snapshot(context, 1_500L)["youtube.video"].orEmpty())
+
+        val failing = ServiceRuntimeHealthDto(failureCount = 2, consecutiveFailures = 2, lastFailedStrategy = "split")
+        val degObs = health.observe(context, mapOf("youtube.api" to failing), 2_000L)
+        assertTrue("youtube.api" in degObs.affectedRoles)
+
+        val oneOk = failing.copy(successCount = 1, consecutiveFailures = 0)
+        val firstRecovery = health.observe(context, mapOf("youtube.api" to oneOk), 3_000L)
+        assertFalse("youtube.api" in firstRecovery.confirmedRecoveredRoles)
+
+        val twoOk = oneOk.copy(successCount = 2, consecutiveFailures = 0)
+        val secondRecovery = health.observe(context, mapOf("youtube.api" to twoOk), 4_000L)
+        assertTrue("youtube.api" in secondRecovery.confirmedRecoveredRoles)
+    }
+
+    @Test
+    fun cachedBadgesMultiPackIsolationAndProgressConfirmationWork() {
+        val packA = profile.domainProfiles.first().copy(
+            id = "pack_a",
+            rules = listOf(profile.domainProfiles.first().rules.first { it.id == "youtube" }),
+        )
+        val packB = packA.copy(id = "pack_b")
+        val multiProfile = profile.copy(
+            nodes = profile.nodes + org.bootfi.android.model.NodeConfig(
+                id = "ext_proxy",
+                name = "Proxy",
+                enabled = true,
+                kind = org.bootfi.android.model.NodeKind.HttpsProxy(host = "proxy.example", port = 443),
+            ),
+            domainProfiles = listOf(packA, packB),
+        )
+        val cached = learned.copy(
+            updatedAtMs = 1_234L,
+            serviceStatuses = mapOf("pack_a:youtube" to "ok", "pack_b:youtube" to "dpi_tls"),
+        )
+        val badges = AutonomousStrategyPlanner.buildServiceBadges(null, cached, multiProfile)
+        val badgeA = badges.first { it.profileId == "pack_a" && it.category == "youtube" }
+        val badgeB = badges.first { it.profileId == "pack_b" && it.category == "youtube" }
+        assertTrue(badgeA.confirmed)
+        assertEquals(1_234L, badgeA.checkedAtMs)
+        assertFalse(badgeB.confirmed)
+
+        val afterOk = AutonomousStrategyPlanner.applyProgressEvent(
+            AutoTuneSnapshot(),
+            DiagProgressEventDto(stage = "direct", progressPct = 30, category = "youtube", status = "ok_direct"),
+        )
+        assertTrue(afterOk.services.first { it.category == "youtube" }.confirmed)
+
+        val afterLimit = AutonomousStrategyPlanner.applyProgressEvent(
+            AutoTuneSnapshot(),
+            DiagProgressEventDto(
+                stage = "direct",
+                progressPct = 30,
+                category = "youtube",
+                status = "service_unavailable",
+                rootCause = "service_rate_limited",
+                detail = "HTTP 429",
+            ),
+        )
+        val limitBadge = afterLimit.services.first { it.category == "youtube" }
+        assertEquals("rate_limit", limitBadge.status)
+        assertFalse(limitBadge.confirmed)
+
+        val afterProxyAuth = AutonomousStrategyPlanner.applyProgressEvent(
+            AutoTuneSnapshot(),
+            DiagProgressEventDto(
+                stage = "external_nodes",
+                progressPct = 88,
+                category = "discord",
+                status = "service_unavailable",
+                rootCause = "service_access_denied",
+                detail = "HTTP proxy auth error: 407",
+            ),
+        )
+        assertEquals("proxy_auth", afterProxyAuth.services.first { it.category == "discord" }.status)
+    }
+
+    @Test
+    fun errorTranslatorSeparatesDiagnosticHttpFromGitHubErrors() {
+        val ru503 = BootfiErrorTranslator.translateError("HTTP 503", isRussian = true)
+        assertFalse(ru503.contains("GitHub"))
+        assertTrue(ru503.contains("503"))
+        val ru429 = BootfiErrorTranslator.translateError("HTTP 429", isRussian = true)
+        assertFalse(ru429.contains("GitHub"))
+        assertTrue(ru429.contains("429"))
+        val ru407 = BootfiErrorTranslator.translateError("HTTP proxy auth error: 407", isRussian = true)
+        assertTrue(ru407.contains("407"))
+        val en407 = BootfiErrorTranslator.translateError("HTTP proxy auth error: 407", isRussian = false)
+        assertTrue(en407.contains("407"))
+        val ruGh = BootfiErrorTranslator.translateError("HTTP 403 from GitHub", isRussian = true)
+        assertTrue(ruGh.contains("GitHub"))
     }
 }
