@@ -26,12 +26,15 @@ data class PrivacyConsentState(
     val allowDnsTunneling: Boolean = false,
     val allowUnifiedPushBootstrap: Boolean = false,
     val allowExternalUrnetworkSdk: Boolean = false,
+    val allowAnonymousTelemetry: Boolean = false,
+    val telemetryEndpointUrl: String = "",
     val rememberNetworkStrategies: Boolean = false,
     val historyRetention: HistoryRetentionPolicy = HistoryRetentionPolicy.SESSION_ONLY,
     val consentRevision: Long = 1L,
     val lastAutoUpdateCheckMs: Long? = null,
     val lastCfDirectoryFetchMs: Long? = null,
     val lastActiveProbeMs: Long? = null,
+    val lastTelemetryUploadMs: Long? = null,
 ) {
     fun allowsAnyOptionalBackgroundTraffic(): Boolean =
         autoCheckUpdates ||
@@ -41,5 +44,6 @@ data class PrivacyConsentState(
             allowExternalProxyScrapers ||
             allowDnsTunneling ||
             allowUnifiedPushBootstrap ||
-            allowExternalUrnetworkSdk
+            allowExternalUrnetworkSdk ||
+            allowAnonymousTelemetry
 }

@@ -915,6 +915,8 @@ fun BootfiAppRoot(
                                     onSetAllowDnsTunneling = vm::setAllowDnsTunneling,
                                     onSetAllowUnifiedPushBootstrap = vm::setAllowUnifiedPushBootstrap,
                                     onSetAllowExternalUrnetworkSdk = vm::setAllowExternalUrnetworkSdk,
+                                    onSetAllowAnonymousTelemetry = vm::setAllowAnonymousTelemetry,
+                                    onSetTelemetryEndpointUrl = vm::setTelemetryEndpointUrl,
                                     onSetRememberNetworkStrategies = vm::setRememberNetworkStrategies,
                                     onSetHistoryRetentionPolicy = vm::setHistoryRetentionPolicy,
                                     onRevokeAllOptionalConsents = vm::revokeAllOptionalBackgroundConsents,

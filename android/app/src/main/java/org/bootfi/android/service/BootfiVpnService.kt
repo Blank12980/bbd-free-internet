@@ -150,6 +150,7 @@ class BootfiVpnService : VpnService() {
     private lateinit var secretStore: SecretStore
     private lateinit var knowledgeStore: NetworkKnowledgeStore
     private lateinit var historyStore: QualityHistoryStore
+    private lateinit var telemetryCollector: org.bootfi.android.data.TelemetryCollector
 
     @Volatile
     private var networkMonitor: NetworkMonitor? = null
@@ -270,6 +271,7 @@ class BootfiVpnService : VpnService() {
         secretStore = SecretStore(EncryptedSecretBackend(applicationContext))
         knowledgeStore = BootfiSharedStores.knowledgeStore(applicationContext)
         historyStore = BootfiSharedStores.qualityHistoryStore(applicationContext)
+        telemetryCollector = BootfiSharedStores.telemetryCollector(applicationContext)
         createNotificationChannel()
         powerSave = isPowerSaveMode()
         runCatching {
@@ -2178,7 +2180,21 @@ class BootfiVpnService : VpnService() {
             return AvailabilityDiagReportDto(mode = req.mode, error = "native_call_failed")
         }
         return try {
-            BootfiJson.decodeFromString<AvailabilityDiagReportDto>(raw)
+            val decoded = BootfiJson.decodeFromString<AvailabilityDiagReportDto>(raw)
+            val consents = profileRepo.getPrivacyConsents()
+            if (consents.allowAnonymousTelemetry && decoded.targets.isNotEmpty()) {
+                val net = globalState.value.networkState
+                val uploaded = telemetryCollector.observeDiagnosticsReport(
+                    report = decoded,
+                    consents = consents,
+                    networkType = net.transport,
+                    metered = net.isMetered,
+                )
+                if (uploaded) {
+                    profileRepo.updatePrivacyConsents { it.copy(lastTelemetryUploadMs = System.currentTimeMillis()) }
+                }
+            }
+            decoded
         } catch (err: IllegalArgumentException) {
             Log.w("BootfiVpnService", "Failed to decode diagnostics report (${req.mode})", err)
             AvailabilityDiagReportDto(mode = req.mode, error = "diag_decode_failed")

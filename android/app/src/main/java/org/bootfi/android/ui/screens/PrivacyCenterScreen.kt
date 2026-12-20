@@ -15,6 +15,7 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -57,6 +58,8 @@ fun PrivacyCenterScreen(
     onSetAllowDnsTunneling: (Boolean) -> Unit = {},
     onSetAllowUnifiedPushBootstrap: (Boolean) -> Unit = {},
     onSetAllowExternalUrnetworkSdk: (Boolean) -> Unit = {},
+    onSetAllowAnonymousTelemetry: (Boolean) -> Unit = {},
+    onSetTelemetryEndpointUrl: (String) -> Unit = {},
     onSetRememberNetworkStrategies: (Boolean) -> Unit,
     onSetHistoryRetentionPolicy: (HistoryRetentionPolicy) -> Unit,
     onRevokeAllOptionalConsents: () -> Unit,
@@ -83,6 +86,7 @@ fun PrivacyCenterScreen(
         consents.allowDnsTunneling,
         consents.allowUnifiedPushBootstrap,
         consents.allowExternalUrnetworkSdk,
+        consents.allowAnonymousTelemetry,
     ).count { it }
 
     val cfProxyNodeCount = state.profile.nodes.count {
@@ -308,6 +312,41 @@ fun PrivacyCenterScreen(
                             onCheckedChange = onSetAllowExternalUrnetworkSdk,
                             showDivider = false,
                         )
+                    }
+                    OutboundEndpointCategory.ANONYMOUS_TELEMETRY -> {
+                        var endpointDraft by remember(consents.telemetryEndpointUrl) {
+                            mutableStateOf(consents.telemetryEndpointUrl)
+                        }
+                        QuietSwitchRow(
+                            title = stringResource(R.string.privacy_toggle_telemetry),
+                            subtitle = stringResource(R.string.privacy_toggle_telemetry_sub),
+                            checked = consents.allowAnonymousTelemetry,
+                            onCheckedChange = onSetAllowAnonymousTelemetry,
+                            showDivider = false,
+                        )
+                        if (consents.allowAnonymousTelemetry) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(top = 8.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                OutlinedTextField(
+                                    value = endpointDraft,
+                                    onValueChange = { endpointDraft = it },
+                                    singleLine = true,
+                                    modifier = Modifier.fillMaxWidth(),
+                                    label = { Text(stringResource(R.string.privacy_telemetry_endpoint_label)) },
+                                    placeholder = { Text(stringResource(R.string.privacy_telemetry_endpoint_hint)) },
+                                )
+                                OutlinedButton(
+                                    onClick = { onSetTelemetryEndpointUrl(endpointDraft) },
+                                    modifier = Modifier.heightIn(min = 44.dp),
+                                ) {
+                                    Text(stringResource(R.string.action_save))
+                                }
+                            }
+                        }
                     }
                     OutboundEndpointCategory.CF_DIRECTORY_REFRESH -> {
                         QuietRow(

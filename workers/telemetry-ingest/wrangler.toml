@@ -1,0 +1,8 @@
+name = "bootfi-telemetry-ingest"
+main = "src/index.js"
+compatibility_date = "2025-12-01"
+workers_dev = true
+
+[[r2_buckets]]
+binding = "TELEMETRY_BUCKET"
+bucket_name = "bootfi-telemetry"

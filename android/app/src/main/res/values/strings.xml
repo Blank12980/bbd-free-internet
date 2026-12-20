@@ -646,6 +646,13 @@
     <string name="privacy_toggle_unified_push_sub">Receive Ed25519-signed bridge drafts without Google Play Services</string>
     <string name="privacy_toggle_urnetwork">Optional URnetwork SDK hook (external AAR)</string>
     <string name="privacy_toggle_urnetwork_sub">Used only when URnetworkSdk.aar is manually placed in android/app/libs/</string>
+    <string name="privacy_toggle_telemetry">Anonymous diagnostics telemetry (CF Worker → R2)</string>
+    <string name="privacy_toggle_telemetry_sub">Off by default. Sends only anonymized DPI probe timings and strategy outcomes (no domains, SNI, IPs, or device IDs)</string>
+    <string name="privacy_telemetry_endpoint_label">Telemetry Worker URL</string>
+    <string name="privacy_telemetry_endpoint_hint">https://bootfi-telemetry-ingest.your-subdomain.workers.dev/v1/telemetry</string>
+    <string name="privacy_telemetry_endpoint_saved_toast">Telemetry endpoint saved</string>
+    <string name="privacy_telemetry_endpoint_cleared_toast">Telemetry endpoint cleared</string>
+    <string name="privacy_telemetry_endpoint_invalid_toast">Enter a valid HTTPS Worker URL (no IP literals or localhost)</string>
     <string name="privacy_manual_only_badge">Manual trigger only</string>
     <string name="privacy_user_dns_badge">Active DNS configuration</string>
     <string name="privacy_diag_notice">Diagnostic reports are generated locally and never uploaded automatically. Already shared copies cannot be revoked remotely.</string>

@@ -1,6 +1,7 @@
 package org.bootfi.android.data
 
 import android.content.Context
+import org.bootfi.android.BuildConfig
 
 /**
  * Process-wide singleton provider so `MainViewModel` and `BootfiVpnService` share one
@@ -16,6 +17,9 @@ object BootfiSharedStores {
 
     @Volatile
     private var historyInstance: QualityHistoryStore? = null
+
+    @Volatile
+    private var telemetryInstance: TelemetryCollector? = null
 
     fun profileRepository(context: Context): ProfileRepository =
         repoInstance ?: synchronized(this) {
@@ -35,6 +39,17 @@ object BootfiSharedStores {
         historyInstance ?: synchronized(this) {
             historyInstance ?: QualityHistoryStore(profileRepository(context).exposeStorage()).also {
                 historyInstance = it
+            }
+        }
+
+    fun telemetryCollector(context: Context): TelemetryCollector =
+        telemetryInstance ?: synchronized(this) {
+            telemetryInstance ?: TelemetryCollector(
+                storage = profileRepository(context).exposeStorage(),
+                appVersion = BuildConfig.VERSION_NAME,
+                defaultEndpointUrl = BuildConfig.TELEMETRY_ENDPOINT,
+            ).also {
+                telemetryInstance = it
             }
         }
 }

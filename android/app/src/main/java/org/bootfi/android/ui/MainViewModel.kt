@@ -331,6 +331,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val profileRepo = BootfiSharedStores.profileRepository(application)
     private val knowledgeStore = BootfiSharedStores.knowledgeStore(application)
     private val qualityHistoryStore = BootfiSharedStores.qualityHistoryStore(application)
+    private val telemetryCollector = BootfiSharedStores.telemetryCollector(application)
     private val secretStore = SecretStore(EncryptedSecretBackend(application))
     private val appsRepo = InstalledAppsRepository(application)
     private val controller = ServiceController(application)
@@ -1805,6 +1806,52 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _privacyConsents.value = profileRepo.updatePrivacyConsents { it.copy(allowExternalUrnetworkSdk = enabled) }
     }
 
+    fun setAllowAnonymousTelemetry(enabled: Boolean) {
+        val updated = profileRepo.updatePrivacyConsents { it.copy(allowAnonymousTelemetry = enabled) }
+        _privacyConsents.value = updated
+        if (!enabled) {
+            telemetryCollector.clear()
+        }
+    }
+
+    fun setTelemetryEndpointUrl(raw: String) {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) {
+            _privacyConsents.value = profileRepo.updatePrivacyConsents { it.copy(telemetryEndpointUrl = "") }
+            pushToast(appStr(R.string.privacy_telemetry_endpoint_cleared_toast), tone = ToastTone.OK)
+            return
+        }
+        val normalized = org.bootfi.android.data.TelemetryEndpointValidator.normalize(trimmed)
+        if (normalized == null) {
+            pushToast(appStr(R.string.privacy_telemetry_endpoint_invalid_toast), tone = ToastTone.WARN)
+            return
+        }
+        _privacyConsents.value = profileRepo.updatePrivacyConsents { it.copy(telemetryEndpointUrl = normalized) }
+        pushToast(appStr(R.string.privacy_telemetry_endpoint_saved_toast), tone = ToastTone.OK)
+    }
+
+    private fun recordTelemetryAsync(report: AvailabilityDiagReportDto) {
+        val consents = _privacyConsents.value
+        if (!consents.allowAnonymousTelemetry || report.targets.isEmpty()) return
+        val net = BootfiVpnService.globalState.value.networkState
+        val networkType = net.transport
+        val metered = net.isMetered
+        viewModelScope.launch(Dispatchers.IO) {
+            val uploaded = telemetryCollector.observeDiagnosticsReport(
+                report = report,
+                consents = consents,
+                networkType = networkType,
+                metered = metered,
+            )
+            if (uploaded) {
+                val updated = profileRepo.updatePrivacyConsents {
+                    it.copy(lastTelemetryUploadMs = System.currentTimeMillis())
+                }
+                _privacyConsents.value = updated
+            }
+        }
+    }
+
     fun setRememberNetworkStrategies(enabled: Boolean) {
         val updated = profileRepo.updatePrivacyConsents { it.copy(rememberNetworkStrategies = enabled) }
         _privacyConsents.value = updated
@@ -1885,6 +1932,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         cancelAutoTuneNow()
         profileRepo.clearLearnedNetworkStrategies()
         knowledgeStore.clearAll()
+        telemetryCollector.clear()
         qualityHistoryStore.applyRetentionPolicy(HistoryRetentionPolicy.SESSION_ONLY, System.currentTimeMillis())
         _learnedNetworksCount.value = 0
         controller.syncStrategyControlMode()
@@ -1898,6 +1946,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 allowDnsTunneling = false,
                 allowUnifiedPushBootstrap = false,
                 allowExternalUrnetworkSdk = false,
+                allowAnonymousTelemetry = false,
                 rememberNetworkStrategies = false,
                 historyRetention = HistoryRetentionPolicy.SESSION_ONLY,
             )
@@ -2416,6 +2465,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             if (localProbeSeq.get() != seq) return@launch
             _availabilityDiagReport.value = parsed
             _availabilityDiagRunning.value = null
+            recordTelemetryAsync(parsed)
             if (parsed.ok) {
                 val s = parsed.summary
                 pushToast(
@@ -2661,6 +2711,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             ) {
                 _localAutoTuneOverride.value = null
                 return@launch
+            }
+            if (parsed != null) {
+                recordTelemetryAsync(parsed)
             }
             if (parsed == null) {
                 _localAutoTuneOverride.value = _localAutoTuneOverride.value?.copy(

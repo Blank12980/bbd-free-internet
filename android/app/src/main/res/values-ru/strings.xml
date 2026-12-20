@@ -646,6 +646,13 @@
     <string name="privacy_toggle_unified_push_sub">Приём подписанных Ed25519 списков мостов без Google Play Services</string>
     <string name="privacy_toggle_urnetwork">Опциональный хук URnetwork SDK (внешний AAR)</string>
     <string name="privacy_toggle_urnetwork_sub">Работает только при ручном добавлении URnetworkSdk.aar в android/app/libs/</string>
+    <string name="privacy_toggle_telemetry">Анонимная телеметрия диагностик (CF Worker → R2)</string>
+    <string name="privacy_toggle_telemetry_sub">По умолчанию выключена. Отправляет только обезличенные тайминги и результаты стратегий (без доменов, SNI, IP и ID устройства)</string>
+    <string name="privacy_telemetry_endpoint_label">URL Cloudflare Worker для телеметрии</string>
+    <string name="privacy_telemetry_endpoint_hint">https://bootfi-telemetry-ingest.your-subdomain.workers.dev/v1/telemetry</string>
+    <string name="privacy_telemetry_endpoint_saved_toast">Адрес телеметрии сохранён</string>
+    <string name="privacy_telemetry_endpoint_cleared_toast">Адрес телеметрии очищен</string>
+    <string name="privacy_telemetry_endpoint_invalid_toast">Укажите корректный HTTPS URL Worker (без IP и localhost)</string>
     <string name="privacy_manual_only_badge">Только по кнопке</string>
     <string name="privacy_user_dns_badge">Текущий выбор DNS</string>
     <string name="privacy_diag_notice">Диагностический отчёт собирается локально и никуда не отправляется автоматически. Выданные внешние копии отозвать нельзя.</string>

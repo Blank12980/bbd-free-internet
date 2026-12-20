@@ -1,0 +1,192 @@
+package org.bootfi.android
+
+import org.bootfi.android.data.BootfiJson
+import org.bootfi.android.data.InMemoryProfileStorage
+import org.bootfi.android.data.OutboundConsentMode
+import org.bootfi.android.data.OutboundEndpointCategory
+import org.bootfi.android.data.OutboundEndpointRegistry
+import org.bootfi.android.data.TelemetryBatchPayloadDto
+import org.bootfi.android.data.TelemetryCollector
+import org.bootfi.android.data.TelemetryEndpointValidator
+import org.bootfi.android.data.TelemetryTransport
+import org.bootfi.android.model.AvailabilityDiagMode
+import org.bootfi.android.model.AvailabilityDiagReportDto
+import org.bootfi.android.model.BlockRootCause
+import org.bootfi.android.model.PrivacyConsentState
+import org.bootfi.android.model.ServiceCheckStatus
+import org.bootfi.android.model.ServiceTargetReportDto
+import org.bootfi.android.model.StrategyProbeResultDto
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.io.ByteArrayInputStream
+import java.util.zip.GZIPInputStream
+
+class TelemetryCollectorTests {
+    private fun sampleReport(): AvailabilityDiagReportDto = AvailabilityDiagReportDto(
+        ok = true,
+        mode = AvailabilityDiagMode.FULL,
+        elapsedMs = 1234,
+        targets = listOf(
+            ServiceTargetReportDto(
+                id = "yt_web",
+                category = "youtube",
+                label = "YouTube",
+                host = "secret-user-host.example.com",
+                port = 443,
+                status = ServiceCheckStatus.OK_WITH_DESYNC,
+                resolvedIp = "142.250.74.14",
+                dnsMs = 18,
+                tcpOk = true,
+                tcpRttMs = 31,
+                tlsOk = true,
+                tlsRttMs = 64,
+                httpStatus = 200,
+                bestDesync = "early_two",
+                rootCause = BlockRootCause.PATH_DPI_TLS,
+                strategies = listOf(
+                    StrategyProbeResultDto(
+                        strategy = "plain",
+                        ok = false,
+                        tlsRttMs = 12,
+                        error = "connection reset by peer at 142.250.74.14 (secret-user-host.example.com)",
+                    ),
+                    StrategyProbeResultDto(
+                        strategy = "early_two",
+                        ok = true,
+                        tlsRttMs = 64,
+                        bodyOk = true,
+                    ),
+                ),
+            ),
+        ),
+    )
+
+    @Test
+    fun endpointValidatorAcceptsHttpsAndRejectsUnsafeUrls() {
+        assertEquals(
+            "https://bootfi-telemetry-ingest.demo.workers.dev/v1/telemetry",
+            TelemetryEndpointValidator.normalize("https://bootfi-telemetry-ingest.demo.workers.dev"),
+        )
+        assertEquals(
+            "https://bootfi-telemetry-ingest.demo.workers.dev/v1/telemetry",
+            TelemetryEndpointValidator.normalize("https://bootfi-telemetry-ingest.demo.workers.dev/v1/telemetry"),
+        )
+        assertNull(TelemetryEndpointValidator.normalize("http://bootfi-telemetry-ingest.demo.workers.dev/v1/telemetry"))
+        assertNull(TelemetryEndpointValidator.normalize("https://127.0.0.1/v1/telemetry"))
+        assertNull(TelemetryEndpointValidator.normalize("https://localhost/v1/telemetry"))
+        assertNull(TelemetryEndpointValidator.normalize("https://user:pass@demo.workers.dev/v1/telemetry"))
+    }
+
+    @Test
+    fun defaultConsentIsOffAndBlocksCollection() {
+        val storage = InMemoryProfileStorage()
+        var sentCount = 0
+        val collector = TelemetryCollector(
+            storage = storage,
+            appVersion = "1.4.2",
+            defaultEndpointUrl = "https://bootfi-telemetry-ingest.demo.workers.dev",
+            transport = TelemetryTransport { _, _, _ -> sentCount++; true },
+        )
+
+        val defaultConsents = PrivacyConsentState()
+        assertFalse(defaultConsents.allowAnonymousTelemetry)
+        val ok = collector.observeDiagnosticsReport(
+            report = sampleReport(),
+            consents = defaultConsents,
+            networkType = "wifi",
+            metered = false,
+            nowMs = 1_700_000_000_000L,
+        )
+        assertFalse(ok)
+        assertEquals(0, sentCount)
+        assertEquals(0, collector.bufferedCount())
+    }
+
+    @Test
+    fun optInStripsPiiCompressesGzipAndClearsBufferOnSuccess() {
+        val storage = InMemoryProfileStorage()
+        var capturedUrl: String? = null
+        var capturedBytes: ByteArray? = null
+        val collector = TelemetryCollector(
+            storage = storage,
+            appVersion = "1.4.2",
+            transport = TelemetryTransport { url, body, _ ->
+                capturedUrl = url
+                capturedBytes = body
+                true
+            },
+        )
+
+        val consents = PrivacyConsentState(
+            allowAnonymousTelemetry = true,
+            telemetryEndpointUrl = "https://bootfi-telemetry-ingest.demo.workers.dev",
+        )
+        val uploaded = collector.observeDiagnosticsReport(
+            report = sampleReport(),
+            consents = consents,
+            networkType = "wifi",
+            metered = false,
+            nowMs = 1_700_000_000_000L,
+        )
+        assertTrue(uploaded)
+        assertEquals("https://bootfi-telemetry-ingest.demo.workers.dev/v1/telemetry", capturedUrl)
+        assertEquals(0, collector.bufferedCount())
+
+        val gunzipped = GZIPInputStream(ByteArrayInputStream(capturedBytes!!)).readBytes().toString(Charsets.UTF_8)
+        assertFalse("Must never leak raw host", gunzipped.contains("secret-user-host.example.com"))
+        assertFalse("Must never leak raw IP", gunzipped.contains("142.250.74.14"))
+
+        val decoded = BootfiJson.decodeFromString<TelemetryBatchPayloadDto>(gunzipped)
+        assertEquals(1, decoded.schemaVersion)
+        assertEquals("1.4.2", decoded.appVersion)
+        assertEquals(32, decoded.sessionSalt.length)
+        assertEquals(2, decoded.events.size)
+        assertEquals("media", decoded.events[0].serviceClass)
+        assertEquals("v4", decoded.events[0].ipFamily)
+        assertEquals("conn_reset", decoded.events[0].errorCode)
+        assertEquals("early_two", decoded.events[1].strategy)
+        assertTrue(decoded.events[1].ok)
+    }
+
+    @Test
+    fun meteredBuffersWithoutSendingAndRevocationWipesBuffer() {
+        val storage = InMemoryProfileStorage()
+        var sentCount = 0
+        val collector = TelemetryCollector(
+            storage = storage,
+            appVersion = "1.4.2",
+            defaultEndpointUrl = "https://bootfi-telemetry-ingest.demo.workers.dev",
+            transport = TelemetryTransport { _, _, _ -> sentCount++; true },
+        )
+
+        val consentsOn = PrivacyConsentState(allowAnonymousTelemetry = true)
+        val uploaded = collector.observeDiagnosticsReport(
+            report = sampleReport(),
+            consents = consentsOn,
+            networkType = "cellular",
+            metered = true,
+            nowMs = 1_700_000_000_000L,
+        )
+        assertFalse(uploaded)
+        assertEquals(0, sentCount)
+        assertEquals(2, collector.bufferedCount())
+
+        // Revoking consent wipes buffer immediately
+        val consentsOff = consentsOn.copy(allowAnonymousTelemetry = false)
+        assertFalse(collector.flushIfDue(consentsOff, metered = false, force = true))
+        assertEquals(0, collector.bufferedCount())
+    }
+
+    @Test
+    fun registryDocumentsAnonymousTelemetryAsOptInDefaultOff() {
+        val entry = OutboundEndpointRegistry.entries.find { it.category == OutboundEndpointCategory.ANONYMOUS_TELEMETRY }
+        assertNotNull(entry)
+        assertEquals(OutboundConsentMode.OPT_IN_DEFAULT_OFF, entry!!.consentMode)
+        assertFalse(entry.isEnabled(PrivacyConsentState()))
+        assertTrue(entry.isEnabled(PrivacyConsentState(allowAnonymousTelemetry = true)))
+    }
+}

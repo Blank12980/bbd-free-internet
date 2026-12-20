@@ -14,6 +14,7 @@ enum class OutboundEndpointCategory {
     DNS_TUNNELING,
     UNIFIED_PUSH_BOOTSTRAP,
     EXTERNAL_URNETWORK_HOOK,
+    ANONYMOUS_TELEMETRY,
 }
 
 enum class OutboundConsentMode {
@@ -44,6 +45,7 @@ data class OutboundEndpointEntry(
         OutboundEndpointCategory.DNS_TUNNELING -> consents.allowDnsTunneling
         OutboundEndpointCategory.UNIFIED_PUSH_BOOTSTRAP -> consents.allowUnifiedPushBootstrap
         OutboundEndpointCategory.EXTERNAL_URNETWORK_HOOK -> consents.allowExternalUrnetworkSdk
+        OutboundEndpointCategory.ANONYMOUS_TELEMETRY -> consents.allowAnonymousTelemetry
     }
 }
 
@@ -147,6 +149,15 @@ object OutboundEndpointRegistry {
             dataDisclosed = "Managed by the external SDK only when explicitly installed and enabled",
             consentMode = OutboundConsentMode.OPT_IN_DEFAULT_OFF,
             revocationEffect = "Disconnects and stops invoking the optional URnetwork bridge",
+        ),
+        OutboundEndpointEntry(
+            category = OutboundEndpointCategory.ANONYMOUS_TELEMETRY,
+            recipient = "Configured Cloudflare Worker ingest endpoint (-> R2 bucket)",
+            endpointSummary = "HTTPS POST /v1/telemetry (gzipped NDJSON/JSON batch, <= 64 KiB, unmetered only)",
+            purpose = "Collect anonymous DPI probe metrics to train lightweight strategy-selection models",
+            dataDisclosed = "Service class, network type, IPv4/IPv6 family, timings, error/status codes, strategy outcomes, rotating 24h salt, and coarse edge ASN/country; zero domains, SNI, raw IPs, or device IDs",
+            consentMode = OutboundConsentMode.OPT_IN_DEFAULT_OFF,
+            revocationEffect = "Immediately wipes the local telemetry buffer and stops all telemetry uploads",
         ),
     )
 }

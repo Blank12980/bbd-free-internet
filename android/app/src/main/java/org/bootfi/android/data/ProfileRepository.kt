@@ -994,6 +994,8 @@ class ProfileRepository(
             updatedRaw.allowDnsTunneling != current.allowDnsTunneling ||
             updatedRaw.allowUnifiedPushBootstrap != current.allowUnifiedPushBootstrap ||
             updatedRaw.allowExternalUrnetworkSdk != current.allowExternalUrnetworkSdk ||
+            updatedRaw.allowAnonymousTelemetry != current.allowAnonymousTelemetry ||
+            updatedRaw.telemetryEndpointUrl != current.telemetryEndpointUrl ||
             updatedRaw.rememberNetworkStrategies != current.rememberNetworkStrategies ||
             updatedRaw.historyRetention != current.historyRetention
         val finalState = if (policyChanged && updatedRaw.consentRevision == current.consentRevision) {

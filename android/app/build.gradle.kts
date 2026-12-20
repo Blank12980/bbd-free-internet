@@ -13,11 +13,17 @@ android {
         applicationId = "org.bootfi.android"
         minSdk = 29
         targetSdk = 35
-        versionCode = 17
-        versionName = "1.4.1"
+        versionCode = 18
+        versionName = "1.4.2"
         resourceConfigurations += listOf("en", "ru")
 
         buildConfigField("String", "GITHUB_REPO", "\"Blank12980/bbd-free-internet\"")
+        val telemetryEndpoint = (
+            providers.gradleProperty("TELEMETRY_ENDPOINT").orNull
+                ?: System.getenv("TELEMETRY_ENDPOINT")
+                ?: ""
+            ).replace("\"", "")
+        buildConfigField("String", "TELEMETRY_ENDPOINT", "\"$telemetryEndpoint\"")
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         ndk {
             abiFilters += listOf("arm64-v8a", "x86_64", "armeabi-v7a")
