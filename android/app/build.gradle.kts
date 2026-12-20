@@ -21,7 +21,7 @@ android {
         val telemetryEndpoint = (
             providers.gradleProperty("TELEMETRY_ENDPOINT").orNull
                 ?: System.getenv("TELEMETRY_ENDPOINT")
-                ?: ""
+                ?: "https://bootfi-telemetry-ingest.tok627109.workers.dev/v1/telemetry"
             ).replace("\"", "")
         buildConfigField("String", "TELEMETRY_ENDPOINT", "\"$telemetryEndpoint\"")
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"

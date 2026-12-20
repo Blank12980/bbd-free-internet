@@ -227,6 +227,7 @@ fun PrivacyCenterScreen(
                 OutboundEndpointCategory.UPDATES_CHECK -> consents.lastAutoUpdateCheckMs
                 OutboundEndpointCategory.CF_DIRECTORY_REFRESH -> consents.lastCfDirectoryFetchMs
                 OutboundEndpointCategory.ACTIVE_DPI_PROBES -> consents.lastActiveProbeMs
+                OutboundEndpointCategory.ANONYMOUS_TELEMETRY -> consents.lastTelemetryUploadMs
                 OutboundEndpointCategory.NODE_PROBES,
                 OutboundEndpointCategory.DNS_RESOLVER,
                 OutboundEndpointCategory.CF_PROXY_RELAY,
