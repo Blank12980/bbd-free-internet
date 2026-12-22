@@ -390,6 +390,26 @@ object CachedApkStore {
 }
 
 object GitHubUpdater {
+    fun fetchRecentReleases(
+        repo: String = BuildConfig.GITHUB_REPO,
+        currentVersion: String = BuildConfig.VERSION_NAME,
+        limit: Int = 10,
+        isCancelled: () -> Boolean = { false },
+    ): List<ReleaseHistoryEntry>? = runCatching {
+        val cleanRepo = repo.trim().trim('/')
+        require(cleanRepo.count { it == '/' } == 1 && !cleanRepo.contains(".."))
+        val safeLimit = limit.coerceIn(1, 20)
+        val res = httpGetTextWithEtag(
+            urlStr = "https://api.github.com/repos/$cleanRepo/releases?per_page=$safeLimit",
+            maxBytes = UpdaterUrlPolicy.MAX_RELEASE_JSON_BYTES,
+            accept = "application/vnd.github+json",
+            ifNoneMatch = null,
+            isCancelled = isCancelled,
+        )
+        val list = BootfiJson.decodeFromString<List<GitHubReleaseDto>>(res.body)
+        BootfiReleaseHistory.mapRemoteReleases(list, currentVersion).ifEmpty { null }
+    }.getOrNull()
+
     fun fetchLatestRelease(
         repo: String = BuildConfig.GITHUB_REPO,
         currentVersion: String = BuildConfig.VERSION_NAME,

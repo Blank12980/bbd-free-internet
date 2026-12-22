@@ -61,11 +61,20 @@ fn diag_cancel_slot() -> &'static Mutex<Option<Arc<AtomicBool>>> {
     ACTIVE_DIAG_CANCEL.get_or_init(|| Mutex::new(None))
 }
 
+static PENDING_DIAG_CANCEL_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 fn clear_diag_cancel_if_same(flag: &Arc<AtomicBool>) {
     let mut slot = diag_cancel_slot().lock();
     if slot.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, flag)) {
         *slot = None;
     }
+}
+
+fn current_unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 struct RunningSession {
@@ -772,7 +781,9 @@ pub extern "system" fn Java_org_bootfi_android_nativebridge_NativeEngine_nativeP
             return ProbeNodeResponse::err(false, None, "Probe runtime init failed");
         };
 
-        rt.block_on(async move { probe_node_async(&node, &secrets, protector).await })
+        let out = rt.block_on(async move { probe_node_async(&node, &secrets, protector).await });
+        rt.shutdown_timeout(Duration::from_millis(250));
+        out
     }));
 
     let resp = res.unwrap_or_else(|_| {
@@ -804,8 +815,12 @@ pub extern "system" fn Java_org_bootfi_android_nativebridge_NativeEngine_nativeC
     _class: JClass<'local>,
 ) {
     let _ = catch_unwind(AssertUnwindSafe(|| {
-        if let Some(flag) = diag_cancel_slot().lock().as_ref() {
+        let slot = diag_cancel_slot().lock();
+        if let Some(flag) = slot.as_ref() {
             flag.store(true, Ordering::Relaxed);
+        } else {
+            // Cancel arrived while JNI was still parsing request/secrets JSON before installing the flag.
+            PENDING_DIAG_CANCEL_MS.store(current_unix_ms(), Ordering::Relaxed);
         }
     }));
 }
@@ -860,6 +875,10 @@ fn execute_diagnostics_jni<'local>(
         created_cancel_flag = Some(Arc::clone(&cancel_flag));
         {
             let mut slot = diag_cancel_slot().lock();
+            let pending = PENDING_DIAG_CANCEL_MS.swap(0, Ordering::Relaxed);
+            if pending > 0 && current_unix_ms().saturating_sub(pending) <= 1_000 {
+                cancel_flag.store(true, Ordering::Relaxed);
+            }
             if let Some(prev) = slot.replace(Arc::clone(&cancel_flag)) {
                 prev.store(true, Ordering::Relaxed);
             }
@@ -890,6 +909,7 @@ fn execute_diagnostics_jni<'local>(
             }
         });
         clear_diag_cancel_if_same(&flag_for_clear);
+        rt.shutdown_timeout(Duration::from_millis(250));
         report
     }));
 
@@ -1109,7 +1129,19 @@ async fn test_single_compat_service_attempt(
         .await
         .map_err(|e| e.to_string())?;
 
-    if req.check_body {
+    if req.host.eq_ignore_ascii_case("gateway.discord.gg") {
+        let l7 = L7ProbeSpec {
+            http_path: "/".to_string(),
+            ok_http_statuses: vec![101],
+            geo_block_markers: Vec::new(),
+            check_geo_block: false,
+            check_body_20kb: false,
+        };
+        let out = probe_tls_http_l7(&mut tls, &req.host, &l7, Duration::from_millis(2200)).await;
+        if !out.ok {
+            return Err(out.detail);
+        }
+    } else if req.check_body {
         let (ok, kb) = probe_tls_body_20kb(&mut tls, &req.host, Duration::from_millis(2200)).await;
         if !ok {
             return Err(format!("Body stalled at {kb} KB"));
@@ -1227,7 +1259,11 @@ async fn probe_compat_service(
         let mut domains = TelegramWsStream::candidate_domains(2, false);
         domains.truncate(2);
         let mut last_err = "Telegram WS unreachable".to_string();
+        let ws_deadline = tokio::time::Instant::now() + Duration::from_secs(7);
         for ip in candidate_ips.into_iter().take(2) {
+            if tokio::time::Instant::now() >= ws_deadline {
+                break;
+            }
             if connect_tcp_protected(
                 SocketAddr::new(ip, 443),
                 Duration::from_millis(1200),
@@ -1241,23 +1277,73 @@ async fn probe_compat_service(
                 continue;
             }
             for dom in &domains {
+                let rem = ws_deadline.saturating_duration_since(tokio::time::Instant::now());
+                if rem.is_zero() {
+                    break;
+                }
+                // Try direct TLS first before desync strategies.
+                if let Ok(rtt) = test_single_compat_service_attempt(
+                    CompatServiceProbeTarget {
+                        ip,
+                        port: 443,
+                        host: dom.clone(),
+                        compat: compat.clone(),
+                        strategy: None,
+                        check_body: false,
+                        check_ws: true,
+                    },
+                    &tls_profile,
+                    protector.as_ref(),
+                )
+                .await
+                {
+                    return NodeServiceCheck {
+                        service: service.to_string(),
+                        host: dom.clone(),
+                        ok: true,
+                        rtt_ms: Some(rtt),
+                        strategy: Some("direct".to_string()),
+                        detail: Some(format!("WS 101 + MTProto OK ({ip})")),
+                    };
+                }
+                let wave_rem = ws_deadline.saturating_duration_since(tokio::time::Instant::now());
+                if wave_rem.is_zero() {
+                    break;
+                }
+                let mut set = tokio::task::JoinSet::new();
                 for &strat in &candidate_strategies {
-                    match test_single_compat_service_attempt(
-                        CompatServiceProbeTarget {
-                            ip,
-                            port: 443,
-                            host: dom.clone(),
-                            compat: compat.clone(),
-                            strategy: Some(strat),
-                            check_body: false,
-                            check_ws: true,
-                        },
-                        &tls_profile,
-                        protector.as_ref(),
-                    )
-                    .await
-                    {
-                        Ok(rtt) => {
+                    let dom_c = dom.clone();
+                    let compat_c = compat.clone();
+                    let tls_c = tls_profile.clone();
+                    let prot_c = Arc::clone(&protector);
+                    set.spawn(async move {
+                        let res = test_single_compat_service_attempt(
+                            CompatServiceProbeTarget {
+                                ip,
+                                port: 443,
+                                host: dom_c,
+                                compat: compat_c,
+                                strategy: Some(strat),
+                                check_body: false,
+                                check_ws: true,
+                            },
+                            &tls_c,
+                            prot_c.as_ref(),
+                        )
+                        .await;
+                        (strat, res)
+                    });
+                }
+                while !set.is_empty() {
+                    let step_rem =
+                        ws_deadline.saturating_duration_since(tokio::time::Instant::now());
+                    if step_rem.is_zero() {
+                        set.abort_all();
+                        break;
+                    }
+                    match tokio::time::timeout(step_rem, set.join_next()).await {
+                        Ok(Some(Ok((strat, Ok(rtt))))) => {
+                            set.abort_all();
                             return NodeServiceCheck {
                                 service: service.to_string(),
                                 host: dom.clone(),
@@ -1267,7 +1353,12 @@ async fn probe_compat_service(
                                 detail: Some(format!("WS 101 + MTProto OK ({ip})")),
                             };
                         }
-                        Err(e) => last_err = e,
+                        Ok(Some(Ok((_, Err(e))))) => last_err = e,
+                        Ok(Some(Err(_))) => continue,
+                        Ok(None) | Err(_) => {
+                            set.abort_all();
+                            break;
+                        }
                     }
                 }
             }
@@ -1856,7 +1947,7 @@ async fn probe_node_async(
                 } else if node.id.contains("discord") {
                     vec![
                         ("Discord", "discord.com", false, false),
-                        ("Discord GW", "gateway.discord.gg", true, false),
+                        ("Discord GW", "gateway.discord.gg", false, false),
                     ]
                 } else {
                     vec![
@@ -2531,14 +2622,16 @@ pub extern "system" fn Java_org_bootfi_android_nativebridge_NativeEngine_nativeR
             .enable_all()
             .build()
             .map_err(|e| format!("failed to create Tokio runtime: {e}"))?;
-        match rt.block_on(bootfi_transport::register_warp_account(
+        let out = match rt.block_on(bootfi_transport::register_warp_account(
             None,
             Duration::from_secs(8),
             protector.as_ref(),
         )) {
             Ok(reg) => Ok(serde_json::json!({ "ok": true, "registration": reg }).to_string()),
             Err(e) => Ok(serde_json::json!({ "ok": false, "error": e.to_string() }).to_string()),
-        }
+        };
+        rt.shutdown_timeout(Duration::from_millis(250));
+        out
     }));
     let json = match result {
         Ok(Ok(s)) => s,

@@ -5,6 +5,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
@@ -71,6 +72,7 @@ fun PrivacyCenterScreen(
     onNavigateApps: () -> Unit,
     onNavigateConnections: () -> Unit,
     onNavigateProtection: () -> Unit,
+    onOpenDpiLab: () -> Unit = {},
 ) {
     val colors = LocalBootfiColors.current
     val consents = state.privacyConsents
@@ -326,12 +328,23 @@ fun PrivacyCenterScreen(
                             showDivider = false,
                         )
                         if (consents.allowAnonymousTelemetry) {
+                            val telSourceLabel = when {
+                                consents.telemetryEndpointUrl.isNotBlank() -> consents.telemetryEndpointUrl
+                                state.telemetryManifest.resolvedWorkerUrl.isNotBlank() ->
+                                    "manifest · ${state.telemetryManifest.resolvedWorkerUrl}"
+                                else -> stringResource(R.string.v2_tel_manifest_unconfigured)
+                            }
                             Column(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .padding(top = 8.dp),
                                 verticalArrangement = Arrangement.spacedBy(8.dp),
                             ) {
+                                Text(
+                                    text = stringResource(R.string.v2_privacy_tel_source_fmt, telSourceLabel),
+                                    style = BootfiMonoStyle,
+                                    color = colors.fgMuted,
+                                )
                                 OutlinedTextField(
                                     value = endpointDraft,
                                     onValueChange = { endpointDraft = it },
@@ -340,11 +353,19 @@ fun PrivacyCenterScreen(
                                     label = { Text(stringResource(R.string.privacy_telemetry_endpoint_label)) },
                                     placeholder = { Text(stringResource(R.string.privacy_telemetry_endpoint_hint)) },
                                 )
-                                OutlinedButton(
-                                    onClick = { onSetTelemetryEndpointUrl(endpointDraft) },
-                                    modifier = Modifier.heightIn(min = 44.dp),
-                                ) {
-                                    Text(stringResource(R.string.action_save))
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    OutlinedButton(
+                                        onClick = { onSetTelemetryEndpointUrl(endpointDraft) },
+                                        modifier = Modifier.heightIn(min = 44.dp),
+                                    ) {
+                                        Text(stringResource(R.string.action_save))
+                                    }
+                                    OutlinedButton(
+                                        onClick = onOpenDpiLab,
+                                        modifier = Modifier.heightIn(min = 44.dp),
+                                    ) {
+                                        Text(stringResource(R.string.v2_dpi_open_lab), color = colors.accentFg)
+                                    }
                                 }
                             }
                         }

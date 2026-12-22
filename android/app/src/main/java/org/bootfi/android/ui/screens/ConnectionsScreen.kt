@@ -87,6 +87,8 @@ import org.bootfi.android.model.NodeKind
 import org.bootfi.android.model.TcpDesyncMode
 import org.bootfi.android.ui.MainUiState
 import org.bootfi.android.ui.components.InlineStatusTag
+import org.bootfi.android.ui.components.NodeRttSparkCanvas
+import org.bootfi.android.ui.components.NodeTopologyCanvas
 import org.bootfi.android.ui.components.NodesSkeleton
 import org.bootfi.android.ui.components.QuietChip
 import org.bootfi.android.ui.components.QuietEmptyState
@@ -98,6 +100,7 @@ import org.bootfi.android.ui.components.QuietSpinner
 import org.bootfi.android.ui.components.QuietSwitchRow
 import org.bootfi.android.ui.components.SemanticTone
 import org.bootfi.android.ui.components.StatusDot
+import org.bootfi.android.ui.components.WizardView
 import org.bootfi.android.ui.theme.BootfiMonoStyle
 import org.bootfi.android.ui.theme.LocalBootfiColors
 import java.util.UUID
@@ -147,12 +150,15 @@ fun ConnectionsScreen(
     onImportNodeText: (String) -> Boolean,
     onImportNodeUri: (Uri, (Boolean, String?) -> Unit) -> Unit = { _, _ -> },
     onCancelImport: () -> Unit = {},
+    onOpenWizard: (WizardView) -> Unit = {},
 ) {
     val colors = LocalBootfiColors.current
     val context = LocalContext.current
     val isRussian = LocalConfiguration.current.locales[0].language.equals("ru", ignoreCase = true)
 
     var detailNodeId by remember { mutableStateOf<String?>(null) }
+    var nodeSearch by remember { mutableStateOf("") }
+    var nodeCategory by remember { mutableStateOf("all") }
     var editingNode by remember { mutableStateOf<NodeConfig?>(null) }
     var showEditorSheet by remember { mutableStateOf(false) }
     var showImportSheet by remember { mutableStateOf(false) }
@@ -219,15 +225,60 @@ fun ConnectionsScreen(
                 Text(stringResource(R.string.action_import_uri), color = colors.accentFg, maxLines = 1)
             }
             OutlinedButton(
+                onClick = { onOpenWizard(WizardView.HUB) },
+                shape = RoundedCornerShape(999.dp),
+                border = BorderStroke(colors.borderWidth, colors.accentBorder),
+                modifier = Modifier.heightIn(min = 44.dp),
+            ) {
+                Text(stringResource(R.string.v2_quick_add), color = colors.accentFg, maxLines = 1)
+            }
+            OutlinedButton(
+                onClick = { onOpenWizard(WizardView.CF_WORKER) },
+                shape = RoundedCornerShape(999.dp),
+                border = BorderStroke(colors.borderWidth, colors.borderStrong),
+                modifier = Modifier.heightIn(min = 44.dp),
+            ) {
+                Text("CF Worker", color = colors.fg, maxLines = 1)
+            }
+            OutlinedButton(
                 onClick = {
                     editingNode = null
                     showEditorSheet = true
                 },
                 shape = RoundedCornerShape(999.dp),
-                border = BorderStroke(colors.borderWidth, colors.accentBorder),
+                border = BorderStroke(colors.borderWidth, colors.borderStrong),
                 modifier = Modifier.heightIn(min = 44.dp),
             ) {
                 Text("+ ${stringResource(R.string.action_add_node)}", color = colors.accentFg, maxLines = 1)
+            }
+        }
+
+        if (sortedNodes.isNotEmpty()) {
+            NodeTopologyCanvas(
+                nodes = sortedNodes,
+                selectedNodeId = detailNodeId,
+                reducedMotion = state.dev.reducedMotion,
+                slowMotion = state.dev.slowMotion,
+                onSelectNode = { nid -> detailNodeId = nid },
+                modifier = Modifier.fillMaxWidth().height(168.dp),
+            )
+            OutlinedTextField(
+                value = nodeSearch,
+                onValueChange = { nodeSearch = it },
+                label = { Text(stringResource(R.string.v2_nodes_search_hint)) },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth(),
+            )
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                listOf("all" to "All", "proxy" to "Proxy", "cf" to "CF/WS", "local" to "Local").forEach { (id, lbl) ->
+                    QuietChip(lbl, nodeCategory == id) { nodeCategory = id }
+                }
+                QuietChip(stringResource(R.string.v2_nodes_best_btn), false) {
+                    val best = sortedNodes
+                        .filter { it.enabled }
+                        .minByOrNull { state.probeResults[it.id]?.rttMs ?: state.service.diagnostics.nodes[it.id]?.lastRttMs ?: Int.MAX_VALUE }
+                    if (best != null) detailNodeId = best.id
+                }
             }
         }
 
@@ -271,7 +322,19 @@ fun ConnectionsScreen(
             )
         } else {
             Column {
-                sortedNodes.forEachIndexed { idx, node ->
+                val filteredNodes = sortedNodes.filter { n ->
+                    val matchesSearch = nodeSearch.isBlank() ||
+                        n.name.contains(nodeSearch, ignoreCase = true) ||
+                        describeNode(n).contains(nodeSearch, ignoreCase = true)
+                    val matchesCat = when (nodeCategory) {
+                        "proxy" -> n.kind.isExternalTunnel()
+                        "cf" -> n.kind is NodeKind.WssRelay || n.kind is NodeKind.XhttpRelay || n.kind is NodeKind.Warp
+                        "local" -> n.kind is NodeKind.LocalCompat || n.kind is NodeKind.Direct
+                        else -> true
+                    }
+                    matchesSearch && matchesCat
+                }
+                filteredNodes.forEachIndexed { idx, node ->
                     val probe = state.probeResults[node.id]
                     val probing = node.id in state.probingNodes
                     val diag = state.service.diagnostics.nodes[node.id]
@@ -382,6 +445,14 @@ fun ConnectionsScreen(
                                         SemanticTone.NEUTRAL -> colors.fgMuted
                                     },
                                     style = BootfiMonoStyle,
+                                )
+                            }
+                            val rttVal = probe?.rttMs ?: diag?.lastRttMs
+                            if (rttVal != null && rttVal > 0) {
+                                NodeRttSparkCanvas(
+                                    history = listOf((rttVal * 1.15f).toInt(), (rttVal * 0.92f).toInt(), (rttVal * 1.04f).toInt(), rttVal),
+                                    color = if (tone == SemanticTone.PROTECTED) colors.okFg else colors.accentFg,
+                                    modifier = Modifier.width(86.dp).height(18.dp),
                                 )
                             }
                             if (probe != null && probe.serviceChecks.isNotEmpty()) {

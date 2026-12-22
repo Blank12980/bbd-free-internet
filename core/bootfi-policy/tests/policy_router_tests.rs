@@ -1781,3 +1781,147 @@ fn bug_wave1_policy_router_preview_clock_regressions() {
     let t2 = c.now_ms();
     assert!(t2 >= t1);
 }
+
+#[test]
+fn regression_udp_unsupported_is_neutral_and_mandatory_compat_under_selective() {
+    assert!(FailureClass::UdpUnsupported.is_neutral_to_node());
+
+    let compat = NodeConfig {
+        id: "compat_main".into(),
+        name: "Compat".into(),
+        kind: NodeKind::LocalCompat(LocalCompatProfile::default()),
+        enabled: true,
+        priority: 10,
+    };
+    let wg = wg_node("wg1", 20, false);
+    let flow = FlowKey {
+        proto: TransportProto::Tcp,
+        src_ip: IpAddr::V4(Ipv4Addr::new(198, 18, 0, 1)),
+        src_port: 50000,
+        dst_ip: IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)),
+        dst_port: 443,
+    };
+    let profile = ProfileConfig {
+        kill_switch: KillSwitchMode::Selective,
+        nodes: vec![compat, wg],
+        default_rule: AppRule {
+            kind: AppRuleKind::MandatoryNode,
+            quality: QualityProfile::Default,
+            allow_direct: false,
+            allowed_nodes: vec!["compat_main".into()],
+            dns_override: None,
+        },
+        ..Default::default()
+    };
+    let owner = AppOwner::Known {
+        uid: 10050,
+        package_name: "com.app".into(),
+    };
+    let dec = evaluate_policy(
+        &profile,
+        &flow,
+        &owner,
+        &NetworkState::default(),
+        FlowContext::default(),
+        1000,
+    );
+    match dec {
+        PolicyDecision::AllowCandidates { candidates, .. } => {
+            assert_eq!(candidates, vec!["compat_main".to_string()]);
+        }
+        other => panic!("expected MandatoryNode(compat_main), got {other:?}"),
+    }
+
+    // AppRuleKind::Auto with !allow_direct and non-empty allowed_nodes enforces allowed_nodes.
+    let auto_profile = ProfileConfig {
+        kill_switch: KillSwitchMode::Selective,
+        nodes: vec![wg_node("wg1", 10, false), wg_node("wg2", 20, false)],
+        default_rule: AppRule {
+            kind: AppRuleKind::Auto,
+            quality: QualityProfile::Default,
+            allow_direct: false,
+            allowed_nodes: vec!["wg2".into()],
+            dns_override: None,
+        },
+        ..Default::default()
+    };
+    let auto_dec = evaluate_policy(
+        &auto_profile,
+        &flow,
+        &owner,
+        &NetworkState::default(),
+        FlowContext::default(),
+        1000,
+    );
+    match auto_dec {
+        PolicyDecision::AllowCandidates { candidates, .. } => {
+            assert_eq!(candidates, vec!["wg2".to_string()]);
+        }
+        other => panic!("expected only wg2, got {other:?}"),
+    }
+}
+
+#[test]
+fn regression_preview_skips_domain_profiles_during_captive_temp_bypass() {
+    let profile = ProfileConfig {
+        kill_switch: KillSwitchMode::Selective,
+        captive_portal_policy: CaptivePortalPolicy::TemporaryBypass {
+            expires_at_ms: 5_000,
+        },
+        nodes: vec![
+            wg_node("wg1", 10, false),
+            NodeConfig {
+                id: "direct".into(),
+                name: "Direct".into(),
+                enabled: true,
+                priority: 100,
+                kind: NodeKind::Direct,
+            },
+        ],
+        domain_profiles: vec![DomainProfileConfig {
+            id: "dp".into(),
+            name: "DP".into(),
+            description: String::new(),
+            enabled: true,
+            builtin: false,
+            strategy_chain: vec![],
+            rules: vec![DomainServiceRule {
+                id: "blocked_svc".into(),
+                label: "Blocked".into(),
+                enabled: true,
+                domains: vec!["blocked.example".into()],
+                cidrs: vec![],
+                action: DomainRouteAction::Block,
+                dns_policy: DomainDnsPolicy::CleanDoh,
+                block_quic_443: false,
+                udp_voice_compat: false,
+                telegram_ws_bridge: false,
+                probes: vec![],
+                resolved_binding: None,
+                resolved_by_host: Default::default(),
+            }],
+        }],
+        ..Default::default()
+    };
+    let req = PreviewRouteRequest {
+        preview_schema_version: SUPPORTED_PREVIEW_SCHEMA_VERSION,
+        source: PreviewSource::DraftProfile,
+        own_package_name: "org.bootfi.android".into(),
+        owner: PreviewOwnerKind::KnownApp {
+            package_name: "com.app".into(),
+            installed: true,
+        },
+        proto: TransportProto::Tcp,
+        destination: PreviewDestinationKind::PublicV4,
+        dst_port: Some(443),
+        now_ms: 1_000,
+        profile: Some(profile.clone()),
+        network: NetworkState {
+            captive_portal: true,
+            ..Default::default()
+        },
+        domain: Some("blocked.example".into()),
+    };
+    let resp = preview_route_static(&req, &profile);
+    assert_ne!(resp.policy_decision, "block");
+}

@@ -47,7 +47,11 @@ data class ProbeScope(
             if (pack == null && rule.action !is DomainRouteAction.Auto) return null
             val host = rule.probes.firstOrNull { probe ->
                 role != service && roleFor(service, probe.host) == role
-            }?.host
+            }?.host ?: if (service == "telegram" && role.startsWith("telegram.dc")) {
+                if (role.startsWith("telegram.dc4")) "kws4.web.telegram.org" else "kws2.web.telegram.org"
+            } else {
+                null
+            }
             return ProbeScope(id, service, role, host)
         }
 
@@ -58,16 +62,21 @@ data class ProbeScope(
         }
 
         private fun roleFor(service: String, host: String): String {
-            fun under(suffix: String) = host == suffix || host.endsWith(".$suffix")
+            val h = host.trim().trimEnd('.').lowercase()
+            fun under(suffix: String) = h == suffix || h.endsWith(".$suffix")
             return when {
                 service == "youtube" && under("googlevideo.com") -> "youtube.video"
                 service == "youtube" && under("ytimg.com") -> "youtube.thumbnail"
                 service == "youtube" && under("googleapis.com") -> "youtube.api"
-                service == "discord" && host == "gateway.discord.gg" -> "discord.gateway"
-                service == "discord" && (under("discord.media") || host == "cdn.discordapp.com") -> "discord.media"
-                service == "discord" && host == "discord.com" -> "discord.api"
-                service == "whatsapp" && (host.startsWith("mmg") || host.startsWith("media")) -> "whatsapp.media"
-                service == "whatsapp" && (under("whatsapp.net") || host == "web.whatsapp.com") -> "whatsapp.chat"
+                service == "discord" && h == "gateway.discord.gg" -> "discord.gateway"
+                service == "discord" && (under("discord.media") || h == "cdn.discordapp.com" || h == "media.discordapp.net") -> "discord.media"
+                service == "discord" && h == "discord.com" -> "discord.api"
+                service == "whatsapp" && (h.startsWith("mmg") || h.startsWith("media") || h == "mmx-ds.cdn.whatsapp.net" || h == "pps.whatsapp.net" || h == "static.whatsapp.net") -> "whatsapp.media"
+                service == "whatsapp" && (under("whatsapp.net") || h == "web.whatsapp.com") -> "whatsapp.chat"
+                service == "telegram" && (h.startsWith("kws4") || h == "149.154.167.91" || h.startsWith("vesta")) -> "telegram.dc4.chat"
+                service == "telegram" && (h.startsWith("zws4")) -> "telegram.dc4.media"
+                service == "telegram" && (h.startsWith("kws2") || h == "149.154.167.50" || h == "149.154.167.220") -> "telegram.dc2.chat"
+                service == "telegram" && (h.startsWith("zws2")) -> "telegram.dc2.media"
                 else -> service
             }
         }
@@ -140,12 +149,14 @@ internal class ProbeLimits {
 
         internal fun retryDelay(raw: String?, wall: Long): Long? {
             val text = raw?.trim()?.takeIf { it.length in 1..40 } ?: return null
+            val maxDelayMs = 60 * 60_000L // Cap Retry-After at 1 hour to prevent permanent lockout.
             if (text.all { it in '0'..'9' }) {
-                return (text.toLongOrNull() ?: Long.MAX_VALUE).coerceAtMost(31_536_000L) * 1_000L
+                return ((text.toLongOrNull() ?: Long.MAX_VALUE).coerceAtMost(3_600L) * 1_000L)
+                    .coerceAtMost(maxDelayMs)
             }
             return try {
                 val time = ZonedDateTime.parse(text, DateTimeFormatter.RFC_1123_DATE_TIME).toInstant().toEpochMilli()
-                (time - wall).coerceAtLeast(0L)
+                (time - wall).coerceIn(0L, maxDelayMs)
             } catch (_: DateTimeParseException) {
                 null
             }
@@ -159,6 +170,7 @@ internal data class PendingCheck(
     val attempt: Int,
     val maximum: Int,
     val httpCode: Int? = null,
+    val manual: Boolean = false,
 )
 
 /** Pure decisions under the scheduler lock. At most one deadline per affected function. */
@@ -214,29 +226,43 @@ internal class ServiceRecovery(
         demand.keys.removeAll { it.role == role }
     }
 
+    private fun ProbeScope.covers(other: ProbeScope): Boolean =
+        profile == other.profile &&
+            service == other.service &&
+            when {
+                host != null -> host.equals(other.host, ignoreCase = true)
+                role == service -> true
+                else -> role == other.role
+            }
+
     fun demand(scope: ProbeScope, now: Long, manual: Boolean = false) {
         demand[scope] = now
         if (manual) {
-            paused.remove(scope)
-            exhaustedUntil.remove(scope)
+            paused.removeAll { it == scope || scope.covers(it) || it.covers(scope) }
+            exhaustedUntil.keys.removeAll { it == scope || scope.covers(it) || it.covers(scope) }
         }
-        if (scope in paused || (exhaustedUntil[scope] ?: 0) > now || active?.scope == scope) return
+        if (paused.any { it.covers(scope) } ||
+            exhaustedUntil.any { (k, until) -> k.covers(scope) && until > now } ||
+            active?.scope?.let { it == scope || it.covers(scope) } == true
+        ) return
         val old = pending[scope] ?: deferred.remove(scope)
         if (manual && old != null && old.deadline > now) accelerated.putIfAbsent(scope, old)
         val deadline = maxOf(limits.deadline(scope.host, now) ?: now, if (manual) now else old?.deadline ?: now)
-        pending[scope] = old?.copy(deadline = deadline) ?: PendingCheck(scope, deadline, 0, 3)
+        pending[scope] = old?.copy(deadline = deadline, manual = manual || old.manual)
+            ?: PendingCheck(scope, deadline, 0, 3, manual = manual)
     }
 
-    fun next(now: Long, metered: Boolean, specific: ProbeScope? = null): PendingCheck? {
+    fun next(now: Long, metered: Boolean, specific: ProbeScope? = null, manualOnly: Boolean = false): PendingCheck? {
         val slot = limits.nextSlot(now, metered)
-        val first = pending.values.asSequence().filter { specific == null || it.scope == specific }
+        val first = pending.values.asSequence()
+            .filter { (specific == null || it.scope == specific || specific.covers(it.scope)) && (!manualOnly || it.manual) }
             .minByOrNull { maxOf(it.deadline, limits.deadline(it.scope.host, now) ?: now) } ?: return null
         return first.copy(deadline = maxOf(slot, first.deadline, limits.deadline(first.scope.host, now) ?: now))
     }
 
     fun start(check: PendingCheck, now: Long): Boolean {
         if (active != null || check.deadline > now || check.scope !in pending) return false
-        if (check.httpCode == null && !recentDemand(check.scope, now)) {
+        if (check.httpCode == null && !check.manual && !recentDemand(check.scope, now)) {
             deferred[check.scope] = check
             pending.remove(check.scope)
             return false
@@ -276,7 +302,10 @@ internal class ServiceRecovery(
             for (target in targets) {
                 val scope = ProbeScope.from(target) ?: continue
                 if (target.httpStatus == 429 || target.httpStatus in 500..599) {
-                    if (scope !in pending && scope !in paused && (exhaustedUntil[scope] ?: 0) <= now) {
+                    if (paused.none { it.covers(scope) } &&
+                        exhaustedUntil.none { (k, until) -> k.covers(scope) && until > now } &&
+                        pending.keys.none { it == scope || (it.host != null && it.covers(scope)) }
+                    ) {
                         retry(PendingCheck(scope, now, 0, 2), target, now)
                     }
                 } else if (target.passed()) {
@@ -300,10 +329,11 @@ internal class ServiceRecovery(
             target.rootCause != BlockRootCause.SERVICE_ACCESS_DENIED && target.httpStatus !in setOf(401, 403, 407)
 
     private fun retry(task: PendingCheck, failed: ServiceTargetReportDto, now: Long) {
-        if (!retryable(failed) || task.scope in paused) return
+        if (!retryable(failed) || paused.any { it.covers(task.scope) }) return
         val http = failed.httpStatus?.takeIf { it == 429 || it in 500..599 }
         val delays = if (http == null) listOf(5_000L, 20_000L, 60_000L) else listOf(60_000L, 180_000L)
         val scope = if (http != null) ProbeScope.from(failed) ?: task.scope else task.scope
+        if (paused.any { it.covers(scope) }) return
         val delay = delays.getOrNull(task.attempt)
         val server = limits.deadline(failed.host, now)
         if (delay == null || (server != null && server - now > 30 * 60_000L)) {
@@ -417,31 +447,41 @@ internal class RouteTrials {
             ) {
                 continue
             }
-            val heldStratName = prevBinding?.desyncMode?.takeIf { it != TcpDesyncMode.AUTO }?.name?.lowercase()
-                ?: prevMode?.takeIf { it != TcpDesyncMode.AUTO }?.name?.lowercase()
+            val heldStratMode = prevBinding?.desyncMode?.takeIf { it != TcpDesyncMode.AUTO }
+                ?: prevMode?.takeIf { it != TcpDesyncMode.AUTO }
             val canHold = when {
                 prevBinding != null && prevBinding.method == DomainStrategyMethod.DIRECT &&
-                    matching.any { it.status == ServiceCheckStatus.OK_DIRECT } -> true
-                heldStratName != null -> {
-                    val heldRtt = matching.flatMap { it.strategies }
-                        .filter { it.ok && it.strategy.equals(heldStratName, ignoreCase = true) }
-                        .mapNotNull { it.tlsRttMs ?: Int.MAX_VALUE }
-                        .minOrNull()
-                    val bestRtt = matching.mapNotNull { it.tlsRttMs ?: it.tcpRttMs }.minOrNull()
-                    heldRtt != null && (bestRtt == null || heldRtt <= bestRtt + FLAP_RTT_TOLERANCE_MS)
+                    matching.all { it.status == ServiceCheckStatus.OK_DIRECT } -> true
+                heldStratMode != null -> {
+                    val nonDirectTargets = matching.filter { it.status != ServiceCheckStatus.OK_DIRECT }
+                    val targetsToCheck = nonDirectTargets.ifEmpty { matching }
+                    targetsToCheck.all { target ->
+                        val heldRtt = target.strategies
+                            .filter { it.ok && heldStratMode.matchesRustStrategy(it.strategy) }
+                            .mapNotNull { it.tlsRttMs ?: Int.MAX_VALUE }
+                            .minOrNull()
+                        val bestRtt = target.tlsRttMs ?: target.tcpRttMs
+                        heldRtt != null && (bestRtt == null || heldRtt <= bestRtt + FLAP_RTT_TOLERANCE_MS)
+                    }
                 }
                 else -> false
             }
             if (canHold) {
                 if (prevBinding != null) nextBindings = nextBindings + (hold.key to prevBinding)
-                if (prevMode != null) nextModes = nextModes + (modeKey to prevMode)
+                if (prevMode != null) {
+                    nextModes = nextModes + (modeKey to prevMode)
+                } else {
+                    nextModes = nextModes - modeKey
+                }
             } else {
                 iter.remove()
             }
         }
+        val nextMss = AutonomousStrategyPlanner.requiredTcpMssForMode(candidate.desyncMode)
         return candidate.copy(
             resolvedServiceStrategies = nextBindings,
             categoryModes = nextModes,
+            tcpMss = nextMss,
         )
     }
 
@@ -471,9 +511,11 @@ internal class RouteTrials {
         fun <V> Map<String, V>.restore(old: Map<String, V>, name: String) =
             if (name in old) this + (name to old.getValue(name)) else this - name
         val old = trial.previous
+        val restoredMss = AutonomousStrategyPlanner.requiredTcpMssForMode(current.desyncMode)
         return current.copy(
             resolvedServiceStrategies = current.resolvedServiceStrategies.restore(old.resolvedServiceStrategies, key),
             categoryModes = current.categoryModes.restore(old.categoryModes, mode),
+            tcpMss = restoredMss,
             preferredAddresses = scope.host?.let { current.preferredAddresses.restore(old.preferredAddresses, it) }
                 ?: current.preferredAddresses,
             serviceStatuses = current.serviceStatuses - scope.service - key.substringBefore('@'),

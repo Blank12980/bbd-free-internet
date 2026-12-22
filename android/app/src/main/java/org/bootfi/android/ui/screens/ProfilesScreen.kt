@@ -67,10 +67,12 @@ import org.bootfi.android.model.RulePrecedenceMode
 import org.bootfi.android.ui.MainUiState
 import org.bootfi.android.ui.components.InlineStatusTag
 import org.bootfi.android.ui.components.QuietAlertStrip
+import org.bootfi.android.ui.components.QuietChip
 import org.bootfi.android.ui.components.QuietRow
 import org.bootfi.android.ui.components.QuietSectionHeader
 import org.bootfi.android.ui.components.QuietSegmentedRow
 import org.bootfi.android.ui.components.QuietSwitchRow
+import org.bootfi.android.ui.components.RoutePipelineCanvas
 import org.bootfi.android.ui.components.SemanticTone
 import org.bootfi.android.ui.theme.BootfiMonoStyle
 import org.bootfi.android.ui.theme.LocalBootfiColors
@@ -418,6 +420,35 @@ fun ProfilesScreen(
 
         // Domain Route Preview card
         QuietSectionHeader(title = stringResource(R.string.profiles_domain_preview_title))
+        val previewReady = state.domainPreviewState as? RoutePreviewState.Ready
+        val dryRunStage = when {
+            previewReady == null -> 2
+            previewReady.response.precedenceWinner?.contains("app", ignoreCase = true) == true -> 1
+            previewReady.response.matchedProfileId != null -> 2
+            else -> 3
+        }
+        val dryRunDest = when (previewReady?.response?.policyDecision?.lowercase()) {
+            "tunnel", "proxy", "node" -> "tunnel"
+            "desync", "dpi_desync", "bypass" -> "bypass"
+            "block", "blocked", "drop" -> "blocked"
+            else -> "direct"
+        }
+        RoutePipelineCanvas(
+            appsFirst = state.profile.rulePrecedence == RulePrecedenceMode.APP_RULES_FIRST,
+            dryRunStage = dryRunStage,
+            dryRunDest = dryRunDest,
+            reducedMotion = state.dev.reducedMotion,
+            slowMotion = state.dev.slowMotion,
+            modifier = Modifier.fillMaxWidth().height(152.dp),
+        )
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            listOf("chatgpt.com", "youtube.com", "t.me", "sberbank.ru", "arpanet.1969", "0x100").forEach { d ->
+                QuietChip(d, previewDomainInput.equals(d, ignoreCase = true)) {
+                    previewDomainInput = d
+                    onPreviewDomainRoute(d)
+                }
+            }
+        }
         Surface(
             shape = RoundedCornerShape(10.dp),
             color = colors.surface,

@@ -65,20 +65,112 @@ struct StackedBindingOverrides {
 fn validated_edge_override(
     ip_str: Option<&str>,
     port_override: Option<u16>,
-    default_port: u16,
+    default_sa: SocketAddr,
 ) -> Option<SocketAddr> {
-    let ip = ip_str?.trim().parse::<IpAddr>().ok()?;
-    if is_private_or_lan_ip(ip) {
-        return None;
+    let port = port_override.filter(|&p| p > 0);
+    match ip_str.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => {
+            let ip = raw.parse::<IpAddr>().ok()?;
+            if is_private_or_lan_ip(ip) {
+                return None;
+            }
+            Some(SocketAddr::new(ip, port.unwrap_or(default_sa.port())))
+        }
+        None => port.map(|p| SocketAddr::new(default_sa.ip(), p)),
     }
-    let port = port_override.filter(|&p| p > 0).unwrap_or(default_port);
-    Some(SocketAddr::new(ip, port))
+}
+
+fn node_configured_port(node: &NodeConfig) -> Option<u16> {
+    match &node.kind {
+        NodeKind::Socks5(p) => Some(p.port),
+        NodeKind::HttpProxy(p) => Some(p.port),
+        NodeKind::HttpsProxy(p) => Some(p.port),
+        NodeKind::WssRelay(p) => url_port_hint(&p.url),
+        NodeKind::XhttpRelay(p) => url_port_hint(&p.url),
+        NodeKind::Vless(p) => Some(p.port),
+        NodeKind::Hysteria2(p) => Some(p.port),
+        NodeKind::TrustTunnel(p) => Some(p.port),
+        NodeKind::AnyTls(p) => Some(p.port),
+        _ => None,
+    }
+}
+
+fn url_port_hint(url: &str) -> Option<u16> {
+    let rest = url
+        .trim()
+        .split_once("://")
+        .map(|(_, r)| r)
+        .unwrap_or(url.trim());
+    let auth = rest.split('/').next()?;
+    let host_port = auth.rsplit('@').next()?;
+    if let Some((_, p)) = host_port.rsplit_once(':') {
+        if !p.contains(']') {
+            return p.parse::<u16>().ok().filter(|&v| v > 0);
+        }
+    }
+    if url.starts_with("http://") || url.starts_with("ws://") {
+        Some(80)
+    } else {
+        Some(443)
+    }
+}
+
+fn compute_base_direct_ok(
+    profile: &ProfileConfig,
+    owner_pkg: Option<&str>,
+    extracted_domain: Option<&str>,
+    sni_strategy_map: &BTreeMap<String, TcpDesyncMode>,
+) -> bool {
+    let norm_dom = extracted_domain.map(normalize_domain);
+    // An explicit per-host SNI override takes precedence over inferred Direct fallback.
+    if let Some(ref host) = norm_dom {
+        if resolve_sni_override_mode(Some(host), sni_strategy_map).is_some() {
+            return false;
+        }
+    }
+    for dp in profile.domain_profiles.iter().filter(|dp| dp.enabled) {
+        for rule in dp.rules.iter().filter(|r| r.enabled) {
+            if let Some(ref host) = norm_dom {
+                if let Some(rb) = rule
+                    .resolved_by_host
+                    .iter()
+                    .find(|(k, _)| normalize_domain(k) == *host)
+                    .map(|(_, v)| v)
+                {
+                    return rb.method == DomainStrategyMethod::Direct
+                        && rb.root_cause == bootfi_model::BlockRootCause::None;
+                }
+            }
+            let domain_matches_rule = norm_dom.as_deref().is_some_and(|h| {
+                rule.domains.iter().any(|pat| {
+                    let p = normalize_domain(pat);
+                    !p.is_empty() && (h == p || h.ends_with(&format!(".{p}")))
+                })
+            });
+            let app_matches_rule = owner_pkg.is_some_and(|pkg| {
+                let p = pkg.trim().to_ascii_lowercase();
+                (p.starts_with("com.whatsapp") && rule.id == "whatsapp")
+                    || (p.starts_with("org.telegram") && rule.id == "telegram")
+                    || (p.starts_with("com.discord") && rule.id == "discord")
+            });
+            if (domain_matches_rule || (norm_dom.is_none() && app_matches_rule))
+                && rule.resolved_binding.as_ref().is_some_and(|rb| {
+                    rb.method == DomainStrategyMethod::Direct
+                        && rb.root_cause == bootfi_model::BlockRootCause::None
+                })
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, oneshot, Notify};
 
 const TCP_READ_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+const TCP_CHAT_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 const TCP_HALF_CLOSE_TIMEOUT: Duration = Duration::from_secs(15);
 const BLACKHOLE_WATCHDOG_BYTES: u64 = 16_384;
 const BLACKHOLE_WATCHDOG_SECS: u64 = 10;
@@ -540,6 +632,7 @@ struct SessionState {
     dns_failed_flows: Arc<AtomicU64>,
     service_health: BTreeMap<String, ServiceRuntimeHealth>,
     last_health_event_ms: BTreeMap<String, u64>,
+    recovery_events_remaining: BTreeMap<String, u8>,
     protector: SharedProtector,
     owner_resolver: Arc<dyn OwnerResolver>,
     event_sink: Arc<dyn EventSink>,
@@ -945,16 +1038,15 @@ impl SessionState {
             }
             (_, r) => r,
         };
-        self.emit_event(EngineEventKind::RouteDecision {
-            app_id: app_label.clone(),
-            action: DecisionAction::Allow {
-                node_id: node_id.clone(),
-            },
-            reason: decision_reason,
-        });
-
         // 4a. Intercept UDP DNS queries on port 53 strictly over the permitted node.
         if flow_key.is_dns_port() && flow_key.proto == TransportProto::Udp {
+            self.emit_event(EngineEventKind::RouteDecision {
+                app_id: app_label.clone(),
+                action: DecisionAction::Allow {
+                    node_id: node_id.clone(),
+                },
+                reason: decision_reason,
+            });
             let query_bytes = pkt[parsed.payload_offset..parsed.total_len].to_vec();
             self.spawn_udp_dns_handler(node_cfg, owner, src_sa, dst_sa, query_bytes, now_ms)
                 .await;
@@ -966,6 +1058,13 @@ impl SessionState {
             && flow_key.proto == TransportProto::Tcp
             && node_as_wg_config(&node_cfg.kind).is_none()
         {
+            self.emit_event(EngineEventKind::RouteDecision {
+                app_id: app_label.clone(),
+                action: DecisionAction::Allow {
+                    node_id: node_id.clone(),
+                },
+                reason: decision_reason,
+            });
             let Some((to_up_rx, from_up_tx)) =
                 self.netstack.open_flow(flow_key.clone(), node_id.clone())
             else {
@@ -994,6 +1093,7 @@ impl SessionState {
         } else {
             None
         };
+        let mut domain_forces_local = false;
         let domain_override_node: Option<NodeConfig> = if has_enabled_domain_profiles {
             match resolve_precedence_for_flow(
                 &self.profile,
@@ -1002,7 +1102,17 @@ impl SessionState {
                 parsed.dst_ip,
             ) {
                 PrecedenceWinner::DomainProfile(dm) => {
-                    if matches!(dm.rule.action, DomainRouteAction::Block) {
+                    let is_ip_rule = !dm.rule.cidrs.is_empty()
+                        && bootfi_policy::match_domain_in_profiles(
+                            &self.profile.domain_profiles,
+                            cached_domain.as_deref().unwrap_or(""),
+                        )
+                        .is_none();
+                    if matches!(dm.rule.action, DomainRouteAction::Block)
+                        && (flow_key.proto == TransportProto::Udp
+                            || is_ip_rule
+                            || node_as_wg_config(&node_cfg.kind).is_some())
+                    {
                         self.record_block_event(&app_label, DecisionReason::ExplicitAppBlock, &pkt);
                         return;
                     }
@@ -1018,8 +1128,34 @@ impl SessionState {
                         }
                         return;
                     }
-                    let bound_id = match &dm.rule.action {
-                        DomainRouteAction::Node { node_id: nid } => Some(nid.as_str()),
+                    match &dm.rule.action {
+                        DomainRouteAction::Direct | DomainRouteAction::DpiDesync { .. } => {
+                            domain_forces_local = true;
+                            None
+                        }
+                        DomainRouteAction::Node { node_id: nid } => {
+                            if let Some(cand) = self.node_by_id(nid).cloned() {
+                                let health = self.route_engine.node_health(&cand.id);
+                                let blocked_by_health =
+                                    matches!(health, Some(NodeHealthState::NeedsFix { .. }));
+                                if blocked_by_health {
+                                    self.record_block_event(
+                                        &app_label,
+                                        DecisionReason::MandatoryNodeUnavailable,
+                                        &pkt,
+                                    );
+                                    return;
+                                }
+                                Some(cand)
+                            } else {
+                                self.record_block_event(
+                                    &app_label,
+                                    DecisionReason::MandatoryNodeUnavailable,
+                                    &pkt,
+                                );
+                                return;
+                            }
+                        }
                         DomainRouteAction::Auto => dm
                             .binding
                             .filter(|rb| {
@@ -1029,10 +1165,16 @@ impl SessionState {
                                         | DomainStrategyMethod::WssRelay
                                 )
                             })
-                            .and_then(|rb| rb.proxy_node_id.as_deref()),
+                            .and_then(|rb| rb.proxy_node_id.as_deref())
+                            .and_then(|nid| self.node_by_id(nid).cloned())
+                            .filter(|n| {
+                                !matches!(
+                                    self.route_engine.node_health(&n.id),
+                                    Some(NodeHealthState::NeedsFix { .. })
+                                )
+                            }),
                         _ => None,
-                    };
-                    bound_id.and_then(|nid| self.node_by_id(nid).cloned())
+                    }
                 }
                 _ => None,
             }
@@ -1044,8 +1186,16 @@ impl SessionState {
             .unwrap_or_else(|| node_cfg.clone());
         let effective_node_id = effective_node_cfg.id.clone();
 
+        self.emit_event(EngineEventKind::RouteDecision {
+            app_id: app_label.clone(),
+            action: DecisionAction::Allow {
+                node_id: effective_node_id.clone(),
+            },
+            reason: decision_reason,
+        });
+
         // 4b. WireGuard IP-tunnel fast path (bypasses smoltcp TCP reassembly).
-        if node_as_wg_config(&effective_node_cfg.kind).is_some() {
+        if !domain_forces_local && node_as_wg_config(&effective_node_cfg.kind).is_some() {
             if self.wg_flows.len() >= self.max_flows {
                 self.evict_stale_wg_flows(now_ms);
             }
@@ -1198,6 +1348,7 @@ impl SessionState {
             self.spawn_tcp_upstream_bridge(
                 flow_key,
                 owner_pkg,
+                cached_domain,
                 candidate_configs,
                 quality,
                 to_up_rx,
@@ -1357,14 +1508,7 @@ impl SessionState {
         let (eff_node, dns_plan) =
             self.resolve_dns_plan_for_owner(&owner, &qname, dns_dst.ip(), &node);
         let (eff_dns_cfg, cache_node_tag) = match &dns_plan {
-            DnsOverridePlan::None => (
-                self.profile.dns.clone(),
-                if matches!(eff_node.kind, NodeKind::Direct | NodeKind::LocalCompat(_)) {
-                    "local".to_string()
-                } else {
-                    eff_node.id.clone()
-                },
-            ),
+            DnsOverridePlan::None => (self.profile.dns.clone(), eff_node.id.clone()),
             DnsOverridePlan::ExplicitDns(cfg) => {
                 (cfg.as_ref().clone(), format!("ovr:{}", eff_node.id))
             }
@@ -1378,15 +1522,20 @@ impl SessionState {
             &qname,
             qtype,
         );
-        if let Some(cached) = self.dns_cache.get(&cache_key, now_ms, qid) {
+        if let Some(mut cached) = self.dns_cache.get(&cache_key, now_ms, qid) {
+            if let Some(order) = find_preferred_addresses(&self.profile, &eff_node, &qname) {
+                let _ = bootfi_transport::order_verified_answers(&mut cached, &qname, order);
+            }
             self.domain_ip_cache.insert_answers(&qname, &cached, now_ms);
             self.send_udp_reply_to_tun(dns_dst, client_src, &cached);
             return;
         }
-        if matches!(&eff_node.kind, NodeKind::LocalCompat(c) if c.prefer_ipv4)
-            && qtype == 28
-            && self.network.has_ipv4
-        {
+        let prefer_v4 = matches!(&eff_node.kind, NodeKind::LocalCompat(c) if c.prefer_ipv4)
+            || (matches!(eff_node.kind, NodeKind::Direct)
+                && self.profile.nodes.iter().any(|n| {
+                    n.enabled && matches!(&n.kind, NodeKind::LocalCompat(c) if c.prefer_ipv4)
+                }));
+        if prefer_v4 && qtype == 28 && self.network.has_ipv4 {
             if let Some(nodata) = build_dns_nodata_response(&query) {
                 self.send_udp_reply_to_tun(dns_dst, client_src, &nodata);
                 return;
@@ -1456,6 +1605,7 @@ impl SessionState {
         let tun_out = self.tun_out_tx.clone();
         let block_rebinding = self.profile.lan_policy == LanPolicy::Block;
 
+        let profile_for_dns = Arc::clone(&self.profile);
         while self.dns_tasks.try_join_next().is_some() {}
         self.dns_tasks.spawn(async move {
             let mut outcome = resolve_dns_for_plan(
@@ -1476,7 +1626,7 @@ impl SessionState {
             )
             .await;
 
-            prioritize_dns_response(&eff_node, &qname, &mut outcome);
+            prioritize_dns_response_with_profile(&profile_for_dns, &eff_node, &qname, &mut outcome);
             let failed_outcome = outcome.result.is_err();
             let reply_bytes = finalize_dns_reply(
                 &query,
@@ -1573,15 +1723,7 @@ impl SessionState {
                         &node,
                     );
                     let (eff_dns_cfg, cache_tag) = match &dns_plan {
-                        DnsOverridePlan::None => (
-                            profile.dns.clone(),
-                            if matches!(eff_node.kind, NodeKind::Direct | NodeKind::LocalCompat(_))
-                            {
-                                "local".to_string()
-                            } else {
-                                eff_node.id.clone()
-                            },
-                        ),
+                        DnsOverridePlan::None => (profile.dns.clone(), eff_node.id.clone()),
                         DnsOverridePlan::ExplicitDns(cfg) => {
                             (cfg.as_ref().clone(), format!("ovr:{}", eff_node.id))
                         }
@@ -1594,9 +1736,22 @@ impl SessionState {
                         &qname,
                         qtype,
                     );
-                    let reply = if let Some(hit) = cache.get(&key, now_ms, qid) {
+                    let reply = if let Some(mut hit) = cache.get(&key, now_ms, qid) {
+                        if let Some(order) = find_preferred_addresses(&profile, &eff_node, &qname) {
+                            let _ = bootfi_transport::order_verified_answers(&mut hit, &qname, order);
+                        }
                         domain_ip_cache.insert_answers(&qname, &hit, now_ms);
                         hit
+                    } else if qtype == 28
+                        && (matches!(&eff_node.kind, NodeKind::LocalCompat(c) if c.prefer_ipv4)
+                            || (matches!(eff_node.kind, NodeKind::Direct)
+                                && profile.nodes.iter().any(|n| {
+                                    n.enabled
+                                        && matches!(&n.kind, NodeKind::LocalCompat(c) if c.prefer_ipv4)
+                                })))
+                        && build_dns_nodata_response(&query).is_some()
+                    {
+                        build_dns_nodata_response(&query).unwrap_or_default()
                     } else {
                         let mut outcome = resolve_dns_for_plan(
                             &eff_node,
@@ -1615,7 +1770,7 @@ impl SessionState {
                             Arc::clone(&protector),
                         )
                         .await;
-                        prioritize_dns_response(&eff_node, &qname, &mut outcome);
+                        prioritize_dns_response_with_profile(&profile, &eff_node, &qname, &mut outcome);
                         finalize_dns_reply(
                             &query,
                             &qname,
@@ -2240,10 +2395,16 @@ impl SessionState {
                 }
             }
 
-            if voice_role.is_some() && up_bytes > 0 {
+            if voice_role.is_some() && (failure.is_some() || up_bytes > 0) {
                 let transport = match node.kind {
                     NodeKind::HttpsProxy(_) => "connect_udp",
                     NodeKind::Socks5(_) => "socks5_udp",
+                    NodeKind::TurnRelay(_) => "turn_udp",
+                    NodeKind::Hysteria2(_) => "hysteria2_udp",
+                    NodeKind::AnyTls(_) => "anytls_udp",
+                    NodeKind::Vless(_) => "vless_udp",
+                    NodeKind::TrustTunnel(_) => "trusttunnel_udp",
+                    NodeKind::Warp(_) => "warp_udp",
                     _ => "udp",
                 };
                 let issue = failure
@@ -2295,16 +2456,19 @@ impl SessionState {
         );
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn spawn_tcp_upstream_bridge(
         &self,
         flow_key: FlowKey,
         app_pkg: Option<String>,
+        cached_domain: Option<String>,
         candidates: Vec<(NodeConfig, IpFamily)>,
         quality: QualityProfile,
         mut to_upstream_rx: mpsc::Receiver<Vec<u8>>,
         from_upstream_tx: mpsc::Sender<Vec<u8>>,
     ) {
         let protector = Arc::clone(&self.protector);
+        let profile = Arc::clone(&self.profile);
         let secrets = self.secrets.clone();
         let timeout = self.connect_timeout;
         let extra_roots = self.tls_extra_roots_pem.clone();
@@ -2333,6 +2497,8 @@ impl SessionState {
                         eff_family,
                         dst_sa,
                         app_pkg,
+                        cached_domain,
+                        Some(profile),
                         quality,
                         timeout,
                         &extra_roots,
@@ -3191,10 +3357,15 @@ impl SessionState {
                 let verified_local = matches!(default_node.kind, NodeKind::LocalCompat(_))
                     && matches!(dm.rule.action, DomainRouteAction::Auto)
                     && extracted_domain.as_deref().is_some_and(|host| {
-                        dm.rule.resolved_by_host.get(host).is_some_and(|rb| {
-                            rb.method == DomainStrategyMethod::Direct
-                                && rb.root_cause == bootfi_model::BlockRootCause::None
-                        })
+                        let nh = normalize_domain(host);
+                        dm.rule
+                            .resolved_by_host
+                            .iter()
+                            .find(|(k, _)| normalize_domain(k) == nh)
+                            .is_some_and(|(_, rb)| {
+                                rb.method == DomainStrategyMethod::Direct
+                                    && rb.root_cause == bootfi_model::BlockRootCause::None
+                            })
                     });
                 match &dm.rule.action {
                     DomainRouteAction::Direct => {
@@ -3205,9 +3376,19 @@ impl SessionState {
                             priority: 100,
                             kind: NodeKind::Direct,
                         };
-                        let _ = send_initial_and_pump_node(
+                        let direct_dst = dm
+                            .binding
+                            .and_then(|rb| {
+                                validated_edge_override(
+                                    rb.edge_ip_override.as_deref(),
+                                    rb.edge_port_override,
+                                    dst_sa,
+                                )
+                            })
+                            .unwrap_or(dst_sa);
+                        if let Err(fc) = send_initial_and_pump_node(
                             &direct_node,
-                            &ProxyTarget::SocketAddr(dst_sa),
+                            &ProxyTarget::SocketAddr(direct_dst),
                             default_family,
                             &initial,
                             client_done,
@@ -3229,7 +3410,28 @@ impl SessionState {
                             pver,
                             quality,
                         )
-                        .await;
+                        .await
+                        {
+                            let _ = from_upstream_tx.send(Vec::new()).await;
+                            wake.notify_one();
+                            let _ = tel_tx
+                                .send(TelemetryMsg::FlowOutcome {
+                                    node_id: direct_node.id,
+                                    session_id: sid,
+                                    net_gen: ngen,
+                                    policy_ver: pver,
+                                    proto: TransportProto::Tcp,
+                                    family: default_family,
+                                    quality,
+                                    rtt_ms: None,
+                                    jitter_ms: None,
+                                    up_bytes: pre_up_bytes,
+                                    down_bytes: 0,
+                                    is_one_way: false,
+                                    failure: Some(fc),
+                                })
+                                .await;
+                        }
                         return;
                     }
                     DomainRouteAction::Node { node_id } => {
@@ -3238,14 +3440,29 @@ impl SessionState {
                     DomainRouteAction::DpiDesync { mode } => {
                         let mut c = base_compat.clone();
                         c.desync_mode = *mode;
+                        if let Some(host) = extracted_domain.as_deref() {
+                            c.sni_strategy_map.insert(normalize_domain(host), *mode);
+                        }
                         compat_override = Some(c);
                     }
                     DomainRouteAction::SmartDns { desync_mode, .. } => {
+                        if let Some(edge_sa) = dm.binding.and_then(|rb| {
+                            validated_edge_override(
+                                rb.edge_ip_override.as_deref(),
+                                rb.edge_port_override,
+                                dst_sa,
+                            )
+                        }) {
+                            effective_dst_sa = edge_sa;
+                        }
                         let dmode =
                             (*desync_mode).or_else(|| dm.binding.and_then(|rb| rb.desync_mode));
                         if let Some(m) = dmode {
                             let mut c = base_compat.clone();
                             c.desync_mode = m;
+                            if let Some(host) = extracted_domain.as_deref() {
+                                c.sni_strategy_map.insert(normalize_domain(host), m);
+                            }
                             compat_override = Some(c);
                         }
                     }
@@ -3254,13 +3471,20 @@ impl SessionState {
                             let edge_ov = validated_edge_override(
                                 rb.edge_ip_override.as_deref(),
                                 rb.edge_port_override,
-                                dst_sa.port(),
+                                dst_sa,
                             );
                             match rb.method {
                                 DomainStrategyMethod::Direct if verified_local => {
+                                    if let Some(edge_sa) = edge_ov {
+                                        effective_dst_sa = edge_sa;
+                                    }
                                     compat_override = Some(base_compat.clone());
                                 }
-                                DomainStrategyMethod::Direct => {}
+                                DomainStrategyMethod::Direct => {
+                                    if let Some(edge_sa) = edge_ov {
+                                        effective_dst_sa = edge_sa;
+                                    }
+                                }
                                 DomainStrategyMethod::DpiDesync
                                 | DomainStrategyMethod::SmartDnsWithDesync => {
                                     if let Some(edge_sa) = edge_ov {
@@ -3269,6 +3493,13 @@ impl SessionState {
                                     let mut c = base_compat.clone();
                                     if let Some(m) = rb.desync_mode {
                                         c.desync_mode = m;
+                                        // Override any stale category/host key so host-scoped repairs take effect.
+                                        if let Some(host) = extracted_domain.as_deref() {
+                                            let nh = normalize_domain(host);
+                                            let cat = classify_sni_category(&nh);
+                                            c.sni_strategy_map.remove(cat);
+                                            c.sni_strategy_map.insert(nh, m);
+                                        }
                                     }
                                     if let Some(mss) = rb.tcp_mss {
                                         c.tcp_mss = Some(mss);
@@ -3283,14 +3514,36 @@ impl SessionState {
                                 DomainStrategyMethod::UserProxy
                                 | DomainStrategyMethod::WssRelay => {
                                     target_node_id = rb.proxy_node_id.as_deref();
-                                    stacked.outer_desync = rb.outer_desync_mode.or(rb.desync_mode);
-                                    stacked.edge_override = validated_edge_override(
-                                        rb.edge_ip_override.as_deref(),
-                                        rb.edge_port_override,
-                                        443,
-                                    );
+                                    stacked.outer_desync = rb.outer_desync_mode;
+                                    let proxy_default_port = profile
+                                        .nodes
+                                        .iter()
+                                        .find(|n| {
+                                            n.enabled && Some(n.id.as_str()) == target_node_id
+                                        })
+                                        .and_then(node_configured_port)
+                                        .unwrap_or(443);
+                                    stacked.edge_override = rb
+                                        .edge_ip_override
+                                        .as_deref()
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                        .and_then(|s| s.parse::<IpAddr>().ok())
+                                        .filter(|ip| !is_private_or_lan_ip(*ip))
+                                        .map(|ip| {
+                                            SocketAddr::new(
+                                                ip,
+                                                rb.edge_port_override
+                                                    .filter(|&p| p > 0)
+                                                    .unwrap_or(proxy_default_port),
+                                            )
+                                        });
                                 }
-                                DomainStrategyMethod::SmartDns => {}
+                                DomainStrategyMethod::SmartDns => {
+                                    if let Some(edge_sa) = edge_ov {
+                                        effective_dst_sa = edge_sa;
+                                    }
+                                }
                             }
                         } else if dm.rule.telegram_ws_bridge {
                             let mut c = base_compat.clone();
@@ -3315,7 +3568,7 @@ impl SessionState {
                             }
                             _ => ProxyTarget::SocketAddr(dst_sa),
                         };
-                        let _ = send_initial_and_pump_node(
+                        if let Err(fc) = send_initial_and_pump_node(
                             bound_node,
                             &proxy_target,
                             default_family,
@@ -3339,7 +3592,34 @@ impl SessionState {
                             pver,
                             quality,
                         )
-                        .await;
+                        .await
+                        {
+                            let _ = from_upstream_tx.send(Vec::new()).await;
+                            wake.notify_one();
+                            let _ = tel_tx
+                                .send(TelemetryMsg::FlowOutcome {
+                                    node_id: bound_node.id.clone(),
+                                    session_id: sid,
+                                    net_gen: ngen,
+                                    policy_ver: pver,
+                                    proto: TransportProto::Tcp,
+                                    family: default_family,
+                                    quality,
+                                    rtt_ms: None,
+                                    jitter_ms: None,
+                                    up_bytes: pre_up_bytes,
+                                    down_bytes: 0,
+                                    is_one_way: false,
+                                    failure: Some(fc),
+                                })
+                                .await;
+                        }
+                        return;
+                    }
+                    // Explicit DomainRouteAction::Node missing/disabled -> fail closed instead of leaking.
+                    if matches!(dm.rule.action, DomainRouteAction::Node { .. }) {
+                        let _ = from_upstream_tx.send(Vec::new()).await;
+                        wake.notify_one();
                         return;
                     }
                 }
@@ -3353,6 +3633,7 @@ impl SessionState {
                         effective_dst_sa,
                         owner_pkg,
                         domain_rule_id,
+                        extracted_domain.clone(),
                         verified_local,
                         quality,
                         attempt_timeout,
@@ -3384,6 +3665,12 @@ impl SessionState {
                     AppOwner::Known { package_name, .. } => Some(package_name.clone()),
                     _ => None,
                 };
+                let base_direct_ok = compute_base_direct_ok(
+                    &profile,
+                    owner_pkg.as_deref(),
+                    extracted_domain.as_deref(),
+                    &compat.sni_strategy_map,
+                );
                 continue_local_compat_tcp_with_initial(
                     default_node,
                     compat,
@@ -3391,7 +3678,8 @@ impl SessionState {
                     dst_sa,
                     owner_pkg,
                     None,
-                    false,
+                    extracted_domain.clone(),
+                    base_direct_ok,
                     quality,
                     attempt_timeout,
                     started,
@@ -6236,6 +6524,49 @@ async fn dns_proxy_target(
     Ok(ProxyTarget::SocketAddr(sa))
 }
 
+fn find_preferred_addresses<'a>(
+    profile: &'a ProfileConfig,
+    node: &'a NodeConfig,
+    qname: &str,
+) -> Option<&'a [IpAddr]> {
+    let key = normalize_domain(qname);
+    if let NodeKind::LocalCompat(compat) = &node.kind {
+        return compat.preferred_addresses.get(&key).map(Vec::as_slice);
+    }
+    if matches!(node.kind, NodeKind::Direct) {
+        let mut compat_nodes: Vec<&NodeConfig> = profile
+            .nodes
+            .iter()
+            .filter(|n| n.enabled && matches!(n.kind, NodeKind::LocalCompat(_)))
+            .collect();
+        compat_nodes.sort_by_key(|n| n.priority);
+        for n in compat_nodes {
+            if let NodeKind::LocalCompat(c) = &n.kind {
+                if let Some(order) = c.preferred_addresses.get(&key) {
+                    return Some(order.as_slice());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn prioritize_dns_response_with_profile(
+    profile: &ProfileConfig,
+    node: &NodeConfig,
+    qname: &str,
+    outcome: &mut DnsResolutionOutcome,
+) {
+    if let Ok(resp) = &mut outcome.result {
+        if let Some(order) = find_preferred_addresses(profile, node, qname) {
+            if bootfi_transport::order_verified_answers(resp, qname, order).is_none() {
+                tracing::debug!("DNS response not eligible for address ordering");
+            }
+        }
+    }
+}
+
+#[allow(dead_code)]
 fn prioritize_dns_response(node: &NodeConfig, qname: &str, outcome: &mut DnsResolutionOutcome) {
     if let (NodeKind::LocalCompat(compat), Ok(resp)) = (&node.kind, &mut outcome.result) {
         if let Some(order) = compat.preferred_addresses.get(&normalize_domain(qname)) {
@@ -6399,40 +6730,46 @@ async fn connect_tcp_with_fallbacks_inner(
         && !wa_eligible
         && !cf_eligible
         && !is_private_or_lan_ip(dst_sa.ip())
-        && dst_sa.port() == 443
+        && (dst_sa.port() == 443 || dst_sa.port() == 5222)
         && sni_host.is_some_and(is_whatsapp_chat_host);
     if gfe_eligible {
         if let Some(cached_ip) = gfe_cache.gfe.cached_ip(ngen, dst_sa.ip()) {
-            let cached_timeout = attempt_timeout.min(Duration::from_millis(1500));
-            match connect_tcp_protected_with_opts(
-                SocketAddr::new(cached_ip, gfe_trigger_port),
-                cached_timeout,
-                protector.as_ref(),
-                true,
-                tcp_mss,
-                tcp_window_clamp,
-            )
-            .await
-            {
-                Ok(s) => return Ok(s),
-                Err(_) => gfe_cache.gfe.invalidate_gfe_ip(ngen, cached_ip),
+            let allow_v6 = gfe_cache.allow_ipv6.load(Ordering::Relaxed);
+            if allow_v6 || cached_ip.is_ipv4() {
+                let cached_timeout = attempt_timeout.min(Duration::from_millis(1500));
+                match connect_tcp_protected_with_opts(
+                    SocketAddr::new(cached_ip, gfe_trigger_port),
+                    cached_timeout,
+                    protector.as_ref(),
+                    true,
+                    tcp_mss,
+                    tcp_window_clamp,
+                )
+                .await
+                {
+                    Ok(s) => return Ok(s),
+                    Err(_) => gfe_cache.gfe.invalidate_gfe_ip(ngen, cached_ip),
+                }
             }
         }
     } else if wa_eligible {
         if let Some(cached_ip) = gfe_cache.wa.cached_ip(ngen, dst_sa.ip()) {
-            let cached_timeout = attempt_timeout.min(Duration::from_millis(1500));
-            match connect_tcp_protected_with_opts(
-                SocketAddr::new(cached_ip, gfe_trigger_port),
-                cached_timeout,
-                protector.as_ref(),
-                true,
-                tcp_mss,
-                tcp_window_clamp,
-            )
-            .await
-            {
-                Ok(s) => return Ok(s),
-                Err(_) => gfe_cache.wa.invalidate_vip_ip(ngen, cached_ip),
+            let allow_v6 = gfe_cache.allow_ipv6.load(Ordering::Relaxed);
+            if allow_v6 || cached_ip.is_ipv4() {
+                let cached_timeout = attempt_timeout.min(Duration::from_millis(1500));
+                match connect_tcp_protected_with_opts(
+                    SocketAddr::new(cached_ip, gfe_trigger_port),
+                    cached_timeout,
+                    protector.as_ref(),
+                    true,
+                    tcp_mss,
+                    tcp_window_clamp,
+                )
+                .await
+                {
+                    Ok(s) => return Ok(s),
+                    Err(_) => gfe_cache.wa.invalidate_vip_ip(ngen, cached_ip),
+                }
             }
         }
     } else if cf_eligible {
@@ -6660,10 +6997,7 @@ fn should_emit_service_health_event(
     }
     current.consecutive_failures >= 2
         || midstream_stall
-        || (used_fallback
-            && !failure_present
-            && down_bytes > 0
-            && current.fallback_success_count <= 2)
+        || (used_fallback && !failure_present && down_bytes > 0)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6747,6 +7081,8 @@ async fn run_local_compat_tcp_flow(
     eff_family: IpFamily,
     dst_sa: SocketAddr,
     app_pkg: Option<String>,
+    resolved_domain: Option<String>,
+    profile: Option<Arc<ProfileConfig>>,
     quality: QualityProfile,
     timeout: Duration,
     extra_roots: &[Vec<u8>],
@@ -6831,6 +7167,8 @@ async fn run_local_compat_tcp_flow(
                         0,
                         0,
                         None,
+                        false,
+                        TCP_CHAT_IDLE_TIMEOUT,
                     )
                     .await;
                     let _ = tel_tx
@@ -6885,6 +7223,14 @@ async fn run_local_compat_tcp_flow(
     )
     .await;
 
+    let prefer_direct = profile.as_deref().is_some_and(|p| {
+        compute_base_direct_ok(
+            p,
+            app_pkg.as_deref(),
+            resolved_domain.as_deref(),
+            &compat.sni_strategy_map,
+        )
+    });
     continue_local_compat_tcp_with_initial(
         node,
         compat,
@@ -6892,7 +7238,8 @@ async fn run_local_compat_tcp_flow(
         dst_sa,
         app_pkg,
         None,
-        false,
+        resolved_domain,
+        prefer_direct,
         quality,
         attempt_timeout,
         started,
@@ -6923,6 +7270,7 @@ async fn continue_local_compat_tcp_with_initial(
     dst_sa: SocketAddr,
     app_pkg: Option<String>,
     domain_rule_id: Option<String>,
+    resolved_domain: Option<String>,
     prefer_direct: bool,
     quality: QualityProfile,
     attempt_timeout: Duration,
@@ -7123,10 +7471,11 @@ async fn continue_local_compat_tcp_with_initial(
     }
 
     let sni_host = extract_tls_sni_host(&initial);
+    let effective_host = sni_host.clone().or(resolved_domain);
     let is_tls_hello = tls_client_hello_expected_len(&initial).is_some();
     let is_tg_dc = is_telegram_dc_ip(dst_sa.ip());
     let svc_cat = classify_flow_service(
-        sni_host.as_deref(),
+        effective_host.as_deref(),
         dst_sa.ip(),
         app_pkg.as_deref(),
         domain_rule_id.as_deref(),
@@ -7134,52 +7483,240 @@ async fn continue_local_compat_tcp_with_initial(
     let svc_cat = svc_cat.map(|category| {
         bootfi_transport::service_role::service_role(
             category,
-            sni_host.as_deref().unwrap_or_default(),
+            effective_host.as_deref().unwrap_or_default(),
             Some(dst_sa.ip()),
         )
     });
-    let sni_group = sni_host
+    let sni_group = effective_host
         .as_deref()
         .map(classify_sni_category)
         .or_else(|| is_tg_dc.then_some("telegram"));
-    let cache_key = sni_host.as_deref().or(svc_cat).or(sni_group);
-    let effective_mode = resolve_sni_override_mode(sni_host.as_deref(), &compat.sni_strategy_map)
-        .or_else(|| {
-            if is_tg_dc {
-                compat
-                    .sni_strategy_map
-                    .iter()
-                    .find(|(k, _)| k.trim().eq_ignore_ascii_case("telegram"))
-                    .map(|(_, &m)| m)
-            } else {
-                None
+
+    // WhatsApp Noise_XX / ED chat connections are strict binary framing: pass through unmodified
+    // with no OOB/TTL/split/MSS clamping, no 12s midstream-stall kill, and 300s mobile idle timeout.
+    // Guard host-based matching with `!is_tls_hello` so TLS ClientHellos still get DPI desync.
+    let is_wa_noise_chat = bootfi_transport::is_whatsapp_noise_handshake(&initial)
+        || (!is_tls_hello && effective_host.as_deref().is_some_and(is_whatsapp_chat_host))
+        || (!is_tls_hello
+            && dst_sa.port() == 5222
+            && svc_cat.is_some_and(|c| c.starts_with("whatsapp")));
+    if is_wa_noise_chat {
+        let allow_v6 = gfe_cache.allow_ipv6.load(Ordering::Relaxed);
+        let mut wa_addrs = Vec::with_capacity(5);
+        wa_addrs.push(dst_sa);
+        for fb in bootfi_transport::whatsapp_chat_fallback_addrs_with_family(
+            dst_sa.ip(),
+            dst_sa.port(),
+            allow_v6,
+        )
+        .into_iter()
+        .take(4)
+        {
+            if !wa_addrs.contains(&fb) {
+                wa_addrs.push(fb);
             }
-        })
-        .unwrap_or(compat.desync_mode);
+        }
+        let mut connected_ok: Option<(TcpStream, Vec<u8>)> = None;
+        let mut last_wa_fail = FailureClass::Network;
+        for (idx, addr) in wa_addrs.into_iter().enumerate() {
+            let try_timeout = if idx == 0 {
+                attempt_timeout.min(Duration::from_millis(2200))
+            } else {
+                attempt_timeout.min(Duration::from_millis(1600))
+            };
+            let mut s = match connect_tcp_protected_with_opts(
+                addr,
+                try_timeout,
+                protector.as_ref(),
+                true,
+                None,
+                None,
+            )
+            .await
+            {
+                Ok(stream) => stream,
+                Err(e) => {
+                    last_wa_fail = e.failure_class();
+                    continue;
+                }
+            };
+            if s.write_all(&initial).await.is_err() || s.flush().await.is_err() {
+                last_wa_fail = FailureClass::Network;
+                continue;
+            }
+            if client_done {
+                let _ = s.shutdown().await;
+                connected_ok = Some((s, Vec::new()));
+                break;
+            }
+            let mut first_rx = vec![0u8; 4096];
+            match tokio::time::timeout(Duration::from_millis(2000), s.read(&mut first_rx)).await {
+                Ok(Ok(n)) if n > 0 => {
+                    connected_ok = Some((s, first_rx[..n].to_vec()));
+                    break;
+                }
+                Ok(Ok(_)) | Ok(Err(_)) => {
+                    last_wa_fail = FailureClass::Network;
+                    continue;
+                }
+                Err(_) => {
+                    last_wa_fail = FailureClass::BlackholeZeroDownstream;
+                    continue;
+                }
+            }
+        }
+        if let Some((mut s, first_bytes)) = connected_ok {
+            let initial_down = first_bytes.len() as u64;
+            if !first_bytes.is_empty() {
+                if from_upstream_tx.send(first_bytes).await.is_err() {
+                    let _ = tel_tx
+                        .send(TelemetryMsg::FlowOutcome {
+                            node_id: node.id,
+                            session_id: sid,
+                            net_gen: ngen,
+                            policy_ver: pver,
+                            proto: TransportProto::Tcp,
+                            family: eff_family,
+                            quality,
+                            rtt_ms: None,
+                            jitter_ms: None,
+                            up_bytes: pre_up_bytes,
+                            down_bytes: initial_down,
+                            is_one_way: false,
+                            failure: Some(FailureClass::ClientCancelled),
+                        })
+                        .await;
+                    return;
+                }
+                wake.notify_one();
+            }
+            let rtt = started.elapsed().as_millis() as u32;
+            let (total_up, total_down, failure, _) = pump_tcp_stream_inner(
+                &mut s,
+                &mut to_upstream_rx,
+                &from_upstream_tx,
+                &wake,
+                None,
+                false,
+                pre_up_bytes,
+                initial_down,
+                None,
+                false,
+                TCP_CHAT_IDLE_TIMEOUT,
+            )
+            .await;
+            let eff_failure = failure.or_else(|| {
+                (total_down == 0 && !client_done).then_some(FailureClass::BlackholeZeroDownstream)
+            });
+            emit_service_health_update(
+                (ngen, pver),
+                &tel_tx,
+                svc_cat,
+                Some("direct".to_string()),
+                None,
+                total_down,
+                false,
+                false,
+                eff_failure,
+            )
+            .await;
+            let _ = tel_tx
+                .send(TelemetryMsg::FlowOutcome {
+                    node_id: node.id,
+                    session_id: sid,
+                    net_gen: ngen,
+                    policy_ver: pver,
+                    proto: TransportProto::Tcp,
+                    family: eff_family,
+                    quality,
+                    rtt_ms: Some(rtt),
+                    jitter_ms: None,
+                    up_bytes: total_up,
+                    down_bytes: total_down,
+                    is_one_way: false,
+                    failure: eff_failure,
+                })
+                .await;
+        } else {
+            let _ = from_upstream_tx.send(Vec::new()).await;
+            wake.notify_one();
+            emit_service_health_update(
+                (ngen, pver),
+                &tel_tx,
+                svc_cat,
+                Some("direct".to_string()),
+                None,
+                0,
+                false,
+                false,
+                Some(last_wa_fail),
+            )
+            .await;
+            let _ = tel_tx
+                .send(TelemetryMsg::FlowOutcome {
+                    node_id: node.id,
+                    session_id: sid,
+                    net_gen: ngen,
+                    policy_ver: pver,
+                    proto: TransportProto::Tcp,
+                    family: eff_family,
+                    quality,
+                    rtt_ms: None,
+                    jitter_ms: None,
+                    up_bytes: pre_up_bytes,
+                    down_bytes: 0,
+                    is_one_way: false,
+                    failure: Some(last_wa_fail),
+                })
+                .await;
+        }
+        return;
+    }
+
+    let cache_key = effective_host.as_deref().or(svc_cat).or(sni_group);
+    let effective_mode =
+        resolve_sni_override_mode(effective_host.as_deref(), &compat.sni_strategy_map)
+            .or_else(|| {
+                if is_tg_dc {
+                    compat
+                        .sni_strategy_map
+                        .iter()
+                        .find(|(k, _)| k.trim().eq_ignore_ascii_case("telegram"))
+                        .map(|(_, &m)| m)
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(compat.desync_mode);
 
     if prefer_direct || effective_mode == TcpDesyncMode::Auto {
-        let start_idx = desync_cache.preferred_for_flow(ngen, dst_sa.ip(), cache_key);
+        let allow_tls_rec = compat.tls_record_split && is_tls_hello;
+        let start_idx =
+            desync_cache.preferred_for_flow_filtered(ngen, dst_sa.ip(), cache_key, allow_tls_rec);
         let mut attempt_plan = build_auto_attempt_plan(start_idx, is_tls_hello);
-        if !compat.tls_record_split || !is_tls_hello {
+        if !allow_tls_rec {
             attempt_plan
                 .retain(|(_, s)| !s.is_some_and(bootfi_transport::strategy_uses_tls_record_split));
         }
+        let mut pinned_reserve = false;
         if let Some(reserve) = desync_cache.reserve_for_flow(ngen, dst_sa.ip(), cache_key) {
             if attempt_plan.len() > 2
                 && Some(reserve) != attempt_plan[0].0
                 && is_tls_hello
-                && (compat.tls_record_split
+                && (allow_tls_rec
                     || !bootfi_transport::strategy_uses_tls_record_split(AUTO_CHAIN[reserve]))
             {
                 attempt_plan.retain(|(idx, _)| *idx != Some(reserve));
                 attempt_plan.insert(1, (Some(reserve), Some(AUTO_CHAIN[reserve])));
+                pinned_reserve = true;
                 if attempt_plan.len() > 9 {
                     attempt_plan.remove(8);
                 }
             }
         }
-        if attempt_plan.len() > 2 {
-            let tail = &mut attempt_plan[1..];
+        let sort_start = if pinned_reserve { 2 } else { 1 };
+        if attempt_plan.len() > sort_start + 1 {
+            let tail = &mut attempt_plan[sort_start..];
             tail.sort_by(|a, b| {
                 let fa =
                     a.1.map(|s| desync_cache.family_failure_score(ngen, s))
@@ -7211,7 +7748,7 @@ async fn continue_local_compat_tcp_with_initial(
 
         for (attempt, (strat_idx_opt, strat_opt)) in attempt_plan.into_iter().enumerate() {
             if attempt >= 1 {
-                if let Some(host) = sni_host.as_deref() {
+                if let Some(host) = effective_host.as_deref() {
                     let pace_wait = desync_cache.pace_handshake(host, Instant::now());
                     if !pace_wait.is_zero() {
                         tokio::time::sleep(pace_wait).await;
@@ -7228,7 +7765,7 @@ async fn continue_local_compat_tcp_with_initial(
                 mss,
                 win_clamp,
                 is_tg_dc,
-                sni_host.as_deref(),
+                effective_host.as_deref(),
                 &gfe_cache,
                 ngen,
             )
@@ -7249,7 +7786,13 @@ async fn continue_local_compat_tcp_with_initial(
             };
             if write_res.is_err() {
                 if let Some(strat_idx) = strat_idx_opt {
-                    desync_cache.advance_for_flow(ngen, dst_sa.ip(), cache_key, strat_idx);
+                    desync_cache.advance_for_flow_filtered(
+                        ngen,
+                        dst_sa.ip(),
+                        cache_key,
+                        strat_idx,
+                        allow_tls_rec,
+                    );
                 }
                 if let Some(strat) = strat_opt {
                     desync_cache.record_family_failure(ngen, strat);
@@ -7304,7 +7847,13 @@ async fn continue_local_compat_tcp_with_initial(
                     let is_tls_fatal = n >= 7 && first_rx[0] == 0x15 && first_rx[5] == 0x02;
                     if is_tls_fatal && attempt + 1 < total_planned {
                         if let Some(strat_idx) = strat_idx_opt {
-                            desync_cache.advance_for_flow(ngen, dst_sa.ip(), cache_key, strat_idx);
+                            desync_cache.advance_for_flow_filtered(
+                                ngen,
+                                dst_sa.ip(),
+                                cache_key,
+                                strat_idx,
+                                allow_tls_rec,
+                            );
                         }
                         if let Some(strat) = strat_opt {
                             desync_cache.record_family_failure(ngen, strat);
@@ -7346,6 +7895,12 @@ async fn continue_local_compat_tcp_with_initial(
                         pre_up_bytes,
                         n as u64,
                         pending_clamp,
+                        is_tls_hello,
+                        if is_tls_hello {
+                            TCP_READ_IDLE_TIMEOUT
+                        } else {
+                            TCP_CHAT_IDLE_TIMEOUT
+                        },
                     )
                     .await;
                     if !is_tls_fatal
@@ -7364,7 +7919,13 @@ async fn continue_local_compat_tcp_with_initial(
                         || matches!(failure, Some(FailureClass::BlackholeZeroDownstream))
                     {
                         if let Some(strat_idx) = strat_idx_opt {
-                            desync_cache.advance_for_flow(ngen, dst_sa.ip(), cache_key, strat_idx);
+                            desync_cache.advance_for_flow_filtered(
+                                ngen,
+                                dst_sa.ip(),
+                                cache_key,
+                                strat_idx,
+                                allow_tls_rec,
+                            );
                         }
                         if let Some(strat) = strat_opt {
                             desync_cache.record_family_failure(ngen, strat);
@@ -7403,7 +7964,13 @@ async fn continue_local_compat_tcp_with_initial(
                 }
                 Ok(Ok(_)) => {
                     if let Some(strat_idx) = strat_idx_opt {
-                        desync_cache.advance_for_flow(ngen, dst_sa.ip(), cache_key, strat_idx);
+                        desync_cache.advance_for_flow_filtered(
+                            ngen,
+                            dst_sa.ip(),
+                            cache_key,
+                            strat_idx,
+                            allow_tls_rec,
+                        );
                     }
                     if let Some(strat) = strat_opt {
                         desync_cache.record_family_failure(ngen, strat);
@@ -7412,7 +7979,13 @@ async fn continue_local_compat_tcp_with_initial(
                 }
                 Ok(Err(_)) => {
                     if let Some(strat_idx) = strat_idx_opt {
-                        desync_cache.advance_for_flow(ngen, dst_sa.ip(), cache_key, strat_idx);
+                        desync_cache.advance_for_flow_filtered(
+                            ngen,
+                            dst_sa.ip(),
+                            cache_key,
+                            strat_idx,
+                            allow_tls_rec,
+                        );
                     }
                     if let Some(strat) = strat_opt {
                         desync_cache.record_family_failure(ngen, strat);
@@ -7421,7 +7994,13 @@ async fn continue_local_compat_tcp_with_initial(
                 }
                 Err(_) => {
                     if let Some(strat_idx) = strat_idx_opt {
-                        desync_cache.advance_for_flow(ngen, dst_sa.ip(), cache_key, strat_idx);
+                        desync_cache.advance_for_flow_filtered(
+                            ngen,
+                            dst_sa.ip(),
+                            cache_key,
+                            strat_idx,
+                            allow_tls_rec,
+                        );
                     }
                     if let Some(strat) = strat_opt {
                         desync_cache.record_family_failure(ngen, strat);
@@ -7478,7 +8057,7 @@ async fn continue_local_compat_tcp_with_initial(
             explicit_mss,
             explicit_win_clamp,
             is_tg_dc,
-            sni_host.as_deref(),
+            effective_host.as_deref(),
             &gfe_cache,
             ngen,
         )
@@ -7529,21 +8108,82 @@ async fn continue_local_compat_tcp_with_initial(
                 let mut pending_clamp = explicit_win_clamp.map(|_| WIN_CLAMP_RESTORE_BYTES as u64);
                 if explicit_win_clamp.is_some() {
                     let mut first_rx = vec![0u8; 16_384];
-                    if let Ok(Ok(n)) =
-                        tokio::time::timeout(Duration::from_millis(2000), s.read(&mut first_rx))
-                            .await
+                    match tokio::time::timeout(Duration::from_millis(2000), s.read(&mut first_rx))
+                        .await
                     {
-                        if n > 0 {
+                        Ok(Ok(n)) if n > 0 => {
                             if n >= WIN_CLAMP_RESTORE_BYTES {
                                 restore_tcp_window_clamp(&s);
                                 pending_clamp = None;
                             }
                             initial_down_bytes = n as u64;
                             if from_upstream_tx.send(first_rx[..n].to_vec()).await.is_err() {
+                                let _ = tel_tx
+                                    .send(TelemetryMsg::FlowOutcome {
+                                        node_id: node.id,
+                                        session_id: sid,
+                                        net_gen: ngen,
+                                        policy_ver: pver,
+                                        proto: TransportProto::Tcp,
+                                        family: eff_family,
+                                        quality,
+                                        rtt_ms: None,
+                                        jitter_ms: None,
+                                        up_bytes: pre_up_bytes,
+                                        down_bytes: initial_down_bytes,
+                                        is_one_way: false,
+                                        failure: Some(FailureClass::ClientCancelled),
+                                    })
+                                    .await;
                                 return;
                             }
                             wake.notify_one();
                         }
+                        Ok(Ok(_)) => {
+                            let _ = from_upstream_tx.send(Vec::new()).await;
+                            wake.notify_one();
+                            let _ = tel_tx
+                                .send(TelemetryMsg::FlowOutcome {
+                                    node_id: node.id,
+                                    session_id: sid,
+                                    net_gen: ngen,
+                                    policy_ver: pver,
+                                    proto: TransportProto::Tcp,
+                                    family: eff_family,
+                                    quality,
+                                    rtt_ms: None,
+                                    jitter_ms: None,
+                                    up_bytes: pre_up_bytes,
+                                    down_bytes: 0,
+                                    is_one_way: false,
+                                    failure: None,
+                                })
+                                .await;
+                            return;
+                        }
+                        Ok(Err(_)) => {
+                            let _ = from_upstream_tx.send(Vec::new()).await;
+                            wake.notify_one();
+                            let _ = tel_tx
+                                .send(TelemetryMsg::FlowOutcome {
+                                    node_id: node.id,
+                                    session_id: sid,
+                                    net_gen: ngen,
+                                    policy_ver: pver,
+                                    proto: TransportProto::Tcp,
+                                    family: eff_family,
+                                    quality,
+                                    rtt_ms: None,
+                                    jitter_ms: None,
+                                    up_bytes: pre_up_bytes,
+                                    down_bytes: 0,
+                                    is_one_way: false,
+                                    failure: Some(FailureClass::Network),
+                                })
+                                .await;
+                            return;
+                        }
+                        Err(_) => {}
                     }
                 }
                 let rtt = started.elapsed().as_millis() as u32;
@@ -7557,6 +8197,12 @@ async fn continue_local_compat_tcp_with_initial(
                     pre_up_bytes,
                     initial_down_bytes,
                     pending_clamp,
+                    is_tls_hello,
+                    if is_tls_hello {
+                        TCP_READ_IDLE_TIMEOUT
+                    } else {
+                        TCP_CHAT_IDLE_TIMEOUT
+                    },
                 )
                 .await;
                 emit_service_health_update(
@@ -7663,7 +8309,7 @@ async fn continue_local_compat_tcp_with_initial(
             mss,
             win_clamp,
             is_tg_dc,
-            sni_host.as_deref(),
+            effective_host.as_deref(),
             &gfe_cache,
             ngen,
         )
@@ -7762,6 +8408,12 @@ async fn continue_local_compat_tcp_with_initial(
                                 pre_up_bytes,
                                 n as u64,
                                 pending_clamp,
+                                is_tls_hello,
+                                if is_tls_hello {
+                                    TCP_READ_IDLE_TIMEOUT
+                                } else {
+                                    TCP_CHAT_IDLE_TIMEOUT
+                                },
                             )
                             .await;
                         if (midstream_stall || failure.is_some())
@@ -8017,6 +8669,8 @@ async fn pump_tcp_stream(
         0,
         0,
         None,
+        true,
+        TCP_READ_IDLE_TIMEOUT,
     )
     .await;
     (up, down, fail)
@@ -8033,6 +8687,8 @@ async fn pump_tcp_stream_inner(
     initial_up: u64,
     initial_down: u64,
     mut restore_clamp_at_bytes: Option<u64>,
+    enable_16k_stall_watchdog: bool,
+    idle_timeout: Duration,
 ) -> (u64, u64, Option<FailureClass>, bool) {
     let mut up_bytes = initial_up;
     let mut down_bytes = initial_down;
@@ -8080,7 +8736,8 @@ async fn pump_tcp_stream_inner(
                         if res.is_err() {
                             let _ = from_upstream.send(Vec::new()).await;
                             wake.notify_one();
-                            let mid_stall = down_bytes > 0 && down_bytes <= 24_576;
+                            let mid_stall = enable_16k_stall_watchdog
+                                && (8_192..=24_576).contains(&down_bytes);
                             return (up_bytes, down_bytes, Some(FailureClass::Network), mid_stall);
                         }
                     }
@@ -8117,8 +8774,8 @@ async fn pump_tcp_stream_inner(
                     Err(_) => {
                         let _ = from_upstream.send(Vec::new()).await;
                         wake.notify_one();
-                        let mid_stall = down_bytes > 0
-                            && down_bytes <= 24_576
+                        let mid_stall = enable_16k_stall_watchdog
+                            && (8_192..=24_576).contains(&down_bytes)
                             && unanswered_up_since.is_some();
                         let fc = if mid_stall {
                             FailureClass::BlackholeZeroDownstream
@@ -8138,8 +8795,8 @@ async fn pump_tcp_stream_inner(
                     wake.notify_one();
                     return (up_bytes, down_bytes, Some(FailureClass::BlackholeZeroDownstream), false);
                 }
-                if down_bytes > 0
-                    && down_bytes <= 24_576
+                if enable_16k_stall_watchdog
+                    && (8_192..=24_576).contains(&down_bytes)
                     && !client_done
                     && unanswered_up_since
                         .is_some_and(|since| since.elapsed() >= Duration::from_secs(12))
@@ -8151,7 +8808,7 @@ async fn pump_tcp_stream_inner(
                 let idle_limit = if client_done {
                     TCP_HALF_CLOSE_TIMEOUT
                 } else {
-                    TCP_READ_IDLE_TIMEOUT
+                    idle_timeout
                 };
                 if last_activity_at.elapsed() >= idle_limit {
                     let _ = from_upstream.send(Vec::new()).await;
@@ -8255,6 +8912,17 @@ where
 
 /// Only automatic routing hints can change without invalidating established flows.
 /// Compare the rest of the complete profile so new policy fields fail closed.
+fn bindings_share_transport(
+    a: Option<&bootfi_model::ResolvedDomainStrategy>,
+    b: Option<&bootfi_model::ResolvedDomainStrategy>,
+) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(x), Some(y)) => x.method == y.method && x.proxy_node_id == y.proxy_node_id,
+        _ => false,
+    }
+}
+
 fn only_tuning_changed(previous: &ProfileConfig, next: &ProfileConfig) -> bool {
     if previous.revision != next.revision || previous.profile_id != next.profile_id {
         return false;
@@ -8276,6 +8944,24 @@ fn only_tuning_changed(previous: &ProfileConfig, next: &ProfileConfig) -> bool {
     {
         for (rule, original) in new.rules.iter_mut().zip(&old.rules) {
             if rule.action == DomainRouteAction::Auto {
+                if !bindings_share_transport(
+                    rule.resolved_binding.as_ref(),
+                    original.resolved_binding.as_ref(),
+                ) {
+                    return false;
+                }
+                for (host, nb) in &rule.resolved_by_host {
+                    if let Some(ob) = original.resolved_by_host.get(host) {
+                        if !bindings_share_transport(Some(nb), Some(ob)) {
+                            return false;
+                        }
+                    } else if matches!(
+                        nb.method,
+                        DomainStrategyMethod::UserProxy | DomainStrategyMethod::WssRelay
+                    ) {
+                        return false;
+                    }
+                }
                 rule.resolved_binding.clone_from(&original.resolved_binding);
                 rule.resolved_by_host.clone_from(&original.resolved_by_host);
             }
@@ -8381,6 +9067,7 @@ async fn run_session_loop(
         dns_failed_flows: Arc::new(AtomicU64::new(0)),
         service_health: BTreeMap::new(),
         last_health_event_ms: BTreeMap::new(),
+        recovery_events_remaining: BTreeMap::new(),
         protector,
         owner_resolver,
         event_sink,
@@ -8433,8 +9120,35 @@ async fn run_session_loop(
                             .store(state.profile.allow_ipv6 && state.network.has_ipv6, Ordering::Relaxed);
                         state.dns_cache.clear();
                         state.doh_cache.clear();
-                        state.domain_ip_cache.clear();
-                        state.desync_cache.clear();
+                        if !tuning_only {
+                            state.domain_ip_cache.clear();
+                            state.desync_cache.clear();
+                        }
+                        let tg_cfg_changed = state.profile.nodes.iter().any(|n| {
+                            if let NodeKind::LocalCompat(new_c) = &n.kind {
+                                prev_profile
+                                    .nodes
+                                    .iter()
+                                    .find(|o| o.id == n.id)
+                                    .is_none_or(|o| match &o.kind {
+                                        NodeKind::LocalCompat(old_c) => {
+                                            new_c.telegram_cf_proxy_enabled
+                                                != old_c.telegram_cf_proxy_enabled
+                                                || new_c.telegram_cf_proxy_domains
+                                                    != old_c.telegram_cf_proxy_domains
+                                                || new_c.telegram_ws_relay_url
+                                                    != old_c.telegram_ws_relay_url
+                                                || new_c.telegram_dc_ips != old_c.telegram_dc_ips
+                                        }
+                                        _ => true,
+                                    })
+                            } else {
+                                false
+                            }
+                        });
+                        if tg_cfg_changed {
+                            state.tg_ws_cache.clear();
+                        }
                         state.proxy_pool_caches.lock().clear();
                         state.gfe_cache.pool_caches.lock().clear();
 
@@ -8551,9 +9265,10 @@ async fn run_session_loop(
                             || state.profile.rule_precedence != prev_profile.rule_precedence
                             || (!tuning_only && state.profile.domain_profiles != prev_profile.domain_profiles)
                             || state.profile.smart_dns_catalog != prev_profile.smart_dns_catalog;
-                        if global_tightened || !changed_nodes.is_empty() {
+                        if global_tightened || !changed_nodes.is_empty() || tuning_only {
                             state.service_health.clear();
                             state.last_health_event_ms.clear();
+                            state.recovery_events_remaining.clear();
                         }
 
                         let changed_apps: HashSet<String> = state
@@ -8727,16 +9442,25 @@ async fn run_session_loop(
                             state.cancelled_flows = state.cancelled_flows.saturating_add(1);
                         }
                         let now = state.clock.now_ms();
-                        let (bh, bh_health) = state.route_engine.record_flow_transfer_with_health(&FlowTransferStats {
-                            node_id: &node_id,
-                            session_id,
-                            net_gen,
-                            policy_ver,
-                            up_bytes,
-                            down_bytes,
-                            is_one_way,
-                            now_ms: now,
+                        let skip_blackhole = failure.is_some_and(|f| {
+                            f.is_neutral_to_node() || f.requires_user_fix()
                         });
+                        let (bh, bh_health) = if skip_blackhole {
+                            (false, None)
+                        } else {
+                            state
+                                .route_engine
+                                .record_flow_transfer_with_health(&FlowTransferStats {
+                                    node_id: &node_id,
+                                    session_id,
+                                    net_gen,
+                                    policy_ver,
+                                    up_bytes,
+                                    down_bytes,
+                                    is_one_way,
+                                    now_ms: now,
+                                })
+                        };
                         if let Some(new_health) = bh_health {
                             state.emit_event(EngineEventKind::NodeHealthChanged {
                                 node_id: node_id.clone(),
@@ -8810,25 +9534,53 @@ async fn run_session_loop(
                             used_fallback,
                             failure,
                         );
-                        // Notify on recovery immediately, and throttle threshold/stall/reserve signals per role.
+                        // Notify on recovery immediately (both transfers for 2-transfer confirmation),
+                        // and throttle threshold/stall/reserve signals per role (skip .voice for TLS triggers).
                         let now = state.clock.now_ms();
                         let last_emit = state.last_health_event_ms.get(service_category).copied();
-                        if state.service_health.get(service_category).is_some_and(|h| {
-                            should_emit_service_health_event(
-                                previous,
-                                h,
-                                midstream_stall,
-                                used_fallback,
-                                down_bytes,
-                                failure_present,
-                                last_emit,
-                                now,
-                            )
-                        }) {
-                            state
-                                .last_health_event_ms
-                                .insert(service_category.to_string(), now);
-                            state.emit_event(EngineEventKind::ServiceHealthChanged);
+                        let is_voice_role = service_category.ends_with(".voice");
+                        if !is_voice_role {
+                            let is_clean_ok = !failure_present
+                                && !midstream_stall
+                                && !used_fallback
+                                && down_bytes > 0;
+                            let base_emit = state.service_health.get(service_category).is_some_and(|h| {
+                                should_emit_service_health_event(
+                                    previous,
+                                    h,
+                                    midstream_stall,
+                                    used_fallback,
+                                    down_bytes,
+                                    failure_present,
+                                    last_emit,
+                                    now,
+                                )
+                            });
+                            let recovery_emit = is_clean_ok
+                                && state
+                                    .recovery_events_remaining
+                                    .get(service_category)
+                                    .is_some_and(|&rem| rem > 0);
+                            if base_emit && (failure_present || midstream_stall) {
+                                state
+                                    .recovery_events_remaining
+                                    .insert(service_category.to_string(), 2);
+                            } else if recovery_emit {
+                                if let Some(rem) =
+                                    state.recovery_events_remaining.get_mut(service_category)
+                                {
+                                    *rem = rem.saturating_sub(1);
+                                    if *rem == 0 {
+                                        state.recovery_events_remaining.remove(service_category);
+                                    }
+                                }
+                            }
+                            if base_emit || recovery_emit {
+                                state
+                                    .last_health_event_ms
+                                    .insert(service_category.to_string(), now);
+                                state.emit_event(EngineEventKind::ServiceHealthChanged);
+                            }
                         }
                     }
                     TelemetryMsg::UdpNatClosed(key) => {
@@ -8846,6 +9598,16 @@ async fn run_session_loop(
 
                             if parsed.proto == L4Proto::Udp && parsed.src_port == 53 {
                                 let now = state.clock.now_ms();
+                                let dns_payload =
+                                    &packet[parsed.payload_offset..parsed.total_len];
+                                if let Some((_, qname, _)) = parse_dns_question(dns_payload) {
+                                    if state.profile.lan_policy == LanPolicy::Block
+                                        && has_dns_rebinding_answer(dns_payload, &qname)
+                                    {
+                                        continue;
+                                    }
+                                    state.domain_ip_cache.insert_answers(&qname, dns_payload, now);
+                                }
                                 if let Some(rewritten) = rewrite_wg_dns_reply_packet(
                                     &state.wg_dns_nat,
                                     now,
@@ -9551,6 +10313,7 @@ mod tests {
             dns_failed_flows: Arc::new(AtomicU64::new(0)),
             service_health: BTreeMap::new(),
             last_health_event_ms: BTreeMap::new(),
+            recovery_events_remaining: BTreeMap::new(),
             protector: Arc::new(bootfi_transport::NoopProtector),
             owner_resolver: Arc::new(TestOwner),
             event_sink: Arc::new(TestEventSink),
@@ -10066,6 +10829,7 @@ mod tests {
             addr,
             None,
             Some("youtube".into()),
+            None,
             true,
             QualityProfile::Video,
             Duration::from_secs(1),
@@ -10495,5 +11259,82 @@ mod tests {
         let clean = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 67, 0, 1)), 8443);
         failover.cf.record_success(Some(blocked), clean);
         assert_eq!(failover.cf.cached_for_blocked(Some(blocked)), vec![clean]);
+    }
+
+    #[tokio::test]
+    async fn whatsapp_noise_bypasses_oob_ttl_and_mss_clamping(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let mut wa_frame = b"WA\x06\x03\x00\x00\x24\x12\x22\x0a\x20".to_vec();
+        wa_frame.extend_from_slice(&[0x7au8; 32]);
+        let expected = wa_frame.clone();
+        let (_up_tx, up_rx) = mpsc::channel(4);
+        let (down_tx, mut down_rx) = mpsc::channel(4);
+        let (tel_tx, mut tel_rx) = mpsc::channel(4);
+        let compat = LocalCompatProfile {
+            desync_mode: TcpDesyncMode::Ttl3DisorderOob,
+            tcp_mss: Some(88),
+            fake_ttl: 3,
+            ..LocalCompatProfile::default()
+        };
+        let client = continue_local_compat_tcp_with_initial(
+            NodeConfig {
+                kind: NodeKind::LocalCompat(compat.clone()),
+                ..NodeConfig::direct_default()
+            },
+            compat,
+            IpFamily::V4,
+            addr,
+            Some("com.whatsapp".into()),
+            Some("whatsapp".into()),
+            Some("g.whatsapp.net".into()),
+            false,
+            QualityProfile::Voice,
+            Duration::from_secs(1),
+            Instant::now(),
+            wa_frame.len() as u64,
+            false,
+            wa_frame,
+            &[],
+            Arc::new(NoopProtector),
+            Arc::default(),
+            Arc::default(),
+            Arc::default(),
+            up_rx,
+            down_tx,
+            Arc::default(),
+            tel_tx,
+            1,
+            1,
+            1,
+        );
+        let server = async {
+            let (mut stream, _) = listener.accept().await?;
+            let mut got = vec![0u8; expected.len()];
+            stream.read_exact(&mut got).await?;
+            assert_eq!(got, expected);
+            let mut resp = vec![0x00, 0x00, 0x40, 0x1a, 0x3e];
+            resp.resize(3 + 0x40, 0x33);
+            stream.write_all(&resp).await?;
+            stream.shutdown().await?;
+            Ok::<(), std::io::Error>(())
+        };
+        let ((), srv_res) = tokio::join!(client, server);
+        srv_res?;
+        let chunk = down_rx
+            .recv()
+            .await
+            .ok_or("expected Noise ServerHello response")?;
+        assert_eq!(&chunk[..4], &[0x00, 0x00, 0x40, 0x1a]);
+        let mut saw_direct = false;
+        while let Ok(msg) = tel_rx.try_recv() {
+            if let TelemetryMsg::ServiceHealthUpdate { strategy_name, .. } = msg {
+                assert_eq!(strategy_name.as_deref(), Some("direct"));
+                saw_direct = true;
+            }
+        }
+        assert!(saw_direct, "expected whatsapp direct health telemetry");
+        Ok(())
     }
 }

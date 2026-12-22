@@ -23,6 +23,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -42,6 +43,7 @@ import androidx.compose.material.icons.outlined.Download
 import androidx.compose.material.icons.outlined.Language
 import androidx.compose.material.icons.outlined.Lock
 import androidx.compose.material.icons.outlined.MonitorHeart
+import androidx.compose.material.icons.outlined.Notifications
 import androidx.compose.material.icons.outlined.Palette
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Share
@@ -55,6 +57,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.VerticalDivider
@@ -73,6 +76,7 @@ import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import org.bootfi.android.BuildConfig
 import org.bootfi.android.R
@@ -80,6 +84,7 @@ import org.bootfi.android.data.AppLanguage
 import org.bootfi.android.data.BootfiDefaultPresets
 import org.bootfi.android.data.BootfiErrorTranslator
 import org.bootfi.android.data.BootfiJson
+import org.bootfi.android.data.BootfiProjectInfo
 import org.bootfi.android.data.ImportApplyMode
 import org.bootfi.android.data.ReleaseNotesFormatter
 import org.bootfi.android.data.UpdateStatus
@@ -103,7 +108,10 @@ import org.bootfi.android.ui.MainUiState
 import org.bootfi.android.ui.RollbackAttemptResult
 import org.bootfi.android.ui.components.BootfiLogo
 import org.bootfi.android.ui.components.DiagnosticsSkeleton
+import org.bootfi.android.ui.components.DpiLabSection
 import org.bootfi.android.ui.components.InlineStatusTag
+import org.bootfi.android.ui.components.LogWaterfallCanvas
+import org.bootfi.android.ui.components.MotionDensity
 import org.bootfi.android.ui.components.QuietAlertStrip
 import org.bootfi.android.ui.components.QuietChip
 import org.bootfi.android.ui.components.QuietEmptyState
@@ -115,6 +123,7 @@ import org.bootfi.android.ui.components.SemanticTone
 import org.bootfi.android.ui.components.SkeletonBlock
 import org.bootfi.android.ui.components.StatusDot
 import org.bootfi.android.ui.components.ToastTone
+import org.bootfi.android.ui.components.UpdateShaMatrixCanvas
 import org.bootfi.android.ui.theme.BootfiContrastSolver
 import org.bootfi.android.ui.theme.BootfiMonoStyle
 import org.bootfi.android.ui.theme.BootfiThemeMode
@@ -204,6 +213,16 @@ fun SystemScreen(
     onNavigateApps: () -> Unit = {},
     onNavigateConnections: () -> Unit = {},
     onNavigateProtection: () -> Unit = {},
+    onOpenNotificationsCalendar: () -> Unit = {},
+    onOpenAutoTuneCenter: () -> Unit = {},
+    onSetMotionDensity: (MotionDensity) -> Unit = {},
+    onSetTelemetryManifestUrl: (String) -> Unit = {},
+    onRefreshTelemetryManifest: () -> Unit = {},
+    onRecordDpiLabSample: (String, String, Int, Int, Double, Double, Int) -> Unit = { _, _, _, _, _, _, _ -> },
+    onFlushTelemetryNow: () -> Unit = {},
+    onClearTelemetryQueue: () -> Unit = {},
+    onRefreshRecentReleases: () -> Unit = {},
+    onOpenDpiLab: () -> Unit = {},
 ) {
     val colors = LocalBootfiColors.current
     var showLanguageDialog by remember { mutableStateOf(false) }
@@ -267,6 +286,14 @@ fun SystemScreen(
                 onSetStrategyControlMode = onSetStrategyControlMode,
                 onRetuneStrategiesNow = onRetuneStrategiesNow,
                 onClearLearnedNetworks = onClearLearnedNetworks,
+                onOpenAutoTuneCenter = onOpenAutoTuneCenter,
+                onSetAllowAnonymousTelemetry = onSetAllowAnonymousTelemetry,
+                onSetTelemetryManifestUrl = onSetTelemetryManifestUrl,
+                onRefreshTelemetryManifest = onRefreshTelemetryManifest,
+                onSetTelemetryEndpointUrl = onSetTelemetryEndpointUrl,
+                onRecordDpiLabSample = onRecordDpiLabSample,
+                onFlushTelemetryNow = onFlushTelemetryNow,
+                onClearTelemetryQueue = onClearTelemetryQueue,
             )
             SystemDestination.PROFILES -> ProfilesSubSection(
                 state = state,
@@ -311,6 +338,7 @@ fun SystemScreen(
                 onNavigateApps = onNavigateApps,
                 onNavigateConnections = onNavigateConnections,
                 onNavigateProtection = onNavigateProtection,
+                onOpenDpiLab = onOpenDpiLab,
             )
             SystemDestination.UPDATES -> UpdatesSubSection(
                 state = state,
@@ -326,6 +354,7 @@ fun SystemScreen(
                 onOpenUpdateModal = onOpenUpdateModal,
                 onSetAutoCheckUpdates = onSetAutoCheckUpdates,
                 onCancelUpdate = onCancelUpdate,
+                onRefreshRecentReleases = onRefreshRecentReleases,
             )
             SystemDestination.DEV -> DeveloperSection(
                 state = state,
@@ -343,6 +372,7 @@ fun SystemScreen(
                 onPushToast = onPushToast,
                 onBuildDiagnosticsReport = onRefreshDiagnostics,
                 onPreviewRoute = onPreviewRoute,
+                onSetMotionDensity = onSetMotionDensity,
             )
         }
     }
@@ -367,6 +397,7 @@ fun SystemScreen(
                         onSelectDestination = onSelectDestination,
                         onOpenAppearance = onOpenAppearance,
                         onOpenLanguage = { showLanguageDialog = true },
+                        onOpenNotificationsCalendar = onOpenNotificationsCalendar,
                     )
                 }
                 VerticalDivider(thickness = colors.borderWidth, color = colors.border)
@@ -405,6 +436,7 @@ fun SystemScreen(
                         onSelectDestination = onSelectDestination,
                         onOpenAppearance = onOpenAppearance,
                         onOpenLanguage = { showLanguageDialog = true },
+                        onOpenNotificationsCalendar = onOpenNotificationsCalendar,
                     )
                 }
             } else {
@@ -459,6 +491,7 @@ private fun SettingsHubMenu(
     onSelectDestination: (SystemDestination) -> Unit,
     onOpenAppearance: () -> Unit,
     onOpenLanguage: () -> Unit,
+    onOpenNotificationsCalendar: () -> Unit = {},
 ) {
     val colors = LocalBootfiColors.current
     val primaryCompat = state.profile.nodes
@@ -516,8 +549,16 @@ private fun SettingsHubMenu(
             title = stringResource(R.string.settings_hub_profiles_title),
             subtitle = "${state.profile.name} · r${state.profile.revision}",
             selected = selectedDestination == SystemDestination.PROFILES,
-            showDivider = false,
+            showDivider = true,
             onClick = { onSelectDestination(SystemDestination.PROFILES) },
+        )
+        SettingsHubRow(
+            icon = Icons.Outlined.Notifications,
+            title = stringResource(R.string.v2_hub_notif_calendar),
+            subtitle = stringResource(R.string.v2_hub_notif_calendar_sub),
+            selected = false,
+            showDivider = false,
+            onClick = onOpenNotificationsCalendar,
         )
     }
 
@@ -786,6 +827,13 @@ private fun LogSubSection(
     }
 
     val diag = state.service.diagnostics
+    LogWaterfallCanvas(
+        eventCount = diag.recentEvents.size + state.qualityHistory.size,
+        blockedCount = diag.blockedFlows.toInt(),
+        reducedMotion = state.dev.reducedMotion,
+        slowMotion = state.dev.slowMotion,
+        modifier = Modifier.fillMaxWidth().height(108.dp),
+    )
     AvailabilityDiagnosticsCard(
         runningMode = state.availabilityDiagRunning,
         report = state.availabilityDiagReport,
@@ -1170,6 +1218,14 @@ private fun NetworkSubSection(
     onSetStrategyControlMode: (StrategyControlMode) -> Unit,
     onRetuneStrategiesNow: () -> Unit,
     onClearLearnedNetworks: () -> Unit,
+    onOpenAutoTuneCenter: () -> Unit = {},
+    onSetAllowAnonymousTelemetry: (Boolean) -> Unit = {},
+    onSetTelemetryManifestUrl: (String) -> Unit = {},
+    onRefreshTelemetryManifest: () -> Unit = {},
+    onSetTelemetryEndpointUrl: (String) -> Unit = {},
+    onRecordDpiLabSample: (String, String, Int, Int, Double, Double, Int) -> Unit = { _, _, _, _, _, _, _ -> },
+    onFlushTelemetryNow: () -> Unit = {},
+    onClearTelemetryQueue: () -> Unit = {},
 ) {
     val colors = LocalBootfiColors.current
     val context = LocalContext.current
@@ -1720,6 +1776,31 @@ private fun NetworkSubSection(
         ) {
             Text(stringResource(R.string.action_save))
         }
+
+        HorizontalDivider(thickness = colors.borderWidth, color = colors.border)
+
+        DpiLabSection(
+            state = state,
+            currentDesyncMode = desyncMode,
+            splitPos = tcpSplitText.toIntOrNull()?.coerceIn(1, 32) ?: 2,
+            fakeTtl = fakeTtlText.toIntOrNull()?.coerceIn(1, 12) ?: 6,
+            onSelectDesyncMode = { newMode ->
+                desyncMode = newMode
+                onUpdateLocalCompat(compatEnabled, compat.copy(desyncMode = newMode))
+            },
+            onUpdateMutator = { newSplit, newTtl ->
+                tcpSplitText = newSplit.toString()
+                fakeTtlText = newTtl.toString()
+            },
+            onOpenAutoTuneCenter = onOpenAutoTuneCenter,
+            onToggleTelemetryConsent = onSetAllowAnonymousTelemetry,
+            onSetTelemetryManifestUrl = onSetTelemetryManifestUrl,
+            onRefreshTelemetryManifest = onRefreshTelemetryManifest,
+            onSetTelemetryCustomUrl = onSetTelemetryEndpointUrl,
+            onRecordTelemetrySample = onRecordDpiLabSample,
+            onFlushTelemetryNow = onFlushTelemetryNow,
+            onClearTelemetryQueue = onClearTelemetryQueue,
+        )
     }
 }
 
@@ -2082,9 +2163,14 @@ private fun UpdatesSubSection(
     onOpenUpdateModal: () -> Unit,
     onSetAutoCheckUpdates: (Boolean) -> Unit,
     onCancelUpdate: () -> Unit,
+    onRefreshRecentReleases: () -> Unit = {},
 ) {
     val colors = LocalBootfiColors.current
     val context = LocalContext.current
+    val isRussian = LocalConfiguration.current.locales[0].language.equals("ru", ignoreCase = true)
+    var expandedTag by remember(state.recentReleases) {
+        mutableStateOf(state.recentReleases.firstOrNull()?.tag)
+    }
     val statusText = when (state.updateStatus) {
         UpdateStatus.NOT_CHECKED -> stringResource(R.string.upd_status_not_checked)
         UpdateStatus.CHECKING -> stringResource(R.string.upd_status_checking)
@@ -2114,6 +2200,13 @@ private fun UpdatesSubSection(
     } ?: stringResource(R.string.privacy_last_unknown)
 
     QuietSectionHeader(title = stringResource(R.string.adv_updates_title))
+    UpdateShaMatrixCanvas(
+        progress = state.updateProgress?.fraction ?: if (state.updateCachedApkReady) 1f else 0.25f,
+        verified = state.updateCachedApkReady,
+        reducedMotion = state.dev.reducedMotion,
+        slowMotion = state.dev.slowMotion,
+        modifier = Modifier.fillMaxWidth().height(110.dp),
+    )
     Column {
         QuietRow(
             title = stringResource(R.string.adv_current_version, BuildConfig.VERSION_NAME, BuildConfig.GITHUB_REPO),
@@ -2242,6 +2335,125 @@ private fun UpdatesSubSection(
                 style = MaterialTheme.typography.labelMedium,
                 color = if (state.updateStatus == UpdateStatus.FAILED) colors.errFg else colors.fgMuted,
             )
+        }
+    }
+
+    QuietSectionHeader(
+        title = stringResource(R.string.v2_updates_history_title),
+        showTopDivider = true,
+        trailing = {
+            TextButton(onClick = onRefreshRecentReleases, modifier = Modifier.heightIn(min = 44.dp)) {
+                Text(stringResource(R.string.v2_cal_sync_btn), color = colors.accentFg)
+            }
+        },
+    )
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        state.recentReleases.forEach { rel ->
+            val expanded = expandedTag == rel.tag
+            Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = if (rel.isCurrent) colors.accentSoft else colors.surface,
+                border = BorderStroke(
+                    colors.borderWidth,
+                    if (rel.isCurrent) colors.accentBorder else colors.border,
+                ),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(12.dp))
+                    .clickable { expandedTag = if (expanded) null else rel.tag },
+            ) {
+                Column(
+                    modifier = Modifier.padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                text = rel.tag,
+                                style = BootfiMonoStyle,
+                                fontWeight = FontWeight.Bold,
+                                color = if (rel.isCurrent) colors.accentFg else colors.fg,
+                            )
+                            InlineStatusTag(
+                                text = rel.badge(isRussian),
+                                tone = if (rel.isCurrent) SemanticTone.PROTECTED else SemanticTone.NEUTRAL,
+                                showDot = false,
+                            )
+                        }
+                        Text(rel.date, style = BootfiMonoStyle, color = colors.fgMuted)
+                    }
+                    if (expanded) {
+                        rel.notes(isRussian).forEach { line ->
+                            Text(
+                                text = "• $line",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = colors.fgMuted,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    QuietSectionHeader(title = stringResource(R.string.v2_updates_author_title), showTopDivider = true)
+    Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = colors.surface,
+        border = BorderStroke(colors.borderWidth, colors.border),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                BootfiLogo(size = 38.dp, tint = colors.fg)
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "${BootfiProjectInfo.NAME} · ${BootfiProjectInfo.AUTHOR}",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = colors.fg,
+                    )
+                    Text(
+                        text = "${BootfiProjectInfo.REPO} · ${BootfiProjectInfo.LICENSE}",
+                        style = BootfiMonoStyle,
+                        color = colors.fgMuted,
+                    )
+                }
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                OutlinedButton(
+                    onClick = { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(BootfiProjectInfo.REPO_URL))) },
+                    shape = RoundedCornerShape(999.dp),
+                    border = BorderStroke(colors.borderWidth, colors.accentBorder),
+                    modifier = Modifier.weight(1f).heightIn(min = 44.dp),
+                ) {
+                    Text(stringResource(R.string.v2_updates_repo_btn), color = colors.accentFg)
+                }
+                OutlinedButton(
+                    onClick = { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(BootfiProjectInfo.RELEASES_URL))) },
+                    shape = RoundedCornerShape(999.dp),
+                    border = BorderStroke(colors.borderWidth, colors.borderStrong),
+                    modifier = Modifier.weight(1f).heightIn(min = 44.dp),
+                ) {
+                    Text(stringResource(R.string.v2_updates_releases_btn), color = colors.fg)
+                }
+            }
         }
     }
 

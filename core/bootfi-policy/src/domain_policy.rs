@@ -1,7 +1,7 @@
 use bootfi_model::{
     AppOwner, AppRule, AppRuleKind, DecisionReason, DomainDnsPolicy, DomainProfileConfig,
-    DomainRouteAction, DomainServiceRule, DomainStrategyMethod, KillSwitchMode, ProfileConfig,
-    RulePrecedenceMode,
+    DomainRouteAction, DomainServiceRule, DomainStrategyMethod, KillSwitchMode, NodeKind,
+    ProfileConfig, ResolvedDomainStrategy, RulePrecedenceMode,
 };
 use ipnet::IpNet;
 use std::net::IpAddr;
@@ -126,16 +126,26 @@ fn is_policy_safe_domain_match(
     effective_rule: &AppRule,
     dm: &DomainMatch<'_>,
 ) -> bool {
+    let mandatory_local_only = effective_rule.kind == AppRuleKind::MandatoryNode
+        && !effective_rule.allowed_nodes.is_empty()
+        && effective_rule.allowed_nodes.iter().all(|nid| {
+            profile
+                .nodes
+                .iter()
+                .any(|n| n.enabled && n.id == *nid && matches!(n.kind, NodeKind::LocalCompat(_)))
+        });
     let needs_protected_tunnel = effective_rule.kind == AppRuleKind::MandatoryTunnel;
-    let needs_allowed_node = effective_rule.kind == AppRuleKind::MandatoryNode
+    let needs_allowed_node = (effective_rule.kind == AppRuleKind::MandatoryNode
+        && !mandatory_local_only)
         || (effective_rule.kind == AppRuleKind::MandatoryTunnel
+            && !effective_rule.allowed_nodes.is_empty())
+        || (effective_rule.kind == AppRuleKind::Auto
+            && !effective_rule.allow_direct
             && !effective_rule.allowed_nodes.is_empty());
     let forbids_direct = profile.kill_switch == KillSwitchMode::Strict
-        || matches!(
-            effective_rule.kind,
-            AppRuleKind::MandatoryTunnel | AppRuleKind::MandatoryNode
-        )
-        || !effective_rule.allow_direct;
+        || effective_rule.kind == AppRuleKind::MandatoryTunnel
+        || (effective_rule.kind == AppRuleKind::MandatoryNode && !mandatory_local_only)
+        || (!effective_rule.allow_direct && !mandatory_local_only);
 
     if !forbids_direct && !needs_protected_tunnel && !needs_allowed_node {
         return true;
@@ -230,11 +240,13 @@ pub fn resolve_precedence_for_flow<'a>(
 }
 
 /// Summarizes the effective DNS label for a `DomainMatch` for diagnostics and route preview.
-pub fn describe_domain_effective_dns(rule: &DomainServiceRule) -> String {
+pub fn describe_domain_effective_dns_with_binding(
+    rule: &DomainServiceRule,
+    binding: Option<&ResolvedDomainStrategy>,
+) -> String {
     match &rule.dns_policy {
-        DomainDnsPolicy::Auto => rule
-            .resolved_binding
-            .as_ref()
+        DomainDnsPolicy::Auto => binding
+            .or(rule.resolved_binding.as_ref())
             .and_then(|rb| rb.smart_dns_id.as_ref())
             .map(|id| format!("smart_dns:{id}"))
             .unwrap_or_else(|| "clean_doh".to_string()),
@@ -247,4 +259,8 @@ pub fn describe_domain_effective_dns(rule: &DomainServiceRule) -> String {
         DomainDnsPolicy::CustomDot { host, port, .. } => format!("dot:{host}:{port}"),
         DomainDnsPolicy::SystemTunnel => "system_tunnel".to_string(),
     }
+}
+
+pub fn describe_domain_effective_dns(rule: &DomainServiceRule) -> String {
+    describe_domain_effective_dns_with_binding(rule, rule.resolved_binding.as_ref())
 }

@@ -55,6 +55,7 @@ import org.bootfi.android.ui.MainUiState
 import org.bootfi.android.ui.PhysicalNetworkKind
 import org.bootfi.android.ui.components.BootfiLogo
 import org.bootfi.android.ui.components.InlineStatusTag
+import org.bootfi.android.ui.components.OnboardingSceneCanvas
 import org.bootfi.android.ui.components.QuietAlertStrip
 import org.bootfi.android.ui.components.QuietRow
 import org.bootfi.android.ui.components.QuietSectionHeader
@@ -159,6 +160,13 @@ fun OnboardingScreen(
                 )
             }
         }
+
+        OnboardingSceneCanvas(
+            step = step,
+            reducedMotion = state.dev.reducedMotion,
+            slowMotion = state.dev.slowMotion,
+            modifier = Modifier.fillMaxWidth().height(126.dp),
+        )
 
         when (step) {
             // Step 1: Out-of-the-box Base Pack only + explanation for Social & AI packs

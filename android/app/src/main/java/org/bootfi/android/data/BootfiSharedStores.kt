@@ -5,8 +5,8 @@ import org.bootfi.android.BuildConfig
 
 /**
  * Process-wide singleton provider so `MainViewModel` and `BootfiVpnService` share one
- * synchronized instance of `ProfileRepository`, `NetworkKnowledgeStore`, and `QualityHistoryStore`
- * instead of diverging via separate in-memory caches (`BUG-023`).
+ * synchronized instance of `ProfileRepository`, `NetworkKnowledgeStore`, `QualityHistoryStore`,
+ * `TelemetryManifestResolver`, and `TelemetryCollector` instead of diverging via separate caches.
  */
 object BootfiSharedStores {
     @Volatile
@@ -17,6 +17,9 @@ object BootfiSharedStores {
 
     @Volatile
     private var historyInstance: QualityHistoryStore? = null
+
+    @Volatile
+    private var telemetryManifestInstance: TelemetryManifestResolver? = null
 
     @Volatile
     private var telemetryInstance: TelemetryCollector? = null
@@ -42,12 +45,23 @@ object BootfiSharedStores {
             }
         }
 
+    fun telemetryManifestResolver(context: Context): TelemetryManifestResolver =
+        telemetryManifestInstance ?: synchronized(this) {
+            telemetryManifestInstance ?: TelemetryManifestResolver(
+                storage = profileRepository(context).exposeStorage(),
+                defaultManifestUrl = BuildConfig.TELEMETRY_MANIFEST_URL,
+            ).also {
+                telemetryManifestInstance = it
+            }
+        }
+
     fun telemetryCollector(context: Context): TelemetryCollector =
         telemetryInstance ?: synchronized(this) {
             telemetryInstance ?: TelemetryCollector(
                 storage = profileRepository(context).exposeStorage(),
                 appVersion = BuildConfig.VERSION_NAME,
                 defaultEndpointUrl = BuildConfig.TELEMETRY_ENDPOINT,
+                manifestResolver = telemetryManifestResolver(context),
             ).also {
                 telemetryInstance = it
             }

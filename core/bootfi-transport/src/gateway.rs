@@ -29,7 +29,20 @@ struct Details {
     heartbeat_interval: u32,
 }
 
-async fn exchange<S: AsyncRead + AsyncWrite + Unpin>(io: &mut S) -> Result<u16, TransportError> {
+struct NonUpgradeResponse {
+    status: u16,
+    retry_after: Option<String>,
+    cf_challenge: bool,
+}
+
+enum ExchangeOutcome {
+    HelloOk,
+    Http(NonUpgradeResponse),
+}
+
+async fn exchange<S: AsyncRead + AsyncWrite + Unpin>(
+    io: &mut S,
+) -> Result<ExchangeOutcome, TransportError> {
     let key = base64::engine::general_purpose::STANDARD.encode(rand::random::<[u8; 16]>());
     let req=format!("GET /?v=10&encoding=json HTTP/1.1\r\nHost: {HOST}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: {key}\r\n\r\n");
     io.write_all(req.as_bytes()).await?;
@@ -52,35 +65,66 @@ async fn exchange<S: AsyncRead + AsyncWrite + Unpin>(io: &mut S) -> Result<u16, 
         .and_then(|s| s.parse::<u16>().ok())
         .ok_or_else(bad)?;
     if status != 101 {
-        return Ok(status);
+        let mut retry_after = None;
+        let mut cf_challenge = false;
+        for line in header.lines().skip(1) {
+            let Some((k, v)) = line.split_once(':') else {
+                continue;
+            };
+            let k_lower = k.trim().to_ascii_lowercase();
+            let val = v.trim();
+            if k_lower == "retry-after" && !val.is_empty() {
+                retry_after = Some(val.to_string());
+            } else if k_lower == "cf-mitigated" && val.eq_ignore_ascii_case("challenge") {
+                cf_challenge = true;
+            }
+        }
+        return Ok(ExchangeOutcome::Http(NonUpgradeResponse {
+            status,
+            retry_after,
+            cf_challenge,
+        }));
     }
     if !verify_ws_upgrade_headers(header, &compute_ws_accept_key(&key)) {
         return Err(bad());
     }
     let mut msg = Vec::new();
-    for idx in 0..8 {
+    let mut data_frames = 0usize;
+    for _ in 0..16 {
         let op = io.read_u8().await?;
-        if op & 0x7f != u8::from(idx == 0) {
-            return Err(bad());
-        }
+        let opcode = op & 0x0f;
+        let fin = (op & 0x80) != 0;
         let size = match io.read_u8().await? {
             126 => usize::from(io.read_u16().await?),
             n @ 0..=125 => usize::from(n),
             _ => return Err(bad()),
         };
+        // Skip RFC 6455 Ping (0x09) and Pong (0x0a) control frames between/before Hello.
+        if opcode == 0x09 || opcode == 0x0a {
+            if size > 125 || !fin {
+                return Err(bad());
+            }
+            let mut ctrl = vec![0u8; size];
+            io.read_exact(&mut ctrl).await?;
+            continue;
+        }
+        if opcode != u8::from(data_frames == 0) {
+            return Err(bad());
+        }
+        data_frames += 1;
         let offset = msg.len();
         if offset + size > 4096 {
             return Err(bad());
         }
         msg.resize(offset + size, 0);
         io.read_exact(&mut msg[offset..]).await?;
-        if op & 128 != 0 {
+        if fin {
             let hello: Hello = serde_json::from_slice(&msg).map_err(|_| bad())?;
             if hello.op != 10 || hello.d.heartbeat_interval == 0 {
                 return Err(bad());
             }
             // End the diagnostic socket before Identify. No account token is needed.
-            return Ok(101);
+            return Ok(ExchangeOutcome::HelloOk);
         }
     }
     Err(bad())
@@ -90,26 +134,39 @@ pub(crate) async fn probe<S: AsyncRead + AsyncWrite + Unpin>(
     io: &mut S,
     limit: Duration,
 ) -> L7ProbeOutcome {
-    let (http_status, root_cause, detail) = match tokio::time::timeout(limit, exchange(io)).await {
-        Ok(Ok(101)) => (Some(101), BlockRootCause::None, "Gateway Hello".into()),
-        Ok(Ok(code)) => (
-            Some(code),
-            if code >= 500 || matches!(code, 401 | 403 | 429) {
-                BlockRootCause::ServiceOutage
-            } else {
-                BlockRootCause::PathDpiTls
-            },
-            format!("Gateway HTTP {code}"),
-        ),
-        Ok(Err(error)) => (None, BlockRootCause::PathDpiTls, error.to_string()),
-        Err(_) => (
-            None,
-            BlockRootCause::PathDpiTls,
-            "Gateway Hello timeout".into(),
-        ),
-    };
+    let (http_status, retry_after, root_cause, detail) =
+        match tokio::time::timeout(limit, exchange(io)).await {
+            Ok(Ok(ExchangeOutcome::HelloOk)) => (
+                Some(101),
+                None,
+                BlockRootCause::None,
+                "Gateway Hello".into(),
+            ),
+            Ok(Ok(ExchangeOutcome::Http(resp))) => {
+                let rc = match resp.status {
+                    429 => BlockRootCause::ServiceRateLimited,
+                    500..=599 => BlockRootCause::ServiceOutage,
+                    403 if resp.cf_challenge => BlockRootCause::ServiceWafChallenge,
+                    401 | 403 => BlockRootCause::ServiceAccessDenied,
+                    _ => BlockRootCause::PathDpiTls,
+                };
+                (
+                    Some(resp.status),
+                    resp.retry_after,
+                    rc,
+                    format!("Gateway HTTP {}", resp.status),
+                )
+            }
+            Ok(Err(error)) => (None, None, BlockRootCause::PathDpiTls, error.to_string()),
+            Err(_) => (
+                None,
+                None,
+                BlockRootCause::PathDpiTls,
+                "Gateway Hello timeout".into(),
+            ),
+        };
     L7ProbeOutcome {
-        retry_after: None,
+        retry_after,
         ok: http_status == Some(101),
         http_status,
         root_cause,

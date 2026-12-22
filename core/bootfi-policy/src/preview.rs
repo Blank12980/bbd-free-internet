@@ -1,12 +1,12 @@
 use crate::{
-    describe_domain_effective_dns, evaluate_policy, resolve_precedence_for_flow, FlowContext,
-    PolicyDecision, PrecedenceWinner, RouteEngine, RouteQuery,
+    describe_domain_effective_dns_with_binding, evaluate_policy, resolve_precedence_for_flow,
+    FlowContext, PolicyDecision, PrecedenceWinner, RouteEngine, RouteQuery,
 };
 use bootfi_model::{
-    AppOwner, DecisionAction, DecisionReason, DnsConfig, DomainRouteAction, FlowKey, IpFamily,
-    NetworkState, NodeHealthState, PolicyVersion, PreviewDestinationKind, PreviewOwnerKind,
-    PreviewRouteRequest, PreviewRouteResponse, PreviewScopeStatus, ProfileConfig, ScopeConfig,
-    SUPPORTED_PREVIEW_SCHEMA_VERSION,
+    AppOwner, CaptivePortalPolicy, DecisionAction, DecisionReason, DnsConfig, DomainRouteAction,
+    FlowKey, IpFamily, NetworkState, NodeHealthState, NodeKind, PolicyVersion,
+    PreviewDestinationKind, PreviewOwnerKind, PreviewRouteRequest, PreviewRouteResponse,
+    PreviewScopeStatus, ProfileConfig, ScopeConfig, SUPPORTED_PREVIEW_SCHEMA_VERSION,
 };
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
@@ -267,11 +267,16 @@ pub fn preview_route_with_engine(
         }
     }
 
-    if let Some(ref domain) = req.domain {
+    let captive_bypass_active = network.captive_portal
+        && matches!(
+            profile.captive_portal_policy,
+            CaptivePortalPolicy::TemporaryBypass { expires_at_ms } if req.now_ms < expires_at_ms
+        );
+    if let Some(domain) = req.domain.as_ref().filter(|_| !captive_bypass_active) {
         let winner = resolve_precedence_for_flow(profile, &owner, Some(domain), flow.dst_ip);
         match winner {
             PrecedenceWinner::DomainProfile(dm) => {
-                let eff_dns = describe_domain_effective_dns(dm.rule);
+                let eff_dns = describe_domain_effective_dns_with_binding(dm.rule, dm.binding);
                 let target_node_id: Option<String> = match &dm.rule.action {
                     DomainRouteAction::Node { node_id } => Some(node_id.clone()),
                     DomainRouteAction::Auto => dm.binding.and_then(|rb| rb.proxy_node_id.clone()),
@@ -502,13 +507,18 @@ fn preview_from_policy(
             if private_dns_conflict {
                 limitations.push("private_dns_conflict".to_string());
             }
+            let only_l3_wg = candidates.len() == 1
+                && profile.nodes.iter().any(|n| {
+                    n.id == candidates[0]
+                        && matches!(n.kind, NodeKind::WireGuard(_) | NodeKind::Warp(_))
+                });
             let sel = route_engine.select_route_readonly(&RouteQuery {
                 candidates: &candidates,
                 proto: flow.proto,
                 requested_family: fam,
                 quality,
                 auto_routing: profile.auto_routing,
-                allow_v6_to_v4_fallback: true,
+                allow_v6_to_v4_fallback: !(fam == IpFamily::V6 && only_l3_wg),
                 now_ms,
             });
             match sel.action {

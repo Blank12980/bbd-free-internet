@@ -34,13 +34,29 @@ data class AccentPreset(
 )
 
 val BootfiAccentPresets: List<AccentPreset> = listOf(
-    AccentPreset(id = "mono", hex = "#71717A", isMono = true),
+    AccentPreset(id = "indigo", hex = "#6366F1"),
     AccentPreset(id = "ocean", hex = "#2563EB"),
+    AccentPreset(id = "teal", hex = "#0D9488"),
     AccentPreset(id = "emerald", hex = "#10B981"),
     AccentPreset(id = "amber", hex = "#D97706"),
-    AccentPreset(id = "indigo", hex = "#6366F1"),
     AccentPreset(id = "crimson", hex = "#DC2626"),
-    AccentPreset(id = "teal", hex = "#0D9488"),
+    AccentPreset(id = "mono", hex = "#71717A", isMono = true),
+)
+
+data class MonetSurfaces(
+    val surface: Int,
+    val lowest: Int,
+    val low: Int,
+    val container: Int,
+    val high: Int,
+    val highest: Int,
+    val outline: Int,
+    val outlineVariant: Int,
+    val secondaryContainer: Int,
+    val onSecondaryContainer: Int,
+    val tertiary: Int,
+    val tertiaryContainer: Int,
+    val onTertiaryContainer: Int,
 )
 
 data class SolvedAccentTokens(
@@ -49,11 +65,13 @@ data class SolvedAccentTokens(
     val accentFgArgb: Int,
     val accentSoftArgb: Int,
     val accentBorderArgb: Int,
+    val monet: MonetSurfaces = BootfiContrastSolver.buildMonetSurfaces(BootfiThemeMode.DARK, DEFAULT_ACCENT_HEX),
 )
 
 /**
- * Pure JVM WCAG relative-luminance contrast solver matching `dev/design/shared/bootfi-theme.js`.
- * Guarantees >= 4.5:1 AA on normal themes and >= 7.0:1 AAA on high-contrast themes.
+ * Pure JVM Material 3 Monet tonal surface generator and WCAG relative-luminance contrast solver.
+ * Guarantees >= 4.5:1 AA on normal themes and >= 7.0:1 AAA on high-contrast themes across
+ * `bg`, `surface`, `surfaceHigh`, and `accentSoft` (`primaryContainer`).
  */
 object BootfiContrastSolver {
     fun normalizeHex(raw: String?): String {
@@ -105,16 +123,16 @@ object BootfiContrastSolver {
     }
 
     fun baseBgArgb(mode: BootfiThemeMode): Int = when (mode.resolve(systemIsDark = false)) {
-        BootfiThemeMode.SYSTEM, BootfiThemeMode.LIGHT -> 0xFFFFFFFF.toInt()
+        BootfiThemeMode.SYSTEM, BootfiThemeMode.LIGHT -> 0xFFFAF9FD.toInt()
         BootfiThemeMode.LIGHT_HIGH_CONTRAST -> 0xFFFFFFFF.toInt()
-        BootfiThemeMode.DARK -> 0xFF0E1013.toInt()
+        BootfiThemeMode.DARK -> 0xFF101218.toInt()
         BootfiThemeMode.DARK_HIGH_CONTRAST -> 0xFF000000.toInt()
     }
 
     fun baseSurfaceArgb(mode: BootfiThemeMode): Int = when (mode.resolve(systemIsDark = false)) {
-        BootfiThemeMode.SYSTEM, BootfiThemeMode.LIGHT -> 0xFFF6F7F9.toInt()
+        BootfiThemeMode.SYSTEM, BootfiThemeMode.LIGHT -> 0xFFF3F2F8.toInt()
         BootfiThemeMode.LIGHT_HIGH_CONTRAST -> 0xFFFFFFFF.toInt()
-        BootfiThemeMode.DARK -> 0xFF15181D.toInt()
+        BootfiThemeMode.DARK -> 0xFF171921.toInt()
         BootfiThemeMode.DARK_HIGH_CONTRAST -> 0xFF000000.toInt()
     }
 
@@ -172,6 +190,78 @@ object BootfiContrastSolver {
         return (0xFF shl 24) or (ri shl 16) or (gi shl 8) or bi
     }
 
+    fun buildMonetSurfaces(mode: BootfiThemeMode, rawHex: String): MonetSurfaces {
+        val resolvedMode = mode.resolve(systemIsDark = false)
+        val hex = normalizeHex(rawHex)
+        val (hue, sat, _) = argbToHsl(hexToArgb(hex))
+        val isMono = sat < 8.0 || hex == "#71717A"
+        val hSeed = if (isMono) 240.0 else hue
+        val neutralS = if (isMono) 0.0 else if (resolvedMode.isDark) 10.0 else 12.0
+
+        return when {
+            resolvedMode == BootfiThemeMode.LIGHT_HIGH_CONTRAST -> MonetSurfaces(
+                surface = 0xFFFFFFFF.toInt(),
+                lowest = 0xFFFFFFFF.toInt(),
+                low = 0xFFFFFFFF.toInt(),
+                container = 0xFFFFFFFF.toInt(),
+                high = 0xFFFFFFFF.toInt(),
+                highest = 0xFFFFFFFF.toInt(),
+                outline = 0xFF000000.toInt(),
+                outlineVariant = 0xFF000000.toInt(),
+                secondaryContainer = 0xFFFFFFFF.toInt(),
+                onSecondaryContainer = 0xFF000000.toInt(),
+                tertiary = 0xFF004E64.toInt(),
+                tertiaryContainer = 0xFFFFFFFF.toInt(),
+                onTertiaryContainer = 0xFF004E64.toInt(),
+            )
+            resolvedMode == BootfiThemeMode.DARK_HIGH_CONTRAST -> MonetSurfaces(
+                surface = 0xFF000000.toInt(),
+                lowest = 0xFF000000.toInt(),
+                low = 0xFF000000.toInt(),
+                container = 0xFF000000.toInt(),
+                high = 0xFF000000.toInt(),
+                highest = 0xFF0A0A0C.toInt(),
+                outline = 0xFFFFFFFF.toInt(),
+                outlineVariant = 0xFFE4E4E7.toInt(),
+                secondaryContainer = 0xFF000000.toInt(),
+                onSecondaryContainer = 0xFFFFFFFF.toInt(),
+                tertiary = 0xFF5EEAFF.toInt(),
+                tertiaryContainer = 0xFF000000.toInt(),
+                onTertiaryContainer = 0xFF5EEAFF.toInt(),
+            )
+            resolvedMode.isDark -> MonetSurfaces(
+                surface = hslToArgb(hSeed, neutralS, 7.0),
+                lowest = hslToArgb(hSeed, neutralS, 5.0),
+                low = hslToArgb(hSeed, neutralS, 10.0),
+                container = hslToArgb(hSeed, neutralS, 12.5),
+                high = hslToArgb(hSeed, neutralS, 15.5),
+                highest = hslToArgb(hSeed, neutralS, 19.5),
+                outline = hslToArgb(hSeed, max(6.0, neutralS - 2.0), 54.0),
+                outlineVariant = hslToArgb(hSeed, max(5.0, neutralS - 2.0), 24.0),
+                secondaryContainer = hslToArgb(hSeed, if (isMono) 0.0 else 28.0, 22.0),
+                onSecondaryContainer = hslToArgb(hSeed, if (isMono) 0.0 else 35.0, 90.0),
+                tertiary = hslToArgb((hSeed + 48.0) % 360.0, if (isMono) 0.0 else 62.0, 74.0),
+                tertiaryContainer = hslToArgb((hSeed + 48.0) % 360.0, if (isMono) 0.0 else 38.0, 20.0),
+                onTertiaryContainer = hslToArgb((hSeed + 48.0) % 360.0, if (isMono) 0.0 else 58.0, 88.0),
+            )
+            else -> MonetSurfaces(
+                surface = hslToArgb(hSeed, neutralS + 8.0, 98.0),
+                lowest = 0xFFFFFFFF.toInt(),
+                low = hslToArgb(hSeed, neutralS + 10.0, 96.0),
+                container = hslToArgb(hSeed, neutralS + 10.0, 93.5),
+                high = hslToArgb(hSeed, neutralS + 10.0, 90.5),
+                highest = hslToArgb(hSeed, neutralS + 10.0, 87.5),
+                outline = hslToArgb(hSeed, max(4.0, neutralS), 47.0),
+                outlineVariant = hslToArgb(hSeed, max(6.0, neutralS), 80.0),
+                secondaryContainer = hslToArgb(hSeed, if (isMono) 0.0 else 36.0, 90.0),
+                onSecondaryContainer = hslToArgb(hSeed, if (isMono) 0.0 else 40.0, 18.0),
+                tertiary = hslToArgb((hSeed + 48.0) % 360.0, if (isMono) 0.0 else 58.0, 34.0),
+                tertiaryContainer = hslToArgb((hSeed + 48.0) % 360.0, if (isMono) 0.0 else 55.0, 91.0),
+                onTertiaryContainer = hslToArgb((hSeed + 48.0) % 360.0, if (isMono) 0.0 else 62.0, 16.0),
+            )
+        }
+    }
+
     fun solveAccentTokens(mode: BootfiThemeMode, rawHex: String): SolvedAccentTokens {
         val resolvedMode = mode.resolve(systemIsDark = false)
         val isDark = resolvedMode.isDark
@@ -182,15 +272,17 @@ object BootfiContrastSolver {
         val hex = normalizeHex(rawHex)
         val argb = hexToArgb(hex)
         val (hue, sat, lit) = argbToHsl(argb)
+        val monet = buildMonetSurfaces(resolvedMode, hex)
 
         if (sat < 8.0 || hex == "#71717A") {
             return when (resolvedMode) {
                 BootfiThemeMode.SYSTEM, BootfiThemeMode.LIGHT -> SolvedAccentTokens(
-                    accentArgb = 0xFF18181B.toInt(),
+                    accentArgb = 0xFF1E2028.toInt(),
                     onAccentArgb = 0xFFFFFFFF.toInt(),
-                    accentFgArgb = 0xFF18181B.toInt(),
-                    accentSoftArgb = 0xFFF1F3F5.toInt(),
-                    accentBorderArgb = 0xFF18181B.toInt(),
+                    accentFgArgb = 0xFF1E2028.toInt(),
+                    accentSoftArgb = 0xFFE4E6EE.toInt(),
+                    accentBorderArgb = 0xFF1E2028.toInt(),
+                    monet = monet,
                 )
                 BootfiThemeMode.LIGHT_HIGH_CONTRAST -> SolvedAccentTokens(
                     accentArgb = 0xFF000000.toInt(),
@@ -198,13 +290,15 @@ object BootfiContrastSolver {
                     accentFgArgb = 0xFF000000.toInt(),
                     accentSoftArgb = 0xFFFFFFFF.toInt(),
                     accentBorderArgb = 0xFF000000.toInt(),
+                    monet = monet,
                 )
                 BootfiThemeMode.DARK -> SolvedAccentTokens(
-                    accentArgb = 0xFFF4F4F5.toInt(),
-                    onAccentArgb = 0xFF0E1013.toInt(),
-                    accentFgArgb = 0xFFF4F4F5.toInt(),
-                    accentSoftArgb = 0xFF22262E.toInt(),
-                    accentBorderArgb = 0xFFF4F4F5.toInt(),
+                    accentArgb = 0xFFE6E8F0.toInt(),
+                    onAccentArgb = 0xFF11131A.toInt(),
+                    accentFgArgb = 0xFFE6E8F0.toInt(),
+                    accentSoftArgb = 0xFF282C38.toInt(),
+                    accentBorderArgb = 0xFFE6E8F0.toInt(),
+                    monet = monet,
                 )
                 BootfiThemeMode.DARK_HIGH_CONTRAST -> SolvedAccentTokens(
                     accentArgb = 0xFFFFFFFF.toInt(),
@@ -212,35 +306,57 @@ object BootfiContrastSolver {
                     accentFgArgb = 0xFFFFFFFF.toInt(),
                     accentSoftArgb = 0xFF000000.toInt(),
                     accentBorderArgb = 0xFFFFFFFF.toInt(),
+                    monet = monet,
                 )
             }
         }
 
-        // 1. Solve accentFg (readable accent text & icons against bg and surface)
+        // Compute primaryContainer (soft) BEFORE solving accentFg so accentFg clears ALL 5 surfaces.
+        val soft = if (isHc) {
+            bg
+        } else if (isDark) {
+            hslToArgb(hue, min(48.0, sat), 21.0)
+        } else {
+            hslToArgb(hue, min(68.0, sat), 91.0)
+        }
+
+        // 1. Solve accentFg against baseBg, baseSurface, monet.surface, monet.high, AND soft.
         var accentFg = argb
         var lFg = lit
-        var sFg = max(sat, if (isHc) 78.0 else 60.0)
-        for (i in 0 until 90) {
+        var sFg = max(sat, if (isHc) 78.0 else 65.0)
+        for (i in 0 until 110) {
             val cand = hslToArgb(hue, sFg, lFg)
-            if (contrastRatio(cand, bg) >= minRatio && contrastRatio(cand, surface) >= minRatio) {
+            if (
+                contrastRatio(cand, bg) >= minRatio &&
+                contrastRatio(cand, surface) >= minRatio &&
+                contrastRatio(cand, monet.surface) >= minRatio &&
+                contrastRatio(cand, monet.high) >= minRatio &&
+                contrastRatio(cand, soft) >= minRatio
+            ) {
                 accentFg = cand
                 break
             }
-            lFg = if (isDark) min(98.0, lFg + 1.5) else max(8.0, lFg - 1.5)
-            if (i > 45 && isHc) sFg = max(20.0, sFg - 1.5)
+            lFg = if (isDark) min(98.0, lFg + 1.4) else max(6.0, lFg - 1.4)
+            if (i > 48 && isHc) sFg = max(20.0, sFg - 1.5)
             accentFg = cand
         }
-        if (contrastRatio(accentFg, bg) < minRatio || contrastRatio(accentFg, surface) < minRatio) {
+        if (
+            contrastRatio(accentFg, bg) < minRatio ||
+            contrastRatio(accentFg, surface) < minRatio ||
+            contrastRatio(accentFg, monet.surface) < minRatio ||
+            contrastRatio(accentFg, monet.high) < minRatio ||
+            contrastRatio(accentFg, soft) < minRatio
+        ) {
             accentFg = if (isDark) 0xFFFFFFFF.toInt() else 0xFF000000.toInt()
         }
 
         // 2. Solve accentFill + onAccent (primary buttons & switches)
         var accentFill: Int
         var onAccent: Int
-        val sFill = max(sat, 55.0)
+        val sFill = max(sat, 58.0)
         val white = 0xFFFFFFFF.toInt()
         val black = 0xFF000000.toInt()
-        val darkInk = 0xFF0B0D11.toInt()
+        val darkInk = 0xFF0B0D14.toInt()
 
         if (isHc) {
             var bestFill: Int? = null
@@ -248,8 +364,8 @@ object BootfiContrastSolver {
             val targets = if (isDark) listOf(black, white) else listOf(white, black)
             for (fgTry in targets) {
                 if (bestFill != null) break
-                for (step in 0..88) {
-                    val lTry = if (fgTry == black) min(96.0, 52.0 + step * 0.55) else max(12.0, 48.0 - step * 0.42)
+                for (step in 0..90) {
+                    val lTry = if (fgTry == black) min(96.0, 52.0 + step * 0.52) else max(12.0, 48.0 - step * 0.42)
                     val fillTry = hslToArgb(hue, min(92.0, sFill), lTry)
                     if (contrastRatio(fillTry, fgTry) >= 7.0 && contrastRatio(fillTry, bg) >= 3.2) {
                         bestFill = fillTry
@@ -269,21 +385,19 @@ object BootfiContrastSolver {
             var foundFill: Int? = null
             var foundOn: Int? = null
             var lStart = lit
-            for (k in 0 until 70) {
+            for (k in 0 until 72) {
                 val cTry = hslToArgb(hue, sFill, lStart)
                 val cw = contrastRatio(cTry, white)
                 val cb = contrastRatio(cTry, darkInk)
-                if (cw >= 4.5 || cb >= 4.5) {
-                    if (cw >= cb && cw >= 4.5) {
-                        foundFill = cTry
-                        foundOn = white
-                        break
-                    }
-                    if (cb >= 4.5) {
-                        foundFill = cTry
-                        foundOn = darkInk
-                        break
-                    }
+                if (cw >= 4.5 && cw >= cb) {
+                    foundFill = cTry
+                    foundOn = white
+                    break
+                }
+                if (cb >= 4.5) {
+                    foundFill = cTry
+                    foundOn = darkInk
+                    break
                 }
                 lStart = if (isDark) min(82.0, lStart + 1.4) else max(22.0, lStart - 1.4)
             }
@@ -296,20 +410,13 @@ object BootfiContrastSolver {
             }
         }
 
-        val soft = if (isHc) {
-            bg
-        } else if (isDark) {
-            hslToArgb(hue, min(45.0, sat), 18.0)
-        } else {
-            hslToArgb(hue, min(55.0, sat), 94.0)
-        }
-
         return SolvedAccentTokens(
             accentArgb = accentFill,
             onAccentArgb = onAccent,
             accentFgArgb = accentFg,
             accentSoftArgb = soft,
             accentBorderArgb = if (isHc) accentFg else accentFill,
+            monet = monet,
         )
     }
 

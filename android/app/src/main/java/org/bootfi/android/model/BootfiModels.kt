@@ -6,6 +6,7 @@ import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonClassDiscriminator
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNames
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonObject
@@ -72,6 +73,7 @@ enum class DomainStrategyMethod {
     TELEGRAM_WS,
 }
 
+@OptIn(ExperimentalSerializationApi::class)
 @Serializable
 enum class BlockRootCause {
     @SerialName("none")
@@ -83,6 +85,7 @@ enum class BlockRootCause {
     @SerialName("path_dpi_tls")
     PATH_DPI_TLS,
 
+    @JsonNames("path_dpi16k_throttle")
     @SerialName("path_dpi_16k_throttle")
     PATH_DPI_16K_THROTTLE,
 
@@ -401,6 +404,7 @@ data class NodeConfig(
     }
 }
 
+@OptIn(ExperimentalSerializationApi::class)
 @Serializable
 enum class TcpDesyncMode {
     @SerialName("auto")
@@ -409,6 +413,7 @@ enum class TcpDesyncMode {
     @SerialName("raw_split")
     RAW_SPLIT,
 
+    @JsonNames("raw_multi_split")
     @SerialName("raw_multisplit")
     RAW_MULTI_SPLIT,
 
@@ -543,6 +548,28 @@ enum class TcpDesyncMode {
 
     @SerialName("http_host_micro_split")
     HTTP_HOST_MICRO_SPLIT,
+    ;
+
+    fun wireName(): String = when (this) {
+        RAW_MULTI_SPLIT -> "raw_multisplit"
+        else -> name.lowercase()
+    }
+
+    fun matchesRustStrategy(token: String): Boolean = fromRustStrategy(token) == this
+
+    companion object {
+        fun fromRustStrategy(token: String): TcpDesyncMode? {
+            val norm = token.trim().lowercase()
+            if (norm.isEmpty()) return null
+            return when (norm) {
+                "raw_multisplit", "raw_multi_split" -> RAW_MULTI_SPLIT
+                "dis_oob", "disoob" -> DIS_OOB
+                "oob", "raw_oob" -> OOB
+                "disorder", "raw_disorder" -> DISORDER
+                else -> entries.firstOrNull { it.wireName() == norm }
+            }
+        }
+    }
 }
 
 @Serializable
@@ -1487,6 +1514,7 @@ data class AvailabilityDiagRequestDto(
     @SerialName("penalized_strategies") val penalizedStrategies: Map<String, List<String>> = emptyMap(),
 )
 
+@OptIn(ExperimentalSerializationApi::class)
 @Serializable
 enum class ServiceCheckStatus {
     @SerialName("ok_direct")
@@ -1507,6 +1535,7 @@ enum class ServiceCheckStatus {
     @SerialName("dpi_tls_block")
     DPI_TLS_BLOCK,
 
+    @JsonNames("dpi_throttle16k")
     @SerialName("dpi_throttle_16k")
     DPI_THROTTLE_16K,
 

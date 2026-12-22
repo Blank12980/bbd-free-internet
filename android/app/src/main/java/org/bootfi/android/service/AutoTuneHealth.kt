@@ -50,13 +50,25 @@ internal class AutoTuneHealth {
         firstFailure.entries.removeAll { (role, start) ->
             (nowMs - start !in 0L..20_000L || role !in health).also { if (it) streaks.remove(role) }
         }
-        val stalls = health.filter { (role, sample) -> sample.stallCount > (previous[role]?.stallCount ?: 0) }.keys
+        val stalls = health.filter { (role, sample) ->
+            val old = previous[role]
+            val reset = old != null && (
+                sample.failureCount < old.failureCount || sample.successCount < old.successCount ||
+                    sample.fallbackCount < old.fallbackCount ||
+                    sample.fallbackSuccessCount < old.fallbackSuccessCount ||
+                    sample.stallCount < old.stallCount
+                )
+            val prevStalls = if (reset) 0L else old?.stallCount ?: 0L
+            sample.stallCount > prevStalls
+        }.keys
         val delta = AutonomousStrategyPlanner.evaluateServiceHealthDeltas(previous, health)
         streaks.keys.retainAll(health.keys)
         for ((category, counters) in health) {
             val old = previous[category] ?: continue
             if (counters.failureCount < old.failureCount || counters.successCount < old.successCount ||
-                counters.fallbackCount < old.fallbackCount || counters.stallCount < old.stallCount
+                counters.fallbackCount < old.fallbackCount ||
+                counters.fallbackSuccessCount < old.fallbackSuccessCount ||
+                counters.stallCount < old.stallCount
             ) streaks.remove(category)
         }
         previous = health
@@ -72,6 +84,9 @@ internal class AutoTuneHealth {
         }
         val confirmedRecovered = linkedSetOf<String>()
         for (category in delta.recoveredCategories) {
+            if (category in delta.reserveRoles && (delta.successCountByRole[category] ?: 0) == 0) {
+                continue
+            }
             if (category in degradedRoles) {
                 val total = (recoveryProgress[category] ?: 0) +
                     (delta.successCountByRole[category] ?: 1).coerceAtLeast(1)
@@ -118,7 +133,7 @@ internal class AutoTuneHealth {
             degradedRoles.add(role)
             recoveryProgress.remove(role)
         }
-        val active = streaks.keys.map { it.substringBefore('.') }.toSet()
+        val active = (streaks.keys + degradedRoles).map { it.substringBefore('.') }.toSet()
         val degraded = delta.degradedCategories
             .filterNot(::suppressed)
             .map { it.substringBefore('.') }
@@ -147,6 +162,17 @@ internal class AutoTuneHealth {
             streaks.clear()
             degradedRoles.clear()
             recoveryProgress.clear()
+        }
+    }
+
+    fun onScopeApplied(current: AutoTuneContextFingerprint, role: String, passed: Boolean) {
+        if (current != context) return
+        streaks.remove(role)
+        firstFailure.remove(role)
+        degradedRoles.remove(role)
+        recoveryProgress.remove(role)
+        if (passed) {
+            blockedUntil.remove(role)
         }
     }
 

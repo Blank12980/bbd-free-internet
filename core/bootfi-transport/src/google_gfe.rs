@@ -100,31 +100,73 @@ async fn query_doh_ips_for_host(
     host: &str,
     doh_list: &[(SocketAddr, String, String)],
     timeout: Duration,
-    protector: &dyn SocketProtector,
+    protector: Arc<dyn SocketProtector>,
 ) -> Vec<IpAddr> {
     let tls = TlsClientProfile::default();
-    let mut out = Vec::with_capacity(8);
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut set = JoinSet::new();
     for (doh_sa, doh_host, doh_path) in doh_list {
         for qtype in [1u16, 28u16] {
             let Ok(query) = build_dns_query(0x7c19, host, qtype) else {
                 continue;
             };
-            if let Ok(resp) = resolve_dns_doh_with_desync_fallback(
-                *doh_sa, doh_host, doh_path, &query, &tls, timeout, protector,
-            )
-            .await
-            {
-                if let Some((ips, _)) = extract_dns_answers(&resp) {
-                    for ip in ips {
-                        if !is_private_or_lan_ip(ip) && !out.contains(&ip) {
-                            out.push(ip);
+            let sa = *doh_sa;
+            let h = doh_host.clone();
+            let p = doh_path.clone();
+            let tls_c = tls.clone();
+            let prot_c = Arc::clone(&protector);
+            let per_req = timeout.clamp(Duration::from_millis(450), Duration::from_millis(900));
+            set.spawn(async move {
+                let mut found = Vec::with_capacity(4);
+                if let Ok(resp) = resolve_dns_doh_with_desync_fallback(
+                    sa,
+                    &h,
+                    &p,
+                    &query,
+                    &tls_c,
+                    per_req,
+                    prot_c.as_ref(),
+                )
+                .await
+                {
+                    if let Some((ips, _)) = extract_dns_answers(&resp) {
+                        for ip in ips {
+                            if !is_private_or_lan_ip(ip) && !found.contains(&ip) {
+                                found.push(ip);
+                            }
                         }
                     }
                 }
-            }
+                found
+            });
         }
-        if !out.is_empty() {
+    }
+    let mut out = Vec::with_capacity(8);
+    let mut prefixes = HashSet::new();
+    while !set.is_empty() {
+        let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if rem.is_zero() {
+            set.abort_all();
             break;
+        }
+        match tokio::time::timeout(rem, set.join_next()).await {
+            Ok(Some(Ok(ips))) => {
+                for ip in ips {
+                    if !out.contains(&ip) {
+                        prefixes.insert(prefix_key(ip));
+                        out.push(ip);
+                    }
+                }
+                if prefixes.len() >= 4 {
+                    set.abort_all();
+                    break;
+                }
+            }
+            Ok(Some(Err(_))) => continue,
+            Ok(None) | Err(_) => {
+                set.abort_all();
+                break;
+            }
         }
     }
     out
@@ -204,23 +246,42 @@ async fn resolve_gfe_pool(
             .collect()
     };
 
-    let per_dns_timeout = timeout.clamp(Duration::from_millis(700), Duration::from_millis(1400));
+    let overall_budget = timeout.clamp(Duration::from_millis(700), Duration::from_millis(1500));
+    let deadline = tokio::time::Instant::now() + overall_budget;
     let mut set = JoinSet::new();
     for seed in GFE_SEED_HOSTS {
         let doh_c = doh_list.clone();
         let prot_c = Arc::clone(protector);
-        set.spawn(async move {
-            query_doh_ips_for_host(seed, &doh_c, per_dns_timeout, prot_c.as_ref()).await
-        });
+        set.spawn(
+            async move { query_doh_ips_for_host(seed, &doh_c, overall_budget, prot_c).await },
+        );
     }
 
     let mut merged = Vec::with_capacity(16);
-    while let Some(res) = set.join_next().await {
-        if let Ok(ips) = res {
-            for ip in ips {
-                if !merged.contains(&ip) {
-                    merged.push(ip);
+    let mut prefixes = HashSet::new();
+    while !set.is_empty() {
+        let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if rem.is_zero() {
+            set.abort_all();
+            break;
+        }
+        match tokio::time::timeout(rem, set.join_next()).await {
+            Ok(Some(Ok(ips))) => {
+                for ip in ips {
+                    if !merged.contains(&ip) {
+                        prefixes.insert(prefix_key(ip));
+                        merged.push(ip);
+                    }
                 }
+                if prefixes.len() >= 4 {
+                    set.abort_all();
+                    break;
+                }
+            }
+            Ok(Some(Err(_))) => continue,
+            Ok(None) | Err(_) => {
+                set.abort_all();
+                break;
             }
         }
     }
@@ -295,18 +356,24 @@ impl std::fmt::Debug for GfeCacheInner {
 }
 
 impl GoogleGfeFallbackCache {
-    fn reset_if_stale_gen(inner: &mut GfeCacheInner, net_gen: u64) {
-        if inner.net_gen != net_gen {
+    fn sync_gen(inner: &mut GfeCacheInner, net_gen: u64) -> bool {
+        if net_gen < inner.net_gen {
+            return false;
+        }
+        if net_gen > inner.net_gen {
             inner.net_gen = net_gen;
             inner.prefix_to_ip.clear();
             inner.pool = None;
         }
+        true
     }
 
     /// Returns a freshly cached reachable GFE IP for `blocked_ip`'s prefix in `net_gen`, if any.
     pub fn cached_ip(&self, net_gen: u64, blocked_ip: IpAddr) -> Option<IpAddr> {
         let mut inner = self.inner.lock();
-        Self::reset_if_stale_gen(&mut inner, net_gen);
+        if !Self::sync_gen(&mut inner, net_gen) {
+            return None;
+        }
         let key = prefix_key(blocked_ip);
         let (ip, recorded_at) = *inner.prefix_to_ip.get(&key)?;
         if recorded_at.elapsed() > PREFIX_CACHE_TTL {
@@ -322,7 +389,9 @@ impl GoogleGfeFallbackCache {
             return;
         }
         let mut inner = self.inner.lock();
-        Self::reset_if_stale_gen(&mut inner, net_gen);
+        if !Self::sync_gen(&mut inner, net_gen) {
+            return;
+        }
         let key = prefix_key(blocked_ip);
         if inner.prefix_to_ip.len() >= MAX_PREFIX_CACHE_ENTRIES
             && !inner.prefix_to_ip.contains_key(&key)
@@ -348,7 +417,9 @@ impl GoogleGfeFallbackCache {
     /// Evicts `gfe_ip` from both prefix cache and GFE candidate pool after a connection failure.
     pub fn invalidate_gfe_ip(&self, net_gen: u64, gfe_ip: IpAddr) {
         let mut inner = self.inner.lock();
-        Self::reset_if_stale_gen(&mut inner, net_gen);
+        if !Self::sync_gen(&mut inner, net_gen) {
+            return;
+        }
         inner.prefix_to_ip.retain(|_, (ip, _)| *ip != gfe_ip);
         if let Some((_, _, ref mut pool)) = inner.pool {
             pool.retain(|ip| *ip != gfe_ip);
@@ -363,7 +434,9 @@ impl GoogleGfeFallbackCache {
     ) -> Vec<IpAddr> {
         {
             let mut inner = self.inner.lock();
-            Self::reset_if_stale_gen(&mut inner, net_gen);
+            if !Self::sync_gen(&mut inner, net_gen) {
+                return STATIC_GFE_FALLBACK_IPS.to_vec();
+            }
             if let Some((gen, fetched_at, ref pool)) = inner.pool {
                 if gen == net_gen && fetched_at.elapsed() <= POOL_CACHE_TTL && !pool.is_empty() {
                     return pool.clone();

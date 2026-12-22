@@ -9,6 +9,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
@@ -26,13 +27,16 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.unit.dp
 import org.bootfi.android.R
 import org.bootfi.android.model.DnsConfig
 import org.bootfi.android.model.ProfileConfig
 import org.bootfi.android.model.ProfileLoadResult
 import org.bootfi.android.model.ScopeConfig
+import org.bootfi.android.ui.components.BootfiExpressiveLoader
 import org.bootfi.android.ui.components.BootfiLogo
+import org.bootfi.android.ui.components.LoaderVisualMode
 import org.bootfi.android.ui.components.QuietAlertStrip
 import org.bootfi.android.ui.components.QuietRow
 import org.bootfi.android.ui.components.QuietSectionHeader
@@ -76,6 +80,14 @@ fun RecoveryScreen(
         verticalArrangement = Arrangement.spacedBy(18.dp),
     ) {
         BootfiLogo(size = 44.dp, tint = colors.errFg)
+        BootfiExpressiveLoader(
+            mode = LoaderVisualMode.RECOVERING,
+            progressPct = 0,
+            reducedMotion = false,
+            slowMotion = false,
+            measurer = rememberTextMeasurer(),
+            modifier = Modifier.fillMaxWidth().height(104.dp),
+        )
         Text(
             text = title,
             style = MaterialTheme.typography.headlineSmall,

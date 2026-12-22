@@ -42,7 +42,16 @@ powershell -ExecutionPolicy Bypass -File scripts\build-native-android.ps1
   - `bootfi-<tag>-universal-release.apk`
   - `SHA256SUMS.txt`
 - Встроенный модуль [GitHubUpdater.kt](android/app/src/main/java/org/bootfi/android/data/GitHubUpdater.kt) обращается к GitHub Releases API репозитория `Blank12980/bbd-free-internet` строго по HTTPS с белым списком хостов GitHub (`<= 5` проверяемых редиректов, лимиты размера JSON/checksums/APK), поддерживает кооперативную отмену и явные состояния `UpdateStatus`, проверяет `SHA-256` по `SHA256SUMS.txt` и совместимость `packageName` / `versionCode >= installed` / SHA-256 подписи APK (`ApkSignatureComparator`) до передачи в системный установщик через `FileProvider`.
-- **Локальные согласия по умолчанию:** фоновая проверка релизов GitHub (`autoCheckUpdates = true`) и шифрованный резервный DoH (`DnsFallbackMode.BALANCED`) включены по умолчанию и управляются/отзываются независимо через `PrivacyCenterScreen` (`privacy_consents_v1`); фоновые DPI-пробы, внешний посредник CF Proxy и долгосрочная память сетей требуют отдельного opt-in.
+- **Локальные согласия по умолчанию:** фоновая проверка релизов GitHub (`autoCheckUpdates = true`) и шифрованный резервный DoH (`DnsFallbackMode.BALANCED`) включены по умолчанию и управляются/отзываются независимо через `PrivacyCenterScreen` (`privacy_consents_v1`); фоновые DPI-пробы, внешний посредник CF Proxy, долгосрочная память сетей и анонимная телеметрия требуют отдельного opt-in.
+
+## Конфигурация анонимной телеметрии (без хардкода)
+
+- Сборка APK **не содержит** захардкоженного URL Cloudflare Worker телеметрии по умолчанию (`BuildConfig.TELEMETRY_ENDPOINT = ""`).
+- По умолчанию `BuildConfig.TELEMETRY_MANIFEST_URL` указывает на публичный манифест в репозитории: `https://raw.githubusercontent.com/Blank12980/bbd-free-internet/main/docs/telemetry-config.json` (файл [docs/telemetry-config.json](docs/telemetry-config.json), схема `bootfi.telemetry-config/v1`). Манифест запрашивается только при включённом пользователем согласии на телеметрию (или явном обновлении в `DPI_LAB`) и кэшируется `TelemetryManifestResolver` (лимит `32 KiB`, без редиректов).
+- Опционально при сборке можно переопределить:
+  - `TELEMETRY_MANIFEST_URL` — альтернативный HTTPS URL публичного JSON-манифеста схемы `bootfi.telemetry-config/v1` (`default_ingest_worker`, `backup_workers`, `updated_at`, `min_app_version`, `signature`).
+  - `TELEMETRY_ENDPOINT` — прямой override HTTPS ingest URL (используется, только если не заданы пользовательский URL и манифест).
+- Пользователь также может указать собственный URL манифеста или личный Cloudflare Worker (`CF Worker → R2`) в секции `DPI_LAB` (`Система → Сеть`) или в `Центре приватности`. При отзыве согласия очередь событий очищается немедленно.
 
 ## Откат и восстановление
 

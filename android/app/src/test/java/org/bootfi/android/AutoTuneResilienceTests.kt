@@ -34,6 +34,7 @@ import org.bootfi.android.service.SchedulerEvent
 import org.bootfi.android.service.SchedulerState
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -1052,5 +1053,399 @@ class AutoTuneResilienceTests {
         assertTrue(en407.contains("407"))
         val ruGh = BootfiErrorTranslator.translateError("HTTP 403 from GitHub", isRussian = true)
         assertTrue(ruGh.contains("GitHub"))
+    }
+
+    @Test
+    fun regression_modelsAliasesAndStrategyHelpersMatchRustNames() {
+        assertEquals("raw_multisplit", TcpDesyncMode.RAW_MULTI_SPLIT.wireName())
+        assertEquals(TcpDesyncMode.RAW_MULTI_SPLIT, TcpDesyncMode.fromRustStrategy("raw_multi_split"))
+        assertEquals(TcpDesyncMode.RAW_MULTI_SPLIT, TcpDesyncMode.fromRustStrategy("raw_multisplit"))
+        assertEquals(TcpDesyncMode.DIS_OOB, TcpDesyncMode.fromRustStrategy("disoob"))
+        assertEquals(TcpDesyncMode.OOB, TcpDesyncMode.fromRustStrategy("raw_oob"))
+        assertTrue(TcpDesyncMode.RAW_MULTI_SPLIT.matchesRustStrategy("raw_multi_split"))
+        assertTrue(TcpDesyncMode.DIS_OOB.matchesRustStrategy("disoob"))
+
+        val json = org.bootfi.android.data.BootfiJson
+        assertEquals(
+            TcpDesyncMode.RAW_MULTI_SPLIT,
+            json.decodeFromString(TcpDesyncMode.serializer(), "\"raw_multi_split\""),
+        )
+        assertEquals(
+            org.bootfi.android.model.BlockRootCause.PATH_DPI_16K_THROTTLE,
+            json.decodeFromString(org.bootfi.android.model.BlockRootCause.serializer(), "\"path_dpi16k_throttle\""),
+        )
+        assertEquals(
+            ServiceCheckStatus.DPI_THROTTLE_16K,
+            json.decodeFromString(ServiceCheckStatus.serializer(), "\"dpi_throttle16k\""),
+        )
+    }
+
+    @Test
+    fun regression_plannerMssPassingTokensHealthStallAndScopedBlockedSibling() {
+        assertEquals(88, AutonomousStrategyPlanner.requiredTcpMssForMode(TcpDesyncMode.STMS_TINY_SPLIT))
+        assertTrue(AutonomousStrategyPlanner.isPassingStatusToken("raw_multisplit", null))
+        assertTrue(AutonomousStrategyPlanner.isPassingStatusToken("ws_relay_cf", null))
+        assertTrue(AutonomousStrategyPlanner.isPassingStatusToken("mtproto_port_443", null))
+
+        // Stall triggers degradation even when earlier successes exist.
+        val prevHealth = mapOf(
+            "youtube.video" to ServiceRuntimeHealthDto(successCount = 10, stallCount = 0),
+        )
+        val curHealth = mapOf(
+            "youtube.video" to ServiceRuntimeHealthDto(successCount = 20, stallCount = 1),
+        )
+        val eval = AutonomousStrategyPlanner.evaluateServiceHealthDeltas(prevHealth, curHealth)
+        assertTrue("youtube.video" in eval.degradedCategories)
+
+        // Reserve-only successes do not confirm recovery on AutoTuneHealth.
+        val health = AutoTuneHealth()
+        health.observe(context, mapOf("youtube.video" to ServiceRuntimeHealthDto(failureCount = 2, stallCount = 1)), 1_000)
+        val reserveOnly = health.observe(
+            context,
+            mapOf("youtube.video" to ServiceRuntimeHealthDto(failureCount = 2, stallCount = 1, fallbackSuccessCount = 3)),
+            2_000,
+        )
+        assertTrue(reserveOnly.confirmedRecoveredRoles.isEmpty())
+
+        // Recovery stage in progress event upgrades a previous Stage-2 blocked status.
+        val blockedSnap = AutoTuneSnapshot(
+            phase = AutoTunePhase.PROBING,
+            services = listOf(
+                org.bootfi.android.model.AutoTuneServiceBadge(
+                    category = "youtube",
+                    label = "YouTube",
+                    status = "blocked",
+                    isProbing = true,
+                ),
+            ),
+        )
+        val upgraded = AutonomousStrategyPlanner.applyProgressEvent(
+            blockedSnap,
+            DiagProgressEventDto(stage = "alt_ip", progressPct = 60, elapsedMs = 2_000, category = "youtube", status = "ok_with_desync"),
+        )
+        assertEquals("bypass", upgraded.services.first { it.category == "youtube" }.status)
+
+        // Scoped blocked sibling (profileId != null) is caught even when another host passes via desync.
+        val report = verified.copy(
+            targets = listOf(
+                target.copy(host = "www.youtube.com", status = ServiceCheckStatus.OK_WITH_DESYNC, bestDesync = "raw_split"),
+                target.copy(id = "yt_gw", host = "i.ytimg.com", status = ServiceCheckStatus.DPI_TLS_BLOCK),
+            ),
+        )
+        assertEquals(1, AutonomousStrategyPlanner.effectiveBlockedCount(report))
+    }
+
+    @Test
+    fun regression_probeVerifyWithoutPreviousAndFullPreservesSkippedHosts() {
+        val probe = AutoTuneProbe(profile, consent, null, emptyMap(), launch, "wifi")
+        val res = requireNotNull(probe.run({ true }) { req ->
+            verified.copy(mode = req.mode)
+        })
+        assertNotNull(res.learn(profile, null, 1_000))
+
+        val limits = ProbeLimits()
+        val now = 10_000L
+        limits.observe(
+            verified.copy(
+                targets = listOf(
+                    target.copy(
+                        host = "i.ytimg.com",
+                        httpStatus = 429,
+                        status = ServiceCheckStatus.SERVICE_UNAVAILABLE,
+                        retryAfter = "120",
+                    ),
+                ),
+            ),
+            now = now,
+            wall = 0L,
+        )
+        val prevLearned = learned.copy(
+            resolvedServiceStrategies = mapOf(
+                "pack_base:youtube@i.ytimg.com" to ResolvedDomainStrategy(DomainStrategyMethod.DIRECT),
+            ),
+            serviceStatuses = mapOf("youtube" to "ok"),
+        )
+        val fullReport = verified.copy(
+            mode = AvailabilityDiagMode.FULL,
+            targets = listOf(
+                target.copy(
+                    id = "discord_web",
+                    category = "discord",
+                    serviceId = "discord",
+                    host = "discord.com",
+                    status = ServiceCheckStatus.OK_DIRECT,
+                ),
+            ),
+            summary = verified.summary.copy(
+                resolvedServiceStrategies = mapOf(
+                    "pack_base:discord" to ResolvedDomainStrategy(DomainStrategyMethod.DIRECT),
+                ),
+            ),
+        )
+        val merged = requireNotNull(AutoTuneResult.from(fullReport, AvailabilityDiagMode.FULL).learn(profile, prevLearned, 1_000))
+        assertTrue("pack_base:youtube@i.ytimg.com" in merged.resolvedServiceStrategies)
+        assertTrue("pack_base:discord" in merged.resolvedServiceStrategies)
+    }
+
+    @Test
+    fun regression_serviceRecoveryManualPersistenceAndRouteTrialsStabilize() {
+        val dc2 = ProbeScope.forRole(profile, "telegram.dc2.chat")
+        val dc4 = ProbeScope.forRole(profile, "telegram.dc4.chat")
+        assertTrue(dc2?.host in setOf("149.154.167.50", "kws2.web.telegram.org"))
+        assertEquals("kws4.web.telegram.org", dc4?.host)
+        assertEquals(60 * 60_000L, ProbeLimits.retryDelay("999999", 0L))
+
+        val limits = ProbeLimits()
+        val queue = ServiceRecovery(limits) { 0L }
+        queue.align(context)
+        val parent = ProbeScope("pack_base", "youtube")
+        val child = ProbeScope("pack_base", "youtube", "youtube.api", "youtubei.googleapis.com")
+        queue.pause(parent)
+        queue.demand(child, 0L, manual = true)
+        assertNull(queue.pausedScope)
+        val next = requireNotNull(queue.next(0L, false, manualOnly = true))
+        assertTrue(next.manual)
+        // Survives > 30s recentDemand window because manual == true.
+        assertTrue(queue.start(next, 45_000L))
+
+        val trials = RouteTrials()
+        val prev = learned.copy(
+            desyncMode = TcpDesyncMode.MSS_SPLIT,
+            tcpMss = 88,
+            categoryModes = emptyMap(),
+            resolvedServiceStrategies = mapOf(
+                "pack_base:youtube" to ResolvedDomainStrategy(DomainStrategyMethod.DIRECT),
+            ),
+        )
+        val cand = prev.copy(
+            desyncMode = TcpDesyncMode.OOB,
+            tcpMss = 88,
+            categoryModes = mapOf("youtube" to TcpDesyncMode.OOB),
+            resolvedServiceStrategies = mapOf(
+                "pack_base:youtube" to ResolvedDomainStrategy(DomainStrategyMethod.DPI_DESYNC, desyncMode = TcpDesyncMode.OOB),
+            ),
+        )
+        trials.applied(context, prev, cand, setOf(parent), 1_000L)
+        val stabilized = trials.stabilize(
+            context,
+            prev,
+            cand,
+            verified.copy(targets = listOf(target.copy(status = ServiceCheckStatus.OK_DIRECT))),
+            2_000L,
+        )
+        assertFalse("youtube" in stabilized.categoryModes)
+        assertNull(stabilized.tcpMss)
+    }
+
+    @Test
+    fun regression_schedulerBatterySaverManualSupersedePauseAndCooldownClear() {
+        // Battery saver cancels active background probe.
+        val (_, saverEffects) = AutoTuneScheduler.reduce(
+            probing,
+            start,
+            1_000L,
+            SchedulerBudget(batterySaverActive = true),
+        )
+        assertEquals(listOf(SchedulerEffect.CancelActiveProbe), saverEffects)
+
+        // Manual global probe supersedes running background scoped probe.
+        val scopedStart = start.copy(scope = ProbeScope("pack_base", "youtube"))
+        val scopedProbing = AutoTuneScheduler.reduce(SchedulerState(), scopedStart, 1_000L).first
+        val (_, supersedeEffects) = AutoTuneScheduler.reduce(
+            scopedProbing,
+            start.copy(isOneShotManual = true, scope = null),
+            2_000L,
+        )
+        assertTrue(supersedeEffects.any { it is SchedulerEffect.CancelActiveProbe })
+        assertTrue(supersedeEffects.any { it is SchedulerEffect.LaunchProbe && it.isOneShotManual && it.scope == null })
+
+        // PauseScope without interruptedRetry does not impose a spurious 60s cooldown.
+        val (paused, pauseEffects) = AutoTuneScheduler.reduce(scopedProbing, SchedulerEvent.PauseScope, 2_000L)
+        assertEquals(listOf(SchedulerEffect.CancelActiveProbe), pauseEffects)
+        assertEquals(0L, paused.nextRetryAllowedMonoMs)
+
+        // NetworkPartialCooldownRegistry.clearForNetwork removes only matching networkKey.
+        val reg = NetworkPartialCooldownRegistry()
+        val k1 = NetworkPartialCooldownRegistry.Key("wifi:a", "p", 1, 1)
+        val k2 = NetworkPartialCooldownRegistry.Key("wifi:b", "p", 1, 1)
+        reg.recordPartial(k1, 50_000L, 1, setOf("youtube"))
+        reg.recordPartial(k2, 50_000L, 1, setOf("discord"))
+        reg.clearForNetwork("wifi:a")
+        assertNull(reg.activeEntry(k1, 1_000L))
+        assertNotNull(reg.activeEntry(k2, 1_000L))
+    }
+
+    @Test
+    fun regression_knowledgeStoreReportBuilderAvailabilityAndDefaultsMigrations() {
+        // NetworkKnowledgeStore: single-entry compaction, updatedAtMs <= 0 pruning, get/listAll consistency.
+        val memStorage = object : org.bootfi.android.data.ProfileStorage {
+            private val data = mutableMapOf<String, String>()
+            private val bools = mutableMapOf<String, Boolean>()
+            override fun getString(key: String): String? = data[key]
+            override fun putString(key: String, value: String) {
+                data[key] = value
+            }
+            override fun getBoolean(key: String, default: Boolean): Boolean = bools[key] ?: default
+            override fun putBoolean(key: String, value: Boolean) {
+                bools[key] = value
+            }
+            override fun remove(key: String) {
+                data.remove(key)
+                bools.remove(key)
+            }
+        }
+        val store = org.bootfi.android.data.NetworkKnowledgeStore(memStorage)
+        val now = 100_000L
+        val zeroEntry = org.bootfi.android.model.NetworkKnowledgeEntryV2(
+            networkKey = "zero",
+            desyncMode = TcpDesyncMode.AUTO,
+            updatedAtMs = 0L,
+        )
+        store.put(zeroEntry, rememberPersistent = true, nowMs = now)
+        assertNull(store.get("zero", rememberPersistent = true, nowMs = now))
+        assertTrue(store.listAll(rememberPersistent = true, nowMs = now).isEmpty())
+
+        val bigDetails = (1..40).associate { i ->
+            "pack_base:svc_$i" to ResolvedDomainStrategy(detail = "x".repeat(2_000))
+        }
+        store.put(
+            org.bootfi.android.model.NetworkKnowledgeEntryV2(
+                networkKey = "big",
+                desyncMode = TcpDesyncMode.AUTO,
+                updatedAtMs = now,
+                resolvedServiceStrategies = bigDetails,
+            ),
+            rememberPersistent = true,
+            nowMs = now,
+        )
+        val loaded = store.get("big", rememberPersistent = true, nowMs = now)
+        assertNotNull(loaded)
+        assertNull(loaded?.resolvedServiceStrategies?.values?.firstOrNull()?.detail)
+
+        // DiagnosticReportBuilder: newest-first ordering and nested action.node_id alias extraction.
+        val evOld = org.bootfi.android.model.EngineEventDto(
+            timestampMs = 1_000L,
+            kind = kotlinx.serialization.json.buildJsonObject {
+                put("event", kotlinx.serialization.json.JsonPrimitive("route"))
+                put(
+                    "action",
+                    kotlinx.serialization.json.buildJsonObject {
+                        put("action", kotlinx.serialization.json.JsonPrimitive("allow"))
+                        put("node_id", kotlinx.serialization.json.JsonPrimitive("wg1"))
+                    },
+                )
+            },
+        )
+        val evNew = org.bootfi.android.model.EngineEventDto(
+            timestampMs = 5_000L,
+            kind = kotlinx.serialization.json.buildJsonObject {
+                put("event", kotlinx.serialization.json.JsonPrimitive("route"))
+                put("node_id", kotlinx.serialization.json.JsonPrimitive("wg2"))
+            },
+        )
+        val diagSnap = org.bootfi.android.model.DiagnosticSnapshotDto(
+            active = true,
+            recentEvents = listOf(evOld, evNew),
+        )
+        val svcSnap = org.bootfi.android.service.ServiceSnapshot(
+            sessionId = 1L,
+            diagnostics = diagSnap,
+            recentEvents = listOf(evOld, evNew),
+        )
+        val artifact = org.bootfi.android.data.DiagnosticReportBuilder.build(
+            requestId = 1L,
+            level = org.bootfi.android.model.DiagnosticReportLevel.STANDARD,
+            appVersion = "1.0",
+            serviceSnapshot = svcSnap,
+            rawNativeJson = org.bootfi.android.data.BootfiJson.encodeToString(
+                org.bootfi.android.model.DiagnosticSnapshotDto.serializer(),
+                diagSnap,
+            ),
+            profile = profile,
+            strategyControlMode = org.bootfi.android.model.StrategyControlMode.AUTONOMOUS,
+            applyPhase = "applied",
+            desiredRevision = 1L,
+            appliedRevision = 1L,
+            confirmedRevision = 1L,
+            contextFingerprint = "fp",
+            generatedAtMs = 6_000L,
+        ).getOrThrow()
+        val parsedReport = org.bootfi.android.data.BootfiJson.decodeFromString(
+            org.bootfi.android.model.SanitizedDiagnosticReportDto.serializer(),
+            artifact.contentJson,
+        )
+        val transitions = requireNotNull(parsedReport.recentTransitions)
+        assertEquals(2, transitions.size)
+        assertEquals(1L, transitions[0].offsetSec) // newest first (6s - 5s)
+        assertEquals("node_1", transitions[0].nodeAlias)
+        assertEquals("node_2", transitions[1].nodeAlias)
+
+        // ServiceAvailabilityCalculator: lockDiagnosis, non-whitelist IP_TCP_BLOCKED, runtimeDegraded, TG raw IP.
+        val badge = org.bootfi.android.model.AutoTuneServiceBadge(
+            category = "telegram",
+            label = "Telegram",
+            status = "working",
+            profileId = "pack_base",
+            runtimeDegraded = true,
+        )
+        val tgReport = AvailabilityDiagReportDto(
+            ok = true,
+            mode = AvailabilityDiagMode.FULL,
+            summary = AvailabilityDiagSummaryDto(baseInternetOk = true, whitelistActive = false),
+            targets = listOf(
+                ServiceTargetReportDto(
+                    id = "tg_ip",
+                    category = "telegram",
+                    serviceId = "telegram",
+                    profileId = "pack_base",
+                    label = "DC2 IP",
+                    host = "149.154.167.50",
+                    port = 443,
+                    status = ServiceCheckStatus.IP_TCP_BLOCKED,
+                ),
+                ServiceTargetReportDto(
+                    id = "tg_ws",
+                    category = "telegram",
+                    serviceId = "telegram",
+                    profileId = "pack_base",
+                    label = "DC2 WS",
+                    host = "kws2.web.telegram.org",
+                    port = 443,
+                    status = ServiceCheckStatus.OK_DIRECT,
+                    lockDiagnosis = org.bootfi.android.model.LockLayerStateDto(
+                        whitelistBlocked = false,
+                        tspuBlocked = true,
+                        targetSiteBlocked = false,
+                        unlocked = true,
+                    ),
+                ),
+            ),
+        )
+        val avail = org.bootfi.android.model.ServiceAvailabilityCalculator.compute(badge, tgReport)
+        assertEquals(1, avail.totalChecks)
+        assertEquals(60, avail.percent) // runtimeDegraded caps % at 60
+        assertEquals("clear", avail.layers.whitelist)
+        assertEquals("blocked", avail.layers.tspu)
+
+        // DomainProfileDefaults.seedDefaultsIfEmpty: strips SMART_DNS from resolvedByHost & migrates g.whatsapp.net isTls=false.
+        val basePack = org.bootfi.android.data.DomainProfileDefaults.basePackProfile()
+        val legacyWa = basePack.copy(
+            rules = basePack.rules.map { r ->
+                if (r.id != "whatsapp") r else r.copy(
+                    probes = r.probes.map { p -> if (p.host == "g.whatsapp.net") p.copy(isTls = true) else p },
+                    resolvedByHost = mapOf(
+                        "web.whatsapp.com" to ResolvedDomainStrategy(DomainStrategyMethod.SMART_DNS),
+                        "mmg.whatsapp.net" to ResolvedDomainStrategy(DomainStrategyMethod.DIRECT),
+                    ),
+                )
+            },
+        )
+        val migrated = org.bootfi.android.data.DomainProfileDefaults.seedDefaultsIfEmpty(
+            profile.copy(domainProfiles = listOf(legacyWa)),
+        )
+        val waRule = migrated.domainProfiles.single().rules.first { it.id == "whatsapp" }
+        assertFalse("web.whatsapp.com" in waRule.resolvedByHost)
+        assertTrue("mmg.whatsapp.net" in waRule.resolvedByHost)
+        assertFalse(waRule.probes.first { it.host == "g.whatsapp.net" }.isTls)
     }
 }

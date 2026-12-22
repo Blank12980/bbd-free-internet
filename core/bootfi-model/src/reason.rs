@@ -56,7 +56,10 @@ impl FailureClass {
     pub fn is_neutral_to_node(self) -> bool {
         matches!(
             self,
-            Self::ClientCancelled | Self::PolicyDenied | Self::BaseNetworkLost
+            Self::ClientCancelled
+                | Self::PolicyDenied
+                | Self::BaseNetworkLost
+                | Self::UdpUnsupported
         )
     }
 

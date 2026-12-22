@@ -159,27 +159,37 @@ pub fn evaluate_policy(
     let mut ordered_nodes: Vec<&NodeConfig> = profile.nodes.iter().filter(|n| n.enabled).collect();
     ordered_nodes.sort_by_key(|n| n.priority);
 
-    let unknown_udp_compat_id: Option<NodeId> = if auto_unknown_udp_compat
+    let compat_cand = if auto_unknown_udp_compat
         && !captive_bypass_active
         && (matches!(rule.kind, AppRuleKind::DirectOnly)
             || (rule.kind == AppRuleKind::Auto && rule.allow_direct))
     {
-        ordered_nodes
-            .iter()
-            .find(|n| match &n.kind {
-                NodeKind::LocalCompat(c) => {
-                    if flow.dst_port == 443 {
-                        c.block_quic_443 || c.quic_upgrade_v2
-                    } else {
-                        c.udp_voice_compat
+        ordered_nodes.iter().find(|n| {
+            (rule.allowed_nodes.is_empty() || rule.allowed_nodes.iter().any(|a| a == &n.id))
+                && match &n.kind {
+                    NodeKind::LocalCompat(c) => {
+                        if flow.dst_port == 443 {
+                            c.block_quic_443 || c.quic_upgrade_v2
+                        } else {
+                            c.udp_voice_compat
+                        }
                     }
+                    _ => false,
                 }
-                _ => false,
-            })
-            .map(|n| n.id.clone())
+        })
     } else {
         None
     };
+    let unknown_udp_compat_id: Option<NodeId> = compat_cand.and_then(|compat| {
+        let suppressed_by_ext = rule.kind == AppRuleKind::Auto
+            && ordered_nodes.iter().any(|n| {
+                n.kind.is_external_node()
+                    && n.priority < compat.priority
+                    && (rule.allowed_nodes.is_empty()
+                        || rule.allowed_nodes.iter().any(|a| a == &n.id))
+            });
+        (!suppressed_by_ext).then(|| compat.id.clone())
+    });
 
     if let Some(compat_id) = unknown_udp_compat_id {
         return PolicyDecision::AllowCandidates {

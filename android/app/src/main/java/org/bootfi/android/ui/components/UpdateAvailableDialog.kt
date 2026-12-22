@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -167,6 +168,14 @@ fun UpdateAvailableDialog(
                         tone = SemanticTone.WARNING,
                     )
                 }
+
+                UpdateShaMatrixCanvas(
+                    progress = state.updateProgress?.fraction ?: if (state.updateCachedApkReady) 1f else 0.35f,
+                    verified = state.updateCachedApkReady,
+                    reducedMotion = reducedMotion,
+                    slowMotion = slowMotion,
+                    modifier = Modifier.fillMaxWidth().height(84.dp),
+                )
 
                 if (state.updateDownloading) {
                     val prog = state.updateProgress

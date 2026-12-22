@@ -28,6 +28,7 @@ data class PrivacyConsentState(
     val allowExternalUrnetworkSdk: Boolean = false,
     val allowAnonymousTelemetry: Boolean = false,
     val telemetryEndpointUrl: String = "",
+    val telemetryManifestUrl: String = "",
     val rememberNetworkStrategies: Boolean = false,
     val historyRetention: HistoryRetentionPolicy = HistoryRetentionPolicy.SESSION_ONLY,
     val consentRevision: Long = 1L,

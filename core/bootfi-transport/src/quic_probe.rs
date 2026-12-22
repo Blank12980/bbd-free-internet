@@ -91,8 +91,37 @@ pub async fn probe_quic_ooo_crypto(
         tokio::time::sleep(Duration::from_millis(12)).await;
         sock.send(&pkt_lo).await.ok()?;
         let mut buf = [0u8; 2048];
-        let n = sock.recv(&mut buf).await.ok()?;
-        Some(n > 0)
+        let mut server_hello = Fragments::default();
+        for _ in 0..8 {
+            let n = sock.recv(&mut buf).await.ok()?;
+            if n == 0 {
+                continue;
+            }
+            let mut data = &buf[..n];
+            if wire::negotiated(data, &local, &original, version) == Some(true) {
+                return Some(false);
+            }
+            while !data.is_empty() {
+                let Some(p) = wire::packet(&mut data, version, &local) else {
+                    break;
+                };
+                if p.level != Level::Initial {
+                    continue;
+                }
+                let Some((_, body)) = p.open(&keys.remote) else {
+                    continue;
+                };
+                if server_hello.parse(&body, false).is_none() {
+                    continue;
+                }
+                let part = server_hello.contiguous();
+                if !part.is_empty() {
+                    // Valid decrypted QUIC Initial CRYPTO payload from server confirms OOO reassembly.
+                    return Some(true);
+                }
+            }
+        }
+        Some(false)
     };
     matches!(
         tokio::time::timeout(Duration::from_millis(1200), attempt).await,
@@ -220,13 +249,23 @@ impl Client {
                 return Some(());
             }
             while !data.is_empty() {
-                let p = wire::packet(&mut data, self.version, &self.local)?;
+                let Some(p) = wire::packet(&mut data, self.version, &self.local) else {
+                    break;
+                };
                 let (keys, fragments) = match p.level {
                     Level::Initial => (&self.keys, &mut server_hello),
-                    Level::Handshake => (hs.as_ref()?, &mut handshake),
-                    Level::Application => (app.as_ref()?, &mut response),
+                    Level::Handshake => match hs.as_ref() {
+                        Some(k) => (k, &mut handshake),
+                        None => continue,
+                    },
+                    Level::Application => match app.as_ref() {
+                        Some(k) => (k, &mut response),
+                        None => continue,
+                    },
                 };
-                let (pn, body) = p.open(&keys.remote)?;
+                let Some((pn, body)) = p.open(&keys.remote) else {
+                    continue;
+                };
                 if p.level == Level::Application {
                     fragments.parse(&body, true)?;
                     headers.extend_from_slice(fragments.contiguous());

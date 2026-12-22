@@ -343,6 +343,8 @@ pub fn telegram_ip_to_dc(ip: IpAddr) -> Option<(u8, bool)> {
 pub struct MtprotoAbridgedSplitter {
     cipher: Aes256Ctr,
     remaining_in_msg: usize,
+    pending_ext_hdr: [u8; 4],
+    pending_ext_len: u8,
 }
 
 impl MtprotoAbridgedSplitter {
@@ -352,6 +354,8 @@ impl MtprotoAbridgedSplitter {
         Self {
             cipher,
             remaining_in_msg: 0,
+            pending_ext_hdr: [0u8; 4],
+            pending_ext_len: 0,
         }
     }
 
@@ -376,9 +380,42 @@ impl MtprotoAbridgedSplitter {
                 continue;
             }
 
-            let first = plain[pos];
-            if first == 0x7f {
-                if pos + 4 > plain.len() {
+            if self.pending_ext_len > 0 {
+                let need = 4 - usize::from(self.pending_ext_len);
+                let take = need.min(plain.len() - pos);
+                let start = usize::from(self.pending_ext_len);
+                self.pending_ext_hdr[start..start + take].copy_from_slice(&plain[pos..pos + take]);
+                self.pending_ext_len += take as u8;
+                pos += take;
+                if self.pending_ext_len < 4 {
+                    break;
+                }
+                self.pending_ext_len = 0;
+                let msg_words = (self.pending_ext_hdr[1] as usize)
+                    | ((self.pending_ext_hdr[2] as usize) << 8)
+                    | ((self.pending_ext_hdr[3] as usize) << 16);
+                let msg_len = msg_words * 4;
+                if msg_len == 0 {
+                    break;
+                }
+                let avail = plain.len() - pos;
+                if avail >= msg_len {
+                    pos += msg_len;
+                    boundaries.push(pos);
+                } else {
+                    pos = plain.len();
+                    self.remaining_in_msg = msg_len - avail;
+                }
+                continue;
+            }
+
+            // Bit 7 (0x80) is the MTProto Abridged Quick-ACK flag.
+            let tag = plain[pos] & 0x7f;
+            if tag == 0x7f {
+                let avail_hdr = plain.len() - pos;
+                if avail_hdr < 4 {
+                    self.pending_ext_hdr[..avail_hdr].copy_from_slice(&plain[pos..]);
+                    self.pending_ext_len = avail_hdr as u8;
                     break;
                 }
                 let msg_words = (plain[pos + 1] as usize)
@@ -398,7 +435,7 @@ impl MtprotoAbridgedSplitter {
                     self.remaining_in_msg = msg_len - avail;
                 }
             } else {
-                let msg_len = (first as usize) * 4;
+                let msg_len = (tag as usize) * 4;
                 pos += 1;
                 if msg_len == 0 {
                     break;
@@ -1764,7 +1801,13 @@ pub fn ws_desync_candidates(
         return vec![None];
     }
     let mut out: Vec<Option<DesyncStrategy>> = Vec::with_capacity(8);
+    let allow_tls_rec = compat.tls_record_split;
     let push_unique = |list: &mut Vec<Option<DesyncStrategy>>, item: Option<DesyncStrategy>| {
+        if let Some(s) = item {
+            if !allow_tls_rec && crate::local_compat::strategy_uses_tls_record_split(s) {
+                return;
+            }
+        }
         if !list.contains(&item) {
             list.push(item);
         }
@@ -2318,9 +2361,14 @@ async fn map_cf_edge_targets(
         targets
             .iter()
             .enumerate()
-            .map(|(i, (d, h, _))| {
-                let edge = clean[i % clean.len()];
-                (d.clone(), h.clone(), edge.ip(), edge.port())
+            .map(|(i, (d, h, ip))| {
+                // Preserve non-Cloudflare (e.g., manual dedicated) resolved IPs instead of replacing with CF edge pool.
+                if !crate::cloudflare_edge::is_cloudflare_ip(*ip) {
+                    (d.clone(), h.clone(), *ip, default_port)
+                } else {
+                    let edge = clean[i % clean.len()];
+                    (d.clone(), h.clone(), edge.ip(), edge.port())
+                }
             })
             .collect()
     }
@@ -2441,13 +2489,13 @@ pub async fn probe_cf_proxy_for_dc_filtered(
     let https_targets =
         map_cf_edge_targets(https_slice, &CLOUDFLARE_ALT_HTTPS_PORTS, 443, protector).await;
 
-    for strat_opt in [
-        None,
-        Some(DesyncStrategy::Split1OobSni),
-        Some(DesyncStrategy::RawOobSni),
-        Some(DesyncStrategy::RawSplitSni),
-    ] {
-        for (domain, host, edge_ip, port) in &https_targets {
+    for (domain, host, edge_ip, port) in &https_targets {
+        for strat_opt in [
+            None,
+            Some(DesyncStrategy::Split1OobSni),
+            Some(DesyncStrategy::RawOobSni),
+            Some(DesyncStrategy::RawSplitSni),
+        ] {
             let started = Instant::now();
             match TelegramWsStream::connect_cf_proxy_single(
                 *edge_ip,
@@ -2997,12 +3045,24 @@ impl TelegramWsStream {
         let per_try = timeout
             .max(Duration::from_millis(2000))
             .min(Duration::from_millis(2600));
+        let host_deadline = tokio::time::Instant::now()
+            + timeout.clamp(Duration::from_secs(6), Duration::from_secs(14));
 
-        for strat_opt in candidates {
+        for strat_opt in candidates.into_iter().take(10) {
+            let rem = host_deadline.saturating_duration_since(tokio::time::Instant::now());
+            if rem.is_zero() {
+                break;
+            }
+            let try_timeout = per_try.min(rem);
             let mss = strat_opt.and_then(|s| strategy_tcp_mss(s, compat));
             let win_clamp = strat_opt.and_then(strategy_tcp_window_clamp);
             let tcp = match connect_tcp_protected_with_opts(
-                target, per_try, protector, true, mss, win_clamp,
+                target,
+                try_timeout,
+                protector,
+                true,
+                mss,
+                win_clamp,
             )
             .await
             {
@@ -3018,7 +3078,7 @@ impl TelegramWsStream {
                 )),
                 None => MaybeDesyncStream::Plain(tcp),
             };
-            let mut tls = match connect_tls_stream(stream, domain, tls_profile, per_try).await {
+            let mut tls = match connect_tls_stream(stream, domain, tls_profile, try_timeout).await {
                 Ok(t) => t,
                 Err(err @ TransportError::TlsCert(_)) => return Err(err),
                 Err(e) => {
@@ -3026,7 +3086,7 @@ impl TelegramWsStream {
                     continue;
                 }
             };
-            match send_ws_upgrade_handshake(&mut tls, domain, per_try).await {
+            match send_ws_upgrade_handshake(&mut tls, domain, try_timeout).await {
                 Ok(outcome) => return Ok((tls, outcome, strat_opt)),
                 Err(e) => last_err = e,
             }
@@ -3053,6 +3113,7 @@ impl TelegramWsStream {
         let mut direct_tcp_blocked = skip_direct;
 
         // 0. Fast-path cached winner from previous flow in this network generation.
+        let mut tried_custom_relay = false;
         match &preferred {
             Some(WsRouteWinner::CfProxy {
                 domain,
@@ -3113,6 +3174,7 @@ impl TelegramWsStream {
                     .as_deref()
                     .and_then(parse_telegram_ws_relay_url)
                 {
+                    tried_custom_relay = true;
                     let domains = Self::candidate_domains(dc_id, is_media);
                     if let Ok((ws, ip, used_strat)) = Self::connect_relay_endpoint(
                         &relay,
@@ -3298,42 +3360,44 @@ impl TelegramWsStream {
             }
         }
 
-        // 2. Personal Cloudflare Worker / WS relay fallback when configured.
-        if let Some(relay) = compat
-            .telegram_ws_relay_url
-            .as_deref()
-            .and_then(parse_telegram_ws_relay_url)
-        {
-            let relay_pref = match &preferred {
-                Some(WsRouteWinner::CustomRelay { relay_ip, strategy }) => {
-                    Some((*relay_ip, *strategy))
-                }
-                _ => None,
-            };
-            match Self::connect_relay_endpoint(
-                &relay,
-                &domains[0],
-                compat,
-                &ws_tls,
-                timeout,
-                protector,
-                use_desync,
-                relay_pref,
-            )
-            .await
+        // 2. Personal Cloudflare Worker / WS relay fallback when configured (unless already tried in step 0).
+        if !tried_custom_relay {
+            if let Some(relay) = compat
+                .telegram_ws_relay_url
+                .as_deref()
+                .and_then(parse_telegram_ws_relay_url)
             {
-                Ok((ws, relay_ip, used_strat)) => {
-                    return Ok((
-                        ws,
-                        WsRouteWinner::CustomRelay {
-                            relay_ip,
-                            strategy: used_strat,
-                        },
-                        direct_tcp_blocked,
-                    ));
+                let relay_pref = match &preferred {
+                    Some(WsRouteWinner::CustomRelay { relay_ip, strategy }) => {
+                        Some((*relay_ip, *strategy))
+                    }
+                    _ => None,
+                };
+                match Self::connect_relay_endpoint(
+                    &relay,
+                    &domains[0],
+                    compat,
+                    &ws_tls,
+                    timeout,
+                    protector,
+                    use_desync,
+                    relay_pref,
+                )
+                .await
+                {
+                    Ok((ws, relay_ip, used_strat)) => {
+                        return Ok((
+                            ws,
+                            WsRouteWinner::CustomRelay {
+                                relay_ip,
+                                strategy: used_strat,
+                            },
+                            direct_tcp_blocked,
+                        ));
+                    }
+                    Err(err @ TransportError::TlsCert(_)) => return Err(err),
+                    Err(e) => last_err = e,
                 }
-                Err(err @ TransportError::TlsCert(_)) => return Err(err),
-                Err(e) => last_err = e,
             }
         }
 
@@ -3365,8 +3429,17 @@ impl TelegramWsStream {
         preferred: Option<(IpAddr, Option<DesyncStrategy>)>,
     ) -> Result<(Self, IpAddr, Option<DesyncStrategy>), TransportError> {
         let mut relay_ips = Vec::with_capacity(8);
+        if let Some((pref_ip, _)) = preferred {
+            if !bootfi_model::is_private_or_lan_ip(pref_ip)
+                || relay.host.parse::<IpAddr>().ok() == Some(pref_ip)
+            {
+                relay_ips.push(pref_ip);
+            }
+        }
         if let Ok(ip) = relay.host.parse::<IpAddr>() {
-            relay_ips.push(ip);
+            if !relay_ips.contains(&ip) {
+                relay_ips.push(ip);
+            }
         } else {
             let doh = resolve_ws_fallback_doh_ips(
                 std::slice::from_ref(&relay.host),
@@ -3374,7 +3447,11 @@ impl TelegramWsStream {
                 protector,
             )
             .await;
-            relay_ips.extend(doh);
+            for ip in doh {
+                if !relay_ips.contains(&ip) {
+                    relay_ips.push(ip);
+                }
+            }
             if relay_ips.is_empty() {
                 if let Ok(Ok(addrs)) = tokio::time::timeout(
                     Duration::from_millis(1000),
@@ -3409,18 +3486,33 @@ impl TelegramWsStream {
         let per_try = timeout
             .max(Duration::from_millis(2200))
             .min(Duration::from_millis(2800));
+        let overall_deadline = tokio::time::Instant::now()
+            + timeout.clamp(Duration::from_secs(8), Duration::from_secs(18));
         let mut last_err = TransportError::Protocol("Telegram WS relay failed".to_string());
 
-        for ip in relay_ips {
+        for ip in relay_ips.into_iter().take(6) {
+            if tokio::time::Instant::now() >= overall_deadline {
+                break;
+            }
             let pref_strat = preferred.and_then(|(pip, ps)| (pip == ip).then_some(ps));
             let candidates = ws_desync_candidates(compat, pref_strat, use_desync);
             let target = SocketAddr::new(ip, relay.port);
 
-            for strat_opt in candidates {
+            for strat_opt in candidates.into_iter().take(10) {
+                let rem = overall_deadline.saturating_duration_since(tokio::time::Instant::now());
+                if rem.is_zero() {
+                    break;
+                }
+                let try_timeout = per_try.min(rem);
                 let mss = strat_opt.and_then(|s| strategy_tcp_mss(s, compat));
                 let win_clamp = strat_opt.and_then(strategy_tcp_window_clamp);
                 let tcp = match connect_tcp_protected_with_opts(
-                    target, per_try, protector, true, mss, win_clamp,
+                    target,
+                    try_timeout,
+                    protector,
+                    true,
+                    mss,
+                    win_clamp,
                 )
                 .await
                 {
@@ -3442,7 +3534,7 @@ impl TelegramWsStream {
                 };
 
                 let mut transport = if relay.use_tls {
-                    match connect_tls_stream(maybe, &relay.host, &ws_tls, per_try).await {
+                    match connect_tls_stream(maybe, &relay.host, &ws_tls, try_timeout).await {
                         Ok(t) => WsTransportStream::Tls(Box::new(t)),
                         Err(err @ TransportError::TlsCert(_)) => return Err(err),
                         Err(e) => {
@@ -3459,7 +3551,7 @@ impl TelegramWsStream {
                     &relay.host,
                     &request_path,
                     Some(target_domain),
-                    per_try,
+                    try_timeout,
                 )
                 .await
                 {
@@ -4293,5 +4385,45 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    #[test]
+    fn regression_mtproto_abridged_quick_ack_and_split_ext_header() {
+        let key = [0x42u8; 32];
+        let iv = [0x24u8; 16];
+        let mut enc = Aes256Ctr::new(&key, &iv);
+        let _ = enc.keystream_bytes(64);
+        let mut splitter = MtprotoAbridgedSplitter::from_keystream_post_init(&key, &iv);
+
+        // Quick-ACK flag (0x80) on a 1-word (4-byte) abridged packet => total 5 bytes.
+        let mut pkt1 = vec![0x81u8, 0xaa, 0xbb, 0xcc, 0xdd];
+        // Extended 0x7f header split across two chunks: 2 words (8 bytes payload).
+        let mut pkt2 = vec![0x7fu8, 0x02, 0x00, 0x00, 1, 2, 3, 4, 5, 6, 7, 8];
+        let mut stream = Vec::new();
+        stream.append(&mut pkt1);
+        stream.append(&mut pkt2);
+        enc.apply_keystream(&mut stream);
+
+        let part1 = splitter.split_chunk(&stream[..7]);
+        assert_eq!(part1.len(), 2);
+        assert_eq!(part1[0].len(), 5);
+        assert_eq!(part1[1].len(), 2);
+        let part2 = splitter.split_chunk(&stream[7..]);
+        assert_eq!(part2.len(), 1);
+        assert_eq!(part2[0].len(), 10);
+    }
+
+    #[test]
+    fn regression_ws_desync_candidates_respects_tls_record_split_flag() {
+        let compat = LocalCompatProfile {
+            tls_record_split: false,
+            desync_mode: TcpDesyncMode::HybridTlsRecOob,
+            ..LocalCompatProfile::default()
+        };
+        let cands = ws_desync_candidates(&compat, None, true);
+        assert!(cands
+            .iter()
+            .flatten()
+            .all(|s| { !crate::local_compat::strategy_uses_tls_record_split(*s) }));
     }
 }

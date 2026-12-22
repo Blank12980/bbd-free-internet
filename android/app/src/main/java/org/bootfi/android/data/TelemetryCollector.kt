@@ -56,6 +56,16 @@ internal data class TelemetryQueueStateDto(
     val sessionSalt: String = "",
     val sessionSaltCreatedAtMs: Long = 0L,
     val lastFlushAttemptMs: Long = 0L,
+    val sentBatches: Int = 0,
+    val totalSentEvents: Int = 0,
+    val lastSentAtMs: Long = 0L,
+)
+
+data class TelemetryFlushResult(
+    val accepted: Boolean,
+    val sentEvents: Int = 0,
+    val endpointUsed: String? = null,
+    val reason: String? = null,
 )
 
 object TelemetryEndpointValidator {
@@ -125,20 +135,129 @@ class TelemetryCollector(
     private val storage: ProfileStorage,
     private val appVersion: String,
     private val defaultEndpointUrl: String = "",
+    private val manifestResolver: TelemetryManifestResolver? = null,
     private val transport: TelemetryTransport = HttpTelemetryTransport,
 ) {
     private val lock = Any()
     private val rng = SecureRandom()
 
     fun resolveEndpoint(consents: PrivacyConsentState): String? {
-        val candidate = consents.telemetryEndpointUrl.trim().ifEmpty { defaultEndpointUrl.trim() }
-        return TelemetryEndpointValidator.normalize(candidate)
+        val custom = TelemetryEndpointValidator.normalize(consents.telemetryEndpointUrl)
+        if (custom != null) return custom
+        val fromManifest = manifestResolver?.cachedWorkerUrl()
+        if (fromManifest != null) return fromManifest
+        return TelemetryEndpointValidator.normalize(defaultEndpointUrl)
+    }
+
+    fun endpointSource(consents: PrivacyConsentState): String = when {
+        TelemetryEndpointValidator.normalize(consents.telemetryEndpointUrl) != null -> "user_custom"
+        manifestResolver?.cachedWorkerUrl() != null -> "public_manifest"
+        TelemetryEndpointValidator.normalize(defaultEndpointUrl) != null -> "build_override"
+        else -> "unconfigured_tbd"
     }
 
     fun bufferedCount(): Int = synchronized(lock) { loadState().events.size }
 
+    fun sentBatchesCount(): Int = synchronized(lock) { loadState().sentBatches }
+
+    fun totalSentEvents(): Int = synchronized(lock) { loadState().totalSentEvents }
+
+    fun lastSentAtMs(): Long? = synchronized(lock) { loadState().lastSentAtMs.takeIf { it > 0L } }
+
     fun clear() = synchronized(lock) {
         storage.putString(KEY_TELEMETRY_QUEUE_V1, "")
+    }
+
+    fun recordDpiLabSample(
+        consents: PrivacyConsentState,
+        strategy: String,
+        censorProfile: String,
+        networkType: String,
+        metered: Boolean,
+        entropy: Double,
+        auc: Double,
+        passChancePct: Int,
+        nowMs: Long = System.currentTimeMillis(),
+    ): Boolean {
+        if (!consents.allowAnonymousTelemetry) return false
+        val safeStrategy = strategy.filter { it.isLetterOrDigit() || it == '_' || it == '-' }.take(48).ifEmpty { "auto" }
+        val safeClass = "dpi_${censorProfile.lowercase().filter { it in 'a'..'z' || it in '0'..'9' }.take(16).ifEmpty { "lab" }}"
+        val event = TelemetryEventDto(
+            tsMs = nowMs,
+            diagMode = "dpi_lab",
+            serviceClass = safeClass,
+            port = 443,
+            networkType = normalizeNetworkType(networkType),
+            ipFamily = null,
+            metered = metered,
+            strategy = safeStrategy,
+            bestDesync = safeStrategy,
+            winningMethod = "dpi_lab",
+            status = if (passChancePct >= 50) "ok_with_desync" else "dpi_tls_block",
+            rootCause = "none",
+            dnsMs = null,
+            dnsHijacked = false,
+            tcpOk = true,
+            tcpRttMs = null,
+            tlsOk = passChancePct >= 50,
+            tlsRttMs = null,
+            httpStatus = null,
+            httpDpiRedirect = false,
+            bodyProbeKb = (entropy * 10.0).toInt(),
+            bodyOk = passChancePct >= 50,
+            quicOk = null,
+            quicRttMs = null,
+            ok = auc <= 0.65,
+            errorCode = null,
+        )
+        synchronized(lock) {
+            val state = loadState()
+            val merged = (state.events + event).takeLast(MAX_BUFFERED_EVENTS)
+            saveState(state.copy(events = merged))
+        }
+        return true
+    }
+
+    fun previewPendingBatchJson(consents: PrivacyConsentState): String = synchronized(lock) {
+        val state = loadState()
+        val target = resolveEndpoint(consents) ?: "(tbd: configure manifest or custom worker)"
+        val source = endpointSource(consents)
+        val eventsJson = BootfiJson.encodeToString(state.events.take(MAX_EVENTS_PER_BATCH))
+        """
+{
+  "schema": "bootfi.dpi-lab.telemetry/v1",
+  "app_version": "$appVersion",
+  "target_worker": "$target",
+  "endpoint_source": "$source",
+  "pii": { "domains": false, "ip_addresses": false, "secrets": false, "device_id": false },
+  "events_count": ${state.events.size},
+  "events": $eventsJson
+}
+        """.trimIndent()
+    }
+
+    fun flushNow(
+        consents: PrivacyConsentState,
+        metered: Boolean,
+        nowMs: Long = System.currentTimeMillis(),
+    ): TelemetryFlushResult {
+        if (!consents.allowAnonymousTelemetry) {
+            clear()
+            return TelemetryFlushResult(accepted = false, reason = "consent_off")
+        }
+        val endpoint = resolveEndpoint(consents)
+            ?: return TelemetryFlushResult(accepted = false, reason = "endpoint_unconfigured")
+        val countBefore = bufferedCount()
+        if (countBefore == 0) {
+            return TelemetryFlushResult(accepted = false, endpointUsed = endpoint, reason = "empty_queue")
+        }
+        val sent = flushIfDue(consents = consents, metered = metered, force = true, nowMs = nowMs)
+        return if (sent) {
+            val sentNow = (countBefore - bufferedCount()).coerceAtLeast(0)
+            TelemetryFlushResult(accepted = true, sentEvents = sentNow, endpointUsed = endpoint)
+        } else {
+            TelemetryFlushResult(accepted = false, endpointUsed = endpoint, reason = "upload_failed")
+        }
     }
 
     fun observeDiagnosticsReport(
@@ -206,7 +325,14 @@ class TelemetryCollector(
             synchronized(lock) {
                 val state = loadState()
                 val remaining = if (state.events.size <= sentCount) emptyList() else state.events.drop(sentCount)
-                saveState(state.copy(events = remaining))
+                saveState(
+                    state.copy(
+                        events = remaining,
+                        sentBatches = state.sentBatches + 1,
+                        totalSentEvents = state.totalSentEvents + sentCount,
+                        lastSentAtMs = nowMs,
+                    ),
+                )
             }
         }
         return accepted

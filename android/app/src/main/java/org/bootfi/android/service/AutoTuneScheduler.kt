@@ -175,10 +175,29 @@ object AutoTuneScheduler {
             } else {
                 current
             }
-            if (seeded.activeOperationId != null) return seeded
             if (!manual && (budget.batterySaverActive || (signal.isMetered && !budget.meteredAllowed))) {
+                if (seeded.activeOperationId != null && !seeded.pendingIsOneShotManual) {
+                    effects += SchedulerEffect.CancelActiveProbe
+                    if (seeded.retryScheduled && !fromTimer) effects += SchedulerEffect.CancelRetryTimer
+                    return seeded.copy(
+                        phase = AutoTunePhase.IDLE,
+                        activeOperationId = null,
+                        runningScope = null,
+                        pendingIsOneShotManual = false,
+                        interruptedRetry = null,
+                        retryReason = null,
+                    )
+                }
+                if (seeded.activeOperationId != null) return seeded
                 if (seeded.retryScheduled && !fromTimer) effects += SchedulerEffect.CancelRetryTimer
                 return seeded.copy(phase = AutoTunePhase.IDLE, retryReason = null)
+            }
+            if (seeded.activeOperationId != null) {
+                if (manual && signal.scope == null && seeded.runningScope != null && !seeded.pendingIsOneShotManual) {
+                    effects += SchedulerEffect.CancelActiveProbe
+                } else {
+                    return seeded
+                }
             }
             // Scoped probes own a separate, bounded retry budget. A suspended
             // global timer is restored after the probe, even on a failed manual check.
@@ -218,16 +237,18 @@ object AutoTuneScheduler {
             is SchedulerEvent.Invalidate -> stop(AutoTunePhase.IDLE, null)
             SchedulerEvent.PauseScope -> if (state.runningScope == null) state else {
                 effects += SchedulerEffect.CancelActiveProbe
-                val deadline = if (state.nextRetryAllowedMonoMs > now) {
-                    state.nextRetryAllowedMonoMs
+                val deadline = if (state.interruptedRetry != null) {
+                    if (state.nextRetryAllowedMonoMs > now) state.nextRetryAllowedMonoMs
+                    else now + MIN_RETRY_AFTER_FINISH_MS
                 } else {
-                    now + MIN_RETRY_AFTER_FINISH_MS
+                    state.nextRetryAllowedMonoMs
                 }
                 if (state.interruptedRetry != null) {
                     effects += SchedulerEffect.ScheduleRetryTimer(deadline - now, deadline)
                 }
                 state.copy(
-                    phase = AutoTunePhase.IDLE, activeOperationId = null, runningScope = null,
+                    phase = if (state.interruptedRetry != null) AutoTunePhase.DEGRADED_RETRY else AutoTunePhase.IDLE,
+                    activeOperationId = null, runningScope = null,
                     pendingIsOneShotManual = false, interruptedRetry = null,
                     retryReason = state.interruptedRetry, nextRetryAllowedMonoMs = deadline,
                 )
@@ -297,7 +318,23 @@ object AutoTuneScheduler {
             interruptedRetry = null,
             runningScope = null,
         )
-        if (event.isCancelled) return finished.copy(phase = AutoTunePhase.IDLE)
+        if (event.isCancelled) {
+            val reason = state.interruptedRetry
+            if (reason != null && (manual || state.runningScope != null)) {
+                val deadline = if (state.nextRetryAllowedMonoMs > now) {
+                    state.nextRetryAllowedMonoMs
+                } else {
+                    maxOf(state.operationStartedMonoMs + MIN_RETRY_AFTER_START_MS, now + MIN_RETRY_AFTER_FINISH_MS)
+                }
+                effects += SchedulerEffect.ScheduleRetryTimer(deadline - now, deadline)
+                return finished.copy(
+                    phase = AutoTunePhase.DEGRADED_RETRY,
+                    retryReason = reason,
+                    nextRetryAllowedMonoMs = deadline,
+                )
+            }
+            return finished.copy(phase = AutoTunePhase.IDLE)
+        }
         if (state.runningScope != null || (manual && state.interruptedRetry != null &&
                 (event.diagnosticError || !event.baseInternetOk))) {
             val publish = event.baseInternetOk && !event.diagnosticError
@@ -407,6 +444,11 @@ internal class NetworkPartialCooldownRegistry {
     @Synchronized
     fun clear(key: Key) {
         entries.remove(key)
+    }
+
+    @Synchronized
+    fun clearForNetwork(networkKey: String) {
+        entries.keys.removeAll { it.networkKey == networkKey }
     }
 
     @Synchronized

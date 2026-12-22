@@ -9,6 +9,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -45,6 +46,7 @@ import org.bootfi.android.model.LanPolicy
 import org.bootfi.android.model.NodeKind
 import org.bootfi.android.model.defaultBackupDohEndpoints
 import org.bootfi.android.ui.MainUiState
+import org.bootfi.android.ui.components.DnsShieldCanvas
 import org.bootfi.android.ui.components.InlineStatusTag
 import org.bootfi.android.ui.components.QuietAlertStrip
 import org.bootfi.android.ui.components.QuietRow
@@ -52,6 +54,7 @@ import org.bootfi.android.ui.components.QuietSectionHeader
 import org.bootfi.android.ui.components.QuietSegmentedRow
 import org.bootfi.android.ui.components.QuietSwitchRow
 import org.bootfi.android.ui.components.SemanticTone
+import org.bootfi.android.ui.components.ShieldBarrierCanvas
 import org.bootfi.android.ui.theme.BootfiMonoStyle
 import org.bootfi.android.ui.theme.LocalBootfiColors
 
@@ -140,6 +143,14 @@ fun ProtectionScreen(
     ) {
         QuietSectionHeader(title = stringResource(R.string.prot_kill_switch_title))
 
+        ShieldBarrierCanvas(
+            isStrict = state.profile.killSwitch == KillSwitchMode.STRICT,
+            isLockdown = state.service.isLockdownEnabled,
+            reducedMotion = state.dev.reducedMotion,
+            slowMotion = state.dev.slowMotion,
+            modifier = Modifier.fillMaxWidth().height(150.dp),
+        )
+
         Column {
             KillSwitchMode.entries.forEachIndexed { idx, mode ->
                 val selected = state.profile.killSwitch == mode
@@ -211,6 +222,18 @@ fun ProtectionScreen(
         }
 
         QuietSectionHeader(title = stringResource(R.string.prot_dns_title), showTopDivider = true)
+        DnsShieldCanvas(
+            dnsModeLabel = when (state.profile.dns) {
+                DnsConfig.SystemTunnel -> "System"
+                is DnsConfig.DoH -> "DoH/443"
+                is DnsConfig.DoT -> "DoT/853"
+                is DnsConfig.PlainUdp -> "UDP/53"
+            },
+            fallbackLabel = if (allowPlainFallback) "Plain" else fallbackMode.name.lowercase(),
+            reducedMotion = state.dev.reducedMotion,
+            slowMotion = state.dev.slowMotion,
+            modifier = Modifier.fillMaxWidth().height(148.dp),
+        )
         QuietSegmentedRow(
             items = listOf(
                 DnsTab.TUNNEL to "Tunnel",

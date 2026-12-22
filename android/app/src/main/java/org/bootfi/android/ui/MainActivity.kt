@@ -36,6 +36,7 @@ import androidx.compose.material.icons.outlined.Download
 import androidx.compose.material.icons.outlined.Home
 import androidx.compose.material.icons.outlined.Hub
 import androidx.compose.material.icons.outlined.Layers
+import androidx.compose.material.icons.outlined.Notifications
 import androidx.compose.material.icons.outlined.Palette
 import androidx.compose.material.icons.outlined.Shield
 import androidx.compose.material.icons.outlined.Terminal
@@ -78,24 +79,34 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.zIndex
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.viewmodel.compose.viewModel
 import org.bootfi.android.R
+import org.bootfi.android.data.SeasonalThemeId
 import org.bootfi.android.model.StrategyControlMode
 import org.bootfi.android.service.BootfiVpnService
 import org.bootfi.android.service.VpnRunState
+import org.bootfi.android.ui.components.AmbientMeshCanvas
 import org.bootfi.android.ui.components.AppearanceModalSheet
+import org.bootfi.android.ui.components.AutoTuneCenterSheet
 import org.bootfi.android.ui.components.BootfiLogo
 import org.bootfi.android.ui.components.BootfiToastHost
+import org.bootfi.android.ui.components.ConnectionWizardSheet
+import org.bootfi.android.ui.components.HolidayFxCanvas
 import org.bootfi.android.ui.components.LockdownStopDialog
+import org.bootfi.android.ui.components.NotifSheetTab
+import org.bootfi.android.ui.components.NotificationsCalendarSheet
 import org.bootfi.android.ui.components.QuietAlertStrip
 import org.bootfi.android.ui.components.QuietSpinner
 import org.bootfi.android.ui.components.SemanticTone
+import org.bootfi.android.ui.components.ToastTone
 import org.bootfi.android.ui.components.TopProgressHairline
 import org.bootfi.android.ui.components.UpdateAvailableDialog
+import org.bootfi.android.ui.components.WizardView
 import org.bootfi.android.ui.components.devTouchTargetBorder
 import org.bootfi.android.ui.screens.AppsScreen
 import org.bootfi.android.ui.screens.ConnectionsScreen
@@ -142,6 +153,7 @@ class MainActivity : ComponentActivity() {
             BootfiTheme(
                 themeMode = state.themeMode,
                 accentHex = state.accentHex,
+                seasonalAccentHex = state.calendar.activeSeasonalAccentHex,
             ) {
                 BootfiAppRoot(
                     vm = vm,
@@ -179,6 +191,9 @@ fun BootfiAppRoot(
     var showManualAppsScreen by remember { mutableStateOf(false) }
     var systemDest by remember { mutableStateOf(SystemDestination.HUB) }
     var showAppearanceSheet by remember { mutableStateOf(false) }
+    var notifSheetTab by remember { mutableStateOf<NotifSheetTab?>(null) }
+    var showAutoTuneCenter by remember { mutableStateOf(false) }
+    var wizardInitialView by remember { mutableStateOf<WizardView?>(null) }
     var notifPromptedThisSession by remember { mutableStateOf(false) }
     var pendingVpnStartAfterNotif by remember { mutableStateOf(false) }
 
@@ -337,9 +352,99 @@ fun BootfiAppRoot(
         AppearanceModalSheet(
             themeMode = state.themeMode,
             accentHex = state.accentHex,
+            calendar = state.calendar,
+            reducedMotion = state.dev.reducedMotion,
+            slowMotion = state.dev.slowMotion,
+            onOpenCalendar = {
+                showAppearanceSheet = false
+                notifSheetTab = NotifSheetTab.CALENDAR
+            },
             onSelectTheme = vm::setThemeMode,
             onSelectAccent = vm::setAccentHex,
             onDismiss = { showAppearanceSheet = false },
+        )
+    }
+
+    notifSheetTab?.let { startTab ->
+        NotificationsCalendarSheet(
+            state = state,
+            initialTab = startTab,
+            onSyncNetworkDate = { vm.syncNetworkCalendarDate(quiet = false) },
+            onTriggerToastDemo = { tone ->
+                vm.pushToast(
+                    title = "BootFI · ${tone.name}",
+                    detail = state.calendar.displayDate,
+                    tone = tone,
+                )
+            },
+            onUnlockFireworks = {
+                vm.unlockEasterEgg("fireworks", "Holiday confetti burst!")
+            },
+            onOpenAutoTuneCenter = {
+                notifSheetTab = null
+                showAutoTuneCenter = true
+            },
+            onOpenDpiLab = {
+                notifSheetTab = null
+                currentTab = BootfiTab.SYSTEM
+                systemDest = SystemDestination.NET
+            },
+            onOpenUpdates = {
+                notifSheetTab = null
+                currentTab = BootfiTab.SYSTEM
+                systemDest = SystemDestination.UPDATES
+            },
+            onDismiss = { notifSheetTab = null },
+        )
+    }
+
+    if (showAutoTuneCenter) {
+        AutoTuneCenterSheet(
+            state = state,
+            learnedNetworks = vm.learnedNetworkEntries(),
+            onStartMode = { mode, target ->
+                val targetPack = target?.let { t ->
+                    state.profile.domainProfiles
+                        .firstOrNull { dp -> dp.enabled && dp.rules.any { it.enabled && it.id == t } }
+                        ?.id
+                }
+                if (mode == org.bootfi.android.model.AvailabilityDiagMode.FULL) {
+                    vm.triggerAutoTuneNow(role = target, pack = targetPack)
+                } else {
+                    vm.runAvailabilityDiagnostics(mode = mode, role = target, pack = targetPack)
+                }
+            },
+            onStop = vm::cancelAutoTuneNow,
+            onPromoteOverlay = vm::promoteAutoTuneOverrideToProfile,
+            onRevertOverlay = vm::revertAutoTuneOverride,
+            onForgetNetwork = vm::forgetLearnedNetwork,
+            onDismiss = { showAutoTuneCenter = false },
+        )
+    }
+
+    wizardInitialView?.let { initView ->
+        ConnectionWizardSheet(
+            state = state,
+            initialView = initView,
+            onSaveWssRelay = vm::saveWssRelayNode,
+            onSaveTelegramRelayUrl = vm::updateTelegramWsRelayUrl,
+            onSaveTelemetryEndpointUrl = vm::setTelemetryEndpointUrl,
+            onSaveNode = vm::addOrUpdateNode,
+            onImportNodeText = vm::importNodeFromText,
+            onOpenFileImport = {
+                wizardInitialView = null
+                currentTab = BootfiTab.CONNECTIONS
+            },
+            onOpenFullEditor = {
+                wizardInitialView = null
+                currentTab = BootfiTab.CONNECTIONS
+            },
+            onRegisterWarp = {
+                wizardInitialView = null
+                currentTab = BootfiTab.CONNECTIONS
+                vm.pushToast("WARP / AmneziaWG", "Open node editor to finish registration", ToastTone.NEUTRAL)
+            },
+            onDismiss = { wizardInitialView = null },
         )
     }
 
@@ -462,7 +567,22 @@ fun BootfiAppRoot(
         val useRail = maxWidth >= 600.dp
 
         Box(modifier = Modifier.fillMaxSize()) {
-            Row(modifier = Modifier.fillMaxSize()) {
+            // Strictly background layers at zIndex 0 (empty in HC / REDUCED mode)
+            AmbientMeshCanvas(
+                reducedMotion = state.dev.reducedMotion,
+                slowMotion = state.dev.slowMotion,
+                density = state.dev.motionDensity,
+                modifier = Modifier.fillMaxSize().zIndex(0f),
+            )
+            HolidayFxCanvas(
+                themeId = state.calendar.themeId,
+                reducedMotion = state.dev.reducedMotion,
+                slowMotion = state.dev.slowMotion,
+                density = state.dev.motionDensity,
+                modifier = Modifier.fillMaxSize().zIndex(0f),
+            )
+
+            Row(modifier = Modifier.fillMaxSize().zIndex(1f)) {
                 if (useRail) {
                     NavigationRail(
                         containerColor = colors.bg,
@@ -518,7 +638,7 @@ fun BootfiAppRoot(
                 }
 
                 Scaffold(
-                    containerColor = colors.bg,
+                    containerColor = androidx.compose.ui.graphics.Color.Transparent,
                     topBar = {
                         Column {
                             TopAppBar(
@@ -528,7 +648,15 @@ fun BootfiAppRoot(
                                         horizontalArrangement = Arrangement.spacedBy(10.dp),
                                     ) {
                                         if (!useRail) {
-                                            BootfiLogo(size = 24.dp, tint = colors.fg)
+                                            Box(
+                                                modifier = Modifier
+                                                    .sizeIn(minWidth = 44.dp, minHeight = 44.dp)
+                                                    .clip(CircleShape)
+                                                    .clickable { vm.onLogoEasterEggTapped() },
+                                                contentAlignment = Alignment.Center,
+                                            ) {
+                                                BootfiLogo(size = 24.dp, tint = colors.fg)
+                                            }
                                         }
                                         Text(
                                             text = "BootFI · ${stringResource(currentTab.labelRes)}",
@@ -605,6 +733,32 @@ fun BootfiAppRoot(
                                         }
                                     }
                                     IconButton(
+                                        onClick = { notifSheetTab = NotifSheetTab.ALERTS },
+                                        modifier = Modifier
+                                            .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                                            .devTouchTargetBorder(state.dev.debugTouchTargets),
+                                    ) {
+                                        val hasAlertDot = state.service.networkState.captivePortal ||
+                                            state.service.runState == VpnRunState.ERROR ||
+                                            state.calendar.themeId != SeasonalThemeId.NONE ||
+                                            state.calendar.todayEvents.isNotEmpty()
+                                        Box(contentAlignment = Alignment.TopEnd) {
+                                            Icon(
+                                                imageVector = Icons.Outlined.Notifications,
+                                                contentDescription = stringResource(R.string.v2_notif_sheet_title),
+                                                tint = colors.fgMuted,
+                                            )
+                                            if (hasAlertDot) {
+                                                Box(
+                                                    modifier = Modifier
+                                                        .size(7.dp)
+                                                        .clip(CircleShape)
+                                                        .background(colors.accent),
+                                                )
+                                            }
+                                        }
+                                    }
+                                    IconButton(
                                         onClick = { showAppearanceSheet = true },
                                         modifier = Modifier
                                             .sizeIn(minWidth = 48.dp, minHeight = 48.dp)
@@ -635,6 +789,25 @@ fun BootfiAppRoot(
                                 },
                                 colors = TopAppBarDefaults.topAppBarColors(containerColor = colors.bg),
                             )
+                            if (state.calendar.themeId == SeasonalThemeId.NEW_YEAR && !colors.isHighContrast) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .background(colors.surface.copy(alpha = 0.7f))
+                                        .padding(horizontal = 12.dp, vertical = 3.dp),
+                                    horizontalArrangement = Arrangement.SpaceEvenly,
+                                ) {
+                                    val bulbColors = listOf(colors.errFg, colors.okFg, colors.warnFg, colors.cyanFg, colors.accentFg)
+                                    repeat(12) { idx ->
+                                        Box(
+                                            modifier = Modifier
+                                                .size(5.dp)
+                                                .clip(CircleShape)
+                                                .background(bulbColors[idx % bulbColors.size].copy(alpha = 0.85f)),
+                                        )
+                                    }
+                                }
+                            }
                             HorizontalDivider(thickness = colors.borderWidth, color = colors.border)
                             TopProgressHairline(
                                 active = state.isTopProgressActive,
@@ -645,7 +818,26 @@ fun BootfiAppRoot(
                     bottomBar = {
                         if (!useRail) {
                             Column {
-                                HorizontalDivider(thickness = colors.borderWidth, color = colors.border)
+                                if (state.calendar.themeId == SeasonalThemeId.NEW_YEAR && !colors.isHighContrast) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .background(colors.surface.copy(alpha = 0.7f))
+                                        .padding(horizontal = 12.dp, vertical = 3.dp),
+                                    horizontalArrangement = Arrangement.SpaceEvenly,
+                                ) {
+                                    val bulbColors = listOf(colors.errFg, colors.okFg, colors.warnFg, colors.cyanFg, colors.accentFg)
+                                    repeat(12) { idx ->
+                                        Box(
+                                            modifier = Modifier
+                                                .size(5.dp)
+                                                .clip(CircleShape)
+                                                .background(bulbColors[idx % bulbColors.size].copy(alpha = 0.85f)),
+                                        )
+                                    }
+                                }
+                            }
+                            HorizontalDivider(thickness = colors.borderWidth, color = colors.border)
                                 NavigationBar(containerColor = colors.bg) {
                                     CompactTabs.forEach { tab ->
                                         NavigationBarItem(
@@ -712,6 +904,25 @@ fun BootfiAppRoot(
                                     }
                                 }
                             }
+                            if (state.calendar.themeId == SeasonalThemeId.NEW_YEAR && !colors.isHighContrast) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .background(colors.surface.copy(alpha = 0.7f))
+                                        .padding(horizontal = 12.dp, vertical = 3.dp),
+                                    horizontalArrangement = Arrangement.SpaceEvenly,
+                                ) {
+                                    val bulbColors = listOf(colors.errFg, colors.okFg, colors.warnFg, colors.cyanFg, colors.accentFg)
+                                    repeat(12) { idx ->
+                                        Box(
+                                            modifier = Modifier
+                                                .size(5.dp)
+                                                .clip(CircleShape)
+                                                .background(bulbColors[idx % bulbColors.size].copy(alpha = 0.85f)),
+                                        )
+                                    }
+                                }
+                            }
                             HorizontalDivider(thickness = colors.borderWidth, color = colors.border)
                         }
 
@@ -757,7 +968,26 @@ fun BootfiAppRoot(
                                             color = colors.fgMuted,
                                         )
                                     }
-                                    HorizontalDivider(thickness = colors.borderWidth, color = colors.border)
+                                    if (state.calendar.themeId == SeasonalThemeId.NEW_YEAR && !colors.isHighContrast) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .background(colors.surface.copy(alpha = 0.7f))
+                                        .padding(horizontal = 12.dp, vertical = 3.dp),
+                                    horizontalArrangement = Arrangement.SpaceEvenly,
+                                ) {
+                                    val bulbColors = listOf(colors.errFg, colors.okFg, colors.warnFg, colors.cyanFg, colors.accentFg)
+                                    repeat(12) { idx ->
+                                        Box(
+                                            modifier = Modifier
+                                                .size(5.dp)
+                                                .clip(CircleShape)
+                                                .background(bulbColors[idx % bulbColors.size].copy(alpha = 0.85f)),
+                                        )
+                                    }
+                                }
+                            }
+                            HorizontalDivider(thickness = colors.borderWidth, color = colors.border)
                                     AppsScreen(
                                         state = state,
                                         onSelectScope = vm::setScope,
@@ -795,6 +1025,9 @@ fun BootfiAppRoot(
                                     onRevertAutoTuneOverride = vm::revertAutoTuneOverride,
                                     onPromoteAutoTuneOverride = vm::promoteAutoTuneOverrideToProfile,
                                     onEnableCfProxyAndRetune = vm::enableCfProxyAndRetune,
+                                    onOpenAutoTuneCenter = { showAutoTuneCenter = true },
+                                    onOpenConnectionWizard = { wizardInitialView = WizardView.HUB },
+                                    onOpenCalendar = { notifSheetTab = NotifSheetTab.CALENDAR },
                                 )
                                 BootfiTab.PROFILES -> ProfilesScreen(
                                     state = state,
@@ -825,6 +1058,7 @@ fun BootfiAppRoot(
                                     onImportNodeText = vm::importNodeFromText,
                                     onImportNodeUri = vm::importNodeFromUri,
                                     onCancelImport = vm::cancelActiveImport,
+                                    onOpenWizard = { view -> wizardInitialView = view },
                                 )
                                 BootfiTab.PROTECTION -> ProtectionScreen(
                                     state = state,
@@ -927,6 +1161,19 @@ fun BootfiAppRoot(
                                     },
                                     onNavigateConnections = { currentTab = BootfiTab.CONNECTIONS },
                                     onNavigateProtection = { currentTab = BootfiTab.PROTECTION },
+                                    onOpenNotificationsCalendar = { notifSheetTab = NotifSheetTab.ALERTS },
+                                    onOpenAutoTuneCenter = { showAutoTuneCenter = true },
+                                    onSetMotionDensity = vm::setMotionDensity,
+                                    onSetTelemetryManifestUrl = vm::setTelemetryManifestUrl,
+                                    onRefreshTelemetryManifest = vm::refreshTelemetryManifest,
+                                    onRecordDpiLabSample = vm::recordDpiLabTelemetrySample,
+                                    onFlushTelemetryNow = vm::flushTelemetryNow,
+                                    onClearTelemetryQueue = vm::clearTelemetryQueue,
+                                    onRefreshRecentReleases = vm::refreshRecentReleases,
+                                    onOpenDpiLab = {
+                                        currentTab = BootfiTab.SYSTEM
+                                        systemDest = SystemDestination.NET
+                                    },
                                 )
                             }
                         }

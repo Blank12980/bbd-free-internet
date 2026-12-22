@@ -46,11 +46,15 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import org.bootfi.android.R
+import org.bootfi.android.data.CalendarContext
+import org.bootfi.android.data.SeasonalCalendarResolver
+import org.bootfi.android.data.SeasonalThemeId
 import org.bootfi.android.ui.theme.BootfiAccentPresets
 import org.bootfi.android.ui.theme.BootfiContrastSolver
 import org.bootfi.android.ui.theme.BootfiMonoStyle
@@ -63,11 +67,16 @@ import org.bootfi.android.ui.theme.LocalBootfiColors
 fun AppearanceModalSheet(
     themeMode: BootfiThemeMode,
     accentHex: String,
+    calendar: CalendarContext = SeasonalCalendarResolver.resolve(),
+    reducedMotion: Boolean = false,
+    slowMotion: Boolean = false,
+    onOpenCalendar: () -> Unit = {},
     onSelectTheme: (BootfiThemeMode) -> Unit,
     onSelectAccent: (String) -> Unit,
     onDismiss: () -> Unit,
 ) {
     val colors = LocalBootfiColors.current
+    val isRussian = LocalConfiguration.current.locales[0].language.equals("ru", ignoreCase = true)
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     var hexInput by remember(accentHex) { mutableStateOf(accentHex) }
     val initHsl = remember(accentHex) {
@@ -103,6 +112,75 @@ fun AppearanceModalSheet(
                 style = MaterialTheme.typography.titleMedium,
                 color = colors.fg,
             )
+
+            ThemePreviewCanvas(
+                wcagRatio = ratio,
+                reducedMotion = reducedMotion,
+                slowMotion = slowMotion,
+                modifier = Modifier.fillMaxWidth().height(92.dp),
+            )
+
+            // Read-only automatic seasonal theme status (no manual picker!)
+            Surface(
+                shape = RoundedCornerShape(10.dp),
+                color = colors.surfaceLow,
+                border = BorderStroke(colors.borderWidth, colors.border),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "${calendar.themeId.emoji} ${stringResource(R.string.v2_appearance_auto_season_title)}",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            color = colors.fg,
+                        )
+                        Text(
+                            text = "${calendar.themeId.displayName(isRussian)} · ${stringResource(R.string.v2_appearance_auto_season_sub)}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = colors.fgMuted,
+                        )
+                    }
+                    OutlinedButton(
+                        onClick = onOpenCalendar,
+                        shape = RoundedCornerShape(999.dp),
+                        border = BorderStroke(colors.borderWidth, colors.borderStrong),
+                        modifier = Modifier.heightIn(min = 44.dp),
+                    ) {
+                        Text(stringResource(R.string.v2_appearance_open_calendar), color = colors.accentFg)
+                    }
+                }
+            }
+
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text(
+                    text = stringResource(R.string.v2_appearance_monet_surfaces),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = colors.fgMuted,
+                )
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    listOf(
+                        colors.surfaceLowest,
+                        colors.surfaceLow,
+                        colors.surface,
+                        colors.surfaceHigh,
+                        colors.surfaceHighest,
+                    ).forEach { sw ->
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(22.dp)
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(sw)
+                                .border(colors.borderWidth, colors.border, RoundedCornerShape(6.dp)),
+                        )
+                    }
+                }
+            }
 
             Text(
                 text = stringResource(R.string.theme_section_label),

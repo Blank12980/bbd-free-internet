@@ -3,7 +3,8 @@ use crate::cloudflare_edge::{
 };
 use crate::diagnostics::{evaluate_http_body_probe_completion, probe_tls_body_20kb};
 use crate::dns::{
-    build_dns_query, extract_dns_answers, resolve_dns_doh, resolve_dns_via_smart_provider,
+    build_dns_query, extract_dns_answers, resolve_dns_doh, resolve_dns_doh_with_desync_fallback,
+    resolve_dns_via_smart_provider,
 };
 use crate::dns_tunnel::connect_dns_tunnel;
 use crate::error::TransportError;
@@ -183,9 +184,10 @@ pub fn classify_l7_http_response(
             && (body_str_lower.contains(&ml)
                 || location_lower.as_deref().is_some_and(|l| l.contains(&ml)))
     });
-    let matches_default_geo = DEFAULT_GEO_MARKERS.iter().any(|m| {
-        body_str_lower.contains(m) || location_lower.as_deref().is_some_and(|l| l.contains(m))
-    });
+    let matches_default_geo = spec.check_geo_block
+        && DEFAULT_GEO_MARKERS.iter().any(|m| {
+            body_str_lower.contains(m) || location_lower.as_deref().is_some_and(|l| l.contains(m))
+        });
     let redirect = location_lower
         .as_deref()
         .filter(|_| matches!(status, Some(300..=399)));
@@ -269,7 +271,8 @@ pub fn classify_l7_http_response(
     }
     let complete = !spec.check_body_20kb
         || evaluate_http_body_probe_completion(raw, L7_PROBE_CAP_BYTES, eof_or_close) == Some(true);
-    let stalled_16k = !complete && (15_360..=17_408).contains(&body_len);
+    let stalled_16k = !complete
+        && ((15_360..=17_408).contains(&raw.len()) || (15_360..=17_408).contains(&body_len));
     L7ProbeOutcome {
         retry_after: None,
         ok: complete,
@@ -343,10 +346,11 @@ where
         }
         if !spec.check_body_20kb {
             if let Some(hdr_end) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
-                if raw.len() >= hdr_end + 4 + 2048 {
+                let target_cap = (hdr_end + 4 + 2048).min(L7_PROBE_CAP_BYTES);
+                if raw.len() >= target_cap {
                     break;
                 }
-                if evaluate_http_body_probe_completion(&raw, 4096, false) == Some(true) {
+                if evaluate_http_body_probe_completion(&raw, target_cap, false) == Some(true) {
                     break;
                 }
             }
@@ -394,7 +398,8 @@ where
                         detail: format!("L7 read failed ({e})"),
                     };
                 }
-                eof = true;
+                // Non-EOF I/O error (e.g. TCP RST mid-body) must NOT be treated as clean close.
+                eof = false;
                 break;
             }
             Err(_) => {
@@ -678,34 +683,36 @@ async fn resolve_node_ip(
         return Some(SocketAddr::new(ip, port));
     }
     let tls = TlsClientProfile::default();
-    if let Ok(q) = build_dns_query(0x319a, host, 1) {
-        for &(doh_sa, doh_host, doh_path) in bootstrap_doh.iter().take(2) {
-            if let Ok(resp) = resolve_dns_doh(
-                doh_sa,
-                doh_host,
-                doh_path,
-                &q,
-                &tls,
-                Duration::from_millis(1200),
-                protector,
-            )
-            .await
-            {
-                if let Some((ips, _)) = extract_dns_answers(&resp) {
-                    if let Some(ip) = ips.into_iter().find(|ip| !is_private_or_lan_ip(*ip)) {
-                        return Some(SocketAddr::new(ip, port));
+    for qtype in [1u16, 28u16] {
+        if let Ok(q) = build_dns_query(0x319a, host, qtype) {
+            for &(doh_sa, doh_host, doh_path) in bootstrap_doh.iter().take(2) {
+                if let Ok(resp) = resolve_dns_doh_with_desync_fallback(
+                    doh_sa,
+                    doh_host,
+                    doh_path,
+                    &q,
+                    &tls,
+                    Duration::from_millis(1200),
+                    protector,
+                )
+                .await
+                {
+                    if let Some((ips, _)) = extract_dns_answers(&resp) {
+                        if let Some(ip) = ips.into_iter().find(|ip| !is_private_or_lan_ip(*ip)) {
+                            return Some(SocketAddr::new(ip, port));
+                        }
                     }
                 }
             }
         }
     }
-    if let Ok(Ok(mut addrs)) = tokio::time::timeout(
+    if let Ok(Ok(addrs)) = tokio::time::timeout(
         Duration::from_millis(1500),
         tokio::net::lookup_host((host, port)),
     )
     .await
     {
-        return addrs.next();
+        return addrs.into_iter().find(|sa| !is_private_or_lan_ip(sa.ip()));
     }
     None
 }
@@ -942,7 +949,12 @@ pub async fn probe_target_via_external_node_layered(
                                 protector.as_ref(),
                             )
                             .await
-                            .map_err(|_| classify_outer_transport_err(first_err))?;
+                            .map_err(|retry_err| match retry_err {
+                                auth_err @ TransportError::Auth(_) => {
+                                    ExternalProbeError::OuterAuth(auth_err.to_string())
+                                }
+                                _ => classify_outer_transport_err(first_err),
+                            })?;
                             (s, Some(strat))
                         }
                         Err(e) => return Err(classify_outer_transport_err(e)),
@@ -1002,7 +1014,14 @@ pub async fn probe_target_via_external_node_layered(
                 ExternalProbeError::OuterUnreachable("proxy_unreachable".to_string());
             let mut cf_done = false;
             let mut idx = 0usize;
+            let cascade_deadline =
+                tokio::time::Instant::now() + timeout.max(Duration::from_millis(1200));
             while idx < candidate_addrs.len() && idx < 4 {
+                let rem = cascade_deadline.saturating_duration_since(tokio::time::Instant::now());
+                if rem.is_zero() {
+                    break;
+                }
+                let step_timeout = timeout.min(rem);
                 let (addr, is_edge, is_cf_edge) = candidate_addrs[idx];
                 idx += 1;
                 let mut tunnel_opt: Option<(Box<dyn AsyncIoStream>, Option<DesyncStrategy>)> = None;
@@ -1016,7 +1035,7 @@ pub async fn probe_target_via_external_node_layered(
                         &outer_tls,
                         compat,
                         strat,
-                        timeout,
+                        step_timeout,
                         protector.as_ref(),
                     )
                     .await
@@ -1037,7 +1056,7 @@ pub async fn probe_target_via_external_node_layered(
                         &proxy_target,
                         auth,
                         &outer_tls,
-                        timeout,
+                        step_timeout,
                         protector.as_ref(),
                     )
                     .await
@@ -1053,6 +1072,11 @@ pub async fn probe_target_via_external_node_layered(
                             last_outer_err = classify_outer_transport_err(first_err);
                             if allow_outer_desync_cascade {
                                 for &strat in &OUTER_HTTPS_PROXY_DESYNC_CASCADE {
+                                    let crem = cascade_deadline
+                                        .saturating_duration_since(tokio::time::Instant::now());
+                                    if crem.is_zero() {
+                                        break;
+                                    }
                                     match https_connect_with_desync(
                                         addr,
                                         sni,
@@ -1061,7 +1085,7 @@ pub async fn probe_target_via_external_node_layered(
                                         &outer_tls,
                                         compat,
                                         strat,
-                                        timeout,
+                                        timeout.min(crem),
                                         protector.as_ref(),
                                     )
                                     .await
@@ -1635,7 +1659,7 @@ where
 pub fn parse_desync_strategy_name(name: &str) -> Option<DesyncStrategy> {
     match name {
         "raw_split" => Some(DesyncStrategy::RawSplitSni),
-        "raw_multisplit" => Some(DesyncStrategy::RawMultiSplitSni),
+        "raw_multisplit" | "raw_multi_split" => Some(DesyncStrategy::RawMultiSplitSni),
         "mss_split" => Some(DesyncStrategy::MssSplitSni),
         "split1_oob_sni" => Some(DesyncStrategy::Split1OobSni),
         "split1_disorder_sni" => Some(DesyncStrategy::Split1DisorderSni),
@@ -1669,7 +1693,7 @@ pub fn parse_desync_strategy_name(name: &str) -> Option<DesyncStrategy> {
         "raw_disorder" => Some(DesyncStrategy::RawDisorderSni),
         "disorder" => Some(DesyncStrategy::DisorderTlsRec),
         "oob" => Some(DesyncStrategy::OobTlsRec),
-        "disoob" => Some(DesyncStrategy::DisOobTlsRec),
+        "disoob" | "dis_oob" => Some(DesyncStrategy::DisOobTlsRec),
         "oob_pos1" => Some(DesyncStrategy::OobPos1),
         "fake_ttl_tlsrec" => Some(DesyncStrategy::FakeTtlTlsRec),
         "fake_ttl_oob" => Some(DesyncStrategy::FakeTtlOob),
@@ -2000,5 +2024,25 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn regression_parse_desync_strategy_name_accepts_aliases() {
+        assert_eq!(
+            parse_desync_strategy_name("raw_multi_split"),
+            Some(DesyncStrategy::RawMultiSplitSni)
+        );
+        assert_eq!(
+            parse_desync_strategy_name("raw_multisplit"),
+            Some(DesyncStrategy::RawMultiSplitSni)
+        );
+        assert_eq!(
+            parse_desync_strategy_name("disoob"),
+            Some(DesyncStrategy::DisOobTlsRec)
+        );
+        assert_eq!(
+            parse_desync_strategy_name("dis_oob"),
+            Some(DesyncStrategy::DisOobTlsRec)
+        );
     }
 }

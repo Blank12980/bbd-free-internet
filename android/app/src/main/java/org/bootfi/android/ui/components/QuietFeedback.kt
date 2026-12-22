@@ -47,8 +47,10 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -169,6 +171,17 @@ fun BootfiToastHost(
                     border = BorderStroke(colors.borderWidth, colors.borderStrong),
                     shadowElevation = 0.dp,
                 ) {
+                    var barStarted by remember(toast.id) { mutableStateOf(false) }
+                    LaunchedEffect(toast.id) { barStarted = true }
+                    val countdownFraction by animateFloatAsState(
+                        targetValue = if (barStarted) 0f else 1f,
+                        animationSpec = tween(
+                            durationMillis = if (reducedMotion) 1 else (toast.durationMs * (if (slowMotion) 2 else 1)).toInt().coerceAtLeast(300),
+                            easing = FastOutSlowInEasing,
+                        ),
+                        label = "toast_countdown",
+                    )
+                    Column(modifier = Modifier.fillMaxWidth()) {
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -230,6 +243,15 @@ fun BootfiToastHost(
                                 modifier = Modifier.size(16.dp),
                             )
                         }
+                    }
+                    if (!reducedMotion) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth(fraction = countdownFraction.coerceIn(0f, 1f))
+                                .height(2.dp)
+                                .background(stripeColor.copy(alpha = 0.55f)),
+                        )
+                    }
                     }
                 }
             }

@@ -231,6 +231,31 @@ impl Fragments {
                     cid(&mut data)?;
                     bytes(&mut data, 16)?;
                 }
+                0x07 if application => {
+                    let len = number(&mut data)?;
+                    bytes(&mut data, len)?;
+                }
+                0x10 | 0x12 | 0x13 | 0x14 | 0x16 | 0x17 | 0x19 if application => {
+                    number(&mut data)?;
+                }
+                0x11 | 0x15 if application => {
+                    number(&mut data)?;
+                    number(&mut data)?;
+                }
+                0x1a | 0x1b if application => {
+                    bytes(&mut data, 8)?;
+                }
+                0x1c => {
+                    number(&mut data)?;
+                    number(&mut data)?;
+                    let reason_len = number(&mut data)?;
+                    bytes(&mut data, reason_len)?;
+                }
+                0x1d if application => {
+                    number(&mut data)?;
+                    let reason_len = number(&mut data)?;
+                    bytes(&mut data, reason_len)?;
+                }
                 kind @ 8..=15 if application => {
                     let id = take(&mut data)?;
                     let offset = if kind & 4 != 0 { number(&mut data)? } else { 0 };
@@ -303,5 +328,17 @@ mod tests {
         assert!(f.add(usize::MAX, &[0]).is_none());
         assert!(f.add(32768, &[0]).is_none());
         Ok(())
+    }
+
+    #[test]
+    fn regression_fragments_skip_rfc9000_control_frames() {
+        let mut f = Fragments::default();
+        // NEW_TOKEN (0x07, len=1, byte=0xaa) + MAX_DATA (0x10, val=5) in application space.
+        assert!(f.parse(&[0x07, 1, 0xaa, 0x10, 5], true).is_some());
+        // CRYPTO (0x06, off=0, len=2, [1,2]) + CONNECTION_CLOSE (0x1c, err=0, ft=0, len=1, 'x') in Initial space.
+        assert!(f
+            .parse(&[0x06, 0, 2, 1, 2, 0x1c, 0, 0, 1, b'x'], false)
+            .is_some());
+        assert_eq!(f.contiguous(), &[1, 2]);
     }
 }

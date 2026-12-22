@@ -28,7 +28,8 @@ use crate::telegram_ws::{
 use crate::tls::{connect_tls_stream, TlsClientProfile};
 use crate::whatsapp_vip::{
     discover_reachable_whatsapp_vip_ip, is_same_whatsapp_blocked_prefix, is_whatsapp_chat_host,
-    is_whatsapp_mmx_eligible_host, prioritize_distinct_prefix_ips, whatsapp_chat_fallback_addrs,
+    is_whatsapp_mmx_eligible_host, prioritize_distinct_prefix_ips, verify_whatsapp_noise_over_tcp,
+    whatsapp_chat_fallback_addrs,
 };
 use bootfi_model::{
     is_private_or_lan_ip, AvailabilityDiagMode, AvailabilityDiagReport, AvailabilityDiagRequest,
@@ -98,18 +99,31 @@ impl From<TargetSpec> for DynTargetSpec {
             check_http80: s.check_http80,
             check_body_probe: s.check_body_probe,
             check_quic: s.check_quic,
-            check_ws_upgrade: s.check_ws_upgrade && s.host != crate::gateway::HOST,
+            check_ws_upgrade: s.check_ws_upgrade
+                && !s.host.eq_ignore_ascii_case(crate::gateway::HOST),
             profile_id: None,
             service_id: None,
             strategy_chain: Vec::new(),
-            l7_spec: (s.host == crate::gateway::HOST).then(crate::gateway::spec),
+            l7_spec: s
+                .host
+                .eq_ignore_ascii_case(crate::gateway::HOST)
+                .then(crate::gateway::spec),
         }
     }
 }
 
+#[cfg(test)]
 fn build_targets_from_domain_profiles(
     profiles: &[DomainProfileConfig],
     mode: AvailabilityDiagMode,
+) -> Vec<DynTargetSpec> {
+    build_targets_from_domain_profiles_scoped(profiles, mode, false)
+}
+
+fn build_targets_from_domain_profiles_scoped(
+    profiles: &[DomainProfileConfig],
+    mode: AvailabilityDiagMode,
+    focused: bool,
 ) -> Vec<DynTargetSpec> {
     let mut out = Vec::new();
     let mut seen_keys = HashSet::new();
@@ -149,7 +163,7 @@ fn build_targets_from_domain_profiles(
                         .trim()
                         .trim_start_matches("*.")
                         .to_ascii_lowercase();
-                    if !norm.is_empty() && seen_keys.insert(norm.clone()) {
+                    if !norm.is_empty() && seen_keys.insert(format!("{norm}:443")) {
                         out.push(DynTargetSpec {
                             id: format!("{}_{}", prof.id, rule.id),
                             category: rule.id.clone(),
@@ -221,7 +235,7 @@ fn build_targets_from_domain_profiles(
                 }
             }
 
-            if is_tg && seen_keys.insert("kws2.web.telegram.org:443".to_string()) {
+            if is_tg && !focused && seen_keys.insert("kws2.web.telegram.org:443".to_string()) {
                 out.push(DynTargetSpec {
                     id: "telegram_ws2".to_string(),
                     category: "telegram".to_string(),
@@ -241,6 +255,7 @@ fn build_targets_from_domain_profiles(
                 });
             }
             if is_tg
+                && !focused
                 && mode == AvailabilityDiagMode::Full
                 && seen_keys.insert("kws4.web.telegram.org:443".to_string())
             {
@@ -1129,7 +1144,7 @@ async fn probe_single_strategy(
         }
     };
     let tls_profile = TlsClientProfile {
-        alpn_http11: do_ws_upgrade || host == crate::gateway::HOST,
+        alpn_http11: do_ws_upgrade || host.eq_ignore_ascii_case(crate::gateway::HOST),
         ..TlsClientProfile::default()
     };
     let wrapped = DesyncFirstWriteStream::with_strategy(tcp, compat, strategy);
@@ -1171,7 +1186,18 @@ async fn probe_single_strategy(
             let mut ws_ok = true;
             if do_ws_upgrade {
                 let path = ws_request_path.as_deref().unwrap_or("/apiws");
-                let dc_id = if host.contains('4') { 4u8 } else { 2u8 };
+                let dc_id = if host.to_ascii_lowercase().starts_with("kws4")
+                    || host.to_ascii_lowercase().starts_with("zws4")
+                    || host.eq_ignore_ascii_case("vesta.web.telegram.org")
+                    || host.eq_ignore_ascii_case("vesta-1.web.telegram.org")
+                    || ws_target_hdr
+                        .as_deref()
+                        .is_some_and(|t| t.to_ascii_lowercase().starts_with("kws4"))
+                {
+                    4u8
+                } else {
+                    2u8
+                };
                 if let Err(e) = probe_telegram_ws_e2e_over_stream(
                     &mut tls,
                     &host,
@@ -1244,7 +1270,7 @@ fn strategy_order_rank(name: &str) -> usize {
         "ttl3_disorder_oob" => 22,
         "hybrid_disorder_tlsrec" => 23,
         "hybrid_winclamp_oob" => 24,
-        "disoob" => 25,
+        "disoob" | "dis_oob" => 25,
         "disorder" => 26,
         "oob" => 27,
         "early_two" => 28,
@@ -1278,6 +1304,7 @@ pub(crate) fn is_oob_strategy(name: &str) -> bool {
             | "oob_pos1"
             | "oob"
             | "disoob"
+            | "dis_oob"
             | "split1_oob_sni"
             | "fake_ttl_oob"
             | "fake_ttl3_tlsrec_oob"
@@ -2084,8 +2111,20 @@ async fn probe_telegram_cf_proxy_direct(
     if !compat.telegram_cf_proxy_enabled {
         return None;
     }
-    let dc_id: u8 = if spec.id.contains('4') { 4 } else { 2 };
-    let skip_ws80 = is_strategy_penalized(penalized, "telegram", "cf_ws80");
+    let dc_id: u8 = if spec.id == "telegram_ws4"
+        || spec.host.to_ascii_lowercase().starts_with("kws4")
+        || spec.host.to_ascii_lowercase().starts_with("zws4")
+    {
+        4
+    } else {
+        2
+    };
+    let tg_role = if dc_id == 4 {
+        "telegram.dc4.chat"
+    } else {
+        "telegram.dc2.chat"
+    };
+    let skip_ws80 = is_strategy_penalized(penalized, tg_role, "cf_ws80");
     let tls_profile = TlsClientProfile {
         classical_curves_only: true,
         alpn_http11: true,
@@ -2174,7 +2213,7 @@ async fn probe_direct_tls_and_l7(
     tls_timeout: Duration,
 ) -> DirectTlsL7Result {
     let tls_profile = TlsClientProfile {
-        alpn_http11: spec.host == crate::gateway::HOST,
+        alpn_http11: spec.host.eq_ignore_ascii_case(crate::gateway::HOST),
         ..TlsClientProfile::default()
     };
     let tls_started = Instant::now();
@@ -2250,6 +2289,20 @@ async fn probe_direct_tls_and_l7(
 
 type CheckedPath = (IpAddr, Option<u32>, DirectTlsL7Result);
 
+fn is_decisive_direct_result(result: &DirectTlsL7Result) -> bool {
+    result.cert_mitm
+        || (result.direct_tls_ok && result.body_ok)
+        || matches!(
+            result.l7_root_cause,
+            BlockRootCause::ServiceOutage
+                | BlockRootCause::ServiceRateLimited
+                | BlockRootCause::ServiceAccessDenied
+                | BlockRootCause::ServiceGeoBlocked
+                | BlockRootCause::ServiceWafChallenge
+        )
+        || matches!(result.http_status, Some(401 | 403 | 429 | 500..=599))
+}
+
 /// Race diagnostics only. Never replay a TUN request, and never retry a certificate or
 /// application rejection as if it were a transport failure.
 async fn select_checked_path(
@@ -2260,16 +2313,13 @@ async fn select_checked_path(
     tokio::select! {
         biased;
         first=&mut primary=>{
-            let result=&first.2;
-            if result.cert_mitm || (result.direct_tls_ok && result.body_ok)
-                || matches!(result.l7_root_cause,BlockRootCause::ServiceOutage|BlockRootCause::ServiceRateLimited|BlockRootCause::ServiceAccessDenied|BlockRootCause::ServiceGeoBlocked|BlockRootCause::ServiceWafChallenge)
-                || matches!(result.http_status,Some(401|403|429|500..=599)) {
+            if is_decisive_direct_result(&first.2) {
                 return first;
             }
-            backup.await.filter(|(_,_,r)|r.direct_tls_ok && r.body_ok).unwrap_or(first)
+            backup.await.filter(|(_,_,r)|is_decisive_direct_result(r)).unwrap_or(first)
         },
         other=&mut backup=>{
-            if let Some(winner)=other.filter(|(_,_,r)|r.direct_tls_ok && r.body_ok){winner}
+            if let Some(winner)=other.filter(|(_,_,r)|is_decisive_direct_result(r)){winner}
             else{primary.await}
         },
     }
@@ -2558,7 +2608,14 @@ async fn probe_target_direct_stage(
                 match connect_tls_stream(tcp, test_host, &ws_tls_profile, tls_timeout).await {
                     Ok(mut tls) => {
                         let tls_ms = tls_started.elapsed().as_millis() as u32;
-                        let dc_id = if spec.id.contains('4') { 4u8 } else { 2u8 };
+                        let dc_id = if spec.id == "telegram_ws4"
+                            || test_host.to_ascii_lowercase().starts_with("kws4")
+                            || test_host.to_ascii_lowercase().starts_with("zws4")
+                        {
+                            4u8
+                        } else {
+                            2u8
+                        };
                         if let Err(e) = probe_telegram_ws_e2e_over_stream(
                             &mut tls,
                             test_host,
@@ -2619,6 +2676,55 @@ async fn probe_target_direct_stage(
                                 used_cf_edge: false,
                             };
                         }
+                    }
+                    Err(e @ crate::error::TransportError::TlsCert(_)) => {
+                        return DirectStageOutcome {
+                            report: ServiceTargetReport {
+                                id: spec.id.clone(),
+                                category: spec.category.clone(),
+                                label: spec.label.clone(),
+                                host: test_host.clone(),
+                                port: spec.port,
+                                status: ServiceCheckStatus::CertMitm,
+                                resolved_ip: Some(test_ip.to_string()),
+                                dns_ms: None,
+                                dns_hijacked: false,
+                                tcp_ok: true,
+                                tcp_rtt_ms,
+                                tls_ok: Some(false),
+                                tls_rtt_ms: None,
+                                retry_after: None,
+                                http_status: None,
+                                http_dpi_redirect: false,
+                                body_probe_kb: None,
+                                quic_ok: None,
+                                quic_rtt_ms: None,
+                                quic_probes: Vec::new(),
+                                best_desync: None,
+                                strategies: Vec::new(),
+                                detail: Some(format!("TLS certificate verification failed ({e})")),
+                                profile_id: spec.profile_id.clone(),
+                                service_id: spec.service_id.clone(),
+                                root_cause: BlockRootCause::PathCertMitm,
+                                winning_method: None,
+                                smart_dns_id: None,
+                                backup_smart_dns_id: None,
+                                proxy_node_id: None,
+                                lock_diagnosis: None,
+                            },
+                            resolved_ip: Some(*test_ip),
+                            alt_ips: Vec::new(),
+                            ws_endpoints,
+                            needs_desync: false,
+                            needs_geo_ip_bypass: false,
+                            combo_desync: None,
+                            port_override: None,
+                            ws_request_path: None,
+                            ws_target_hdr: None,
+                            outer_desync: None,
+                            edge_ip_override: None,
+                            used_cf_edge: false,
+                        };
                     }
                     Err(e) => direct_err = Some(format!("TLS handshake failed ({e})")),
                 }
@@ -3119,6 +3225,191 @@ async fn probe_target_direct_stage(
                     };
                 }
             }
+        }
+        if spec.category == "whatsapp" || is_whatsapp_chat_host(&spec.host) {
+            let first_noise_err =
+                match verify_whatsapp_noise_over_tcp(&mut tcp_stream, tls_timeout).await {
+                    Ok(()) => {
+                        let detail = if used_wa_chat_fallback {
+                            format!(
+                                "WhatsApp Noise fallback OK ({}:{})",
+                                ip,
+                                selected_port_override.unwrap_or(spec.port)
+                            )
+                        } else {
+                            "WhatsApp Noise ServerHello OK".to_string()
+                        };
+                        return DirectStageOutcome {
+                            report: ServiceTargetReport {
+                                id: spec.id.clone(),
+                                category: spec.category.clone(),
+                                label: spec.label.clone(),
+                                host: spec.host.clone(),
+                                port: spec.port,
+                                status: ServiceCheckStatus::OkDirect,
+                                resolved_ip: Some(ip_str),
+                                dns_ms,
+                                dns_hijacked,
+                                tcp_ok: true,
+                                tcp_rtt_ms,
+                                tls_ok: None,
+                                tls_rtt_ms: None,
+                                retry_after: None,
+                                http_status: None,
+                                http_dpi_redirect: false,
+                                body_probe_kb: None,
+                                quic_ok: None,
+                                quic_rtt_ms: None,
+                                quic_probes: Vec::new(),
+                                best_desync: None,
+                                strategies: Vec::new(),
+                                detail: Some(detail),
+                                profile_id: spec.profile_id.clone(),
+                                service_id: spec.service_id.clone(),
+                                root_cause: BlockRootCause::None,
+                                winning_method: Some(DomainStrategyMethod::Direct),
+                                smart_dns_id: None,
+                                backup_smart_dns_id: None,
+                                proxy_node_id: None,
+                                lock_diagnosis: None,
+                            },
+                            resolved_ip: Some(ip),
+                            alt_ips: Vec::new(),
+                            ws_endpoints: Vec::new(),
+                            needs_desync: false,
+                            needs_geo_ip_bypass: false,
+                            combo_desync: None,
+                            port_override: selected_port_override,
+                            ws_request_path: None,
+                            ws_target_hdr: None,
+                            outer_desync: None,
+                            edge_ip_override: None,
+                            used_cf_edge: false,
+                        };
+                    }
+                    Err(e) => e,
+                };
+
+            for addr in whatsapp_chat_fallback_addrs(ip, spec.port)
+                .into_iter()
+                .take(4)
+            {
+                let permit = sem.acquire().await.ok();
+                let fb_started = Instant::now();
+                let tcp_res =
+                    connect_tcp_protected(addr, tcp_timeout, protector.as_ref(), true).await;
+                drop(permit);
+                if let Ok(mut fb_stream) = tcp_res {
+                    let fb_rtt = fb_started.elapsed().as_millis() as u32;
+                    if verify_whatsapp_noise_over_tcp(&mut fb_stream, tls_timeout)
+                        .await
+                        .is_ok()
+                    {
+                        let p_ov = (addr.port() != spec.port).then_some(addr.port());
+                        return DirectStageOutcome {
+                            report: ServiceTargetReport {
+                                id: spec.id.clone(),
+                                category: spec.category.clone(),
+                                label: spec.label.clone(),
+                                host: spec.host.clone(),
+                                port: spec.port,
+                                status: ServiceCheckStatus::OkDirect,
+                                resolved_ip: Some(addr.ip().to_string()),
+                                dns_ms,
+                                dns_hijacked,
+                                tcp_ok: true,
+                                tcp_rtt_ms: Some(fb_rtt),
+                                tls_ok: None,
+                                tls_rtt_ms: None,
+                                retry_after: None,
+                                http_status: None,
+                                http_dpi_redirect: false,
+                                body_probe_kb: None,
+                                quic_ok: None,
+                                quic_rtt_ms: None,
+                                quic_probes: Vec::new(),
+                                best_desync: None,
+                                strategies: Vec::new(),
+                                detail: Some(format!(
+                                    "WhatsApp Noise fallback OK ({}:{})",
+                                    addr.ip(),
+                                    addr.port()
+                                )),
+                                profile_id: spec.profile_id.clone(),
+                                service_id: spec.service_id.clone(),
+                                root_cause: BlockRootCause::None,
+                                winning_method: Some(DomainStrategyMethod::Direct),
+                                smart_dns_id: None,
+                                backup_smart_dns_id: None,
+                                proxy_node_id: None,
+                                lock_diagnosis: None,
+                            },
+                            resolved_ip: Some(addr.ip()),
+                            alt_ips: Vec::new(),
+                            ws_endpoints: Vec::new(),
+                            needs_desync: false,
+                            needs_geo_ip_bypass: false,
+                            combo_desync: None,
+                            port_override: p_ov,
+                            ws_request_path: None,
+                            ws_target_hdr: None,
+                            outer_desync: None,
+                            edge_ip_override: None,
+                            used_cf_edge: false,
+                        };
+                    }
+                }
+            }
+
+            return DirectStageOutcome {
+                report: ServiceTargetReport {
+                    id: spec.id.clone(),
+                    category: spec.category.clone(),
+                    label: spec.label.clone(),
+                    host: spec.host.clone(),
+                    port: spec.port,
+                    status: ServiceCheckStatus::DpiTlsBlock,
+                    resolved_ip: Some(ip_str),
+                    dns_ms,
+                    dns_hijacked,
+                    tcp_ok: true,
+                    tcp_rtt_ms,
+                    tls_ok: Some(false),
+                    tls_rtt_ms: None,
+                    retry_after: None,
+                    http_status: None,
+                    http_dpi_redirect: false,
+                    body_probe_kb: None,
+                    quic_ok: None,
+                    quic_rtt_ms: None,
+                    quic_probes: Vec::new(),
+                    best_desync: None,
+                    strategies: Vec::new(),
+                    detail: Some(format!(
+                        "TCP connected but WhatsApp Noise handshake failed ({first_noise_err})"
+                    )),
+                    profile_id: spec.profile_id.clone(),
+                    service_id: spec.service_id.clone(),
+                    root_cause: BlockRootCause::PathDpiTls,
+                    winning_method: None,
+                    smart_dns_id: None,
+                    backup_smart_dns_id: None,
+                    proxy_node_id: None,
+                    lock_diagnosis: None,
+                },
+                resolved_ip: None,
+                alt_ips: Vec::new(),
+                ws_endpoints: Vec::new(),
+                needs_desync: false,
+                needs_geo_ip_bypass: base_internet_ok,
+                combo_desync: None,
+                port_override: None,
+                ws_request_path: None,
+                ws_target_hdr: None,
+                outer_desync: None,
+                edge_ip_override: None,
+                used_cf_edge: false,
+            };
         }
         return DirectStageOutcome {
             report: ServiceTargetReport {
@@ -3694,33 +3985,51 @@ async fn run_target_strategy_wave(
         match tokio::time::timeout(rem, set.join_next()).await {
             Ok(Some(Ok((attempt, ep_ip, ep_host)))) => {
                 let item = attempt.probe;
-                if let Some(
-                    rc @ (BlockRootCause::ServiceRateLimited
-                    | BlockRootCause::ServiceOutage
-                    | BlockRootCause::ServiceAccessDenied),
-                ) = attempt.l7_root_cause
-                {
+                if let Some(rc @ BlockRootCause::ServiceRateLimited) = attempt.l7_root_cause {
                     let detail = item.error.clone().unwrap_or_else(|| {
                         format!("HTTP {}", attempt.http_status.unwrap_or_default())
                     });
-                    service_response = Some((rc, attempt.http_status, attempt.retry_after, detail));
+                    if winners.is_empty() {
+                        service_response =
+                            Some((rc, attempt.http_status, attempt.retry_after, detail));
+                    }
                     results.push(item);
                     break;
+                }
+                if let Some(
+                    rc @ (BlockRootCause::ServiceOutage | BlockRootCause::ServiceAccessDenied),
+                ) = attempt.l7_root_cause
+                {
+                    if winners.is_empty() {
+                        let detail = item.error.clone().unwrap_or_else(|| {
+                            format!("HTTP {}", attempt.http_status.unwrap_or_default())
+                        });
+                        service_response =
+                            Some((rc, attempt.http_status, attempt.retry_after, detail));
+                        results.push(item);
+                        break;
+                    }
+                    results.push(item);
+                    continue;
                 }
                 if matches!(
                     attempt.l7_root_cause,
                     Some(BlockRootCause::ServiceGeoBlocked | BlockRootCause::ServiceWafChallenge)
                 ) && combo_geo_desync.is_none()
                 {
-                    let detail = item
-                        .error
-                        .clone()
-                        .unwrap_or_else(|| "Geo/WAF block after DPI desync".to_string());
-                    if let Some(rc) = attempt.l7_root_cause {
-                        combo_geo_desync = Some((attempt.strategy, rc, detail));
+                    if winners.is_empty() {
+                        let detail = item
+                            .error
+                            .clone()
+                            .unwrap_or_else(|| "Geo/WAF block after DPI desync".to_string());
+                        if let Some(rc) = attempt.l7_root_cause {
+                            combo_geo_desync = Some((attempt.strategy, rc, detail));
+                        }
+                        results.push(item);
+                        break;
                     }
                     results.push(item);
-                    break;
+                    continue;
                 }
                 if item.ok {
                     winners
@@ -3794,7 +4103,9 @@ fn canonical_strategy_info(name: &str) -> Option<(DesyncStrategy, &'static str, 
             "http_host_micro_split",
             1,
         )),
-        "raw_multisplit" => Some((DesyncStrategy::RawMultiSplitSni, "raw_multisplit", 3)),
+        "raw_multisplit" | "raw_multi_split" => {
+            Some((DesyncStrategy::RawMultiSplitSni, "raw_multisplit", 3))
+        }
         "mss_split" => Some((DesyncStrategy::MssSplitSni, "mss_split", 2)),
         "split1_oob_sni" => Some((DesyncStrategy::Split1OobSni, "split1_oob_sni", 2)),
         "split1_disorder_sni" => {
@@ -3820,7 +4131,7 @@ fn canonical_strategy_info(name: &str) -> Option<(DesyncStrategy, &'static str, 
         "raw_disorder" => Some((DesyncStrategy::RawDisorderSni, "raw_disorder", 0)),
         "disorder" => Some((DesyncStrategy::DisorderTlsRec, "disorder", 0)),
         "oob" => Some((DesyncStrategy::OobTlsRec, "oob", 0)),
-        "disoob" => Some((DesyncStrategy::DisOobTlsRec, "disoob", 0)),
+        "disoob" | "dis_oob" => Some((DesyncStrategy::DisOobTlsRec, "disoob", 0)),
         "oob_pos1" => Some((DesyncStrategy::OobPos1, "oob_pos1", 1)),
         "fake_ttl_tlsrec" => Some((DesyncStrategy::FakeTtlTlsRec, "fake_ttl_tlsrec", 2)),
         "fake_ttl_oob" => Some((DesyncStrategy::FakeTtlOob, "fake_ttl_oob", 2)),
@@ -4043,7 +4354,16 @@ fn ensure_report_lock_diagnosis(out: &mut DirectStageOutcome, whitelist_active: 
         | BlockRootCause::NetworkOffline => {}
     }
 
-    if let Some(strat) = out.outer_desync.or(out.combo_desync) {
+    let is_external_win = matches!(
+        out.report.status,
+        ServiceCheckStatus::OkViaProxy | ServiceCheckStatus::OkViaRelay
+    );
+    let tspu_strat = if is_external_win {
+        out.outer_desync
+    } else {
+        out.outer_desync.or(out.combo_desync)
+    };
+    if let Some(strat) = tspu_strat {
         state.tspu_blocked = true;
         state.tspu_kind.get_or_insert_with(|| "tls_sni".to_string());
         state.tspu_bypass = Some(strategy_name(strat).to_string());
@@ -4139,6 +4459,8 @@ fn build_summary_with_context(
     let mut telegram_ip_blocked = false;
     let mut strat_wins: HashMap<&'static str, (u32, u64)> = HashMap::new();
     let mut cat_wins: HashMap<String, HashMap<&'static str, (u32, u64)>> = HashMap::new();
+    let mut fallback_strat_wins: HashMap<&'static str, (u32, u64)> = HashMap::new();
+    let mut fallback_cat_wins: HashMap<String, HashMap<&'static str, (u32, u64)>> = HashMap::new();
     let mut recommended_telegram_dc_ips = BTreeMap::new();
     let mut resolved_service_strategies: BTreeMap<String, ResolvedDomainStrategy> = BTreeMap::new();
 
@@ -4168,7 +4490,15 @@ fn build_summary_with_context(
             | ServiceCheckStatus::NetworkOffline => blocked_count += 1,
             ServiceCheckStatus::ServiceUnavailable => {}
         }
-        if (t.id.starts_with("telegram_ws") || t.service_id.as_deref() == Some("telegram"))
+        let is_tg_ws_or_mtproto = t.id.starts_with("telegram_ws")
+            || t.winning_method == Some(DomainStrategyMethod::TelegramWs)
+            || {
+                let h = t.host.trim().to_ascii_lowercase();
+                (h.ends_with(".web.telegram.org")
+                    && (h.starts_with("kws") || h.starts_with("zws") || h.starts_with("vesta")))
+                    || h.parse::<IpAddr>().is_ok_and(is_telegram_dc_ip)
+            };
+        if is_tg_ws_or_mtproto
             && matches!(
                 t.status,
                 ServiceCheckStatus::OkDirect
@@ -4180,7 +4510,14 @@ fn build_summary_with_context(
             telegram_ws_passing = true;
             if let Some(ref ip_str) = t.resolved_ip {
                 if ip_str.parse::<IpAddr>().is_ok_and(is_telegram_dc_ip) {
-                    let dc = if t.id.contains('4') { 4u8 } else { 2u8 };
+                    let h = t.host.trim().to_ascii_lowercase();
+                    let dc =
+                        if t.id == "telegram_ws4" || h.starts_with("kws4") || h.starts_with("zws4")
+                        {
+                            4u8
+                        } else {
+                            2u8
+                        };
                     recommended_telegram_dc_ips.insert(dc, ip_str.clone());
                 }
             }
@@ -4201,12 +4538,24 @@ fn build_summary_with_context(
                 *best = (*best).min(rtt);
             }
         }
+        let role_for_target =
+            crate::service_role::service_role(&t.category, &t.host, t.host.parse().ok());
         for (canon, rtt) in target_wins {
-            if is_strategy_penalized(
-                penalized,
-                crate::service_role::service_role(&t.category, &t.host, t.host.parse().ok()),
-                canon,
-            ) {
+            {
+                let fb = fallback_strat_wins.entry(canon).or_insert((0, 0));
+                fb.0 += 1;
+                fb.1 += rtt;
+            }
+            if !t.category.is_empty() && t.category != "reference" {
+                let fb_cat = fallback_cat_wins
+                    .entry(t.category.clone())
+                    .or_default()
+                    .entry(canon)
+                    .or_insert((0, 0));
+                fb_cat.0 += 1;
+                fb_cat.1 += rtt;
+            }
+            if is_strategy_penalized(penalized, role_for_target, canon) {
                 continue;
             }
             {
@@ -4267,7 +4616,14 @@ fn build_summary_with_context(
                 .as_deref()
                 .and_then(parse_desync_strategy_name)
                 .and_then(|s| strategy_tcp_mss(s, &LocalCompatProfile::default()));
-            let should_insert = if t.status == ServiceCheckStatus::ServiceUnavailable {
+            let is_tg_static_web = sid == "telegram"
+                && t.host
+                    .trim()
+                    .trim_end_matches('.')
+                    .eq_ignore_ascii_case("web.telegram.org");
+            let should_insert = if t.status == ServiceCheckStatus::ServiceUnavailable
+                || is_tg_static_web
+            {
                 false
             } else {
                 match resolved_service_strategies.get(&key) {
@@ -4283,6 +4639,7 @@ fn build_summary_with_context(
                                     method,
                                     DomainStrategyMethod::DpiDesync
                                         | DomainStrategyMethod::SmartDnsWithDesync
+                                        | DomainStrategyMethod::TelegramWs
                                 );
                             (is_ok && !prev_ok) || upgrade_direct_to_desync
                         } else {
@@ -4346,6 +4703,9 @@ fn build_summary_with_context(
         }
     }
 
+    if strat_wins.is_empty() && !fallback_strat_wins.is_empty() {
+        strat_wins = fallback_strat_wins;
+    }
     let (recommended_desync_mode, recommended_strategy_label) =
         match rank_winning_strategy(strat_wins, penalized, "*") {
             Some((strat, name)) => (Some(strategy_to_desync_mode(strat)), Some(name.to_string())),
@@ -4353,7 +4713,8 @@ fn build_summary_with_context(
         };
 
     let mut recommended_category_modes = BTreeMap::new();
-    for (cat, wins) in cat_wins {
+    for (cat, fb_wins) in fallback_cat_wins {
+        let wins = cat_wins.remove(&cat).unwrap_or(fb_wins);
         if let Some((strat, _)) = rank_winning_strategy(wins, penalized, &cat) {
             recommended_category_modes.insert(cat, strategy_to_desync_mode(strat));
         }
@@ -4397,9 +4758,7 @@ fn build_summary_with_context(
 
     let verdict_code = if !effective_base_internet_ok {
         "network_offline"
-    } else if recommended_desync_mode.is_some()
-        || !resolved_service_strategies.is_empty() && bypass_ok_count > 0
-    {
+    } else if recommended_desync_mode.is_some() || bypass_ok_count > 0 {
         "desync_recommended"
     } else if whitelist_active && bypass_ok_count == 0 {
         "whitelist_restricted"
@@ -4558,17 +4917,19 @@ async fn run_diagnostic_stages(
     // Stage 1: probe primary DoH resolvers concurrently, falling back to secondary ASNs + TLS-desynced DoH.
     let mut working_doh =
         probe_doh_batch(PRIMARY_DOH_ENDPOINTS, phase1_timeout, false, &protector).await;
-    if working_doh.len() < 2 {
+    if working_doh.len() < 2 && !cancel.load(Ordering::Relaxed) {
         let secondary =
             probe_doh_batch(SECONDARY_DOH_ENDPOINTS, phase1_timeout, false, &protector).await;
-        let primary_desync =
-            probe_doh_batch(PRIMARY_DOH_ENDPOINTS, phase1_timeout, true, &protector).await;
-        for candidate in secondary.into_iter().chain(primary_desync) {
-            if !working_doh
-                .iter()
-                .any(|existing| existing.addr == candidate.addr)
-            {
-                working_doh.push(candidate);
+        if !cancel.load(Ordering::Relaxed) {
+            let primary_desync =
+                probe_doh_batch(PRIMARY_DOH_ENDPOINTS, phase1_timeout, true, &protector).await;
+            for candidate in secondary.into_iter().chain(primary_desync) {
+                if !working_doh
+                    .iter()
+                    .any(|existing| existing.addr == candidate.addr)
+                {
+                    working_doh.push(candidate);
+                }
             }
         }
     }
@@ -4664,7 +5025,8 @@ async fn run_diagnostic_stages(
         return failed_diagnostics(req.mode, started, &cancel, "no_selected_targets");
     }
     let specs: Vec<DynTargetSpec> = if !req.domain_profiles.is_empty() {
-        let built = build_targets_from_domain_profiles(&req.domain_profiles, req.mode);
+        let built =
+            build_targets_from_domain_profiles_scoped(&req.domain_profiles, req.mode, req.focused);
         if built.is_empty() && req.focused {
             return failed_diagnostics(req.mode, started, &cancel, "no_selected_targets");
         }
@@ -4689,6 +5051,31 @@ async fn run_diagnostic_stages(
         s
     };
     let total_targets = specs.len().max(1);
+
+    if cancel.load(Ordering::Relaxed) {
+        emit_stage_progress(
+            &progress,
+            "cancelled",
+            100,
+            started,
+            None,
+            Some("cancelled"),
+        );
+        return AvailabilityDiagReport {
+            ok: false,
+            mode: req.mode,
+            elapsed_ms: started.elapsed().as_millis() as u32,
+            summary: AvailabilityDiagSummary {
+                base_internet_ok,
+                whitelist_active,
+                working_doh_servers: working_doh_labels,
+                verdict_code: "cancelled".to_string(),
+                ..AvailabilityDiagSummary::default()
+            },
+            targets: Vec::new(),
+            error: Some("cancelled".to_string()),
+        };
+    }
 
     emit_stage_progress(&progress, "direct", 16, started, None, None);
 
@@ -4778,7 +5165,9 @@ async fn run_diagnostic_stages(
             ext_nodes.sort_by_key(|n| n.priority);
 
             for slot in &mut outcomes {
-                if cancel.load(Ordering::Relaxed) {
+                let verify_rem =
+                    hard_deadline.saturating_duration_since(tokio::time::Instant::now());
+                if cancel.load(Ordering::Relaxed) || verify_rem < Duration::from_millis(250) {
                     break;
                 }
                 let Some((spec, out)) = slot.as_mut() else {
@@ -4912,23 +5301,49 @@ async fn run_diagnostic_stages(
                     }
                     let mut saw_proxy_auth: Option<String> = None;
                     for node in ordered_nodes {
-                        match probe_target_via_external_node_layered(
-                            node,
-                            secrets,
-                            &doh_tuples,
-                            &req.compat_profile,
-                            &spec.host,
-                            spec.port,
-                            &l7,
-                            learned_outer_desync,
-                            learned_edge_override,
-                            false,
-                            true,
-                            Duration::from_millis(2400),
-                            Arc::clone(&protector),
+                        let ext_rem =
+                            hard_deadline.saturating_duration_since(tokio::time::Instant::now());
+                        if cancel.load(Ordering::Relaxed) || ext_rem < Duration::from_millis(250) {
+                            break;
+                        }
+                        let ext_budget = ext_rem.min(Duration::from_millis(2400));
+                        let node_edge_override = learned_edge_override.map(|sa| {
+                            if sa.port() == spec.port {
+                                let node_port = match &node.kind {
+                                    NodeKind::Socks5(p) => p.port,
+                                    NodeKind::HttpProxy(p) => p.port,
+                                    NodeKind::HttpsProxy(p) => p.port,
+                                    _ => sa.port(),
+                                };
+                                SocketAddr::new(sa.ip(), node_port)
+                            } else {
+                                sa
+                            }
+                        });
+                        match tokio::time::timeout(
+                            ext_budget,
+                            probe_target_via_external_node_layered(
+                                node,
+                                secrets,
+                                &doh_tuples,
+                                &req.compat_profile,
+                                &spec.host,
+                                spec.port,
+                                &l7,
+                                learned_outer_desync,
+                                node_edge_override,
+                                false,
+                                true,
+                                ext_budget,
+                                Arc::clone(&protector),
+                            ),
                         )
                         .await
-                        {
+                        .unwrap_or_else(|_| {
+                            Err(ExternalProbeError::OuterUnreachable(
+                                "probe_timeout".to_string(),
+                            ))
+                        }) {
                             Ok(ext_ok) => {
                                 let used_relay = ext_ok.used_relay;
                                 let rtt_ms = ext_ok.rtt_ms;
@@ -5033,47 +5448,86 @@ async fn run_diagnostic_stages(
 
                 if !solved
                     && out.needs_desync
-                    && (out.resolved_ip.is_some() || !out.ws_endpoints.is_empty())
+                    && (out.resolved_ip.is_some()
+                        || learned_edge_override.is_some()
+                        || !out.ws_endpoints.is_empty())
                 {
-                    let mode_to_verify = explicit_desync
-                        .or_else(|| target_mode(req, spec))
-                        .or(learned_desync)
-                        .or(req.cached_desync_hint)
-                        .unwrap_or(req.compat_profile.desync_mode);
-                    let single_strat = [resolve_strategy(mode_to_verify, None)];
-                    let wres = run_target_strategy_wave(
-                        spec.clone(),
-                        out.resolved_ip,
-                        out.ws_endpoints.clone(),
-                        out.port_override,
-                        out.ws_request_path.clone(),
-                        out.ws_target_hdr.clone(),
-                        &single_strat,
-                        1,
-                        Duration::from_millis(2600),
-                        tls_timeout,
-                        req.compat_profile.clone(),
-                        Arc::clone(&sem),
-                        Arc::clone(&protector),
-                        Arc::clone(&cancel),
-                    )
-                    .await;
-                    out.report.strategies.extend(wres.results);
-                    if let Some(best) = pick_best_from_results_with_penalty(
-                        &out.report.strategies,
-                        &req.penalized_strategies,
-                        penalty_scope(spec),
-                    ) {
-                        out.report.status = ServiceCheckStatus::OkWithDesync;
-                        out.report.best_desync = Some(best.clone());
-                        out.report.winning_method = Some(if spec.check_ws_upgrade {
-                            DomainStrategyMethod::TelegramWs
-                        } else {
-                            DomainStrategyMethod::DpiDesync
-                        });
-                        out.report.detail = Some(format!("Verified active strategy {best}"));
-                        apply_winning_measurement(&mut out.report, &best, wres.endpoints);
-                        solved = true;
+                    let wave_rem =
+                        hard_deadline.saturating_duration_since(tokio::time::Instant::now());
+                    if wave_rem >= Duration::from_millis(250) {
+                        let verify_ip = learned_edge_override.map(|sa| sa.ip()).or(out.resolved_ip);
+                        let verify_port = learned_edge_override
+                            .map(|sa| sa.port())
+                            .filter(|&p| p != spec.port)
+                            .or(out.port_override);
+                        let mode_to_verify = explicit_desync
+                            .or_else(|| target_mode(req, spec))
+                            .or(learned_desync)
+                            .or(req.cached_desync_hint)
+                            .unwrap_or(req.compat_profile.desync_mode);
+                        let single_strat = [resolve_strategy(mode_to_verify, None)];
+                        let wres = run_target_strategy_wave(
+                            spec.clone(),
+                            verify_ip,
+                            out.ws_endpoints.clone(),
+                            verify_port,
+                            out.ws_request_path.clone(),
+                            out.ws_target_hdr.clone(),
+                            &single_strat,
+                            1,
+                            wave_rem.min(Duration::from_millis(2600)),
+                            tls_timeout.min(wave_rem),
+                            req.compat_profile.clone(),
+                            Arc::clone(&sem),
+                            Arc::clone(&protector),
+                            Arc::clone(&cancel),
+                        )
+                        .await;
+                        out.report.strategies.extend(wres.results);
+                        if let Some((rc, http_status, retry_after, detail)) = wres.service_response
+                        {
+                            apply_service_response_to_outcome(
+                                out,
+                                rc,
+                                http_status,
+                                retry_after,
+                                detail,
+                            );
+                            solved = true;
+                        } else if let Some((strat, _rc, detail)) = wres.combo_geo_desync {
+                            out.needs_desync = false;
+                            out.needs_geo_ip_bypass = true;
+                            out.combo_desync = Some(strat);
+                            out.report.status = ServiceCheckStatus::BothPathAndGeoBlocked;
+                            out.report.root_cause = BlockRootCause::BothPathAndService;
+                            out.report.best_desync = Some(strategy_name(strat).to_string());
+                            out.report.detail = Some(format!(
+                                "DPI unlocked ({}) -> {detail}",
+                                strategy_name(strat)
+                            ));
+                            solved = true;
+                        } else if let Some(best) = pick_best_from_results_with_penalty(
+                            &out.report.strategies,
+                            &req.penalized_strategies,
+                            penalty_scope(spec),
+                        ) {
+                            if let Some(ov) = learned_edge_override {
+                                out.edge_ip_override = Some(ov.ip());
+                                if ov.port() != spec.port {
+                                    out.port_override = Some(ov.port());
+                                }
+                            }
+                            out.report.status = ServiceCheckStatus::OkWithDesync;
+                            out.report.best_desync = Some(best.clone());
+                            out.report.winning_method = Some(if spec.check_ws_upgrade {
+                                DomainStrategyMethod::TelegramWs
+                            } else {
+                                DomainStrategyMethod::DpiDesync
+                            });
+                            out.report.detail = Some(format!("Verified active strategy {best}"));
+                            apply_winning_measurement(&mut out.report, &best, wres.endpoints);
+                            solved = true;
+                        }
                     }
                 }
 
@@ -5138,7 +5592,7 @@ async fn run_diagnostic_stages(
                     &out.report,
                 );
             }
-        } else {
+        } else if !cancel.load(Ordering::Relaxed) {
             for slot in &outcomes {
                 if let Some((spec, out)) = slot.as_ref() {
                     emit_target_progress(
@@ -5164,7 +5618,7 @@ async fn run_diagnostic_stages(
             .flatten()
             .map(|(_, out)| out.report)
             .collect();
-        let summary = build_summary_with_context(
+        let mut summary = build_summary_with_context(
             base_internet_ok,
             whitelist_active,
             working_doh_labels,
@@ -5174,6 +5628,9 @@ async fn run_diagnostic_stages(
             &req.penalized_strategies,
         );
         let was_cancelled = cancel.load(Ordering::Relaxed);
+        if was_cancelled {
+            summary.verdict_code = "cancelled".to_string();
+        }
         emit_stage_progress(
             &progress,
             if was_cancelled { "cancelled" } else { "done" },
@@ -5206,7 +5663,7 @@ async fn run_diagnostic_stages(
         .collect();
 
     // Stage 2b: try each target's own cached winner before the broad search.
-    if req.cached_desync_hint.is_some() {
+    if req.cached_desync_hint.is_some() || !req.compat_profile.sni_strategy_map.is_empty() {
         let wave0_rem = hard_deadline
             .saturating_duration_since(tokio::time::Instant::now())
             .min(Duration::from_millis(2200));
@@ -5301,7 +5758,11 @@ async fn run_diagnostic_stages(
                         ) {
                             out.report.status = ServiceCheckStatus::OkWithDesync;
                             out.report.best_desync = Some(b.clone());
-                            out.report.winning_method = Some(DomainStrategyMethod::DpiDesync);
+                            out.report.winning_method = Some(if spec.check_ws_upgrade {
+                                DomainStrategyMethod::TelegramWs
+                            } else {
+                                DomainStrategyMethod::DpiDesync
+                            });
                             out.report.detail = Some(format!("Bypassed with {b} (Wave 0)"));
                             out.needs_desync = false;
                             apply_winning_measurement(&mut out.report, &b, wres.endpoints);
@@ -5452,7 +5913,11 @@ async fn run_diagnostic_stages(
                     ) {
                         out.report.status = ServiceCheckStatus::OkWithDesync;
                         out.report.best_desync = Some(b.clone());
-                        out.report.winning_method = Some(DomainStrategyMethod::DpiDesync);
+                        out.report.winning_method = Some(if spec.check_ws_upgrade {
+                            DomainStrategyMethod::TelegramWs
+                        } else {
+                            DomainStrategyMethod::DpiDesync
+                        });
                         out.report.detail = Some(format!("Bypassed with {b}"));
                         out.needs_desync = false;
                         apply_winning_measurement(&mut out.report, b, wres.endpoints);
@@ -5488,6 +5953,7 @@ async fn run_diagnostic_stages(
     // still-blocked endpoint just because a sibling endpoint passed Wave 1.
     let telegram_ws_passing = outcomes.iter().flatten().any(|(spec, out)| {
         spec.category == "telegram"
+            && spec.check_ws_upgrade
             && matches!(
                 out.report.status,
                 ServiceCheckStatus::OkDirect | ServiceCheckStatus::OkWithDesync
@@ -5606,7 +6072,11 @@ async fn run_diagnostic_stages(
                     ) {
                         out.report.status = ServiceCheckStatus::OkWithDesync;
                         out.report.best_desync = Some(b.clone());
-                        out.report.winning_method = Some(DomainStrategyMethod::DpiDesync);
+                        out.report.winning_method = Some(if spec.check_ws_upgrade {
+                            DomainStrategyMethod::TelegramWs
+                        } else {
+                            DomainStrategyMethod::DpiDesync
+                        });
                         out.report.detail = Some(format!("Bypassed with {b}"));
                         out.needs_desync = false;
                         apply_winning_measurement(&mut out.report, b, wres.endpoints);
@@ -5740,7 +6210,11 @@ async fn run_diagnostic_stages(
                         }
                     }
                 }
-            } else if found_alt.is_none()
+            }
+            let mut cand_edge_ip: Option<IpAddr> = None;
+            let mut cand_port_override: Option<u16> = None;
+            let mut cand_used_cf_edge = false;
+            if found_alt.is_none()
                 && (is_cloudflare_discord_eligible_host(&spec.host)
                     || out.resolved_ip.is_some_and(is_cloudflare_ip))
             {
@@ -5761,11 +6235,10 @@ async fn run_diagnostic_stages(
                     )
                     .await
                     {
-                        out.edge_ip_override = Some(edge.ip());
-                        out.used_cf_edge = true;
+                        cand_edge_ip = Some(edge.ip());
+                        cand_used_cf_edge = true;
                         if edge.port() != spec.port {
-                            out.port_override = Some(edge.port());
-                            out.report.port = edge.port();
+                            cand_port_override = Some(edge.port());
                         }
                         found_alt = Some((edge.ip(), s, tcp_started.elapsed().as_millis() as u32));
                         break;
@@ -5777,7 +6250,59 @@ async fn run_diagnostic_stages(
                 continue;
             };
             let direct_res = probe_direct_tls_and_l7(tcp_stream, spec, tls_timeout).await;
+            if direct_res.cert_mitm {
+                out.needs_desync = false;
+                out.needs_geo_ip_bypass = false;
+                out.report.status = ServiceCheckStatus::CertMitm;
+                out.report.root_cause = BlockRootCause::PathCertMitm;
+                out.report.tls_ok = Some(false);
+                out.report.detail = direct_res
+                    .direct_err
+                    .or_else(|| Some("TLS certificate verification failed".to_string()));
+                continue;
+            }
+            if matches!(
+                direct_res.l7_root_cause,
+                BlockRootCause::ServiceRateLimited
+                    | BlockRootCause::ServiceOutage
+                    | BlockRootCause::ServiceAccessDenied
+            ) {
+                apply_service_response_to_outcome(
+                    out,
+                    direct_res.l7_root_cause,
+                    direct_res.http_status,
+                    direct_res.retry_after,
+                    direct_res.direct_err.unwrap_or_else(|| {
+                        format!("HTTP {}", direct_res.http_status.unwrap_or_default())
+                    }),
+                );
+                continue;
+            }
+            if matches!(
+                direct_res.l7_root_cause,
+                BlockRootCause::ServiceGeoBlocked | BlockRootCause::ServiceWafChallenge
+            ) {
+                out.needs_desync = false;
+                out.needs_geo_ip_bypass = true;
+                out.report.status =
+                    if direct_res.l7_root_cause == BlockRootCause::ServiceWafChallenge {
+                        ServiceCheckStatus::WafBlocked
+                    } else {
+                        ServiceCheckStatus::GeoBlocked
+                    };
+                out.report.root_cause = direct_res.l7_root_cause;
+                out.report.http_status = direct_res.http_status;
+                continue;
+            }
             if direct_res.direct_tls_ok && direct_res.body_ok {
+                if let Some(eip) = cand_edge_ip {
+                    out.edge_ip_override = Some(eip);
+                    out.used_cf_edge = cand_used_cf_edge;
+                }
+                if let Some(ep) = cand_port_override {
+                    out.port_override = Some(ep);
+                    out.report.port = ep;
+                }
                 out.resolved_ip = Some(alt_ip);
                 out.needs_desync = false;
                 out.needs_geo_ip_bypass = false;
@@ -5824,13 +6349,13 @@ async fn run_diagnostic_stages(
                 spec.clone(),
                 Some(alt_ip),
                 Vec::new(),
-                out.port_override,
+                cand_port_override.or(out.port_override),
                 None,
                 None,
                 &wave1_filtered,
                 1,
                 rem.min(Duration::from_millis(3500)),
-                tls_timeout,
+                tls_timeout.min(rem),
                 req.compat_profile.clone(),
                 Arc::clone(&sem),
                 Arc::clone(&protector),
@@ -5846,7 +6371,28 @@ async fn run_diagnostic_stages(
             out.report
                 .strategies
                 .sort_by_key(|r| strategy_order_rank(&r.strategy));
-            if let Some(b) = alt_best {
+            if let Some((rc, http_status, retry_after, detail)) = wres.service_response {
+                apply_service_response_to_outcome(out, rc, http_status, retry_after, detail);
+            } else if let Some((strat, _rc, detail)) = wres.combo_geo_desync {
+                out.needs_desync = false;
+                out.needs_geo_ip_bypass = true;
+                out.combo_desync = Some(strat);
+                out.report.status = ServiceCheckStatus::BothPathAndGeoBlocked;
+                out.report.root_cause = BlockRootCause::BothPathAndService;
+                out.report.best_desync = Some(strategy_name(strat).to_string());
+                out.report.detail = Some(format!(
+                    "DPI unlocked ({}) -> {detail}",
+                    strategy_name(strat)
+                ));
+            } else if let Some(b) = alt_best {
+                if let Some(eip) = cand_edge_ip {
+                    out.edge_ip_override = Some(eip);
+                    out.used_cf_edge = cand_used_cf_edge;
+                }
+                if let Some(ep) = cand_port_override {
+                    out.port_override = Some(ep);
+                    out.report.port = ep;
+                }
                 out.resolved_ip = Some(alt_ip);
                 out.needs_desync = false;
                 out.needs_geo_ip_bypass = false;
@@ -5856,8 +6402,13 @@ async fn run_diagnostic_stages(
                 out.report.tcp_rtt_ms = Some(alt_tcp_rtt);
                 out.report.best_desync = Some(b.clone());
                 out.report.root_cause = BlockRootCause::None;
-                out.report.winning_method = Some(DomainStrategyMethod::DpiDesync);
+                out.report.winning_method = Some(if spec.check_ws_upgrade {
+                    DomainStrategyMethod::TelegramWs
+                } else {
+                    DomainStrategyMethod::DpiDesync
+                });
                 out.report.detail = Some(format!("Bypassed with {b} (alt IP {alt_ip})"));
+                apply_winning_measurement(&mut out.report, &b, wres.endpoints);
                 emit_target_progress(
                     &progress,
                     "alt_ip",
@@ -5875,6 +6426,10 @@ async fn run_diagnostic_stages(
     if let Some(ref relay_url) = req.compat_profile.telegram_ws_relay_url {
         if base_internet_ok && !cancel.load(Ordering::Relaxed) {
             for slot in &mut outcomes {
+                let tg_rem = hard_deadline.saturating_duration_since(tokio::time::Instant::now());
+                if cancel.load(Ordering::Relaxed) || tg_rem < Duration::from_millis(300) {
+                    break;
+                }
                 let Some((spec, out)) = slot.as_mut() else {
                     continue;
                 };
@@ -5934,7 +6489,12 @@ async fn run_diagnostic_stages(
                             apply_winning_measurement(&mut relay_out.report, &b, wres.endpoints);
                         }
                     }
-                    *out = relay_out;
+                    if matches!(
+                        relay_out.report.status,
+                        ServiceCheckStatus::OkDirect | ServiceCheckStatus::OkWithDesync
+                    ) {
+                        *out = relay_out;
+                    }
                 }
             }
         }
@@ -5945,6 +6505,10 @@ async fn run_diagnostic_stages(
         && !cancel.load(Ordering::Relaxed)
     {
         for slot in &mut outcomes {
+            let cf_rem = hard_deadline.saturating_duration_since(tokio::time::Instant::now());
+            if cancel.load(Ordering::Relaxed) || cf_rem < Duration::from_millis(300) {
+                break;
+            }
             let Some((spec, out)) = slot.as_mut() else {
                 continue;
             };
@@ -6067,7 +6631,12 @@ async fn run_diagnostic_stages(
                 let mut saw_target_block: Option<&'static str> = None;
                 let mut saw_proxy_auth: Option<String> = None;
                 for node in &ext_nodes {
-                    if !node.enabled || cancel.load(Ordering::Relaxed) {
+                    let s5_rem =
+                        hard_deadline.saturating_duration_since(tokio::time::Instant::now());
+                    if !node.enabled
+                        || cancel.load(Ordering::Relaxed)
+                        || s5_rem < Duration::from_millis(300)
+                    {
                         continue;
                     }
                     let is_relay = matches!(
@@ -6096,29 +6665,36 @@ async fn run_diagnostic_stages(
                     {
                         continue;
                     }
-                    match probe_target_via_external_node_layered(
-                        node,
-                        secrets,
-                        &doh_tuples,
-                        &req.compat_profile,
-                        &spec.host,
-                        spec.port,
-                        &l7,
-                        None,
-                        None,
-                        true,
-                        true,
-                        Duration::from_millis(2600),
-                        Arc::clone(&protector),
+                    let s5_budget = s5_rem.min(Duration::from_millis(2600));
+                    match tokio::time::timeout(
+                        s5_budget,
+                        probe_target_via_external_node_layered(
+                            node,
+                            secrets,
+                            &doh_tuples,
+                            &req.compat_profile,
+                            &spec.host,
+                            spec.port,
+                            &l7,
+                            None,
+                            None,
+                            true,
+                            true,
+                            s5_budget,
+                            Arc::clone(&protector),
+                        ),
                     )
                     .await
-                    {
+                    .unwrap_or_else(|_| {
+                        Err(ExternalProbeError::OuterUnreachable(
+                            "probe_timeout".to_string(),
+                        ))
+                    }) {
                         Ok(ext_ok) => {
                             let used_relay = ext_ok.used_relay;
                             let rtt_ms = ext_ok.rtt_ms;
                             let mut state = out.report.lock_diagnosis.clone().unwrap_or_default();
                             if whitelist_active
-                                || out.report.status == ServiceCheckStatus::IpTcpBlocked
                                 || out.used_cf_edge
                                 || ext_ok.used_cf_edge
                                 || ext_ok.used_edge_ip.is_some()
@@ -6163,8 +6739,9 @@ async fn run_diagnostic_stages(
                                     out.outer_desync = Some(outer_strat);
                                     state.tspu_bypass =
                                         Some(strategy_name(outer_strat).to_string());
-                                } else if let Some(combo) = out.combo_desync {
-                                    state.tspu_bypass = Some(strategy_name(combo).to_string());
+                                } else {
+                                    let pfx = if used_relay { "wss_relay" } else { "proxy" };
+                                    state.tspu_bypass = Some(format!("{pfx}:{}", node.id));
                                 }
                             }
                             let prefix = if used_relay { "wss_relay" } else { "proxy" };
@@ -6304,22 +6881,24 @@ async fn run_diagnostic_stages(
 
     let was_cancelled = cancel.load(Ordering::Relaxed);
     let final_stage = if was_cancelled { "cancelled" } else { "done" };
-    for (spec, out) in outcomes.iter().flatten() {
-        let is_passing = matches!(
-            out.report.status,
-            ServiceCheckStatus::OkDirect
-                | ServiceCheckStatus::OkWithDesync
-                | ServiceCheckStatus::OkViaSmartDns
-                | ServiceCheckStatus::OkViaProxy
-                | ServiceCheckStatus::OkViaRelay
-        );
-        if !is_passing {
-            let tok = if out.report.status == ServiceCheckStatus::ServiceUnavailable {
-                "service_unavailable"
-            } else {
-                "blocked"
-            };
-            emit_target_progress(&progress, final_stage, 98, started, spec, tok, &out.report);
+    if !was_cancelled {
+        for (spec, out) in outcomes.iter().flatten() {
+            let is_passing = matches!(
+                out.report.status,
+                ServiceCheckStatus::OkDirect
+                    | ServiceCheckStatus::OkWithDesync
+                    | ServiceCheckStatus::OkViaSmartDns
+                    | ServiceCheckStatus::OkViaProxy
+                    | ServiceCheckStatus::OkViaRelay
+            );
+            if !is_passing {
+                let tok = if out.report.status == ServiceCheckStatus::ServiceUnavailable {
+                    "service_unavailable"
+                } else {
+                    "blocked"
+                };
+                emit_target_progress(&progress, final_stage, 98, started, spec, tok, &out.report);
+            }
         }
     }
 
@@ -6337,7 +6916,7 @@ async fn run_diagnostic_stages(
     // Absence of a verified response cannot prove a network-wide UDP restriction.
     let quic_blocked = false;
 
-    let summary = build_summary_with_context(
+    let mut summary = build_summary_with_context(
         base_internet_ok,
         whitelist_active,
         working_doh_labels,
@@ -6346,6 +6925,9 @@ async fn run_diagnostic_stages(
         working_smart_dns_labels,
         &req.penalized_strategies,
     );
+    if was_cancelled {
+        summary.verdict_code = "cancelled".to_string();
+    }
     emit_stage_progress(
         &progress,
         final_stage,
@@ -7939,5 +8521,170 @@ mod tests {
             "expected MicroRecord before failed Oob"
         );
         assert!(oob_pos < pen_pos, "expected penalized strategy last");
+    }
+
+    #[test]
+    fn regression_focused_domain_targets_skip_ws_injection_and_web_tg_does_not_mark_passing() {
+        use bootfi_model::{DomainDnsPolicy, DomainProbeSpec, DomainServiceRule};
+        let make_rep =
+            |id: &str, host: &str, status: ServiceCheckStatus, strats: Vec<StrategyProbeResult>| {
+                ServiceTargetReport {
+                    id: id.to_string(),
+                    category: "telegram".to_string(),
+                    label: id.to_string(),
+                    host: host.to_string(),
+                    port: 443,
+                    status,
+                    resolved_ip: Some("149.154.167.50".to_string()),
+                    dns_ms: Some(10),
+                    dns_hijacked: false,
+                    tcp_ok: true,
+                    tcp_rtt_ms: Some(20),
+                    tls_ok: Some(matches!(
+                        status,
+                        ServiceCheckStatus::OkDirect | ServiceCheckStatus::OkWithDesync
+                    )),
+                    tls_rtt_ms: matches!(
+                        status,
+                        ServiceCheckStatus::OkDirect | ServiceCheckStatus::OkWithDesync
+                    )
+                    .then_some(45),
+                    retry_after: None,
+                    http_status: None,
+                    http_dpi_redirect: false,
+                    body_probe_kb: None,
+                    quic_ok: None,
+                    quic_rtt_ms: None,
+                    quic_probes: Vec::new(),
+                    best_desync: strats.first().map(|s| s.strategy.clone()),
+                    strategies: strats,
+                    detail: None,
+                    profile_id: Some("pack_base".to_string()),
+                    service_id: Some("telegram".to_string()),
+                    root_cause: BlockRootCause::None,
+                    winning_method: None,
+                    smart_dns_id: None,
+                    backup_smart_dns_id: None,
+                    proxy_node_id: None,
+                    lock_diagnosis: None,
+                }
+            };
+        let profiles = vec![DomainProfileConfig {
+            id: "pack_base".to_string(),
+            name: "Base".to_string(),
+            description: String::new(),
+            enabled: true,
+            builtin: true,
+            strategy_chain: vec![
+                DomainStrategyMethod::Direct,
+                DomainStrategyMethod::DpiDesync,
+            ],
+            rules: vec![DomainServiceRule {
+                id: "telegram".to_string(),
+                label: "Telegram".to_string(),
+                enabled: true,
+                domains: vec!["web.telegram.org".to_string()],
+                cidrs: vec![],
+                action: DomainRouteAction::Auto,
+                dns_policy: DomainDnsPolicy::CleanDoh,
+                block_quic_443: false,
+                udp_voice_compat: false,
+                telegram_ws_bridge: true,
+                probes: vec![DomainProbeSpec {
+                    host: "web.telegram.org".to_string(),
+                    port: 443,
+                    is_tls: true,
+                    http_path: "/".to_string(),
+                    ok_http_statuses: vec![200],
+                    check_body_20kb: false,
+                    check_ws_upgrade: false,
+                    check_geo_block: false,
+                    geo_block_markers: vec![],
+                    check_quic: false,
+                }],
+                resolved_binding: None,
+                resolved_by_host: Default::default(),
+            }],
+        }];
+        let targets =
+            build_targets_from_domain_profiles_scoped(&profiles, AvailabilityDiagMode::Full, true);
+        assert!(
+            targets
+                .iter()
+                .all(|t| !t.host.starts_with("kws2.") && !t.host.starts_with("kws4.")),
+            "focused run must not inject kws2/kws4 probes"
+        );
+
+        let web_ok = make_rep(
+            "pack_base_telegram",
+            "web.telegram.org",
+            ServiceCheckStatus::OkDirect,
+            vec![],
+        );
+        let mut ip_blocked = make_rep(
+            "pack_base_telegram_ip",
+            "149.154.167.50",
+            ServiceCheckStatus::IpTcpBlocked,
+            vec![],
+        );
+        ip_blocked.root_cause = BlockRootCause::PathIpBlocked;
+        let summary = build_summary(true, Vec::new(), false, &[web_ok, ip_blocked]);
+        let tg_binding = summary
+            .resolved_service_strategies
+            .get("pack_base:telegram");
+        assert_eq!(
+            tg_binding.map(|b| b.root_cause),
+            Some(BlockRootCause::PathIpBlocked),
+            "web.telegram.org alone must not mask blocked telegram DC IP as passing"
+        );
+        assert!(summary
+            .resolved_service_strategies
+            .contains_key("pack_base:telegram@web.telegram.org"));
+    }
+
+    #[test]
+    fn regression_verdict_code_prefers_desync_recommended_when_bypass_ok() {
+        let ok = ServiceTargetReport {
+            id: "pack_base_youtube".to_string(),
+            category: "youtube".to_string(),
+            label: "YouTube".to_string(),
+            host: "www.youtube.com".to_string(),
+            port: 443,
+            status: ServiceCheckStatus::OkWithDesync,
+            resolved_ip: Some("142.250.0.1".to_string()),
+            dns_ms: Some(10),
+            dns_hijacked: false,
+            tcp_ok: true,
+            tcp_rtt_ms: Some(20),
+            tls_ok: Some(true),
+            tls_rtt_ms: Some(45),
+            retry_after: None,
+            http_status: Some(200),
+            http_dpi_redirect: false,
+            body_probe_kb: None,
+            quic_ok: None,
+            quic_rtt_ms: None,
+            quic_probes: Vec::new(),
+            best_desync: Some("raw_split".to_string()),
+            strategies: vec![StrategyProbeResult {
+                strategy: "raw_split".to_string(),
+                ok: true,
+                tls_rtt_ms: Some(45),
+                body_ok: None,
+                error: None,
+            }],
+            detail: None,
+            profile_id: Some("pack_base".to_string()),
+            service_id: Some("youtube".to_string()),
+            root_cause: BlockRootCause::PathDpiTls,
+            winning_method: None,
+            smart_dns_id: None,
+            backup_smart_dns_id: None,
+            proxy_node_id: None,
+            lock_diagnosis: None,
+        };
+        let summary = build_summary(true, Vec::new(), false, &[ok]);
+        assert_eq!(summary.bypass_ok_count, 1);
+        assert_eq!(summary.verdict_code, "desync_recommended");
     }
 }

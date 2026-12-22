@@ -23,7 +23,14 @@ internal class DiagnosticSession {
         current: () -> Boolean,
     ): String {
         fun stopped(reason: String) = BootfiJson.encodeToString(AvailabilityDiagReportDto(mode = request.mode, error = reason))
-        if (!gate.tryLock(10, TimeUnit.SECONDS)) return stopped("diagnostics_busy")
+        val deadlineMs = SystemClock.elapsedRealtime() + LOCK_TIMEOUT_MS
+        var locked = false
+        while (!locked) {
+            if (!current()) return stopped("cancelled")
+            val remaining = deadlineMs - SystemClock.elapsedRealtime()
+            if (remaining <= 0L) return stopped("diagnostics_busy")
+            locked = gate.tryLock(minOf(LOCK_POLL_MS, remaining), TimeUnit.MILLISECONDS)
+        }
         try {
             if (!current()) return stopped("cancelled")
             val selected = ProbeLimits.shared.select(request, null, SystemClock.elapsedRealtime())
@@ -41,6 +48,8 @@ internal class DiagnosticSession {
     }
 
     companion object {
+        private const val LOCK_TIMEOUT_MS = 30_000L
+        private const val LOCK_POLL_MS = 250L
         private val gate = ReentrantLock(true)
         private val ownership = Any()
         private var active: DiagnosticSession? = null

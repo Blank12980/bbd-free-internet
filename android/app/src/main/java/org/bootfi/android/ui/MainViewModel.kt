@@ -133,7 +133,18 @@ import org.bootfi.android.service.NetworkPartialCooldownRegistry
 import org.bootfi.android.service.ServiceController
 import org.bootfi.android.service.ServiceSnapshot
 import org.bootfi.android.service.VpnRunState
+import org.bootfi.android.data.BootfiReleaseHistory
+import org.bootfi.android.data.CalendarContext
+import org.bootfi.android.data.DateTimeSource
+import org.bootfi.android.data.HttpDateHeaderProvider
+import org.bootfi.android.data.ReleaseHistoryEntry
+import org.bootfi.android.data.SeasonalCalendarResolver
+import org.bootfi.android.data.SeasonalThemeId
+import org.bootfi.android.data.TelemetryManifestState
+import org.bootfi.android.data.TelemetryManifestStatus
+import org.bootfi.android.data.TelemetryManifestUrlValidator
 import org.bootfi.android.ui.components.BootfiToast
+import org.bootfi.android.ui.components.MotionDensity
 import org.bootfi.android.ui.components.ToastTone
 import org.bootfi.android.ui.theme.BootfiContrastSolver
 import org.bootfi.android.ui.theme.BootfiThemeMode
@@ -155,6 +166,7 @@ data class DevUiSettings(
     val debugTouchTargets: Boolean = false,
     val pinAndroidShade: Boolean = false,
     val simulateOffline: Boolean = false,
+    val motionDensity: MotionDensity = MotionDensity.MAX,
 )
 
 data class ProbeAllProgress(
@@ -292,6 +304,17 @@ data class MainUiState(
     val appLanguage: AppLanguage = AppLanguage.SYSTEM,
     val toasts: List<BootfiToast> = emptyList(),
     val dev: DevUiSettings = DevUiSettings(),
+    val calendar: CalendarContext = SeasonalCalendarResolver.resolve(isRussian = true),
+    val calendarSyncing: Boolean = false,
+    val easterEggsFound: Set<String> = emptySet(),
+    val logoTapCount: Int = 0,
+    val telemetryManifest: TelemetryManifestState = TelemetryManifestState(),
+    val telemetryBufferedCount: Int = 0,
+    val telemetrySentBatches: Int = 0,
+    val telemetryTotalSent: Int = 0,
+    val telemetrySending: Boolean = false,
+    val telemetryBatchPreviewJson: String = "",
+    val recentReleases: List<ReleaseHistoryEntry> = BootfiReleaseHistory.BUNDLED_RELEASES,
 ) {
     val diagnosticsLoading: Boolean
         get() = diagnosticExport is DiagnosticExportState.Building
@@ -331,6 +354,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val profileRepo = BootfiSharedStores.profileRepository(application)
     private val knowledgeStore = BootfiSharedStores.knowledgeStore(application)
     private val qualityHistoryStore = BootfiSharedStores.qualityHistoryStore(application)
+    private val telemetryManifestResolver = BootfiSharedStores.telemetryManifestResolver(application)
     private val telemetryCollector = BootfiSharedStores.telemetryCollector(application)
     private val secretStore = SecretStore(EncryptedSecretBackend(application))
     private val appsRepo = InstalledAppsRepository(application)
@@ -428,6 +452,28 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _dev = MutableStateFlow(
         DevUiSettings(devModeEnabled = profileRepo.isDevModeEnabled(BuildConfig.DEBUG)),
     )
+    private val _calendar = MutableStateFlow(
+        SeasonalCalendarResolver.resolve(
+            source = DateTimeSource.DEVICE_CLOCK,
+            isRussian = isRussianUi(),
+        ),
+    )
+    private val _calendarSyncing = MutableStateFlow(false)
+    private val _easterEggsFound = MutableStateFlow<Set<String>>(emptySet())
+    private val _logoTapCount = MutableStateFlow(0)
+    private val _telemetryManifest = MutableStateFlow(
+        telemetryManifestResolver.currentState(_privacyConsents.value.telemetryManifestUrl),
+    )
+    private val _telemetryBufferedCount = MutableStateFlow(telemetryCollector.bufferedCount())
+    private val _telemetrySentBatches = MutableStateFlow(telemetryCollector.sentBatchesCount())
+    private val _telemetryTotalSent = MutableStateFlow(telemetryCollector.totalSentEvents())
+    private val _telemetrySending = MutableStateFlow(false)
+    private val _telemetryBatchPreview = MutableStateFlow(
+        telemetryCollector.previewPendingBatchJson(_privacyConsents.value),
+    )
+    private val _recentReleases = MutableStateFlow<List<ReleaseHistoryEntry>>(
+        BootfiReleaseHistory.BUNDLED_RELEASES,
+    )
 
     private var timedSkelJob: Job? = null
     private var importJob: Job? = null
@@ -495,6 +541,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val updateCachedSha256: String?,
     )
 
+    private data class V2Extra(
+        val calendar: CalendarContext,
+        val calendarSyncing: Boolean,
+        val easterEggsFound: Set<String>,
+        val logoTapCount: Int,
+        val telemetryManifest: TelemetryManifestState,
+        val telemetryBufferedCount: Int,
+        val telemetrySentBatches: Int,
+        val telemetryTotalSent: Int,
+        val telemetrySending: Boolean,
+        val telemetryBatchPreviewJson: String,
+        val recentReleases: List<ReleaseHistoryEntry>,
+    )
+
     private data class VisualExtra(
         val themeMode: BootfiThemeMode,
         val accentHex: String,
@@ -511,6 +571,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val domainPreview: RoutePreviewState,
         val toasts: List<BootfiToast>,
         val dev: DevUiSettings,
+        val v2: V2Extra,
     )
 
     private val profileGroupFlow = combine(
@@ -604,6 +665,61 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _domainPreview,
     ) { phys, cal, dprev -> Triple(phys, cal, dprev) }
 
+    private data class V2CalendarGroup(
+        val calendar: CalendarContext,
+        val calendarSyncing: Boolean,
+        val easterEggsFound: Set<String>,
+        val logoTapCount: Int,
+    )
+
+    private data class V2TelemetryGroup(
+        val telemetryManifest: TelemetryManifestState,
+        val telemetryBufferedCount: Int,
+        val telemetrySentBatches: Int,
+        val telemetryTotalSent: Int,
+        val telemetrySending: Boolean,
+    )
+
+    private val v2CalendarEasterFlow = combine(
+        _calendar,
+        _calendarSyncing,
+        _easterEggsFound,
+        _logoTapCount,
+    ) { cal, syncing, eggs, taps ->
+        V2CalendarGroup(cal, syncing, eggs, taps)
+    }
+
+    private val v2TelemetryStatsFlow = combine(
+        _telemetryManifest,
+        _telemetryBufferedCount,
+        _telemetrySentBatches,
+        _telemetryTotalSent,
+        _telemetrySending,
+    ) { manifest, buffered, sentBatches, sentTotal, sending ->
+        V2TelemetryGroup(manifest, buffered, sentBatches, sentTotal, sending)
+    }
+
+    private val v2ExtraFlow = combine(
+        v2CalendarEasterFlow,
+        v2TelemetryStatsFlow,
+        _telemetryBatchPreview,
+        _recentReleases,
+    ) { calGrp, telGrp, preview, releases ->
+        V2Extra(
+            calendar = calGrp.calendar,
+            calendarSyncing = calGrp.calendarSyncing,
+            easterEggsFound = calGrp.easterEggsFound,
+            logoTapCount = calGrp.logoTapCount,
+            telemetryManifest = telGrp.telemetryManifest,
+            telemetryBufferedCount = telGrp.telemetryBufferedCount,
+            telemetrySentBatches = telGrp.telemetrySentBatches,
+            telemetryTotalSent = telGrp.telemetryTotalSent,
+            telemetrySending = telGrp.telemetrySending,
+            telemetryBatchPreviewJson = preview,
+            recentReleases = releases,
+        )
+    }
+
     private val visualExtraFlow = combine(
         combine(_themeMode, _accentHex, _appLanguage) { m, a, l -> Triple(m, a, l) },
         combine(_strategyControlMode, _learnedNetworksCount, _localAutoTuneOverride) { cm, lc, loc ->
@@ -613,8 +729,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             Triple(ref, draft, dom)
         },
         combine(_qualityHistory, _localRuntimeOverlay, _toasts) { hist, ov, ts -> Triple(hist, ov, ts) },
-        _dev,
-    ) { themeTriple, autoTriple, cfDomTriple, histTriple, dev ->
+        combine(_dev, v2ExtraFlow) { dev, v2 -> dev to v2 },
+    ) { themeTriple, autoTriple, cfDomTriple, histTriple, devPair ->
         VisualExtra(
             themeMode = themeTriple.first,
             accentHex = themeTriple.second,
@@ -630,7 +746,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             calibration = cfDomTriple.third.second,
             domainPreview = cfDomTriple.third.third,
             toasts = histTriple.third,
-            dev = dev,
+            dev = devPair.first,
+            v2 = devPair.second,
         )
     }
 
@@ -738,6 +855,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             appLanguage = visual.appLanguage,
             toasts = visual.toasts,
             dev = visual.dev,
+            calendar = visual.v2.calendar,
+            calendarSyncing = visual.v2.calendarSyncing,
+            easterEggsFound = visual.v2.easterEggsFound,
+            logoTapCount = visual.v2.logoTapCount,
+            telemetryManifest = visual.v2.telemetryManifest,
+            telemetryBufferedCount = visual.v2.telemetryBufferedCount,
+            telemetrySentBatches = visual.v2.telemetrySentBatches,
+            telemetryTotalSent = visual.v2.telemetryTotalSent,
+            telemetrySending = visual.v2.telemetrySending,
+            telemetryBatchPreviewJson = visual.v2.telemetryBatchPreviewJson,
+            recentReleases = visual.v2.recentReleases,
         )
     }.stateIn(
         scope = viewModelScope,
@@ -758,6 +886,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             accentHex = _accentHex.value,
             appLanguage = _appLanguage.value,
             dev = _dev.value,
+            calendar = _calendar.value,
+            telemetryManifest = _telemetryManifest.value,
+            telemetryBufferedCount = _telemetryBufferedCount.value,
+            telemetrySentBatches = _telemetrySentBatches.value,
+            telemetryTotalSent = _telemetryTotalSent.value,
+            telemetryBatchPreviewJson = _telemetryBatchPreview.value,
+            recentReleases = _recentReleases.value,
         ),
     )
 
@@ -786,6 +921,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 checkForUpdates(quiet = true)
             }
         }
+        viewModelScope.launch(Dispatchers.IO) {
+            syncNetworkCalendarDate(quiet = true)
+            val consents = _privacyConsents.value
+            val mUrl = consents.telemetryManifestUrl
+            if (consents.allowAnonymousTelemetry &&
+                (mUrl.isNotBlank() || BuildConfig.TELEMETRY_MANIFEST_URL.isNotBlank())
+            ) {
+                _telemetryManifest.value = telemetryManifestResolver.refresh(mUrl)
+            }
+            refreshTelemetryUiStats()
+        }
         viewModelScope.launch {
             BootfiVpnService.globalState
                 .map { it.profileSyncSeq }
@@ -799,9 +945,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
         viewModelScope.launch {
             BootfiVpnService.globalState
-                .map { Triple(it.sessionId, it.runState, it.diagnostics.policyVersion) }
+                .map { listOf(it.sessionId, it.runState, it.diagnostics.policyVersion, it.networkState.generation) }
                 .distinctUntilChanged()
                 .collect {
+                    if (BootfiVpnService.globalState.value.sessionId != null) {
+                        _localAutoTuneOverride.value = null
+                        _localRuntimeOverlay.value = null
+                        if (_availabilityDiagRunning.value != null) {
+                            localProbeSeq.incrementAndGet()
+                            runCatching { localDiagnostics.cancel() }
+                            _availabilityDiagRunning.value = null
+                            beforeLocalAutoTune = null
+                        }
+                    }
                     diagCoordinator.invalidateForContext(currentDiagContextFingerprint())
                 }
         }
@@ -848,7 +1004,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private fun currentDiagContextFingerprint(): String {
         val svc = BootfiVpnService.globalState.value
         val prof = _profile.value
-        return "${prof.profileId}:${prof.revision}:${svc.sessionId}:${svc.runState.name}:${_selectedDiagLevel.value.name}"
+        return "${prof.profileId}:${prof.revision}:${svc.sessionId}:${svc.runState.name}:${svc.diagnostics.policyVersion}:${svc.networkState.generation}:${_selectedDiagLevel.value.name}"
     }
 
     private fun localizedContext(): Context =
@@ -967,6 +1123,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             versionTapCount = 0
             val nextEnabled = !_dev.value.devModeEnabled
             setDevModeEnabled(nextEnabled)
+            if (nextEnabled) {
+                _easterEggsFound.value = _easterEggsFound.value + "dev_7x"
+            }
             pushToast(
                 title = appStr(
                     if (nextEnabled) R.string.dev_mode_unlocked else R.string.dev_mode_hidden,
@@ -1828,13 +1987,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _privacyConsents.value = updated
         if (!enabled) {
             telemetryCollector.clear()
+        } else if (updated.telemetryEndpointUrl.isBlank()) {
+            refreshTelemetryManifest()
         }
+        refreshTelemetryUiStats()
     }
 
     fun setTelemetryEndpointUrl(raw: String) {
         val trimmed = raw.trim()
         if (trimmed.isEmpty()) {
             _privacyConsents.value = profileRepo.updatePrivacyConsents { it.copy(telemetryEndpointUrl = "") }
+            refreshTelemetryUiStats()
             pushToast(appStr(R.string.privacy_telemetry_endpoint_cleared_toast), tone = ToastTone.OK)
             return
         }
@@ -1844,7 +2007,211 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
         _privacyConsents.value = profileRepo.updatePrivacyConsents { it.copy(telemetryEndpointUrl = normalized) }
+        refreshTelemetryUiStats()
         pushToast(appStr(R.string.privacy_telemetry_endpoint_saved_toast), tone = ToastTone.OK)
+    }
+
+    private fun refreshTelemetryUiStats() {
+        val consents = _privacyConsents.value
+        _telemetryBufferedCount.value = telemetryCollector.bufferedCount()
+        _telemetrySentBatches.value = telemetryCollector.sentBatchesCount()
+        _telemetryTotalSent.value = telemetryCollector.totalSentEvents()
+        _telemetryBatchPreview.value = telemetryCollector.previewPendingBatchJson(consents)
+    }
+
+    fun setTelemetryManifestUrl(raw: String) {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) {
+            _privacyConsents.value = profileRepo.updatePrivacyConsents { it.copy(telemetryManifestUrl = "") }
+            _telemetryManifest.value = telemetryManifestResolver.currentState("")
+            refreshTelemetryUiStats()
+            pushToast(
+                title = appStr(R.string.v2_tel_manifest_badge),
+                detail = appStr(R.string.v2_tel_manifest_unconfigured),
+                tone = ToastTone.NEUTRAL,
+            )
+            return
+        }
+        val normalized = TelemetryManifestUrlValidator.normalize(trimmed)
+        if (normalized == null) {
+            pushToast(appStr(R.string.privacy_telemetry_endpoint_invalid_toast), tone = ToastTone.WARN)
+            return
+        }
+        _privacyConsents.value = profileRepo.updatePrivacyConsents { it.copy(telemetryManifestUrl = normalized) }
+        refreshTelemetryManifest()
+    }
+
+    fun refreshTelemetryManifest() {
+        val url = _privacyConsents.value.telemetryManifestUrl
+        _telemetryManifest.value = _telemetryManifest.value.copy(status = TelemetryManifestStatus.LOADING, error = null)
+        viewModelScope.launch(Dispatchers.IO) {
+            val next = telemetryManifestResolver.refresh(url)
+            _telemetryManifest.value = next
+            refreshTelemetryUiStats()
+            val tone = when (next.status) {
+                TelemetryManifestStatus.LOADED -> ToastTone.OK
+                TelemetryManifestStatus.CACHE_FALLBACK -> ToastTone.WARN
+                TelemetryManifestStatus.UNCONFIGURED_TBD -> ToastTone.NEUTRAL
+                else -> ToastTone.WARN
+            }
+            pushToast(
+                title = "Manifest: ${next.status.name.lowercase()}",
+                detail = next.resolvedWorkerUrl.ifBlank { next.error ?: appStr(R.string.v2_tel_manifest_unconfigured) },
+                tone = tone,
+            )
+        }
+    }
+
+    fun recordDpiLabTelemetrySample(
+        censor: String,
+        mode: String,
+        splitPos: Int,
+        fakeTtl: Int,
+        entropy: Double,
+        auc: Double,
+        passChance: Int,
+    ) {
+        val consents = _privacyConsents.value
+        val net = BootfiVpnService.globalState.value.networkState
+        val added = telemetryCollector.recordDpiLabSample(
+            consents = consents,
+            strategy = "${mode}_s${splitPos}_t${fakeTtl}",
+            censorProfile = censor,
+            networkType = net.transport,
+            metered = net.isMetered,
+            entropy = entropy,
+            auc = auc,
+            passChancePct = passChance,
+        )
+        refreshTelemetryUiStats()
+        if (added) {
+            pushToast(
+                title = "DPI_LAB → buffer",
+                detail = "${telemetryCollector.bufferedCount()} ev · no PII",
+                tone = ToastTone.OK,
+            )
+        } else {
+            pushToast(
+                title = appStr(R.string.v2_tel_title),
+                detail = appStr(R.string.v2_tel_sub),
+                tone = ToastTone.WARN,
+            )
+        }
+    }
+
+    fun flushTelemetryNow() {
+        if (_telemetrySending.value) return
+        _telemetrySending.value = true
+        viewModelScope.launch(Dispatchers.IO) {
+            val consents = _privacyConsents.value
+            val metered = BootfiVpnService.globalState.value.networkState.isMetered
+            val res = telemetryCollector.flushNow(consents, metered)
+            refreshTelemetryUiStats()
+            _telemetrySending.value = false
+            if (res.accepted) {
+                _privacyConsents.value = profileRepo.updatePrivacyConsents {
+                    it.copy(lastTelemetryUploadMs = System.currentTimeMillis())
+                }
+                pushToast(
+                    title = "CF Worker → R2",
+                    detail = "+${res.sentEvents} ev",
+                    tone = ToastTone.OK,
+                )
+            } else {
+                pushToast(
+                    title = "CF Worker → R2",
+                    detail = res.reason ?: "skipped",
+                    tone = ToastTone.WARN,
+                )
+            }
+        }
+    }
+
+    fun clearTelemetryQueue() {
+        telemetryCollector.clear()
+        refreshTelemetryUiStats()
+        pushToast(title = appStr(R.string.v2_tel_title), detail = "0 ev", tone = ToastTone.NEUTRAL)
+    }
+
+    fun setMotionDensity(density: MotionDensity) {
+        _dev.value = _dev.value.copy(motionDensity = density)
+    }
+
+    fun learnedNetworkEntries(): List<NetworkKnowledgeEntryV2> =
+        knowledgeStore.listAll(
+            rememberPersistent = _privacyConsents.value.rememberNetworkStrategies,
+            nowMs = System.currentTimeMillis(),
+        ).values.sortedByDescending { it.updatedAtMs }
+
+    fun forgetLearnedNetwork(networkKey: String) {
+        val remember = _privacyConsents.value.rememberNetworkStrategies
+        val nowMs = System.currentTimeMillis()
+        knowledgeStore.forgetNetwork(networkKey, remember, nowMs)
+        profileRepo.removeLearnedNetworkStrategy(networkKey)
+        BootfiVpnService.partialCooldownRegistry.clearForNetwork(networkKey)
+        if (_localRuntimeOverlay.value?.networkKey == networkKey) {
+            _localRuntimeOverlay.value = null
+            _localAutoTuneOverride.value = null
+        }
+        _learnedNetworksCount.value = knowledgeStore.count(remember, nowMs)
+            .coerceAtLeast(if (remember) profileRepo.listLearnedNetworkStrategies().size else 0)
+        pushToast(title = appStr(R.string.v2_action_forget), detail = networkKey, tone = ToastTone.OK)
+    }
+
+    fun syncNetworkCalendarDate(quiet: Boolean = false) {
+        if (_calendarSyncing.value) return
+        _calendarSyncing.value = true
+        viewModelScope.launch(Dispatchers.IO) {
+            val netDate = HttpDateHeaderProvider.fetchNetworkDate()
+            val ctx = SeasonalCalendarResolver.resolve(
+                date = netDate ?: java.time.LocalDate.now(),
+                source = if (netDate != null) DateTimeSource.NETWORK_HTTP_DATE else DateTimeSource.DEVICE_CLOCK,
+                isRussian = isRussianUi(),
+            )
+            _calendar.value = ctx
+            _calendarSyncing.value = false
+            if (!quiet) {
+                val srcLabel = if (ctx.source == DateTimeSource.NETWORK_HTTP_DATE) {
+                    appStr(R.string.v2_cal_source_net)
+                } else {
+                    appStr(R.string.v2_cal_source_clock)
+                }
+                pushToast(title = ctx.displayDate, detail = srcLabel, tone = ToastTone.OK)
+            }
+        }
+    }
+
+    fun onLogoEasterEggTapped() {
+        val next = _logoTapCount.value + 1
+        if (next >= 5) {
+            _logoTapCount.value = 0
+            unlockEasterEgg("logo_5x", "BootFI Liberty: 5× logo")
+        } else {
+            _logoTapCount.value = next
+        }
+    }
+
+    fun unlockEasterEgg(id: String, message: String) {
+        val already = id in _easterEggsFound.value
+        _easterEggsFound.value = _easterEggsFound.value + id
+        pushToast(
+            title = if (already) "Easter Egg" else "★ Easter Egg!",
+            detail = message,
+            tone = ToastTone.OK,
+        )
+    }
+
+    fun refreshRecentReleases() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val remote = GitHubUpdater.fetchRecentReleases(
+                currentVersion = BuildConfig.VERSION_NAME,
+                limit = 10,
+                isCancelled = { false },
+            )
+            if (!remote.isNullOrEmpty()) {
+                _recentReleases.value = remote
+            }
+        }
     }
 
     private fun recordTelemetryAsync(report: AvailabilityDiagReportDto) {
@@ -2421,11 +2788,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun runAvailabilityDiagnostics(
         mode: AvailabilityDiagMode,
         consentConfirmed: Boolean = false,
+        role: String? = null,
+        pack: String? = null,
     ) {
         if (_availabilityDiagRunning.value != null) return
         if (!consentConfirmed && !_privacyConsents.value.backgroundAutoTuneProbes) {
             _pendingProbeConsent.value = mode to {
-                runAvailabilityDiagnostics(mode = mode, consentConfirmed = true)
+                runAvailabilityDiagnostics(mode = mode, consentConfirmed = true, role = role, pack = pack)
             }
             return
         }
@@ -2440,6 +2809,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             if (delayMs > 0L) delay(delayMs)
             val profileSnap = _profile.value
             val consentsSnap = _privacyConsents.value
+            val scope = role?.let { ProbeScope.forRole(profileSnap, it, pack) }
             val compat = AutonomousStrategyPlanner.resolveEffectiveProbeCompat(profileSnap, consentsSnap)
             val req = AutonomousStrategyPlanner.buildDiagnosticsRequest(
                 profile = profileSnap,
@@ -2469,7 +2839,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
             var diagErr: String? = null
             val raw = runCatching {
-                localDiagnostics.run(req, secretsJson, callbacks) { localProbeSeq.get() == seq }
+                val selected = ProbeLimits.shared.select(req, scope, SystemClock.elapsedRealtime())
+                if (selected == null) {
+                    BootfiJson.encodeToString(AvailabilityDiagReportDto(mode = req.mode, error = "no_selected_targets"))
+                } else {
+                    localDiagnostics.run(selected, secretsJson, callbacks) { localProbeSeq.get() == seq }
+                }
             }.getOrElse { err ->
                 diagErr = err.message ?: err.javaClass.simpleName
                 android.util.Log.w("MainViewModel", "Native diagnostics call failed ($mode): $diagErr", err)
@@ -2540,41 +2915,70 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         mode: TcpDesyncMode,
         categoryModes: Map<String, TcpDesyncMode> = emptyMap(),
     ) {
-        fun mssFor(m: TcpDesyncMode): Int? = when (m) {
-            TcpDesyncMode.MSS_SPLIT,
-            TcpDesyncMode.HYBRID_MSS_OOB,
-            TcpDesyncMode.SNI_MICRO_LADDER,
-            TcpDesyncMode.WINCLAMP_MSS_DISORDER,
-            -> 88
-            TcpDesyncMode.TTL2_DISORDER_MSS -> 104
-            else -> null
+        fun isMessengerKey(rawKey: String): Boolean {
+            val k = rawKey.trim().lowercase()
+            return k == "telegram" || k == "whatsapp" || k == "discord" ||
+                k.contains("telegram") || k.contains("whatsapp") || k.contains("discord") ||
+                k.startsWith("kws") || k.startsWith("zws") || k == "t.me" || k == "wa.me"
         }
-        val autoMss = mssFor(mode) ?: categoryModes.values.firstNotNullOfOrNull(::mssFor)
+        val autoMss = AutonomousStrategyPlanner.requiredTcpMssForMode(mode)
+            ?: categoryModes.values.firstNotNullOfOrNull(AutonomousStrategyPlanner::requiredTcpMssForMode)
         val diagTgIps = _availabilityDiagReport.value?.summary?.recommendedTelegramDcIps.orEmpty()
         val nextNodes = _profile.value.nodes.map { node ->
             val cur = node.kind as? NodeKind.LocalCompat ?: return@map node
-            node.copy(
-                kind = cur.copy(
-                    desyncMode = mode,
-                    sniStrategyMap = cur.sniStrategyMap + categoryModes,
-                    tcpMss = cur.tcpMss ?: autoMss,
-                    telegramDcIps = if (diagTgIps.isNotEmpty()) cur.telegramDcIps + diagTgIps else cur.telegramDcIps,
-                ),
-            )
+            if (node.id == "compat_messengers") {
+                val messengerModes = categoryModes.filterKeys(::isMessengerKey)
+                val nextMode = if (mode == TcpDesyncMode.AUTO) TcpDesyncMode.AUTO else cur.desyncMode
+                val nextMss = autoMss ?: cur.tcpMss?.takeUnless { it == 88 || it == 104 }
+                node.copy(
+                    kind = cur.copy(
+                        desyncMode = nextMode,
+                        sniStrategyMap = cur.sniStrategyMap + messengerModes,
+                        tcpMss = if (nextMode == cur.desyncMode && messengerModes.isEmpty()) cur.tcpMss else nextMss,
+                        telegramDcIps = if (diagTgIps.isNotEmpty()) cur.telegramDcIps + diagTgIps else cur.telegramDcIps,
+                    ),
+                )
+            } else {
+                val nextMss = autoMss ?: cur.tcpMss?.takeUnless { it == 88 || it == 104 }
+                node.copy(
+                    kind = cur.copy(
+                        desyncMode = mode,
+                        sniStrategyMap = cur.sniStrategyMap + categoryModes,
+                        tcpMss = nextMss,
+                        telegramDcIps = if (diagTgIps.isNotEmpty()) cur.telegramDcIps + diagTgIps else cur.telegramDcIps,
+                    ),
+                )
+            }
         }
         if (applyProfileUpdate(_profile.value.copy(nodes = nextNodes))) {
-            val updatedCompat = nextNodes.firstNotNullOfOrNull { it.kind as? NodeKind.LocalCompat }
+            val updatedCompat = nextNodes
+                .firstOrNull { it.id != "compat_messengers" && it.kind is NodeKind.LocalCompat }
+                ?.kind as? NodeKind.LocalCompat
+                ?: nextNodes.firstNotNullOfOrNull { it.kind as? NodeKind.LocalCompat }
             val netKey = resolveCurrentNetworkStrategyKey()
             if (netKey != null && updatedCompat != null && _privacyConsents.value.rememberNetworkStrategies) {
                 val nowMs = System.currentTimeMillis()
                 val ctx = AutonomousStrategyPlanner.tuningContext(_profile.value, _privacyConsents.value.consentRevision)
+                val existingV2 = knowledgeStore.get(netKey, true, nowMs)
+                val existingLegacy = profileRepo.loadLearnedNetworkStrategy(netKey)
+                val mergedCatModes = (existingV2?.categoryModes ?: existingLegacy?.categoryModes).orEmpty() + categoryModes
+                val mergedTgIps = (existingV2?.telegramDcIps ?: existingLegacy?.telegramDcIps).orEmpty() + diagTgIps
                 val learnedStrategy = LearnedNetworkStrategy(
                     desyncMode = updatedCompat.desyncMode,
-                    categoryModes = updatedCompat.sniStrategyMap,
+                    categoryModes = mergedCatModes,
                     tcpMss = updatedCompat.tcpMss,
-                    telegramDcIps = diagTgIps,
+                    telegramDcIps = mergedTgIps,
                     updatedAtMs = nowMs,
                     tuningContext = ctx,
+                    elapsedMs = existingV2?.elapsedMs?.toInt() ?: existingLegacy?.elapsedMs ?: 0,
+                    directOkCount = existingV2?.directOkCount ?: existingLegacy?.directOkCount ?: 0,
+                    bypassOkCount = existingV2?.bypassOkCount ?: existingLegacy?.bypassOkCount ?: 0,
+                    blockedCount = existingV2?.blockedCount ?: existingLegacy?.blockedCount ?: 0,
+                    serviceStatuses = existingV2?.serviceStatuses ?: existingLegacy?.serviceStatuses.orEmpty(),
+                    resolvedServiceStrategies = existingV2?.resolvedServiceStrategies
+                        ?: existingLegacy?.resolvedServiceStrategies.orEmpty(),
+                    workingSmartDns = existingV2?.workingSmartDns ?: existingLegacy?.workingSmartDns.orEmpty(),
+                    preferredAddresses = existingLegacy?.preferredAddresses.orEmpty(),
                 )
                 profileRepo.saveLearnedNetworkStrategy(netKey, learnedStrategy)
                 knowledgeStore.setPersistenceEnabled(true)
@@ -2587,6 +2991,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         tcpMss = learnedStrategy.tcpMss,
                         telegramDcIps = learnedStrategy.telegramDcIps,
                         updatedAtMs = nowMs,
+                        elapsedMs = learnedStrategy.elapsedMs.toLong(),
+                        directOkCount = learnedStrategy.directOkCount,
+                        bypassOkCount = learnedStrategy.bypassOkCount,
+                        blockedCount = learnedStrategy.blockedCount,
+                        serviceStatuses = learnedStrategy.serviceStatuses,
+                        resolvedServiceStrategies = learnedStrategy.resolvedServiceStrategies,
+                        workingSmartDns = learnedStrategy.workingSmartDns,
                         confidence = NetworkConfidence.CONTINUOUS_LINK,
                     ),
                     rememberPersistent = true,
@@ -2825,15 +3236,42 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     tone = ToastTone.WARN,
                 )
             } else {
+                val baseTargets = (old?.lastReport ?: _availabilityDiagReport.value)?.targets.orEmpty()
                 val visible = if (scope == null) parsed else parsed.copy(
-                    targets = old?.lastReport?.targets.orEmpty().filter { !scope.matches(it) } + parsed.targets,
+                    targets = baseTargets.filter { !scope.matches(it) } + parsed.targets,
                 )
                 _availabilityDiagReport.value = visible
                 val nowMs = System.currentTimeMillis()
                 val netKey = resolveCurrentNetworkStrategyKey()
                 val configKey = AutonomousStrategyPlanner.tuningContext(profileSnap, consentsSnap.consentRevision)
-                val previous = if (netKey != null && consentsSnap.rememberNetworkStrategies)
-                    profileRepo.loadLearnedNetworkStrategy(netKey)?.takeIf { it.tuningContext == configKey } else null
+                val previous = if (netKey != null) {
+                    val v2 = knowledgeStore.get(netKey, consentsSnap.rememberNetworkStrategies, nowMs)
+                        ?.takeIf { it.tuningContext == configKey }
+                        ?.let {
+                            LearnedNetworkStrategy(
+                                desyncMode = it.desyncMode,
+                                tuningContext = configKey,
+                                categoryModes = it.categoryModes,
+                                tcpMss = it.tcpMss,
+                                telegramDcIps = it.telegramDcIps,
+                                updatedAtMs = if (it.confidence == NetworkConfidence.UNVERIFIED) 0L else it.updatedAtMs,
+                                elapsedMs = it.elapsedMs.toInt(),
+                                directOkCount = it.directOkCount,
+                                bypassOkCount = it.bypassOkCount,
+                                blockedCount = it.blockedCount,
+                                serviceStatuses = it.serviceStatuses,
+                                resolvedServiceStrategies = it.resolvedServiceStrategies,
+                                workingSmartDns = it.workingSmartDns,
+                            )
+                        }
+                    v2 ?: if (consentsSnap.rememberNetworkStrategies) {
+                        profileRepo.loadLearnedNetworkStrategy(netKey)?.takeIf { it.tuningContext == configKey }
+                    } else {
+                        null
+                    }
+                } else {
+                    null
+                }
                 val learned = AutoTuneResult.from(parsed, AvailabilityDiagMode.FULL)
                     .learn(profileSnap, previous, nowMs, scope)?.copy(tuningContext = configKey)
                 if (_strategyControlMode.value == StrategyControlMode.AUTONOMOUS && learned != null &&
@@ -3131,6 +3569,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 )
             ) {
                 is UpdateCheckResult.Success -> {
+                    refreshRecentReleases()
                     val updatedConsent = profileRepo.updatePrivacyConsents {
                         it.copy(lastAutoUpdateCheckMs = nowMs)
                     }
@@ -3403,7 +3842,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
             val dns = net.dnsServers
             val key = if (kind == PhysicalNetworkKind.NONE) {
-                ""
+                null
             } else {
                 NetworkStrategyKey.fromNetworkState(net.transport, dns)
             }
@@ -3442,7 +3881,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 .orEmpty()
         }
         val key = if (kind == PhysicalNetworkKind.NONE) {
-            ""
+            null
         } else {
             NetworkStrategyKey.fromNetworkState(transportStr, dns)
         }
@@ -3665,6 +4104,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _domainPreview.value = RoutePreviewState.Idle
             return
         }
+        when (cleanDomain) {
+            "arpanet.1969" -> unlockEasterEgg("dryrun_secret", "ARPANET 1969: UCLA -> SRI 'LO'")
+            "santa.northpole" -> unlockEasterEgg("dryrun_secret", "Santa North Pole Express · Direct")
+            "0x100" -> unlockEasterEgg("dryrun_secret", "0x100 Programmer Day · 256 bytes OK")
+        }
         val svc = BootfiVpnService.globalState.value
         val capturedProfile = _profile.value
         val netState = svc.networkState
@@ -3827,10 +4271,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val learned = AutoTuneResult.from(parsed, mode).learn(profileSnap, null, nowMs)?.copy(
                     tuningContext = AutonomousStrategyPlanner.tuningContext(profileSnap, consentsSnap.consentRevision),
                 )
-                val netKey = phys.networkKey
+                val netKey = phys.networkKey?.takeIf { it.isNotBlank() }
                     ?: NetworkStrategyKey.fromNetworkState(phys.transport, phys.dnsServers)
                 val remember = consentsSnap.rememberNetworkStrategies
-                if (netKey != null && learned != null && mode == AvailabilityDiagMode.FULL && overrideProfile == null) {
+                if (!netKey.isNullOrBlank() && learned != null && mode == AvailabilityDiagMode.FULL && overrideProfile == null) {
                     val updatedConsents = profileRepo.updatePrivacyConsents {
                         it.copy(lastActiveProbeMs = nowMs)
                     }

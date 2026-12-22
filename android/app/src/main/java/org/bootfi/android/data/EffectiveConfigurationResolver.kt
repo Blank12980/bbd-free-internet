@@ -38,14 +38,24 @@ object EffectiveConfigurationResolver {
     private fun DomainServiceRule.bind(profileId: String, overlay: AutoTuneRuntimeOverlay): DomainServiceRule {
         if (action != DomainRouteAction.Auto) return this
         val key = "$profileId:$id"
-        val byHost = probes.mapNotNull { probe ->
-            val host = probe.host.lowercase()
-            overlay.resolvedServiceStrategies["$key@$host"]?.let { host to it }
-        }.toMap()
+        val prefix = "$key@"
+        val byHost = overlay.resolvedServiceStrategies.entries
+            .filter { it.key.startsWith(prefix) }
+            .associate { (k, v) -> k.substringAfter('@').trim().lowercase() to v }
         return copy(
             resolvedBinding = overlay.resolvedServiceStrategies[key] ?: resolvedBinding,
             resolvedByHost = resolvedByHost + byHost,
         )
+    }
+
+    private fun messengersNeedOverride(overlay: AutoTuneRuntimeOverlay): Boolean {
+        if (overlay.resolvedServiceStrategies.isEmpty()) return true
+        return overlay.categoryModes.keys.any { k ->
+            val low = k.trim().lowercase()
+            low == "whatsapp" || low == "telegram" ||
+                low.endsWith("whatsapp.net") || low.endsWith("whatsapp.com") ||
+                low.endsWith("telegram.org")
+        }
     }
 
     fun resolve(
@@ -112,14 +122,26 @@ object EffectiveConfigurationResolver {
         }
 
         // Only allowlisted LocalCompat parameters are overlaid; scope/dns/killSwitch/rules/CF-consent stay untouched.
+        val isolateMessengers = !messengersNeedOverride(validOverlay)
         val mergedNodes = consentMasked.nodes.map { node ->
             val compat = node.kind as? NodeKind.LocalCompat ?: return@map node
             val nodeCat = AutonomousStrategyPlanner.dedicatedCategoryForNode(node.id)
-            val keepNodeAutoForDirect = nodeCat != null && isCategoryConfirmedDirect(nodeCat, validOverlay)
+            val isMessengers = node.id.contains("messengers", ignoreCase = true)
+            val keepNodeAutoForDirect = (nodeCat != null && isCategoryConfirmedDirect(nodeCat, validOverlay)) ||
+                (isMessengers && isolateMessengers)
+            val nextSniMap = when {
+                validOverlay.categoryModes.isNotEmpty() -> {
+                    val userOnly = compat.sniStrategyMap.filterKeys { k ->
+                        k.lowercase() !in setOf("youtube", "telegram", "discord", "whatsapp")
+                    }
+                    userOnly + validOverlay.categoryModes
+                }
+                else -> compat.sniStrategyMap
+            }
             node.copy(
                 kind = compat.copy(
                     desyncMode = if (keepNodeAutoForDirect) TcpDesyncMode.AUTO else validOverlay.desyncMode,
-                    sniStrategyMap = validOverlay.categoryModes.ifEmpty { compat.sniStrategyMap },
+                    sniStrategyMap = nextSniMap,
                     preferredAddresses = validOverlay.preferredAddresses,
                     tcpMss = if (keepNodeAutoForDirect) null else validOverlay.tcpMss,
                     telegramWsBridge = compat.telegramWsBridge,
@@ -141,7 +163,45 @@ object EffectiveConfigurationResolver {
         } else {
             consentMasked.domainProfiles
         }
-        if (validOverlay.resolvedServiceStrategies.isNotEmpty()) {
+        val effectiveFirstCompat = mergedNodes
+            .sortedBy { it.priority }
+            .firstNotNullOfOrNull { it.kind as? NodeKind.LocalCompat }
+        diffs.clear()
+        if (firstCompat != null && effectiveFirstCompat != null) {
+            if (firstCompat.desyncMode != effectiveFirstCompat.desyncMode) {
+                diffs += EffectiveFieldDiff(
+                    fieldKey = "desync_mode",
+                    userValue = firstCompat.desyncMode.wireName(),
+                    effectiveValue = effectiveFirstCompat.desyncMode.wireName(),
+                    source = validOverlay.source,
+                )
+            }
+            if (firstCompat.sniStrategyMap != effectiveFirstCompat.sniStrategyMap) {
+                diffs += EffectiveFieldDiff(
+                    fieldKey = "sni_strategy_map",
+                    userValue = firstCompat.sniStrategyMap.entries.sortedBy { it.key }.joinToString { "${it.key}=${it.value.wireName()}" }.ifEmpty { "default" },
+                    effectiveValue = effectiveFirstCompat.sniStrategyMap.entries.sortedBy { it.key }.joinToString { "${it.key}=${it.value.wireName()}" }.ifEmpty { "default" },
+                    source = validOverlay.source,
+                )
+            }
+            if (firstCompat.tcpMss != effectiveFirstCompat.tcpMss) {
+                diffs += EffectiveFieldDiff(
+                    fieldKey = "tcp_mss",
+                    userValue = firstCompat.tcpMss?.toString() ?: "auto",
+                    effectiveValue = effectiveFirstCompat.tcpMss?.toString() ?: "auto",
+                    source = validOverlay.source,
+                )
+            }
+            if (firstCompat.telegramDcIps != effectiveFirstCompat.telegramDcIps) {
+                diffs += EffectiveFieldDiff(
+                    fieldKey = "telegram_dc_ips",
+                    userValue = firstCompat.telegramDcIps.size.toString(),
+                    effectiveValue = effectiveFirstCompat.telegramDcIps.size.toString(),
+                    source = validOverlay.source,
+                )
+            }
+        }
+        if (mergedDomainProfiles != consentMasked.domainProfiles) {
             diffs += EffectiveFieldDiff(
                 fieldKey = "domain_profiles",
                 userValue = "${consentMasked.domainProfiles.count { it.enabled }} профилей",
@@ -164,14 +224,26 @@ object EffectiveConfigurationResolver {
         userProfile: ProfileConfig,
         overlay: AutoTuneRuntimeOverlay,
     ): ProfileConfig {
+        val isolateMessengers = !messengersNeedOverride(overlay)
         val updatedNodes = userProfile.nodes.map { node ->
             val compat = node.kind as? NodeKind.LocalCompat ?: return@map node
             val nodeCat = AutonomousStrategyPlanner.dedicatedCategoryForNode(node.id)
-            val keepNodeAutoForDirect = nodeCat != null && isCategoryConfirmedDirect(nodeCat, overlay)
+            val isMessengers = node.id.contains("messengers", ignoreCase = true)
+            val keepNodeAutoForDirect = (nodeCat != null && isCategoryConfirmedDirect(nodeCat, overlay)) ||
+                (isMessengers && isolateMessengers)
+            val nextSniMap = when {
+                overlay.categoryModes.isNotEmpty() -> {
+                    val userOnly = compat.sniStrategyMap.filterKeys { k ->
+                        k.lowercase() !in setOf("youtube", "telegram", "discord", "whatsapp")
+                    }
+                    userOnly + overlay.categoryModes
+                }
+                else -> compat.sniStrategyMap
+            }
             node.copy(
                 kind = compat.copy(
                     desyncMode = if (keepNodeAutoForDirect) TcpDesyncMode.AUTO else overlay.desyncMode,
-                    sniStrategyMap = overlay.categoryModes.ifEmpty { compat.sniStrategyMap },
+                    sniStrategyMap = nextSniMap,
                     tcpMss = if (keepNodeAutoForDirect) null else overlay.tcpMss,
                     telegramWsBridge = compat.telegramWsBridge,
                     telegramDcIps = if (overlay.telegramDcIps.isNotEmpty()) {

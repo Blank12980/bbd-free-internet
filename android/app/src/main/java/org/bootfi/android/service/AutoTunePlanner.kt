@@ -59,11 +59,12 @@ object AutonomousStrategyPlanner {
         "whatsapp" to "WhatsApp",
     )
 
-    private fun requiredTcpMssForMode(mode: TcpDesyncMode): Int? = when (mode) {
+    internal fun requiredTcpMssForMode(mode: TcpDesyncMode): Int? = when (mode) {
         TcpDesyncMode.MSS_SPLIT,
         TcpDesyncMode.HYBRID_MSS_OOB,
         TcpDesyncMode.SNI_MICRO_LADDER,
         TcpDesyncMode.WINCLAMP_MSS_DISORDER,
+        TcpDesyncMode.STMS_TINY_SPLIT,
         -> 88
         TcpDesyncMode.TTL2_DISORDER_MSS -> 104
         else -> null
@@ -92,6 +93,8 @@ object AutonomousStrategyPlanner {
         val penalized = linkedMapOf<String, MutableList<String>>()
         val failures = linkedMapOf<String, Int>()
         val successCounts = linkedMapOf<String, Int>()
+        val cleanSuccessCounts = linkedMapOf<String, Int>()
+        val reserveRoles = linkedSetOf<String>()
         var totalCleanSuccess = 0L
 
         for ((cat, cur) in curHealth) {
@@ -99,16 +102,24 @@ object AutonomousStrategyPlanner {
             // increments failure_count too, and the same flow can use a fallback.
             val prev = prevHealth[cat]?.takeIf {
                 cur.failureCount >= it.failureCount && cur.stallCount >= it.stallCount &&
-                    cur.fallbackCount >= it.fallbackCount && cur.successCount >= it.successCount
+                    cur.fallbackCount >= it.fallbackCount &&
+                    cur.fallbackSuccessCount >= it.fallbackSuccessCount &&
+                    cur.successCount >= it.successCount
             } ?: ServiceRuntimeHealthDto()
             val reserves = (cur.fallbackSuccessCount - prev.fallbackSuccessCount).coerceAtLeast(0L)
+            if (reserves > 0L) reserveRoles.add(cat)
+            val dStall = (cur.stallCount - prev.stallCount).coerceAtLeast(0L)
             val dBad = maxOf(
                 cur.failureCount - prev.failureCount,
-                cur.stallCount - prev.stallCount,
+                dStall,
             )
-            val dSucc = cur.successCount - prev.successCount + reserves
-            val isDegraded = dBad > 0L && (dBad / 2 >= dSucc ||
-                cur.consecutiveFailures >= AutoTuneScheduler.DEGRADATION_FAILURE_THRESHOLD)
+            val dCleanSucc = (cur.successCount - prev.successCount).coerceAtLeast(0L)
+            val dSucc = dCleanSucc + reserves
+            val isDegraded = dBad > 0L && (
+                dStall > 0L ||
+                    dBad / 2 >= dSucc ||
+                    cur.consecutiveFailures >= AutoTuneScheduler.DEGRADATION_FAILURE_THRESHOLD
+                )
             if (isDegraded) {
                 degraded.add(cat)
                 val badTok = cur.lastFailedStrategy?.takeIf { it.isNotBlank() }
@@ -123,8 +134,14 @@ object AutonomousStrategyPlanner {
                         penalized.getOrPut(cat) { mutableListOf() }.add(badTok)
                     }
                 }
-                if (dSucc > 0L && cur.consecutiveFailures == 0) {
+                if (dCleanSucc > 0L && cur.consecutiveFailures == 0) {
                     recovered.add(cat)
+                    val cleanInc = dCleanSucc.coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+                    cleanSuccessCounts[cat] = cleanInc
+                    successCounts[cat] = cleanInc
+                    totalCleanSuccess = (totalCleanSuccess + cleanInc.toLong())
+                        .coerceAtMost(Int.MAX_VALUE.toLong())
+                } else if (dSucc > 0L && cur.consecutiveFailures == 0) {
                     val inc = dSucc.coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
                     successCounts[cat] = inc
                     totalCleanSuccess = (totalCleanSuccess + inc.toLong())
@@ -139,9 +156,7 @@ object AutonomousStrategyPlanner {
             newlyPenalized = penalized,
             failuresByCategory = failures,
             successCountByRole = successCounts,
-            reserveRoles = curHealth.filter { (key, cur) ->
-                cur.fallbackSuccessCount > (prevHealth[key]?.fallbackSuccessCount ?: 0L)
-            }.keys,
+            reserveRoles = reserveRoles,
             schedulerFailures = failures.values.maxOrNull() ?: 0,
             schedulerSuccesses = if (degraded.isNotEmpty()) 0 else totalCleanSuccess.toInt(),
         )
@@ -203,12 +218,12 @@ object AutonomousStrategyPlanner {
         val messengers = compatNodes.firstOrNull { it.telegramWsBridge } ?: base
         return base.copy(
             telegramWsBridge = base.telegramWsBridge || messengers.telegramWsBridge,
-            telegramDcIps = messengers.telegramDcIps + base.telegramDcIps,
-            telegramWsRelayUrl = base.telegramWsRelayUrl ?: messengers.telegramWsRelayUrl,
-            telegramCfProxyEnabled = (base.telegramCfProxyEnabled || messengers.telegramCfProxyEnabled) &&
+            telegramDcIps = base.telegramDcIps + messengers.telegramDcIps,
+            telegramWsRelayUrl = messengers.telegramWsRelayUrl ?: base.telegramWsRelayUrl,
+            telegramCfProxyEnabled = messengers.telegramCfProxyEnabled &&
                 consents.allowExternalCfProxyRelay,
-            telegramCfProxyWs80 = base.telegramCfProxyWs80 && messengers.telegramCfProxyWs80,
-            telegramCfProxyDomains = (messengers.telegramCfProxyDomains + base.telegramCfProxyDomains).distinct(),
+            telegramCfProxyWs80 = messengers.telegramCfProxyWs80,
+            telegramCfProxyDomains = (base.telegramCfProxyDomains + messengers.telegramCfProxyDomains).distinct(),
         )
     }
 
@@ -243,16 +258,68 @@ object AutonomousStrategyPlanner {
     }
 
     internal fun tuningContext(profile: ProfileConfig, consentRevision: Long): String {
-        // Store only a digest, not a second copy of probes or node credentials.
-        val payload = "$consentRevision:" + BootfiJson.encodeToString(profile)
-        val hash = java.security.MessageDigest.getInstance("SHA-256").digest(payload.toByteArray())
+        // Canonical sorted projection of tuning-relevant fields ONLY (excludes profile.revision/name/appRules/scope/mtu/lanPolicy)
+        // so promoting an overlay (revision++) never immediately invalidates cached networks.
+        val normalized = DomainProfileDefaults.seedDefaultsIfEmpty(profile)
+        val sb = StringBuilder()
+        sb.append(consentRevision).append('|')
+        normalized.domainProfiles
+            .filter { it.enabled }
+            .sortedBy { it.id }
+            .forEach { dp ->
+                sb.append("DP:").append(dp.id).append(':')
+                dp.strategyChain.forEach { sb.append(it.name).append(',') }
+                dp.rules.filter { it.enabled }.sortedBy { it.id }.forEach { r ->
+                    sb.append("R:").append(r.id)
+                        .append(":a=").append(r.action)
+                        .append(":d=").append(r.dnsPolicy)
+                        .append(":q=").append(r.blockQuic443)
+                        .append(":ws=").append(r.telegramWsBridge)
+                        .append(":dom=").append(r.domains.map { it.trim().lowercase() }.sorted().joinToString(","))
+                        .append(":p=").append(
+                            r.probes.map {
+                                "${it.host.trim().lowercase()}:${it.port}:${it.isTls}:${it.httpPath}:${it.checkBody20kb}:${it.checkQuic}:${it.checkWsUpgrade}:${it.checkGeoBlock}:${it.okHttpStatuses.sorted().joinToString(",")}"
+                            }.sorted().joinToString(";"),
+                        )
+                        .append('|')
+                }
+            }
+        normalized.nodes
+            .filter { it.enabled }
+            .sortedBy { it.id }
+            .forEach { n ->
+                if (n.kind is NodeKind.LocalCompat) {
+                    val c = n.kind
+                    sb.append("LC:").append(n.id)
+                        .append(":ws=").append(c.telegramWsBridge)
+                        .append(":cf=").append(c.telegramCfProxyEnabled)
+                        .append(":cf80=").append(c.telegramCfProxyWs80)
+                        .append(":cfd=").append(c.telegramCfProxyDomains.map { it.trim().lowercase() }.sorted().joinToString(","))
+                        .append(":rl=").append(c.telegramWsRelayUrl.orEmpty())
+                        .append(":dc=").append(c.telegramDcIps.entries.sortedBy { it.key }.joinToString(",") { "${it.key}=${it.value}" })
+                        .append(":rs=").append(c.tlsRecordSplit)
+                        .append(":v4=").append(c.preferIpv4)
+                        .append('|')
+                } else if (n.kind.isExternalTunnel()) {
+                    sb.append("EX:").append(n.id).append(':').append(BootfiJson.encodeToString(n.kind)).append('|')
+                }
+            }
+        val hash = java.security.MessageDigest.getInstance("SHA-256")
+            .digest(sb.toString().toByteArray(Charsets.UTF_8))
         return java.util.Base64.getEncoder().encodeToString(hash)
     }
 
     internal fun isPassingStatusToken(status: String?, binding: ResolvedDomainStrategy?): Boolean = when {
-        status != null -> status in setOf("ok", "ws", "proxy", "wss_relay", "bypass", "smart_dns", "working") ||
-            TcpDesyncMode.entries.any { it != TcpDesyncMode.AUTO && it.name.equals(status, ignoreCase = true) }
-        binding != null -> binding.rootCause == BlockRootCause.NONE
+        status != null -> {
+            val norm = status.trim().lowercase()
+            norm in setOf("ok", "ws", "proxy", "wss_relay", "bypass", "smart_dns", "working") ||
+                norm.startsWith("ws_relay") ||
+                norm.startsWith("cf_ws") ||
+                norm.startsWith("mtproto_port_") ||
+                TcpDesyncMode.fromRustStrategy(norm) != null
+        }
+        binding != null -> binding.rootCause == BlockRootCause.NONE ||
+            binding.method != DomainStrategyMethod.DIRECT
         else -> false
     }
 
@@ -390,7 +457,8 @@ object AutonomousStrategyPlanner {
                     }
                     "ok_desync", "ok_with_desync" -> {
                         val strat = ev.strategy ?: "bypass"
-                        if (targetCat != "telegram" && alreadyBlocked) {
+                        val isRecoveryStage = ev.stage in setOf("alt_ip", "external_nodes", "wave1", "wave2", "cf_proxy")
+                        if (targetCat != "telegram" && alreadyBlocked && !isRecoveryStage) {
                             badge.copy(isProbing = false)
                         } else {
                             badge.copy(
@@ -549,6 +617,9 @@ object AutonomousStrategyPlanner {
     private fun isCriticalServiceTarget(target: ServiceTargetReportDto): Boolean =
         target.host.equals("youtubei.googleapis.com", ignoreCase = true) ||
             target.id.contains("app_api", ignoreCase = true) ||
+            target.host.equals("g.whatsapp.net", ignoreCase = true) ||
+            target.host.equals("e1.whatsapp.net", ignoreCase = true) ||
+            target.host.equals("chat.cdn.whatsapp.net", ignoreCase = true) ||
             target.host.equals("mmg.whatsapp.net", ignoreCase = true) ||
             target.host.equals("www.whatsapp.com", ignoreCase = true) ||
             target.id.contains("media", ignoreCase = true) ||
@@ -621,13 +692,15 @@ object AutonomousStrategyPlanner {
             else -> summary.recommendedDesyncMode ?: TcpDesyncMode.AUTO
         }
         val nextMss = requiredTcpMssForMode(nextGlobal)
-            ?: nextCats.values.firstNotNullOfOrNull(::requiredTcpMssForMode)
         val discoveredTgIps = summary.recommendedTelegramDcIps
 
         val nextNodes = profile.nodes.map { node ->
             val compat = node.kind as? NodeKind.LocalCompat ?: return@map node
             val nodeCat = dedicatedCategoryForNode(node.id)
-            val keepNodeAutoForDirect = nodeCat != null && nodeCat in directOnlyCategories
+            val isMessengersNode = node.id.contains("messengers", ignoreCase = true)
+            val messengersNeedOverride = nextCats.containsKey("whatsapp") || nextCats.containsKey("telegram")
+            val keepNodeAutoForDirect = (nodeCat != null && nodeCat in directOnlyCategories) ||
+                (isMessengersNode && !messengersNeedOverride)
             node.copy(
                 kind = compat.copy(
                     desyncMode = if (keepNodeAutoForDirect) TcpDesyncMode.AUTO else nextGlobal,
@@ -721,7 +794,22 @@ object AutonomousStrategyPlanner {
                     val statusToken = when {
                         cachedStatus != null && cachedStatus != "smart_dns" -> cachedStatus
                         learnedBinding != null -> when (learnedBinding.method) {
-                            DomainStrategyMethod.DIRECT -> "ok"
+                            DomainStrategyMethod.DIRECT -> if (learnedBinding.rootCause == BlockRootCause.NONE) {
+                                "ok"
+                            } else {
+                                when (learnedBinding.rootCause) {
+                                    BlockRootCause.PATH_DPI_TLS -> "dpi_tls"
+                                    BlockRootCause.PATH_DPI_16K_THROTTLE -> "dpi_16k"
+                                    BlockRootCause.PATH_IP_BLOCKED -> "ip_block"
+                                    BlockRootCause.DNS_POISONED -> "dns_block"
+                                    BlockRootCause.PATH_CERT_MITM -> "mitm"
+                                    BlockRootCause.SERVICE_GEO_BLOCKED -> "geo_block"
+                                    BlockRootCause.SERVICE_WAF_CHALLENGE -> "waf_block"
+                                    BlockRootCause.BOTH_PATH_AND_SERVICE -> "both_block"
+                                    BlockRootCause.NETWORK_OFFLINE -> "offline"
+                                    else -> "blocked"
+                                }
+                            }
                             DomainStrategyMethod.DPI_DESYNC,
                             DomainStrategyMethod.SMART_DNS_WITH_DESYNC,
                             -> learnedBinding.desyncMode?.name?.lowercase() ?: "bypass"
@@ -902,6 +990,10 @@ object AutonomousStrategyPlanner {
         }
         val bypassTargets = targets.filter { isBypassStatus(it.status) }
         val blockedTargets = targets.filter { isBlockedStatus(it.status) }
+        val scopedBlocked = blockedTargets.filter { it.profileId != null }
+        if (scopedBlocked.isNotEmpty()) {
+            return scopedBlocked.minByOrNull { targetPriority(it.status) }
+        }
         if (blockedTargets.isNotEmpty() && bypassTargets.isEmpty()) {
             return blockedTargets.minByOrNull { targetPriority(it.status) }
         }
@@ -961,5 +1053,8 @@ object AutonomousStrategyPlanner {
 
     internal fun blockedCategoriesFromReport(report: AvailabilityDiagReportDto): Set<String> =
         report.targets.filter { it.category != "reference" && isBlockedStatus(it.status) }
-            .map { ProbeScope.from(it)?.role ?: it.category }.toSet()
+            .flatMap { target ->
+                val role = ProbeScope.from(target)?.role ?: target.category
+                if (target.category == "telegram") listOf(role, "telegram") else listOf(role)
+            }.toSet()
 }

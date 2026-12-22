@@ -78,14 +78,23 @@ internal class AutoTuneProbe(
 
         if (launch.scope != null && launch.scope.host != null && !launch.isOneShotManual &&
             launch.scope.host.let { ProbeLimits.shared.deadline(it, nowMono()) } != null
-        ) return null
+        ) {
+            return AutoTuneResult.from(
+                AvailabilityDiagReportDto(mode = AvailabilityDiagMode.VERIFY_ONLY, error = "no_selected_targets"),
+                AvailabilityDiagMode.VERIFY_ONLY,
+            )
+        }
         if (learned != null && !launch.requireFullSearch) {
             val verification = pass(AvailabilityDiagMode.VERIFY_ONLY) ?: return null
-            if (verification.outcome != ProbeOutcome.PARTIAL ||
-                verification.report.targets.any { it.httpStatus == 429 || it.retryAfter != null } ||
-                verification.report.targets.none { AutonomousStrategyPlanner.isBlockedStatus(it.status) &&
-                    it.status != ServiceCheckStatus.CERT_MITM && it.status != ServiceCheckStatus.WAF_BLOCKED }
-            ) return verification
+            val hasRetryablePathBlock = verification.report.targets.any {
+                AutonomousStrategyPlanner.isBlockedStatus(it.status) &&
+                    it.status != ServiceCheckStatus.CERT_MITM &&
+                    it.status != ServiceCheckStatus.WAF_BLOCKED &&
+                    ProbeLimits.shared.deadline(it.host, nowMono()) == null
+            }
+            if (verification.outcome != ProbeOutcome.PARTIAL || !hasRetryablePathBlock) {
+                return verification
+            }
         }
         return pass(AvailabilityDiagMode.FULL)
     }
@@ -140,57 +149,132 @@ internal class AutoTuneResult private constructor(
             val baseline = previous ?: LearnedNetworkStrategy(
                 org.bootfi.android.model.TcpDesyncMode.AUTO, updatedAtMs = nowMs,
             )
+            val nextModes = baseline.categoryModes.toMutableMap()
+            for (target in selected) {
+                val h = target.host.lowercase()
+                val hostMode = bindings["$key@$h"]?.desyncMode
+                    ?: target.bestDesync?.let { org.bootfi.android.model.TcpDesyncMode.fromRustStrategy(it) }
+                    ?: measured.categoryModes[h]
+                    ?: measured.categoryModes[scope.service]
+                if (target.status == ServiceCheckStatus.OK_DIRECT) {
+                    nextModes.remove(h)
+                    if (scope.host == null) nextModes.remove(scope.service)
+                } else if (hostMode != null && hostMode != org.bootfi.android.model.TcpDesyncMode.AUTO) {
+                    nextModes[h] = hostMode
+                }
+            }
+            if (scope.host == null) {
+                measured.categoryModes[scope.service]?.let { nextModes[scope.service] = it }
+            }
+            val nextMss = AutonomousStrategyPlanner.requiredTcpMssForMode(baseline.desyncMode)
+                ?: measured.tcpMss
+                ?: baseline.tcpMss
+            val nextTgDc = if (scope.service == "telegram") {
+                baseline.telegramDcIps + measured.telegramDcIps
+            } else {
+                baseline.telegramDcIps
+            }
             return baseline.copy(
-                categoryModes = baseline.categoryModes + measured.categoryModes.filterKeys {
-                    it in hosts || (scope.host == null && it == scope.service)
-                },
+                categoryModes = nextModes,
                 resolvedServiceStrategies = baseline.resolvedServiceStrategies + bindings,
                 preferredAddresses = baseline.preferredAddresses + measured.preferredAddresses,
+                tcpMss = nextMss,
+                telegramDcIps = nextTgDc,
                 serviceStatuses = if (scope.host == null) baseline.serviceStatuses + measured.serviceStatuses
                     else baseline.serviceStatuses,
                 elapsedMs = report.elapsedMs,
             )
         }
         if (outcome == ProbeOutcome.VERIFIED) {
-            val prior = requireNotNull(previous)
+            val prior = previous ?: return measured
+            val testedServices = report.targets.filter { it.category != "reference" }
+                .groupBy { "${it.profileId}:${it.serviceId ?: it.category}" }
+            val fullyPassedServices = testedServices.filter { (_, group) ->
+                group.all { it.passed() }
+            }.keys
             val verifiedKeys = report.targets.filter { it.passed() }.flatMap {
                 val service = "${it.profileId}:${it.serviceId ?: it.category}"
-                listOf(service, "$service@${it.host.lowercase()}")
+                if (service in fullyPassedServices) {
+                    listOf(service, "$service@${it.host.lowercase()}")
+                } else {
+                    listOf("$service@${it.host.lowercase()}")
+                }
             }.toSet()
+            val filteredMeasured = measured.resolvedServiceStrategies.filterKeys { k ->
+                if (k !in verifiedKeys) return@filterKeys false
+                val newB = measured.resolvedServiceStrategies[k]
+                val oldB = prior.resolvedServiceStrategies[k]
+                // Never overwrite a non-DIRECT service binding with DIRECT when another host wasn't cleanly verified.
+                if ('@' !in k && newB?.method == DomainStrategyMethod.DIRECT &&
+                    oldB != null && oldB.method != DomainStrategyMethod.DIRECT &&
+                    k !in fullyPassedServices
+                ) {
+                    return@filterKeys false
+                }
+                true
+            }
             return prior.copy(
-                resolvedServiceStrategies = prior.resolvedServiceStrategies +
-                    measured.resolvedServiceStrategies.filterKeys { it in verifiedKeys },
+                resolvedServiceStrategies = prior.resolvedServiceStrategies + filteredMeasured,
                 updatedAtMs = if (report.targets.any { it.status == ServiceCheckStatus.SERVICE_UNAVAILABLE })
                     prior.updatedAtMs else nowMs,
-                preferredAddresses = AutonomousStrategyPlanner.verifiedAddresses(report),
+                preferredAddresses = prior.preferredAddresses + AutonomousStrategyPlanner.verifiedAddresses(report),
                 elapsedMs = report.elapsedMs,
                 directOkCount = report.summary.directOkCount,
                 bypassOkCount = report.summary.bypassOkCount,
                 blockedCount = 0,
-                serviceStatuses = AutonomousStrategyPlanner.summarizeCategoryStatuses(report),
+                serviceStatuses = prior.serviceStatuses + AutonomousStrategyPlanner.summarizeCategoryStatuses(report),
             )
         }
         if (previous == null) return measured
-        // A partial outage cannot invalidate a sibling's binding or a known-good reserve.
+        val testedHosts = report.targets.map { it.host.lowercase() }.toSet()
+        val testedServices = report.targets.filter { it.category != "reference" }
+            .map { it.serviceId ?: it.category }.toSet()
+        val skippedServices = profile.domainProfiles
+            .filter { it.enabled }
+            .flatMap { it.rules.filter { r -> r.enabled && r.action !is org.bootfi.android.model.DomainRouteAction.Block } }
+            .map { it.id }
+            .filter { it !in testedServices }
+            .toSet()
+        val skippedHosts = profile.domainProfiles
+            .filter { it.enabled }
+            .flatMap { it.rules.filter { r -> r.enabled } }
+            .flatMap { it.probes.map { p -> p.host.lowercase() } }
+            .filter { it !in testedHosts }
+            .toSet()
+        // A partial outage or ProbeLimits skip cannot invalidate a sibling's binding or a known-good reserve.
         val unresolved = report.targets.filter {
             it.category != "reference" &&
                 (it.status == ServiceCheckStatus.SERVICE_UNAVAILABLE || AutonomousStrategyPlanner.isBlockedStatus(it.status))
         }
-        if (unresolved.isEmpty()) return measured
-        val services = unresolved.map { it.serviceId ?: it.category }.toSet()
-        val hosts = unresolved.map { it.host.lowercase() }.toSet()
+        if (unresolved.isEmpty() && skippedServices.isEmpty() && skippedHosts.isEmpty()) return measured
+        val services = unresolved.map { it.serviceId ?: it.category }.toSet() + skippedServices
+        val hosts = unresolved.map { it.host.lowercase() }.toSet() + skippedHosts
         val keep = previous.categoryModes.filterKeys { it in services || it in hosts }
         val priorBindings = previous.resolvedServiceStrategies.filterKeys { key ->
             val service = key.substringAfter(':').substringBefore('@')
             service in services && ('@' !in key || key.substringAfter('@') in hosts)
         }
-        val newBindings = measured.resolvedServiceStrategies.filterValues {
-            it.method != DomainStrategyMethod.DIRECT ||
-                it.rootCause == BlockRootCause.NONE
+        val newBindings = measured.resolvedServiceStrategies.filter { (k, v) ->
+            val ok = v.method != DomainStrategyMethod.DIRECT || v.rootCause == BlockRootCause.NONE
+            if (!ok) return@filter false
+            // Don't let a passing sibling overwrite a prior non-DIRECT service binding when another probe failed/skipped.
+            val old = priorBindings[k]
+            if ('@' !in k && k.substringAfter(':') in services &&
+                v.method == DomainStrategyMethod.DIRECT &&
+                old != null && old.method != DomainStrategyMethod.DIRECT
+            ) {
+                return@filter false
+            }
+            true
+        }
+        val keptStatuses = previous.serviceStatuses.filterKeys { k ->
+            val svc = k.substringAfter(':')
+            svc in skippedServices
         }
         return measured.copy(
             categoryModes = keep + measured.categoryModes,
             resolvedServiceStrategies = priorBindings + newBindings,
+            serviceStatuses = keptStatuses + measured.serviceStatuses,
             tcpMss = measured.tcpMss ?: previous.tcpMss.takeIf { keep.isNotEmpty() },
             telegramDcIps = if ("telegram" in services) previous.telegramDcIps + measured.telegramDcIps else measured.telegramDcIps,
         )

@@ -21,9 +21,15 @@ android {
         val telemetryEndpoint = (
             providers.gradleProperty("TELEMETRY_ENDPOINT").orNull
                 ?: System.getenv("TELEMETRY_ENDPOINT")
-                ?: "https://bootfi-telemetry-ingest.tok627109.workers.dev/v1/telemetry"
+                ?: ""
+            ).replace("\"", "")
+        val telemetryManifestUrl = (
+            providers.gradleProperty("TELEMETRY_MANIFEST_URL").orNull
+                ?: System.getenv("TELEMETRY_MANIFEST_URL")
+                ?: "https://raw.githubusercontent.com/Blank12980/bbd-free-internet/main/docs/telemetry-config.json"
             ).replace("\"", "")
         buildConfigField("String", "TELEMETRY_ENDPOINT", "\"$telemetryEndpoint\"")
+        buildConfigField("String", "TELEMETRY_MANIFEST_URL", "\"$telemetryManifestUrl\"")
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         ndk {
             abiFilters += listOf("arm64-v8a", "x86_64", "armeabi-v7a")

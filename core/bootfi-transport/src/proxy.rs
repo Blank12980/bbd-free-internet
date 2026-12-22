@@ -1,8 +1,11 @@
 use crate::error::TransportError;
 use crate::local_compat::{
-    write_tcp_initial_with_strategy, DesyncFirstWriteStream, DesyncStrategy,
+    strategy_tcp_mss, strategy_tcp_window_clamp, write_tcp_initial_with_strategy,
+    DesyncFirstWriteStream, DesyncStrategy,
 };
-use crate::socket::{bind_udp_protected, connect_tcp_protected, SocketProtector};
+use crate::socket::{
+    bind_udp_protected, connect_tcp_protected, connect_tcp_protected_with_opts, SocketProtector,
+};
 use crate::tls::{connect_tls_stream, TlsClientProfile};
 use base64::Engine as _;
 use bootfi_model::LocalCompatProfile;
@@ -248,7 +251,10 @@ pub async fn https_connect_with_desync(
     timeout: Duration,
     protector: &dyn SocketProtector,
 ) -> Result<TlsStream<DesyncFirstWriteStream>, TransportError> {
-    let tcp = connect_tcp_protected(proxy_addr, timeout, protector, true).await?;
+    let mss = strategy_tcp_mss(strategy, compat);
+    let win_clamp = strategy_tcp_window_clamp(strategy);
+    let tcp = connect_tcp_protected_with_opts(proxy_addr, timeout, protector, true, mss, win_clamp)
+        .await?;
     let desync = DesyncFirstWriteStream::with_strategy(tcp, compat.clone(), strategy);
     let mut tls_stream = connect_tls_stream(desync, sni_host, tls_profile, timeout).await?;
     let auth_ref = auth.map(|(u, p)| ProxyAuth {

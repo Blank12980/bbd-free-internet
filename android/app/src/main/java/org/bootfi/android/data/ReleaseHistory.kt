@@ -1,0 +1,220 @@
+package org.bootfi.android.data
+
+object BootfiProjectInfo {
+    const val NAME = "BootFI"
+    const val AUTHOR = "Blank12980"
+    const val AUTHOR_URL = "https://github.com/Blank12980"
+    const val REPO = "Blank12980/bbd-free-internet"
+    const val REPO_URL = "https://github.com/Blank12980/bbd-free-internet"
+    const val RELEASES_URL = "https://github.com/Blank12980/bbd-free-internet/releases"
+    const val LICENSE = "Apache-2.0"
+}
+
+data class ReleaseHistoryEntry(
+    val tag: String,
+    val date: String,
+    val badgeRu: String,
+    val badgeEn: String,
+    val notesRu: List<String>,
+    val notesEn: List<String>,
+    val isCurrent: Boolean = false,
+) {
+    fun badge(isRussian: Boolean): String = if (isRussian) badgeRu else badgeEn
+    fun notes(isRussian: Boolean): List<String> = if (isRussian) notesRu else notesEn
+}
+
+object BootfiReleaseHistory {
+    val BUNDLED_RELEASES: List<ReleaseHistoryEntry> = listOf(
+        ReleaseHistoryEntry(
+            tag = "v1.4.3",
+            date = "2026-12-20",
+            badgeRu = "Текущая",
+            badgeEn = "Current",
+            isCurrent = true,
+            notesRu = listOf(
+                "44 исправления безопасности, транспортов, движка, JNI и Android.",
+                "Закрыты обходы MandatoryTunnel, allow_direct=false и Strict Kill Switch через доменные профили.",
+                "Усилена изоляция SecretRef при импорте, добавлены dataExtractionRules (API 31+) и zeroize строк в JNI.",
+                "REALITY: Ed25519 CertificateVerify, XDRIVE: S3 SigV4 + E2E AEAD v2, WASM: лимиты памяти и fuel.",
+                "Починен Always-On VPN и парсинг link-local IPv6 DNS в NetworkMonitor.",
+            ),
+            notesEn = listOf(
+                "44 security, transport, engine, JNI, and Android fixes.",
+                "Closed MandatoryTunnel, allow_direct=false, and Strict Kill Switch bypass paths via domain profiles.",
+                "Hardened SecretRef isolation on import, added dataExtractionRules (API 31+), and zeroized JNI secret strings.",
+                "REALITY: Ed25519 CertificateVerify, XDRIVE: S3 SigV4 + E2E AEAD v2, WASM: memory and fuel caps.",
+                "Fixed Always-On VPN handling and link-local IPv6 DNS parsing in NetworkMonitor.",
+            ),
+        ),
+        ReleaseHistoryEntry(
+            tag = "v1.4.2",
+            date = "2026-12-20",
+            badgeRu = "Телеметрия",
+            badgeEn = "Telemetry",
+            notesRu = listOf(
+                "Опциональная анонимная телеметрия диагностик (выключена по умолчанию) в Центре приватности.",
+                "Батчевая отправка обезличенных таймингов проб и стратегий в Cloudflare Worker → R2.",
+                "Ограничение на тарифицируемых сетях и мгновенная очистка буфера при отзыве согласия.",
+            ),
+            notesEn = listOf(
+                "Optional anonymous diagnostics telemetry (off by default) in Privacy Center.",
+                "Batched gzipped upload of anonymized probe timings and strategies to Cloudflare Worker → R2.",
+                "Metered-network throttling and immediate buffer wipe on consent revocation.",
+            ),
+        ),
+        ReleaseHistoryEntry(
+            tag = "v1.4.1",
+            date = "2026-12-20",
+            badgeRu = "AutoTune",
+            badgeEn = "AutoTune",
+            notesRu = listOf(
+                "Адресная перепроверка затронутого сервиса или функции вместо полного сброса.",
+                "Учёт Retry-After (429/503) и HTTP 407 от внешнего прокси без лишнего перебора desync.",
+                "Единая модель статусов для Главной, деталей и онбординга.",
+            ),
+            notesEn = listOf(
+                "Targeted re-checks for the affected service or feature instead of full resets.",
+                "Honors Retry-After (429/503) and HTTP 407 proxy auth without pointless desync loops.",
+                "Unified status projection shared across Home, details sheet, and onboarding.",
+            ),
+        ),
+        ReleaseHistoryEntry(
+            tag = "v1.4.0",
+            date = "2026-12-19",
+            badgeRu = "Транспорты",
+            badgeEn = "Transports",
+            notesRu = listOf(
+                "VLESS / REALITY, Hysteria2, WARP / MASQUE H3, TrustTunnel и AnyTLS v2.",
+                "Каскад 2-го эшелона: TURN Relay, WebRTC SFU, WebTunnel, DnsTunnel ARQ и XDRIVE SigV4.",
+                "W.A.T.E.R. v1 WASM-транспорты, UnifiedPush bootstrap (без GMS), UCB1 MAB и DPI-лаборатория.",
+            ),
+            notesEn = listOf(
+                "Added VLESS / REALITY, Hysteria2, WARP / MASQUE H3, TrustTunnel, and AnyTLS v2.",
+                "Tier-2 cascade: TURN Relay, WebRTC SFU, WebTunnel, DnsTunnel ARQ, and XDRIVE SigV4.",
+                "W.A.T.E.R. v1 WASM transports, GMS-free UnifiedPush bootstrap, UCB1 MAB, and DPI Lab.",
+            ),
+        ),
+        ReleaseHistoryEntry(
+            tag = "v1.3.0",
+            date = "2026-12-19",
+            badgeRu = "WASM & AWG",
+            badgeEn = "WASM & AWG",
+            notesRu = listOf(
+                "3 новых opt-in согласия безопасности для WASM, ProxyPool и DnsTunnel.",
+                "AmneziaWG 2.0/3.1 (поля s3/s4, диапазоны h1..h4, CPS i1..i5).",
+                "Шифрованный DNS-туннель X25519 + ChaCha20-Poly1305 поверх IN TXT.",
+            ),
+            notesEn = listOf(
+                "3 new opt-in safety consents for WASM, ProxyPool, and DnsTunnel.",
+                "AmneziaWG 2.0/3.1 (s3/s4, h1..h4 ranges, CPS i1..i5).",
+                "Encrypted X25519 + ChaCha20-Poly1305 DNS tunnel over IN TXT.",
+            ),
+        ),
+        ReleaseHistoryEntry(
+            tag = "v1.2.0",
+            date = "2026-12-19",
+            badgeRu = "3-Lock",
+            badgeEn = "3-Lock",
+            notesRu = listOf(
+                "3-уровневый «взломщик замков» (L1 Whitelist / L2 TSPU / L3 Target Geo).",
+                "14 новых non-root TCP-стратегий и адаптивное ранжирование семейств обхода.",
+                "Транспорты XHTTP (SplitHTTP) и XDRIVE (S3 ring-buffer).",
+            ),
+            notesEn = listOf(
+                "3-layer lock solver (L1 Whitelist / L2 TSPU / L3 Target Geo).",
+                "14 new non-root TCP strategies and adaptive family health ranking.",
+                "Added XHTTP (SplitHTTP) and XDRIVE (S3 ring-buffer) transports.",
+            ),
+        ),
+        ReleaseHistoryEntry(
+            tag = "v1.1.1",
+            date = "2026-12-18",
+            badgeRu = "CF Edge",
+            badgeEn = "CF Edge",
+            notesRu = listOf(
+                "Обход мобильных IP-блоков через 32 Anycast префикса Cloudflare Edge и альтернативные порты.",
+                "1-тап кнопка включения CF Proxy (WS/80) при IP-блоке.",
+            ),
+            notesEn = listOf(
+                "Mobile IP-block bypass via 32 Cloudflare Edge Anycast prefixes and alternate ports.",
+                "1-tap CF Proxy (WS/80) toggle when IP blocking is detected.",
+            ),
+        ),
+        ReleaseHistoryEntry(
+            tag = "v1.1.0",
+            date = "2026-12-18",
+            badgeRu = "QUIC v1/v2",
+            badgeEn = "QUIC v1/v2",
+            notesRu = listOf(
+                "Раздельная диагностика QUIC v1/v2 с проверкой сертификата и HTTP/3.",
+                "Опция CONNECT-UDP (MASQUE) для HTTPS-прокси.",
+            ),
+            notesEn = listOf(
+                "Separate QUIC v1/v2 probing with TLS certificate and HTTP/3 checks.",
+                "CONNECT-UDP (MASQUE) option for HTTPS proxies.",
+            ),
+        ),
+        ReleaseHistoryEntry(
+            tag = "v1.0.9",
+            date = "2026-12-17",
+            badgeRu = "Надёжность",
+            badgeEn = "Reliability",
+            notesRu = listOf(
+                "Фоновый автоподбор сначала проверяет известный вариант для цели.",
+                "До 3 повторов за 30 минут при потере сети без сброса рабочих настроек.",
+            ),
+            notesEn = listOf(
+                "Background AutoTune checks the last known working strategy first.",
+                "Up to 3 retries per 30 minutes on network drops without wiping settings.",
+            ),
+        ),
+        ReleaseHistoryEntry(
+            tag = "v1.0.8",
+            date = "2026-12-17",
+            badgeRu = "WhatsApp",
+            badgeEn = "WhatsApp",
+            notesRu = listOf(
+                "Исправлены ложные сбои www.whatsapp.com и mmg.whatsapp.net (VIP fallback).",
+            ),
+            notesEn = listOf(
+                "Fixed false failures on www.whatsapp.com and mmg.whatsapp.net (VIP fallback).",
+            ),
+        ),
+        ReleaseHistoryEntry(
+            tag = "v1.0.7",
+            date = "2026-12-16",
+            badgeRu = "MTProto E2E",
+            badgeEn = "MTProto E2E",
+            notesRu = listOf(
+                "Чистый MTProto obfuscated2 зонд (req_pq_multi → resPQ) для Telegram.",
+                "Раздельная статистика ранних обрывов по сервисам и явный статус offline-сети.",
+            ),
+            notesEn = listOf(
+                "Pure MTProto obfuscated2 probe (req_pq_multi → resPQ) for Telegram.",
+                "Per-service early abort counters and explicit offline status.",
+            ),
+        ),
+    )
+
+    fun mapRemoteReleases(
+        releases: List<GitHubReleaseDto>,
+        currentVersion: String,
+    ): List<ReleaseHistoryEntry> {
+        val currentTag = "v${currentVersion.removePrefix("v")}"
+        return releases.filter { !it.draft }.map { rel ->
+            val date = rel.publishedAt.take(10).ifBlank { "" }
+            val lines = ReleaseNotesFormatter.formatForDisplay(rel.body, maxLines = 10)
+                .ifEmpty { listOf(rel.name.ifBlank { rel.tagName }) }
+            val isCur = rel.tagName.equals(currentTag, ignoreCase = true)
+            ReleaseHistoryEntry(
+                tag = rel.tagName,
+                date = date,
+                badgeRu = if (isCur) "Текущая" else if (rel.prerelease) "Pre-release" else "Релиз",
+                badgeEn = if (isCur) "Current" else if (rel.prerelease) "Pre-release" else "Release",
+                notesRu = lines,
+                notesEn = lines,
+                isCurrent = isCur,
+            )
+        }
+    }
+}

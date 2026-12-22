@@ -323,7 +323,11 @@ class NetworkMonitor(
         } else {
             false
         }
-        val isMetered = !(caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED) ?: true)
+        val isMetered = if (isOffline) {
+            false
+        } else {
+            !(caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED) ?: true)
+        }
         val captivePortal = if (isOffline) {
             false
         } else {
@@ -348,7 +352,7 @@ class NetworkMonitor(
 
         val netHandle = if (isOffline) 0L else (physicalNetwork?.networkHandle ?: 0L)
         val effectiveUnderlying = if (isOffline) null else physicalNetwork
-        val transitionedDto = synchronized(refreshLock) {
+        synchronized(refreshLock) {
             val res = NetworkIdentityClassifier.classify(
                 obs = PhysicalLinkObservation(
                     primaryHandle = netHandle,
@@ -373,15 +377,9 @@ class NetworkMonitor(
                 lastTransport = transport
                 generation.set(res.generation)
                 _state.value = res.dto
-                res.dto
-            } else {
-                null
+                val underlying = effectiveUnderlying?.let { arrayOf(it) }
+                onNetworkChanged(res.dto, underlying)
             }
-        }
-
-        if (transitionedDto != null) {
-            val underlying = effectiveUnderlying?.let { arrayOf(it) }
-            onNetworkChanged(transitionedDto, underlying)
         }
     }
 

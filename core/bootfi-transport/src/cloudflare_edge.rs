@@ -22,36 +22,36 @@ pub const CLOUDFLARE_ALT_HTTPS_PORTS: [u16; 6] = [443, 8443, 2053, 2083, 2087, 2
 const CACHE_TTL: Duration = Duration::from_secs(900);
 const MAX_CACHED_HITS: usize = 16;
 
-/// Diverse AS13335 Cloudflare Anycast edge IPs spanning multiple `/16`, `/20`, `/24` IPv4 prefixes and IPv6.
-pub const CLOUDFLARE_EDGE_POOL: [IpAddr; 32] = [
+/// Diverse AS13335 Cloudflare Anycast edge IPs interleaved across distinct allocation blocks
+/// (`104.16/12`, `172.64/13`, `162.158/15`, `188.114.96/20`, `198.41.128/17`, `141.101.64/18`) and IPv6.
+/// Public DNS resolver IPs (`1.1.1.1`, `1.0.0.1`) are excluded because they serve `cloudflare-dns.com` certs.
+pub const CLOUDFLARE_EDGE_POOL: [IpAddr; 30] = [
     IpAddr::V4(Ipv4Addr::new(104, 16, 0, 1)),
-    IpAddr::V4(Ipv4Addr::new(104, 17, 0, 1)),
+    IpAddr::V4(Ipv4Addr::new(172, 64, 0, 1)),
+    IpAddr::V4(Ipv4Addr::new(162, 159, 135, 42)),
+    IpAddr::V4(Ipv4Addr::new(188, 114, 96, 3)),
+    IpAddr::V4(Ipv4Addr::new(198, 41, 192, 47)),
+    IpAddr::V4(Ipv4Addr::new(141, 101, 64, 1)),
     IpAddr::V4(Ipv4Addr::new(104, 18, 0, 1)),
+    IpAddr::V4(Ipv4Addr::new(172, 67, 0, 1)),
+    IpAddr::V4(Ipv4Addr::new(162, 159, 136, 42)),
+    IpAddr::V4(Ipv4Addr::new(188, 114, 97, 3)),
+    IpAddr::V4(Ipv4Addr::new(198, 41, 200, 47)),
+    IpAddr::V4(Ipv4Addr::new(104, 21, 0, 1)),
+    IpAddr::V4(Ipv4Addr::new(172, 65, 0, 1)),
+    IpAddr::V4(Ipv4Addr::new(162, 159, 137, 42)),
+    IpAddr::V4(Ipv4Addr::new(188, 114, 98, 3)),
+    IpAddr::V4(Ipv4Addr::new(104, 24, 0, 1)),
+    IpAddr::V4(Ipv4Addr::new(172, 66, 0, 1)),
+    IpAddr::V4(Ipv4Addr::new(162, 159, 138, 42)),
+    IpAddr::V4(Ipv4Addr::new(188, 114, 99, 3)),
+    IpAddr::V4(Ipv4Addr::new(104, 17, 0, 1)),
     IpAddr::V4(Ipv4Addr::new(104, 19, 0, 1)),
     IpAddr::V4(Ipv4Addr::new(104, 20, 0, 1)),
-    IpAddr::V4(Ipv4Addr::new(104, 21, 0, 1)),
     IpAddr::V4(Ipv4Addr::new(104, 22, 0, 1)),
-    IpAddr::V4(Ipv4Addr::new(104, 24, 0, 1)),
     IpAddr::V4(Ipv4Addr::new(104, 25, 0, 1)),
     IpAddr::V4(Ipv4Addr::new(104, 26, 0, 1)),
     IpAddr::V4(Ipv4Addr::new(104, 27, 0, 1)),
-    IpAddr::V4(Ipv4Addr::new(172, 64, 0, 1)),
-    IpAddr::V4(Ipv4Addr::new(172, 65, 0, 1)),
-    IpAddr::V4(Ipv4Addr::new(172, 66, 0, 1)),
-    IpAddr::V4(Ipv4Addr::new(172, 67, 0, 1)),
-    IpAddr::V4(Ipv4Addr::new(162, 159, 135, 42)),
-    IpAddr::V4(Ipv4Addr::new(162, 159, 136, 42)),
-    IpAddr::V4(Ipv4Addr::new(162, 159, 137, 42)),
-    IpAddr::V4(Ipv4Addr::new(162, 159, 138, 42)),
-    IpAddr::V4(Ipv4Addr::new(188, 114, 96, 3)),
-    IpAddr::V4(Ipv4Addr::new(188, 114, 97, 3)),
-    IpAddr::V4(Ipv4Addr::new(188, 114, 98, 3)),
-    IpAddr::V4(Ipv4Addr::new(188, 114, 99, 3)),
-    IpAddr::V4(Ipv4Addr::new(198, 41, 192, 47)),
-    IpAddr::V4(Ipv4Addr::new(198, 41, 200, 47)),
-    IpAddr::V4(Ipv4Addr::new(141, 101, 64, 1)),
-    IpAddr::V4(Ipv4Addr::new(1, 0, 0, 1)),
-    IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)),
     IpAddr::V6(Ipv6Addr::new(0x2606, 0x4700, 0, 0, 0, 0, 0x6810, 1)),
     IpAddr::V6(Ipv6Addr::new(0x2606, 0x4700, 0, 0, 0, 0, 0x6812, 1)),
     IpAddr::V6(Ipv6Addr::new(0x2606, 0x4700, 0, 0, 0, 0, 0xac43, 1)),
@@ -76,7 +76,7 @@ pub fn is_cloudflare_ip(ip: IpAddr) -> bool {
                 || (a == 103 && b == 22 && (200..=203).contains(&c))
                 || (a == 103 && b == 31 && (4..=7).contains(&c))
                 || (a == 131 && b == 0 && (72..=75).contains(&c))
-                || (a == 1 && (b == 0 || b == 1) && c == 0)
+                || (a == 1 && b == 0 && c == 0)
                 || (a == 1 && b == 1 && c == 1)
         }
         IpAddr::V6(v6) => {
@@ -235,20 +235,25 @@ fn build_probe_targets(blocked_ip: Option<IpAddr>, ports: &[u16]) -> Vec<SocketA
     let probe_ports: Vec<u16> = if ports.is_empty() {
         vec![443]
     } else {
-        ports.iter().copied().take(4).collect()
+        ports.iter().copied().take(6).collect()
     };
     let ips = prioritize_cf_edge_candidates(CLOUDFLARE_EDGE_POOL, blocked_ip, 14);
     let mut targets = Vec::new();
 
-    // Primary pass: primary port on diverse subnets first, then secondary ports on top clean subnets.
-    if let Some(&first_port) = probe_ports.first() {
-        for &ip in &ips {
-            targets.push(SocketAddr::new(ip, first_port));
-        }
-    }
-    for &port in probe_ports.iter().skip(1) {
-        for &ip in ips.iter().take(6) {
-            targets.push(SocketAddr::new(ip, port));
+    // Interleave (ip, port) pairs across all candidate ports so truncated callers
+    // probe diverse AS13335 blocks AND alt ports early without stalling on one port.
+    let max_rounds = ips.len();
+    for round in 0..max_rounds {
+        for (p_idx, &port) in probe_ports.iter().enumerate() {
+            if p_idx > 0 && round >= 6 {
+                continue;
+            }
+            if let Some(&ip) = ips.get(round) {
+                let sa = SocketAddr::new(ip, port);
+                if !targets.contains(&sa) {
+                    targets.push(sa);
+                }
+            }
         }
     }
     targets
@@ -375,16 +380,21 @@ impl CloudflareEdgeFallbackCache {
         inner.entries.clear();
     }
 
-    /// Updates the cache generation and clears stale entries if the generation changed.
-    pub fn reset_if_stale_gen(&self, net_gen: u64) {
+    /// Advances the cache generation monotonically and clears stale entries if `net_gen` increased.
+    /// Returns `false` for stale callers (`net_gen < inner.net_gen`) so they cannot roll back cache state.
+    pub fn reset_if_stale_gen(&self, net_gen: u64) -> bool {
         let mut inner = self
             .inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if inner.net_gen != net_gen {
+        if net_gen < inner.net_gen {
+            return false;
+        }
+        if net_gen > inner.net_gen {
             inner.net_gen = net_gen;
             inner.entries.clear();
         }
+        true
     }
 
     /// Returns cached clean-edge candidates for `blocked_ip`, filtering expired and blocked entries.
@@ -487,7 +497,8 @@ impl CloudflareEdgeFallbackCache {
                 .into_iter()
                 .filter(|sa| allow_ipv6 || sa.is_ipv4())
                 .collect();
-        for &edge in discovered.iter().take(4) {
+        // Insert slowest-to-fastest because `record_success` prepends at index 0.
+        for &edge in discovered.iter().take(4).rev() {
             self.record_success(blocked_ip, edge);
         }
         discovered
@@ -552,5 +563,19 @@ mod tests {
             77, 88, 55, 242
         ))));
         assert!(!is_cloudflare_ip(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1))));
+    }
+
+    #[test]
+    fn regression_pool_excludes_public_dns_and_gen_reset_is_monotonic() {
+        assert!(!CLOUDFLARE_EDGE_POOL.contains(&IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))));
+        assert!(!CLOUDFLARE_EDGE_POOL.contains(&IpAddr::V4(Ipv4Addr::new(1, 0, 0, 1))));
+        assert!(!is_cloudflare_ip(IpAddr::V4(Ipv4Addr::new(1, 1, 0, 5))));
+        assert!(is_cloudflare_ip(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))));
+
+        let cache = CloudflareEdgeFallbackCache::default();
+        assert!(cache.reset_if_stale_gen(5));
+        assert!(!cache.reset_if_stale_gen(3));
+        assert!(cache.reset_if_stale_gen(5));
+        assert!(cache.reset_if_stale_gen(6));
     }
 }

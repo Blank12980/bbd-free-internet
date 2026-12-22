@@ -48,11 +48,26 @@ class NetworkKnowledgeStore(
             pruned.remove(oldestKey)
             encoded = BootfiJson.encodeToString(NetworkKnowledgeEnvelopeV2(entries = pruned))
         }
-        // Mirror only entries that actually survive MAX_BYTES eviction so in-memory cache stays consistent.
-        sessionEntries.clear()
+        if (encoded.toByteArray(Charsets.UTF_8).size > MAX_BYTES && sanitized.networkKey in pruned) {
+            val current = pruned.getValue(sanitized.networkKey)
+            val compacted = current.copy(
+                resolvedServiceStrategies = current.resolvedServiceStrategies.mapValues { (_, v) ->
+                    v.copy(detail = null)
+                },
+            )
+            pruned[sanitized.networkKey] = compacted
+            encoded = BootfiJson.encodeToString(NetworkKnowledgeEnvelopeV2(entries = pruned))
+        }
         if (encoded.toByteArray(Charsets.UTF_8).size <= MAX_BYTES) {
+            sessionEntries.clear()
             sessionEntries.putAll(pruned)
             storage.putString(KEY_NETWORK_KNOWLEDGE_V2, encoded)
+        } else {
+            // Keep existing persisted state untouched if the compacted single entry still overflows.
+            // Update only in-memory cache for the active session without clobbering disk.
+            sessionEntries.remove(sanitized.networkKey)
+            sessionEntries[sanitized.networkKey] = sanitized
+            pruneMap(sessionEntries, nowMs)
         }
     }
 
@@ -66,13 +81,16 @@ class NetworkKnowledgeStore(
         nowMs: Long,
     ): NetworkKnowledgeEntryV2? {
         val rawEntry = if (rememberPersistent) {
-            loadPersistedMap(nowMs)[networkKey] ?: sessionEntries[networkKey]
+            loadPersistedMap(nowMs)[networkKey]
         } else {
             sessionEntries[networkKey]
         } ?: return null
 
         if (rawEntry.updatedAtMs > nowMs + MAX_FUTURE_CLOCK_SKEW_MS) {
             return rawEntry.copy(confidence = NetworkConfidence.UNVERIFIED)
+        }
+        if (rawEntry.updatedAtMs <= 0L) {
+            return null
         }
         val ageMs = (nowMs - rawEntry.updatedAtMs).coerceAtLeast(0L)
         if (ageMs >= PERSISTENT_MAX_AGE_MS) {
@@ -147,7 +165,7 @@ class NetworkKnowledgeStore(
         val iter = map.entries.iterator()
         while (iter.hasNext()) {
             val e = iter.next().value
-            if (e.updatedAtMs > 0L && nowMs > e.updatedAtMs && (nowMs - e.updatedAtMs) >= PERSISTENT_MAX_AGE_MS) {
+            if (e.updatedAtMs <= 0L || (nowMs > e.updatedAtMs && (nowMs - e.updatedAtMs) >= PERSISTENT_MAX_AGE_MS)) {
                 iter.remove()
             }
         }

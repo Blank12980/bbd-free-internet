@@ -136,10 +136,13 @@ object DiagnosticReportBuilder {
         }
 
         var transitions: List<SanitizedEventEntryDto>? = if (level != DiagnosticReportLevel.MINIMAL && sessionActive) {
-            rawEvents.take(maxEvents).map { ev ->
+            rawEvents.asReversed().take(maxEvents).map { ev ->
                 val actionKind = ev.kind["action"]
                     ?.let { el -> runCatching { el.jsonObject["action"]?.jsonPrimitive?.content }.getOrNull() }
-                val rawNodeId = runCatching { ev.kind["node_id"]?.jsonPrimitive?.content }.getOrNull()
+                val rawNodeId = runCatching {
+                    ev.kind["node_id"]?.jsonPrimitive?.content
+                        ?: ev.kind["action"]?.jsonObject?.get("node_id")?.jsonPrimitive?.content
+                }.getOrNull()
                 val rawAppId = ev.appId?.takeIf { it.isNotBlank() }
                 val offsetSec = if (ev.timestampMs in 1L..generatedAtMs) {
                     (generatedAtMs - ev.timestampMs) / 1000L

@@ -406,13 +406,16 @@ impl RouteEngine {
                     runtime.failure_count = prev.failure_count;
                     runtime.last_rtt_ms = prev.last_rtt_ms;
                     runtime.recent_samples = prev.recent_samples.clone();
+                    runtime.voice_silence = prev.voice_silence;
+                    runtime.voice_samples = prev.voice_samples.clone();
                 }
             }
             next.insert(cfg.id.clone(), runtime);
         }
         self.nodes = next;
-        self.last_good
-            .retain(|_, node_id| self.nodes.contains_key(node_id));
+        self.last_good.retain(|_, node_id| {
+            self.nodes.contains_key(node_id) && !reset_node_ids.contains(node_id)
+        });
     }
 
     /// Resets transient network-dependent health on physical network change.
@@ -629,9 +632,10 @@ impl RouteEngine {
         // Voice discovery may receive no response on a working TCP node. After two
         // separate silent flows prefer another eligible path, never introducing Direct.
         if proto == TransportProto::Udp && quality == QualityProfile::Voice {
-            let usable = |(id, family): &(NodeId, IpFamily)| {
+            let fam_idx = usize::from(requested_family == IpFamily::V6);
+            let usable = |(id, _): &(NodeId, IpFamily)| {
                 let rt = &self.nodes[id];
-                let (misses, until) = rt.voice_silence[usize::from(*family == IpFamily::V6)];
+                let (misses, until) = rt.voice_silence[fam_idx];
                 !(has_non_direct && rt.is_direct) && (misses < 2 || now_ms >= until)
             };
             if eligible.iter().any(usable) {

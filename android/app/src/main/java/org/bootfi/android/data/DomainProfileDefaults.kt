@@ -181,6 +181,11 @@ object DomainProfileDefaults {
                 udpVoiceCompat = true,
                 probes = listOf(
                     DomainProbeSpec(
+                        host = "g.whatsapp.net",
+                        port = 443,
+                        isTls = false,
+                    ),
+                    DomainProbeSpec(
                         host = "web.whatsapp.com",
                         httpPath = "/favicon.ico",
                         okHttpStatuses = listOf(200, 301, 302, 304, 400),
@@ -528,6 +533,18 @@ object DomainProfileDefaults {
                 ) {
                     nextRule = nextRule.copy(resolvedBinding = null)
                 }
+                if (nextRule.resolvedByHost.values.any {
+                        it.method == DomainStrategyMethod.SMART_DNS ||
+                            it.method == DomainStrategyMethod.SMART_DNS_WITH_DESYNC
+                    }
+                ) {
+                    nextRule = nextRule.copy(
+                        resolvedByHost = nextRule.resolvedByHost.filterValues {
+                            it.method != DomainStrategyMethod.SMART_DNS &&
+                                it.method != DomainStrategyMethod.SMART_DNS_WITH_DESYNC
+                        },
+                    )
+                }
                 if (dp.id == PACK_BASE_ID && dp.builtin && nextRule.id == "youtube") {
                     val hasInnerTubeProbe = nextRule.probes.any { it.host == "youtubei.googleapis.com" }
                     val missingYtDomains = listOf(
@@ -586,7 +603,9 @@ object DomainProfileDefaults {
                     val canonicalWa = canonicalBase.rules.first { it.id == "whatsapp" }
                     val canonicalMmgStatuses = listOf(200, 301, 302, 400, 401, 403, 404, 405, 410)
                     val updatedProbes = nextRule.probes.map { p ->
-                        if (p.host == "web.whatsapp.com" && (p.httpPath == "/" || 400 !in p.okHttpStatuses)) {
+                        if (p.host.equals("g.whatsapp.net", ignoreCase = true) && p.isTls) {
+                            p.copy(isTls = false)
+                        } else if (p.host == "web.whatsapp.com" && (p.httpPath == "/" || 400 !in p.okHttpStatuses)) {
                             p.copy(
                                 httpPath = "/favicon.ico",
                                 okHttpStatuses = listOf(200, 301, 302, 304, 400),
@@ -599,13 +618,16 @@ object DomainProfileDefaults {
                             p
                         }
                     }.toMutableList()
+                    if (updatedProbes.none { it.host.equals("g.whatsapp.net", ignoreCase = true) }) {
+                        canonicalWa.probes.firstOrNull { it.host == "g.whatsapp.net" }?.let { updatedProbes.add(0, it) }
+                    }
                     if (updatedProbes.none { it.host.equals("mmg.whatsapp.net", ignoreCase = true) }) {
                         canonicalWa.probes.firstOrNull { it.host == "mmg.whatsapp.net" }?.let { updatedProbes.add(it) }
                     }
                     if (updatedProbes.none { it.host.equals("www.whatsapp.com", ignoreCase = true) }) {
                         canonicalWa.probes.firstOrNull { it.host == "www.whatsapp.com" }?.let { updatedProbes.add(it) }
                     }
-                    if (!nextRule.blockQuic443 || updatedProbes != nextRule.probes) {
+                    if (updatedProbes != nextRule.probes) {
                         nextRule = nextRule.copy(
                             blockQuic443 = true,
                             probes = updatedProbes,

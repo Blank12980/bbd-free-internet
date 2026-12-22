@@ -61,6 +61,7 @@ import org.bootfi.android.service.VpnRunState
 import org.bootfi.android.ui.DevUiSettings
 import org.bootfi.android.ui.MainUiState
 import org.bootfi.android.ui.components.BootfiLogo
+import org.bootfi.android.ui.components.MotionDensity
 import org.bootfi.android.ui.components.QuietAlertStrip
 import org.bootfi.android.ui.components.QuietChip
 import org.bootfi.android.ui.components.QuietRow
@@ -91,6 +92,7 @@ fun DeveloperSection(
     onPushToast: (title: String, detail: String?, tone: ToastTone, actionLabel: String?, onAction: (() -> Unit)?) -> Unit,
     onBuildDiagnosticsReport: (DiagnosticReportLevel) -> Unit,
     onPreviewRoute: (String?, String, PreviewDestinationKindDto, Boolean) -> Unit,
+    onSetMotionDensity: (MotionDensity) -> Unit = {},
 ) {
     val colors = LocalBootfiColors.current
     val context = LocalContext.current
@@ -403,6 +405,22 @@ fun DeveloperSection(
                 title = stringResource(R.string.dev_touch_targets),
                 checked = d.debugTouchTargets,
                 onCheckedChange = { v -> onUpdateDev { it.copy(debugTouchTargets = v) } },
+            )
+            Text(
+                text = stringResource(R.string.v2_dev_motion_density),
+                style = MaterialTheme.typography.labelMedium,
+                color = colors.fgMuted,
+                modifier = Modifier.padding(top = 8.dp, bottom = 4.dp),
+            )
+            QuietSegmentedRow(
+                items = listOf(
+                    MotionDensity.MAX to "MAX",
+                    MotionDensity.BALANCED to "BAL",
+                    MotionDensity.ECO to "ECO",
+                    MotionDensity.REDUCED to "OFF",
+                ),
+                selected = d.motionDensity,
+                onSelect = onSetMotionDensity,
             )
             QuietRow(
                 title = "Theme / WCAG",

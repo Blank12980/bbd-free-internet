@@ -1152,6 +1152,16 @@ class ProfileRepository(
         storage.putString(KEY_LEARNED_NET_STRATEGIES, "{}")
     }
 
+    fun removeLearnedNetworkStrategy(networkKey: String) {
+        val raw = storage.getString(KEY_LEARNED_NET_STRATEGIES) ?: return
+        val current = runCatching {
+            BootfiJson.decodeFromString<LinkedHashMap<String, LearnedNetworkStrategy>>(raw)
+        }.getOrNull() ?: return
+        if (current.remove(networkKey) != null) {
+            storage.putString(KEY_LEARNED_NET_STRATEGIES, BootfiJson.encodeToString(current))
+        }
+    }
+
     fun getLastPromptedUpdateTag(): String? =
         storage.getString(KEY_LAST_PROMPTED_UPDATE_TAG)?.trim()?.takeIf { it.isNotEmpty() }
 

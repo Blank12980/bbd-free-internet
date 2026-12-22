@@ -149,7 +149,11 @@ pub(crate) fn service_binding(packet: &[u8], id: u16, name: &str, qtype: u16) ->
         return None;
     }
     let mut pos = next + 4;
+    let mut canonical = name.trim_end_matches('.').to_ascii_lowercase();
+    let mut cname_hops = 0u8;
+    let mut seen_owners = vec![canonical.clone()];
     let mut best: Option<Binding> = None;
+    let mut records = Vec::with_capacity(usize::from(count));
     for _ in 0..count {
         let (owner, start) = decode_dns_name(packet, pos)?;
         let mut rr = packet.get(start..)?;
@@ -157,9 +161,41 @@ pub(crate) fn service_binding(packet: &[u8], id: u16, name: &str, qtype: u16) ->
         let class = word(&mut rr)?;
         let ttl = u32::from_be_bytes(read(&mut rr, 4)?.try_into().ok()?);
         let n = usize::from(word(&mut rr)?);
+        let raw_start = packet.len() - rr.len();
         let raw = read(&mut rr, n)?;
         pos = packet.len() - rr.len();
-        if !owner.eq_ignore_ascii_case(name) || kind != qtype || class != 1 {
+        records.push((owner, kind, class, ttl, raw_start, raw));
+    }
+    // Follow CNAME chains first (handles answers ordered before or after the CNAME RR).
+    while cname_hops < 8 {
+        let mut advanced = false;
+        for &(ref owner, kind, class, _, raw_start, _) in &records {
+            if kind == 5
+                && class == 1
+                && owner.trim_end_matches('.').eq_ignore_ascii_case(&canonical)
+            {
+                if let Some((target, _)) = decode_dns_name(packet, raw_start) {
+                    let norm_target = target.trim_end_matches('.').to_ascii_lowercase();
+                    if norm_target.is_empty() || seen_owners.contains(&norm_target) {
+                        return None;
+                    }
+                    seen_owners.push(norm_target.clone());
+                    canonical = norm_target;
+                    cname_hops += 1;
+                    advanced = true;
+                    break;
+                }
+            }
+        }
+        if !advanced {
+            break;
+        }
+    }
+    for (owner, kind, class, ttl, _, raw) in records {
+        if !owner.trim_end_matches('.').eq_ignore_ascii_case(&canonical)
+            || kind != qtype
+            || class != 1
+        {
             continue;
         }
         if let Some(candidate) = decode(raw, ttl) {
@@ -216,6 +252,28 @@ mod tests {
                 assert!(service_binding(&p[..n], 10, "a.example", kind).is_none());
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn regression_service_binding_follows_cname_chain() -> Result<(), Box<dyn std::error::Error>> {
+        let mut p = super::super::build_dns_query(77, "alias.example", 65)?;
+        p[2] = 0x81;
+        p[7] = 2; // 1 CNAME + 1 HTTPS
+                  // CNAME: alias.example (ptr 12) -> target.example
+        p.extend([192, 12, 0, 5, 0, 1, 0, 0, 0, 60]);
+        let target_wire = [
+            6, b't', b'a', b'r', b'g', b'e', b't', 7, b'e', b'x', b'a', b'm', b'p', b'l', b'e', 0,
+        ];
+        let target_off = p.len() + 2;
+        p.extend((target_wire.len() as u16).to_be_bytes());
+        p.extend(target_wire);
+        // HTTPS for target.example (ptr target_off), priority 2
+        p.extend([0xc0 | ((target_off >> 8) as u8), (target_off & 0xff) as u8]);
+        p.extend([0, 65, 0, 1, 0, 0, 0, 60, 0, 3, 0, 2, 0]);
+        let sb = service_binding(&p, 77, "alias.example", 65)
+            .ok_or("expected CNAME-resolved HTTPS binding")?;
+        assert_eq!(sb.priority, 2);
         Ok(())
     }
 }

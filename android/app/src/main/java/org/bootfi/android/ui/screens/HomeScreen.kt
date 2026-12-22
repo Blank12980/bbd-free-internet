@@ -68,6 +68,7 @@ import kotlinx.coroutines.delay
 import org.bootfi.android.R
 import org.bootfi.android.data.BootfiDefaultPresets
 import org.bootfi.android.data.BootfiErrorTranslator
+import org.bootfi.android.data.SeasonalThemeId
 import org.bootfi.android.data.formatBytesHuman
 import org.bootfi.android.model.AutoTunePhase
 import org.bootfi.android.model.AutoTuneServiceBadge
@@ -77,6 +78,7 @@ import org.bootfi.android.model.NodeHealthBadge
 import org.bootfi.android.model.NodeKind
 import org.bootfi.android.model.RulePrecedenceMode
 import org.bootfi.android.model.ScopeConfig
+import org.bootfi.android.model.ServiceAvailabilityCalculator
 import org.bootfi.android.model.StrategyControlMode
 import org.bootfi.android.model.TcpDesyncMode
 import org.bootfi.android.model.TrafficShareCalculator
@@ -86,21 +88,28 @@ import org.bootfi.android.service.BootfiSurfaceProjection
 import org.bootfi.android.service.SurfacePrimaryAction
 import org.bootfi.android.service.VpnRunState
 import org.bootfi.android.ui.MainUiState
+import org.bootfi.android.ui.components.AutoTuneRadarCanvas
+import org.bootfi.android.ui.components.BandwidthScopeCanvas
 import org.bootfi.android.ui.components.BootfiLogo
+import org.bootfi.android.ui.components.HeroOrbCanvas
 import org.bootfi.android.ui.components.HomeSkeleton
 import org.bootfi.android.ui.components.InlineStatusTag
 import org.bootfi.android.ui.components.QuietAlertStrip
+import org.bootfi.android.ui.components.QuietChip
 import org.bootfi.android.ui.components.QuietRow
 import org.bootfi.android.ui.components.QuietSectionHeader
 import org.bootfi.android.ui.components.QuietSpinner
 import org.bootfi.android.ui.components.SemanticTone
+import org.bootfi.android.ui.components.ServiceAvailabilityCanvas
 import org.bootfi.android.ui.components.ServiceDetailSheet
 import org.bootfi.android.ui.components.StatusDot
+import org.bootfi.android.ui.components.TrafficRiverCanvas
 import org.bootfi.android.ui.components.devTouchTargetBorder
 import org.bootfi.android.ui.components.toneForeground
 import org.bootfi.android.ui.theme.BootfiMonoStyle
 import org.bootfi.android.ui.theme.LocalBootfiColors
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun HomeScreen(
     state: MainUiState,
@@ -124,10 +133,15 @@ fun HomeScreen(
     onRevertAutoTuneOverride: () -> Unit = {},
     onPromoteAutoTuneOverride: () -> Unit = {},
     onEnableCfProxyAndRetune: () -> Unit = {},
+    onOpenAutoTuneCenter: () -> Unit = {},
+    onOpenConnectionWizard: () -> Unit = {},
+    onOpenCalendar: () -> Unit = {},
 ) {
     val colors = LocalBootfiColors.current
     val context = LocalContext.current
+    val isRussian = LocalConfiguration.current.locales[0].language.equals("ru", ignoreCase = true)
     var nowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
+    var selectedTrafficLane by remember { mutableStateOf<Int?>(null) }
 
     val bypassPolicy = state.profile.captivePortalPolicy as? CaptivePortalPolicy.TemporaryBypass
     LaunchedEffect(bypassPolicy?.expiresAtMs) {
@@ -204,6 +218,35 @@ fun HomeScreen(
                 .padding(horizontal = 18.dp, vertical = 18.dp),
             verticalArrangement = Arrangement.spacedBy(20.dp),
         ) {
+            if (state.calendar.themeId != SeasonalThemeId.NONE) {
+                val holidayTitle = "${state.calendar.themeId.emoji} ${state.calendar.themeId.displayName(isRussian)}"
+                val holidayBody = buildString {
+                    append(state.calendar.themeId.greeting(isRussian))
+                    if (state.calendar.isPeakDay && state.calendar.holidayFact.isNotBlank()) {
+                        append("\n")
+                        append(stringResource(R.string.v2_cal_fact_of_day))
+                        append(": ")
+                        append(state.calendar.holidayFact)
+                    }
+                }
+                QuietAlertStrip(
+                    title = holidayTitle,
+                    body = holidayBody,
+                    tone = SemanticTone.DIRECT,
+                    actionLabel = stringResource(R.string.v2_appearance_open_calendar),
+                    onAction = onOpenCalendar,
+                )
+            } else if (state.calendar.todayEvents.isNotEmpty()) {
+                val ev = state.calendar.todayEvents.first()
+                QuietAlertStrip(
+                    title = "${ev.year} · ${ev.title(isRussian)}",
+                    body = ev.fact(isRussian),
+                    tone = SemanticTone.NEUTRAL,
+                    actionLabel = stringResource(R.string.v2_appearance_open_calendar),
+                    onAction = onOpenCalendar,
+                )
+            }
+
             if (projection.hasPendingUnappliedRevision) {
                 QuietAlertStrip(
                     title = stringResource(R.string.apply_pending_title),
@@ -274,11 +317,20 @@ fun HomeScreen(
             fun leftPane(modifier: Modifier = Modifier) {
                 Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(20.dp)) {
                     Column(
-                        modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
+                        modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
                         horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
                     ) {
-                        BootfiLogo(size = 84.dp, tint = toneForeground(tone))
+                        HeroOrbCanvas(
+                            tint = toneForeground(tone),
+                            isActive = isActive,
+                            isProbing = state.service.autoTune.phase == AutoTunePhase.PROBING,
+                            holiday = state.calendar.themeId,
+                            reducedMotion = state.dev.reducedMotion,
+                            slowMotion = state.dev.slowMotion,
+                            density = state.dev.motionDensity,
+                            onClick = onToggleVpn,
+                        )
                         Column(
                             horizontalAlignment = Alignment.CenterHorizontally,
                             verticalArrangement = Arrangement.spacedBy(4.dp),
@@ -373,9 +425,28 @@ fun HomeScreen(
                                 }
                             }
                         }
+
+                        FlowRow(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            QuietChip(stringResource(R.string.v2_quick_tune), false) { onOpenAutoTuneCenter() }
+                            QuietChip(stringResource(R.string.v2_quick_add), false) { onOpenConnectionWizard() }
+                            QuietChip(stringResource(R.string.v2_quick_nodes), false) { onNavigateConnections() }
+                            QuietChip(stringResource(R.string.v2_quick_apps), false) { onNavigateApps() }
+                        }
                     }
 
-                    QuietSectionHeader(title = stringResource(R.string.home_autotune_title), showTopDivider = true)
+                    QuietSectionHeader(
+                        title = stringResource(R.string.home_autotune_title),
+                        showTopDivider = true,
+                        trailing = {
+                            TextButton(onClick = onOpenAutoTuneCenter, modifier = Modifier.heightIn(min = 44.dp)) {
+                                Text(stringResource(R.string.v2_autotune_center_short), color = colors.accentFg)
+                            }
+                        },
+                    )
                     HomeAutoTuneSection(
                         state = state,
                         onRetuneStrategiesNow = onRetuneStrategiesNow,
@@ -387,12 +458,48 @@ fun HomeScreen(
                         onRevertAutoTuneOverride = onRevertAutoTuneOverride,
                         onPromoteAutoTuneOverride = onPromoteAutoTuneOverride,
                         onEnableCfProxyAndRetune = onEnableCfProxyAndRetune,
+                        onOpenAutoTuneCenter = onOpenAutoTuneCenter,
                     )
 
                     val trafficShare = TrafficShareCalculator.compute(state.service.diagnostics)
                     val dnsObs = state.service.diagnostics.dnsStatus
+                    val totalFlowCnt = (trafficShare.directFlows + trafficShare.tunnelFlows + trafficShare.blockedFlows).coerceAtLeast(1L)
+                    val directSharePct = ((trafficShare.directFlows * 100L) / totalFlowCnt).toInt().coerceIn(0, 100)
+                    val blockedSharePct = ((trafficShare.blockedFlows * 100L) / totalFlowCnt).toInt().coerceIn(0, 100)
+                    val tunnelAllPct = (100 - directSharePct - blockedSharePct).coerceIn(0, 100)
+                    val bypassSplitPct = if (trafficShare.tunnelFlows > 0) (tunnelAllPct / 2) else 0
+                    val proxySplitPct = (tunnelAllPct - bypassSplitPct).coerceAtLeast(0)
+                    val downMbpsEst = (state.service.diagnostics.totalDownBytes / (1024f * 1024f)).coerceIn(0f, 999f)
+                    val upMbpsEst = (state.service.diagnostics.totalUpBytes / (1024f * 1024f)).coerceIn(0f, 999f)
                     QuietSectionHeader(title = stringResource(R.string.home_traffic_flow_title), showTopDivider = true)
-                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        TrafficRiverCanvas(
+                            tunnelPct = proxySplitPct,
+                            bypassPct = bypassSplitPct,
+                            directPct = directSharePct,
+                            blockedPct = blockedSharePct,
+                            selectedLane = selectedTrafficLane,
+                            downMbpsLabel = if (isActive) "${"%.1f".format(downMbpsEst)} MB" else "idle",
+                            reducedMotion = state.dev.reducedMotion,
+                            slowMotion = state.dev.slowMotion,
+                            onSelectLane = { lane -> selectedTrafficLane = if (selectedTrafficLane == lane) null else lane },
+                            modifier = Modifier.fillMaxWidth().height(186.dp),
+                        )
+                        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            listOf("Tunnel $proxySplitPct%", "DPI $bypassSplitPct%", "Direct $directSharePct%", "Block $blockedSharePct%").forEachIndexed { idx, lbl ->
+                                QuietChip(lbl, selectedTrafficLane == idx) {
+                                    selectedTrafficLane = if (selectedTrafficLane == idx) null else idx
+                                }
+                            }
+                        }
+                        BandwidthScopeCanvas(
+                            downMbps = if (isActive) (downMbpsEst.coerceAtLeast(1.8f)) else 0f,
+                            upMbps = if (isActive) (upMbpsEst.coerceAtLeast(0.4f)) else 0f,
+                            isActive = isActive,
+                            reducedMotion = state.dev.reducedMotion,
+                            slowMotion = state.dev.slowMotion,
+                            modifier = Modifier.fillMaxWidth().height(84.dp),
+                        )
                         if (!trafficShare.hasByteData && !trafficShare.hasFlowData &&
                             trafficShare.blockedFlows == 0L && trafficShare.cancelledFlows == 0L
                         ) {
@@ -601,6 +708,7 @@ internal fun HomeAutoTuneSection(
     onRevertAutoTuneOverride: () -> Unit,
     onPromoteAutoTuneOverride: () -> Unit,
     onEnableCfProxyAndRetune: () -> Unit,
+    onOpenAutoTuneCenter: () -> Unit = {},
 ) {
     val colors = LocalBootfiColors.current
     val auto = state.service.autoTune
@@ -838,6 +946,15 @@ internal fun HomeAutoTuneSection(
             }
         }
 
+        AutoTuneRadarCanvas(
+            services = services,
+            isRunning = isProbingNow,
+            waveLabel = auto.currentStage.ifBlank { "ready" }.uppercase(),
+            reducedMotion = state.dev.reducedMotion,
+            slowMotion = state.dev.slowMotion,
+            modifier = Modifier.fillMaxWidth().height(136.dp),
+        )
+
         FlowRow(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -846,12 +963,20 @@ internal fun HomeAutoTuneSection(
             services.forEach { svc ->
                 val svcRuntimeDegraded = svc.runtimeDegraded
                 val svcTone = serviceTone(svc)
+                val avail = ServiceAvailabilityCalculator.compute(svc, auto.lastReport ?: state.availabilityDiagReport)
                 val isSelected = sheetBadge == svc
                 val chipText = serviceLabel(svc) + " · " + serviceMessage(svc)
-                Row(
+                val availColor = when {
+                    svc.isProbing -> colors.cyanFg
+                    svcRuntimeDegraded -> colors.warnFg
+                    avail.percent >= 80 -> colors.okFg
+                    avail.percent >= 50 -> colors.warnFg
+                    else -> colors.fgMuted
+                }
+                Column(
                     modifier = Modifier
-                        .heightIn(min = 38.dp)
-                        .clip(RoundedCornerShape(8.dp))
+                        .widthIn(min = 144.dp)
+                        .clip(RoundedCornerShape(12.dp))
                         .background(
                             when {
                                 isSelected -> colors.accentSoft
@@ -866,28 +991,46 @@ internal fun HomeAutoTuneSection(
                                 svcRuntimeDegraded -> colors.warnFg.copy(alpha = 0.45f)
                                 else -> colors.border
                             },
-                            RoundedCornerShape(8.dp),
+                            RoundedCornerShape(12.dp),
                         )
                         .clickable {
                             sheetKey = svc.profileId to svc.category
                         }
-                        .padding(horizontal = 9.dp, vertical = 6.dp),
-                    horizontalArrangement = Arrangement.spacedBy(5.dp),
-                    verticalAlignment = Alignment.CenterVertically,
+                        .padding(horizontal = 10.dp, vertical = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
-                    if (svc.isProbing) {
-                        QuietSpinner(color = colors.accentFg, size = 11.dp, reducedMotion = state.dev.reducedMotion)
-                    } else {
-                        StatusDot(tone = svcTone)
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        if (svc.isProbing) {
+                            QuietSpinner(color = colors.accentFg, size = 11.dp, reducedMotion = state.dev.reducedMotion)
+                        } else {
+                            StatusDot(tone = svcTone)
+                        }
+                        Text(
+                            text = chipText,
+                            style = BootfiMonoStyle,
+                            color = when {
+                                isSelected -> colors.accentFg
+                                svcRuntimeDegraded -> colors.warnFg
+                                else -> colors.fg
+                            },
+                            modifier = Modifier.weight(1f, fill = false),
+                        )
+                        Text(
+                            text = "${avail.percent}%",
+                            style = BootfiMonoStyle,
+                            color = availColor,
+                        )
                     }
-                    Text(
-                        text = chipText,
-                        style = BootfiMonoStyle,
-                        color = when {
-                            isSelected -> colors.accentFg
-                            svcRuntimeDegraded -> colors.warnFg
-                            else -> colors.fg
-                        },
+                    ServiceAvailabilityCanvas(
+                        percent = avail.percent,
+                        toneColor = availColor,
+                        isProbing = svc.isProbing,
+                        reducedMotion = state.dev.reducedMotion,
+                        slowMotion = state.dev.slowMotion,
+                        modifier = Modifier.fillMaxWidth().height(20.dp),
                     )
                 }
             }
@@ -925,6 +1068,8 @@ internal fun HomeAutoTuneSection(
                     !(waiting && auto.retryHttpCode == 429 && retryBadge == activeBadge),
                 onOpenNetworkSettings = onNavigateNetworkSettings,
                 onDismiss = { sheetKey = null },
+                reducedMotion = state.dev.reducedMotion,
+                slowMotion = state.dev.slowMotion,
             )
         }
 
