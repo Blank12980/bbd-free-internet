@@ -1,33 +1,46 @@
 package org.bootfi.android.ui.components
 
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.text.rememberTextMeasurer
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import org.bootfi.android.R
 import org.bootfi.android.data.BootfiErrorTranslator
@@ -37,10 +50,31 @@ import org.bootfi.android.model.BlockRootCause
 import org.bootfi.android.model.ServiceAvailabilityCalculator
 import org.bootfi.android.model.ServiceCheckStatus
 import org.bootfi.android.model.TcpDesyncMode
+import org.bootfi.android.service.AutonomousStrategyPlanner
 import org.bootfi.android.ui.theme.BootfiMonoStyle
 import org.bootfi.android.ui.theme.LocalBootfiColors
 import java.text.DateFormat
 import java.util.Date
+
+private val WarningBadgeStatuses = setOf(
+    "outage",
+    "rate_limit",
+    "auth",
+    "proxy_auth",
+    "denied",
+    "mitm",
+    "offline",
+)
+
+private val SimulatorModes = listOf(
+    "auto" to "AUTO",
+    "direct" to "DIRECT",
+    "split" to "SPLIT",
+    "disorder" to "DISORDER",
+    "fake_ttl" to "FAKE TTL",
+    "multisplit" to "MULTISPLIT",
+    "oob" to "OOB",
+)
 
 @Composable
 internal fun serviceLabel(badge: AutoTuneServiceBadge, role: String? = badge.role): String {
@@ -60,7 +94,7 @@ internal fun serviceTone(badge: AutoTuneServiceBadge): SemanticTone = when {
     badge.isProbing -> SemanticTone.DIRECT
     badge.runtimeDegraded -> SemanticTone.WARNING
     badge.confirmed -> SemanticTone.PROTECTED
-    badge.status in setOf("outage", "rate_limit", "auth", "proxy_auth", "denied", "mitm", "offline") ||
+    badge.status in WarningBadgeStatuses ||
         badge.status.contains("block") ||
         badge.status.startsWith("dpi_") -> SemanticTone.WARNING
     else -> SemanticTone.NEUTRAL
@@ -105,9 +139,29 @@ fun ServiceDetailSheet(
 ) {
     val colors = LocalBootfiColors.current
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-    val isRussian = LocalConfiguration.current.locales[0].language.equals("ru", ignoreCase = true)
-    val measurer = rememberTextMeasurer()
-    val availability = ServiceAvailabilityCalculator.compute(badge, lastReport)
+    val isRussian = isRussianLocale()
+    val measurer = rememberSharedTextMeasurer()
+
+    var simPaused by remember { mutableStateOf(false) }
+    var simSpeed by remember { mutableFloatStateOf(1f) }
+    var simMode by remember(configuredRouteLabel, configuredMode) {
+        val raw = (configuredRouteLabel ?: configuredMode.name).lowercase()
+        mutableStateOf(
+            when {
+                raw.contains("oob") -> "oob"
+                raw.contains("multisplit") || raw.contains("micro") -> "multisplit"
+                raw.contains("disorder") -> "disorder"
+                raw.contains("fake") || raw.contains("ttl") -> "fake_ttl"
+                raw.contains("split") -> "split"
+                raw == "direct" -> "direct"
+                else -> "auto"
+            },
+        )
+    }
+
+    val availability = remember(badge, lastReport) {
+        ServiceAvailabilityCalculator.compute(badge, lastReport)
+    }
     val availColor = when {
         badge.isProbing -> colors.cyanFg
         badge.runtimeDegraded -> colors.warnFg
@@ -116,28 +170,48 @@ fun ServiceDetailSheet(
         else -> colors.fgMuted
     }
 
-    val targets = lastReport?.targets.orEmpty().filter {
-        (it.serviceId ?: it.category) == badge.category &&
-            (it.profileId == null || badge.profileId == null || it.profileId == badge.profileId)
-    }.sortedBy { org.bootfi.android.service.AutonomousStrategyPlanner.isBlockedStatus(it.status).not() &&
-        it.status != ServiceCheckStatus.SERVICE_UNAVAILABLE }
-    val passedTargets = targets.count {
-        it.status == ServiceCheckStatus.OK_DIRECT ||
-            it.status == ServiceCheckStatus.OK_WITH_DESYNC ||
-            it.status == ServiceCheckStatus.OK_VIA_SMART_DNS ||
-            it.status == ServiceCheckStatus.OK_VIA_PROXY ||
-            it.status == ServiceCheckStatus.OK_VIA_RELAY
+    val targets = remember(badge.category, badge.profileId, lastReport) {
+        lastReport?.targets.orEmpty().filter {
+            (it.serviceId ?: it.category) == badge.category &&
+                (it.profileId == null || badge.profileId == null || it.profileId == badge.profileId)
+        }.sortedBy {
+            AutonomousStrategyPlanner.isBlockedStatus(it.status).not() &&
+                it.status != ServiceCheckStatus.SERVICE_UNAVAILABLE
+        }
     }
-    val updatedLabel = (badge.checkedAtMs ?: lastUpdatedMs)?.takeIf { it > 0 }?.let {
-        DateFormat.getTimeInstance(DateFormat.SHORT).format(Date(it))
+    val passedTargets = remember(targets) {
+        targets.count {
+            it.status == ServiceCheckStatus.OK_DIRECT ||
+                it.status == ServiceCheckStatus.OK_WITH_DESYNC ||
+                it.status == ServiceCheckStatus.OK_VIA_SMART_DNS ||
+                it.status == ServiceCheckStatus.OK_VIA_PROXY ||
+                it.status == ServiceCheckStatus.OK_VIA_RELAY
+        }
+    }
+    val updatedMs = (badge.checkedAtMs ?: lastUpdatedMs)?.takeIf { it > 0 }
+    val updatedLabel = remember(updatedMs) {
+        updatedMs?.let { DateFormat.getTimeInstance(DateFormat.SHORT).format(Date(it)) }
     } ?: stringResource(R.string.tune_unchecked)
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
-        containerColor = colors.bg,
+        shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
+        scrimColor = colors.scrim,
+        containerColor = colors.surfaceLow,
         contentColor = colors.fg,
     ) {
+        BootfiSheetHeader(
+            title = serviceLabel(badge),
+            onDismiss = onDismiss,
+            trailing = {
+                InlineStatusTag(
+                    text = "${availability.percent}%",
+                    tone = serviceTone(badge),
+                    mono = true,
+                )
+            },
+        )
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -146,26 +220,28 @@ fun ServiceDetailSheet(
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             Text(
-                text = serviceLabel(badge) + " · " + serviceMessage(badge),
-                style = MaterialTheme.typography.titleMedium,
-                color = colors.fg,
-            )
-            Text(
-                text = stringResource(R.string.privacy_last_observed_fmt, updatedLabel),
+                text = "${serviceMessage(badge)} · ${stringResource(R.string.privacy_last_observed_fmt, updatedLabel)}",
                 style = BootfiMonoStyle,
                 color = colors.fgMuted,
             )
+
             ServiceBreakdownCanvas(
                 summary = availability,
                 toneColor = availColor,
+                isProbing = badge.isProbing,
                 reducedMotion = reducedMotion,
                 slowMotion = slowMotion,
                 measurer = measurer,
-                modifier = Modifier.fillMaxWidth().height(152.dp),
+                modifier = Modifier.fillMaxWidth().height(176.dp),
             )
-            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
                 val l1Bad = availability.layers.whitelist == "active" || availability.layers.whitelist == "blocked"
-                val l2Ok = availability.layers.tspu == "unlocked" || availability.layers.tspu == "reserve" || availability.layers.tspu == "clear"
+                val l2Reserve = availability.layers.tspu == "reserve"
+                val l2Ok = availability.layers.tspu == "unlocked" || availability.layers.tspu == "clear"
                 val l3Ok = availability.layers.target == "clear" || availability.layers.target == "unlocked"
                 InlineStatusTag(
                     text = "${stringResource(R.string.v2_lock_l1)}: ${availability.layers.whitelist.uppercase()}",
@@ -174,7 +250,7 @@ fun ServiceDetailSheet(
                 )
                 InlineStatusTag(
                     text = "${stringResource(R.string.v2_lock_l2)}: ${availability.layers.tspu.uppercase()}",
-                    tone = if (l2Ok) SemanticTone.PROTECTED else SemanticTone.WARNING,
+                    tone = if (l2Reserve) SemanticTone.CYAN else if (l2Ok) SemanticTone.PROTECTED else SemanticTone.WARNING,
                     mono = true,
                 )
                 InlineStatusTag(
@@ -183,17 +259,119 @@ fun ServiceDetailSheet(
                     mono = true,
                 )
             }
-            DpiPacketCanvas(
-                strategyLabel = configuredRouteLabel ?: configuredMode.name.lowercase(),
-                splitPos = 4,
-                fakeTtl = 6,
-                isBlockedDirect = false,
-                paused = false,
-                speedFactor = 1f,
-                reducedMotion = reducedMotion,
-                slowMotion = slowMotion,
-                modifier = Modifier.fillMaxWidth().height(132.dp),
-            )
+
+            // Interactive DPI Packet Simulator
+            BootfiCompactCard(contentPadding = 12.dp) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = if (isRussian) "Интерактивный симулятор DPI" else "Interactive DPI Simulator",
+                        style = MaterialTheme.typography.titleSmall,
+                        color = colors.fg,
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        QuietChip(
+                            label = if (simPaused) (if (isRussian) "Пуск" else "Play") else (if (isRussian) "Пауза" else "Pause"),
+                            selected = simPaused,
+                            onClick = { simPaused = !simPaused },
+                        )
+                        QuietChip(
+                            label = if (simSpeed < 0.8f) "0.4×" else "1×",
+                            selected = simSpeed < 0.8f,
+                            onClick = { simSpeed = if (simSpeed < 0.8f) 1f else 0.4f },
+                        )
+                    }
+                }
+                DpiPacketCanvas(
+                    strategyLabel = simMode,
+                    splitPos = when (simMode) {
+                        "multisplit" -> 2
+                        "oob" -> 3
+                        else -> 4
+                    },
+                    fakeTtl = if (simMode == "fake_ttl") 5 else 6,
+                    isBlockedDirect = simMode == "direct",
+                    paused = simPaused,
+                    speedFactor = simSpeed,
+                    reducedMotion = reducedMotion,
+                    slowMotion = slowMotion,
+                    modifier = Modifier.fillMaxWidth().height(230.dp),
+                )
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    SimulatorModes.forEach { (id, lbl) ->
+                        QuietChip(label = lbl, selected = simMode == id) { simMode = id }
+                    }
+                }
+            }
+
+            // QUIC v1 / v2 diagnostic probes (only when present in report)
+            val quicTargets = remember(targets) { targets.filter { it.quicProbes.isNotEmpty() } }
+            if (quicTargets.isNotEmpty()) {
+                BootfiCompactCard(contentPadding = 12.dp) {
+                    Text(
+                        text = if (isRussian) "Диагностика QUIC v1 / v2" else "QUIC v1 / v2 Diagnostics",
+                        style = MaterialTheme.typography.titleSmall,
+                        color = colors.fg,
+                    )
+                    quicTargets.forEach { qt ->
+                        Text(
+                            text = qt.host,
+                            style = BootfiMonoStyle,
+                            color = colors.fg,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        qt.quicProbes.forEach { qp ->
+                            val vLabel = if (qp.version == 1) "QUIC v1" else "QUIC v2"
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                InlineStatusTag(text = vLabel, tone = SemanticTone.DIRECT, mono = true)
+                                InlineStatusTag(
+                                    text = if (qp.udpReply) "UDP ✓" else "UDP —",
+                                    tone = if (qp.udpReply) SemanticTone.PROTECTED else SemanticTone.BLOCKED,
+                                    mono = true,
+                                )
+                                InlineStatusTag(
+                                    text = if (qp.versionNegotiation) "VN ✓" else "VN —",
+                                    tone = if (qp.versionNegotiation) SemanticTone.PROTECTED else SemanticTone.NEUTRAL,
+                                    mono = true,
+                                )
+                                InlineStatusTag(
+                                    text = if (qp.verifiedMs != null) "TLS ✓" else "TLS ?",
+                                    tone = if (qp.verifiedMs != null) SemanticTone.PROTECTED else SemanticTone.WARNING,
+                                    mono = true,
+                                )
+                                InlineStatusTag(
+                                    text = when {
+                                        qp.httpStatus in 200..399 -> "H3 ${qp.httpStatus} ✓"
+                                        qp.httpStatus != null -> "H3 ${qp.httpStatus}"
+                                        else -> "H3 —"
+                                    },
+                                    tone = if (qp.httpStatus in 200..399) SemanticTone.PROTECTED else SemanticTone.NEUTRAL,
+                                    mono = true,
+                                )
+                                if (qp.oooCryptoOk == true) {
+                                    InlineStatusTag(
+                                        text = "OOO ✓",
+                                        tone = SemanticTone.PROTECTED,
+                                        mono = true,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
             HorizontalDivider(thickness = colors.borderWidth, color = colors.border)
 
             if (targets.isEmpty()) {
@@ -205,7 +383,7 @@ fun ServiceDetailSheet(
             } else {
                 Text(
                     text = stringResource(R.string.svc_detail_checked_fmt, passedTargets, targets.size),
-                    style = MaterialTheme.typography.bodyMedium,
+                    style = MaterialTheme.typography.titleSmall,
                     color = colors.fg,
                 )
                 targets.forEach { target ->
@@ -229,7 +407,6 @@ fun ServiceDetailSheet(
                     val meta = buildList {
                         add(statusText)
                         target.resolvedIp?.let { add(it) }
-                        (target.tlsRttMs ?: target.tcpRttMs)?.let { add("${it}ms") }
                         target.httpStatus?.let { add("HTTP $it") }
                         target.retryAfter?.takeIf { it.isNotBlank() }?.let {
                             add(stringResource(R.string.tune_retry_after_fmt, it))
@@ -238,20 +415,65 @@ fun ServiceDetailSheet(
                             add(it.name.lowercase())
                         }
                     }.joinToString(" · ")
-                    Text(
-                        text = "• ${target.label}: $meta",
-                        style = BootfiMonoStyle,
-                        color = colors.fgMuted,
-                    )
+                    val rttMs = target.tlsRttMs ?: target.tcpRttMs
+                    val isOk = target.status == ServiceCheckStatus.OK_DIRECT ||
+                        target.status == ServiceCheckStatus.OK_WITH_DESYNC ||
+                        target.status == ServiceCheckStatus.OK_VIA_SMART_DNS ||
+                        target.status == ServiceCheckStatus.OK_VIA_PROXY ||
+                        target.status == ServiceCheckStatus.OK_VIA_RELAY
+                    val rttTone = when {
+                        !isOk -> SemanticTone.BLOCKED
+                        rttMs == null -> SemanticTone.PROTECTED
+                        rttMs < 200 -> SemanticTone.PROTECTED
+                        rttMs < 500 -> SemanticTone.WARNING
+                        else -> SemanticTone.BLOCKED
+                    }
+                    BootfiCompactCard(contentPadding = 10.dp) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                                Text(
+                                    text = "${target.label} · ${target.host}",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = colors.fg,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                Text(
+                                    text = meta,
+                                    style = BootfiMonoStyle,
+                                    color = colors.fgMuted,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            InlineStatusTag(
+                                text = rttMs?.let { "${it}ms" } ?: if (isOk) "OK" else "FAIL",
+                                tone = rttTone,
+                                mono = true,
+                            )
+                        }
+                    }
                 }
             }
 
             if (badge.rootCause != BlockRootCause.NONE) {
-                Text(
-                    text = serviceMessage(badge),
-                    style = BootfiMonoStyle,
-                    color = colors.warnFg,
-                )
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(colors.warnBg)
+                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                ) {
+                    Text(
+                        text = serviceMessage(badge),
+                        style = BootfiMonoStyle,
+                        color = colors.warnFg,
+                    )
+                }
             }
 
             Text(
@@ -284,15 +506,12 @@ fun ServiceDetailSheet(
             ) {
                 Button(
                     enabled = checkEnabled && !badge.isProbing,
-                    onClick = {
-                        onDismiss()
-                        onRunCheckOnce()
-                    },
+                    onClick = onRunCheckOnce,
                     shape = RoundedCornerShape(999.dp),
                     colors = ButtonDefaults.buttonColors(containerColor = colors.accent, contentColor = colors.onAccent),
                     modifier = Modifier.weight(1f).heightIn(min = 48.dp),
                 ) {
-                    Text(stringResource(R.string.tune_check_service_fmt, serviceLabel(badge)))
+                    Text(stringResource(R.string.tune_check_service_fmt, serviceLabel(badge)), maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
                 OutlinedButton(
                     onClick = {
@@ -303,7 +522,7 @@ fun ServiceDetailSheet(
                     border = BorderStroke(colors.borderWidth, colors.borderStrong),
                     modifier = Modifier.weight(1f).heightIn(min = 48.dp),
                 ) {
-                    Text(stringResource(R.string.v2_dpi_open_lab), color = colors.fg)
+                    Text("${stringResource(R.string.v2_dpi_open_lab)} →", color = colors.fg, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
             }
             Spacer(modifier = Modifier.height(10.dp))

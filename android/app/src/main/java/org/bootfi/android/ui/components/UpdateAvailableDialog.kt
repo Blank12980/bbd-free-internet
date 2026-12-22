@@ -3,6 +3,7 @@ package org.bootfi.android.ui.components
 import android.content.Intent
 import android.net.Uri
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
@@ -64,6 +65,7 @@ fun UpdateAvailableDialog(
     onDownloadOrInstall: () -> Unit,
     onCancelUpdate: () -> Unit,
     onDismiss: () -> Unit,
+    onOpenUpdates: () -> Unit = {},
 ) {
     val colors = LocalBootfiColors.current
     val context = LocalContext.current
@@ -76,12 +78,26 @@ fun UpdateAvailableDialog(
         info.apkAsset?.size?.takeIf { it > 0L }?.let(::formatBytesHuman)
     }
 
+    val shaPrefix = remember(state.updateCachedSha256, state.updateCachedApkReady) {
+        val hex = state.updateCachedSha256?.trim()?.takeIf { it.isNotEmpty() }
+        when {
+            hex != null -> "SHA-256: ${hex.take(12)}"
+            state.updateCachedApkReady -> "SHA-256: verified"
+            else -> null
+        }
+    }
+
     AlertDialog(
         onDismissRequest = onDismiss,
-        containerColor = colors.surface,
+        containerColor = colors.surfaceHigh,
         titleContentColor = colors.fg,
         textContentColor = colors.fg,
-        shape = RoundedCornerShape(16.dp),
+        shape = RoundedCornerShape(28.dp),
+        modifier = if (colors.isHighContrast) {
+            Modifier.border(colors.borderWidth, colors.borderStrong, RoundedCornerShape(28.dp))
+        } else {
+            Modifier
+        },
         icon = {
             Icon(
                 imageVector = if (state.updateCachedApkReady) {
@@ -129,25 +145,21 @@ fun UpdateAvailableDialog(
                             tone = SemanticTone.NEUTRAL,
                         )
                     }
-                    if (state.updateCachedApkReady) {
+                    if (shaPrefix != null) {
                         UpdateMetaPill(
-                            text = stringResource(R.string.upd_cached_verified_badge),
-                            mono = false,
-                            tone = SemanticTone.PROTECTED,
-                            leadingIcon = {
-                                Icon(
-                                    imageVector = Icons.Outlined.VerifiedUser,
-                                    contentDescription = null,
-                                    tint = colors.okFg,
-                                    modifier = Modifier.size(13.dp),
-                                )
-                            },
-                        )
-                    } else if (info.checksumsAsset != null) {
-                        UpdateMetaPill(
-                            text = stringResource(R.string.adv_update_verified),
-                            mono = false,
-                            tone = SemanticTone.NEUTRAL,
+                            text = shaPrefix,
+                            mono = true,
+                            tone = if (state.updateCachedApkReady) SemanticTone.PROTECTED else SemanticTone.DIRECT,
+                            leadingIcon = if (state.updateCachedApkReady) {
+                                {
+                                    Icon(
+                                        imageVector = Icons.Outlined.VerifiedUser,
+                                        contentDescription = null,
+                                        tint = colors.okFg,
+                                        modifier = Modifier.size(13.dp),
+                                    )
+                                }
+                            } else null,
                         )
                     }
                 }
@@ -170,11 +182,14 @@ fun UpdateAvailableDialog(
                 }
 
                 UpdateShaMatrixCanvas(
-                    progress = state.updateProgress?.fraction ?: if (state.updateCachedApkReady) 1f else 0.35f,
+                    progress = state.updateProgress?.fraction ?: if (state.updateCachedApkReady) 1f else 0f,
                     verified = state.updateCachedApkReady,
+                    verifying = state.updateStatus == UpdateStatus.VERIFYING,
+                    versionLabel = info.latestTag,
+                    shaHex = state.updateCachedSha256,
                     reducedMotion = reducedMotion,
                     slowMotion = slowMotion,
-                    modifier = Modifier.fillMaxWidth().height(84.dp),
+                    modifier = Modifier.fillMaxWidth().height(188.dp),
                 )
 
                 if (state.updateDownloading) {
@@ -249,18 +264,14 @@ fun UpdateAvailableDialog(
                     }
                 }
 
-                if (info.htmlUrl.isNotBlank()) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.Start,
-                    ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    if (info.htmlUrl.isNotBlank()) {
                         TextButton(
                             onClick = {
-                                runCatching {
-                                    context.startActivity(
-                                        Intent(Intent.ACTION_VIEW, Uri.parse(info.htmlUrl)),
-                                    )
-                                }
+                                safeStartActivity(context, Intent(Intent.ACTION_VIEW, Uri.parse(info.htmlUrl)))
                             },
                         ) {
                             Icon(
@@ -271,6 +282,14 @@ fun UpdateAvailableDialog(
                             Spacer(Modifier.size(6.dp))
                             Text(stringResource(R.string.action_open_release))
                         }
+                    }
+                    TextButton(
+                        onClick = {
+                            onDismiss()
+                            onOpenUpdates()
+                        },
+                    ) {
+                        Text(stringResource(R.string.settings_hub_updates_title), color = colors.accentFg)
                     }
                 }
             }

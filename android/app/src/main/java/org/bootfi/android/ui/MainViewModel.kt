@@ -155,6 +155,16 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
+internal val SecretEasterEggDomains: Map<String, String> = mapOf(
+    "arpanet.1969" to "ARPANET 1969: UCLA -> SRI 'LO'",
+    "santa.northpole" to "Santa North Pole Express · Direct",
+    "0x100" to "0x100 Programmer Day · 256 bytes OK",
+    "newyear.bootfi" to "Happy New Year from BootFI!",
+    "boo.halloween" to "Boo! Bats fly over TSPU",
+    "pumpkin.bootfi" to "Pumpkin TLS record split OK",
+    "matrix.bootfi" to "Follow the white packet…",
+)
+
 data class DevUiSettings(
     val devModeEnabled: Boolean = BuildConfig.DEBUG,
     val forceSkeleton: Boolean = false,
@@ -247,6 +257,15 @@ data class UpdateDownloadProgress(
     val totalBytes: Long,
 )
 
+data class ThemeUiSlice(
+    val themeMode: BootfiThemeMode = BootfiThemeMode.SYSTEM,
+    val accentHex: String = DEFAULT_ACCENT_HEX,
+    val seasonalAccentHex: String? = null,
+    val motionDensity: org.bootfi.android.ui.components.MotionDensity = org.bootfi.android.ui.components.MotionDensity.MAX,
+    val reducedMotion: Boolean = false,
+    val slowMotion: Boolean = false,
+)
+
 data class MainUiState(
     val onboardingDone: Boolean = false,
     val profileLoadResult: ProfileLoadResult = ProfileLoadResult.FirstRun,
@@ -308,6 +327,7 @@ data class MainUiState(
     val calendarSyncing: Boolean = false,
     val easterEggsFound: Set<String> = emptySet(),
     val logoTapCount: Int = 0,
+    val versionTapCount: Int = 0,
     val telemetryManifest: TelemetryManifestState = TelemetryManifestState(),
     val telemetryBufferedCount: Int = 0,
     val telemetrySentBatches: Int = 0,
@@ -315,6 +335,14 @@ data class MainUiState(
     val telemetrySending: Boolean = false,
     val telemetryBatchPreviewJson: String = "",
     val recentReleases: List<ReleaseHistoryEntry> = BootfiReleaseHistory.BUNDLED_RELEASES,
+    val learnedNetworks: List<NetworkKnowledgeEntryV2> = emptyList(),
+    val hasVpnConsent: Boolean = false,
+    val liveDownMbps: Float = 0f,
+    val liveUpMbps: Float = 0f,
+    val downMbpsHistory: List<Float> = emptyList(),
+    val upMbpsHistory: List<Float> = emptyList(),
+    val nodeRttHistory: Map<String, List<Int>> = emptyMap(),
+    val requestedNodeEditorId: String? = null,
 ) {
     val diagnosticsLoading: Boolean
         get() = diagnosticExport is DiagnosticExportState.Building
@@ -438,9 +466,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             knowledgeStore.count(_privacyConsents.value.rememberNetworkStrategies, System.currentTimeMillis()),
         ),
     )
-    private val _qualityHistory = MutableStateFlow(
-        qualityHistoryStore.list(_privacyConsents.value.historyRetention, System.currentTimeMillis()),
-    )
+    private val _qualityHistory = MutableStateFlow<List<QualityHistoryEntry>>(emptyList())
+    private val _learnedNetworks = MutableStateFlow<List<NetworkKnowledgeEntryV2>>(emptyList())
+    private val _hasVpnConsent = MutableStateFlow(false)
+    private val _liveDownMbps = MutableStateFlow(0f)
+    private val _liveUpMbps = MutableStateFlow(0f)
+    private val _downMbpsHistory = MutableStateFlow<List<Float>>(emptyList())
+    private val _upMbpsHistory = MutableStateFlow<List<Float>>(emptyList())
+    private val _nodeRttHistory = MutableStateFlow<Map<String, List<Int>>>(emptyMap())
+    private val _requestedNodeEditorId = MutableStateFlow<String?>(null)
+    private var prevSampleSessionId: Long? = null
+    private var prevSampleDownBytes: Long = 0L
+    private var prevSampleUpBytes: Long = 0L
+    private var prevSampleTimeMs: Long = 0L
     private val _localRuntimeOverlay = MutableStateFlow<AutoTuneRuntimeOverlay?>(null)
     private val _cfProxyRefreshing = MutableStateFlow(false)
     private val _cfProxyDraft = MutableStateFlow<CfProxyRefreshDraft?>(null)
@@ -461,16 +499,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _calendarSyncing = MutableStateFlow(false)
     private val _easterEggsFound = MutableStateFlow<Set<String>>(emptySet())
     private val _logoTapCount = MutableStateFlow(0)
+    private val _versionTapCount = MutableStateFlow(0)
     private val _telemetryManifest = MutableStateFlow(
         telemetryManifestResolver.currentState(_privacyConsents.value.telemetryManifestUrl),
     )
-    private val _telemetryBufferedCount = MutableStateFlow(telemetryCollector.bufferedCount())
-    private val _telemetrySentBatches = MutableStateFlow(telemetryCollector.sentBatchesCount())
-    private val _telemetryTotalSent = MutableStateFlow(telemetryCollector.totalSentEvents())
+    private val _telemetryBufferedCount = MutableStateFlow(0)
+    private val _telemetrySentBatches = MutableStateFlow(0)
+    private val _telemetryTotalSent = MutableStateFlow(0)
     private val _telemetrySending = MutableStateFlow(false)
-    private val _telemetryBatchPreview = MutableStateFlow(
-        telemetryCollector.previewPendingBatchJson(_privacyConsents.value),
-    )
+    private val _telemetryBatchPreview = MutableStateFlow("")
     private val _recentReleases = MutableStateFlow<List<ReleaseHistoryEntry>>(
         BootfiReleaseHistory.BUNDLED_RELEASES,
     )
@@ -489,7 +526,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private var updateDownloadJob: Job? = null
     private val updateCheckCancelled = AtomicBoolean(false)
     private val updateDownloadCancelled = AtomicBoolean(false)
-    private var versionTapCount = 0
 
     private data class ProfileStateGroup(
         val loadResult: ProfileLoadResult,
@@ -546,6 +582,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val calendarSyncing: Boolean,
         val easterEggsFound: Set<String>,
         val logoTapCount: Int,
+        val versionTapCount: Int,
         val telemetryManifest: TelemetryManifestState,
         val telemetryBufferedCount: Int,
         val telemetrySentBatches: Int,
@@ -670,6 +707,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val calendarSyncing: Boolean,
         val easterEggsFound: Set<String>,
         val logoTapCount: Int,
+        val versionTapCount: Int,
     )
 
     private data class V2TelemetryGroup(
@@ -685,8 +723,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _calendarSyncing,
         _easterEggsFound,
         _logoTapCount,
-    ) { cal, syncing, eggs, taps ->
-        V2CalendarGroup(cal, syncing, eggs, taps)
+        _versionTapCount,
+    ) { cal, syncing, eggs, taps, vTaps ->
+        V2CalendarGroup(cal, syncing, eggs, taps, vTaps)
     }
 
     private val v2TelemetryStatsFlow = combine(
@@ -710,6 +749,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             calendarSyncing = calGrp.calendarSyncing,
             easterEggsFound = calGrp.easterEggsFound,
             logoTapCount = calGrp.logoTapCount,
+            versionTapCount = calGrp.versionTapCount,
             telemetryManifest = telGrp.telemetryManifest,
             telemetryBufferedCount = telGrp.telemetryBufferedCount,
             telemetrySentBatches = telGrp.telemetrySentBatches,
@@ -751,6 +791,63 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         )
     }
 
+    val themeUiState: StateFlow<ThemeUiSlice> = combine(
+        _themeMode,
+        _accentHex,
+        _calendar,
+        _dev,
+    ) { mode, accent, cal, dev ->
+        ThemeUiSlice(
+            themeMode = mode,
+            accentHex = accent,
+            seasonalAccentHex = cal.activeSeasonalAccentHex,
+            motionDensity = dev.motionDensity,
+            reducedMotion = dev.reducedMotion,
+            slowMotion = dev.slowMotion,
+        )
+    }.distinctUntilChanged()
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.WhileSubscribed(5_000),
+            initialValue = ThemeUiSlice(
+                themeMode = _themeMode.value,
+                accentHex = _accentHex.value,
+                seasonalAccentHex = _calendar.value.activeSeasonalAccentHex,
+                motionDensity = _dev.value.motionDensity,
+                reducedMotion = _dev.value.reducedMotion,
+                slowMotion = _dev.value.slowMotion,
+            ),
+        )
+
+    private val cachedPerfFlow = combine(
+        _learnedNetworks,
+        _hasVpnConsent,
+        combine(_liveDownMbps, _liveUpMbps, _downMbpsHistory, _upMbpsHistory) { d, u, dh, uh ->
+            listOf(d, u) to (dh to uh)
+        },
+        _nodeRttHistory,
+        _requestedNodeEditorId,
+    ) { learned, consent, bw, rttHist, reqEd ->
+        Triple(learned to consent, bw, rttHist to reqEd)
+    }
+
+    private val effectiveLocalOverlayFlow = combine(
+        _profile,
+        _privacyConsents,
+        _localRuntimeOverlay,
+        _strategyControlMode,
+        BootfiVpnService.globalState.map { it.networkState.generation }.distinctUntilChanged(),
+    ) { profile, consents, overlay, mode, netGen ->
+        if (overlay == null) null
+        else EffectiveConfigurationResolver.resolve(
+            userProfile = profile,
+            consents = consents,
+            overlay = overlay,
+            strategyControlMode = mode,
+            currentNetworkGeneration = netGen,
+        )
+    }
+
     private val coreTopFlow = combine(
         _onboardingDone,
         _profile,
@@ -761,12 +858,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     val uiState: StateFlow<MainUiState> = combine(
-        coreTopFlow,
+        combine(coreTopFlow, effectiveLocalOverlayFlow, cachedPerfFlow) { top, effLoc, perf ->
+            Triple(top, effLoc, perf)
+        },
         appsExtraFlow,
         settingsExtraFlow,
         diagUpdateExtraFlow,
         visualExtraFlow,
-    ) { top, apps, settings, diagUpd, visual ->
+    ) { topBundle, apps, settings, diagUpd, visual ->
+        val top = topBundle.first
+        val effectiveLocal = topBundle.second
+        val perf = topBundle.third
         val onboardingDone = top[0] as Boolean
         val profile = top[1] as ProfileConfig
         val rawSvc = top[2] as ServiceSnapshot
@@ -776,17 +878,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             rawSvc.copy(autoTune = visual.localAutoTune)
         } else {
             rawSvc
-        }
-        val effectiveLocal = if (rawSvc.sessionId == null && visual.localRuntimeOverlay != null) {
-            EffectiveConfigurationResolver.resolve(
-                userProfile = profile,
-                consents = settings.privacyConsents,
-                overlay = visual.localRuntimeOverlay,
-                strategyControlMode = visual.strategyControlMode,
-                currentNetworkGeneration = rawSvc.networkState.generation,
-            )
-        } else {
-            null
         }
         val activeOverlay = if (rawSvc.sessionId != null) {
             rawSvc.activeAutoOverride
@@ -798,6 +889,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         } else {
             effectiveLocal?.diffs.orEmpty()
         }
+        @Suppress("UNCHECKED_CAST")
+        val bwPair = perf.second.first as List<Float>
         MainUiState(
             onboardingDone = onboardingDone,
             profileLoadResult = pGroup.loadResult,
@@ -859,6 +952,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             calendarSyncing = visual.v2.calendarSyncing,
             easterEggsFound = visual.v2.easterEggsFound,
             logoTapCount = visual.v2.logoTapCount,
+            versionTapCount = visual.v2.versionTapCount,
             telemetryManifest = visual.v2.telemetryManifest,
             telemetryBufferedCount = visual.v2.telemetryBufferedCount,
             telemetrySentBatches = visual.v2.telemetrySentBatches,
@@ -866,6 +960,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             telemetrySending = visual.v2.telemetrySending,
             telemetryBatchPreviewJson = visual.v2.telemetryBatchPreviewJson,
             recentReleases = visual.v2.recentReleases,
+            learnedNetworks = perf.first.first,
+            hasVpnConsent = perf.first.second,
+            liveDownMbps = bwPair[0],
+            liveUpMbps = bwPair[1],
+            downMbpsHistory = perf.second.second.first,
+            upMbpsHistory = perf.second.second.second,
+            nodeRttHistory = perf.third.first,
+            requestedNodeEditorId = perf.third.second,
         )
     }.stateIn(
         scope = viewModelScope,
@@ -898,8 +1000,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     init {
         registerPhysicalNetworkCallback()
-        BootfiVpnService.refreshOtherActiveVpn(application)
         viewModelScope.launch(Dispatchers.IO) {
+            BootfiVpnService.refreshOtherActiveVpn(application)
+            _hasVpnConsent.value = controller.prepareVpnIntent() == null
+            val ret = _privacyConsents.value.historyRetention
+            val now = System.currentTimeMillis()
+            _qualityHistory.value = qualityHistoryStore.list(ret, now)
+            _learnedNetworks.value = learnedNetworkEntries()
             commandExecutor.recoverPendingJournal()
             if (_profileLoadResult.value is ProfileLoadResult.FirstRun ||
                 (_profileLoadResult.value is ProfileLoadResult.Ready && profileRepo.loadContainerOrNull() == null)
@@ -914,7 +1021,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
         }
-        reloadApps()
         viewModelScope.launch(Dispatchers.IO) {
             restoreCachedUpdateState(application)
             if (_onboardingDone.value && _privacyConsents.value.autoCheckUpdates) {
@@ -922,8 +1028,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
         viewModelScope.launch(Dispatchers.IO) {
-            syncNetworkCalendarDate(quiet = true)
             val consents = _privacyConsents.value
+            if (consents.autoCheckUpdates) {
+                syncNetworkCalendarDate(quiet = true)
+            }
             val mUrl = consents.telemetryManifestUrl
             if (consents.allowAnonymousTelemetry &&
                 (mUrl.isNotBlank() || BuildConfig.TELEMETRY_MANIFEST_URL.isNotBlank())
@@ -932,20 +1040,69 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
             refreshTelemetryUiStats()
         }
-        viewModelScope.launch {
+        // Compute real live Mbps deltas + per-node RTT history without blocking UI thread.
+        viewModelScope.launch(Dispatchers.Default) {
+            BootfiVpnService.globalState
+                .map { it.sessionId to (it.diagnostics.totalDownBytes to it.diagnostics.totalUpBytes) }
+                .distinctUntilChanged()
+                .collect { (sid, bytes) ->
+                    val now = android.os.SystemClock.elapsedRealtime()
+                    val (down, up) = bytes
+                    if (sid == null) {
+                        prevSampleSessionId = null
+                        _liveDownMbps.value = 0f
+                        _liveUpMbps.value = 0f
+                        _downMbpsHistory.value = emptyList()
+                        _upMbpsHistory.value = emptyList()
+                    } else if (prevSampleSessionId == sid && prevSampleTimeMs > 0L && now > prevSampleTimeMs) {
+                        val dtSec = ((now - prevSampleTimeMs) / 1000.0).coerceAtLeast(0.5)
+                        val dMbps = (((down - prevSampleDownBytes).coerceAtLeast(0L) * 8.0) / (dtSec * 1_000_000.0)).toFloat()
+                        val uMbps = (((up - prevSampleUpBytes).coerceAtLeast(0L) * 8.0) / (dtSec * 1_000_000.0)).toFloat()
+                        _liveDownMbps.value = dMbps
+                        _liveUpMbps.value = uMbps
+                        _downMbpsHistory.value = (_downMbpsHistory.value + dMbps).takeLast(44)
+                        _upMbpsHistory.value = (_upMbpsHistory.value + uMbps).takeLast(44)
+                    }
+                    prevSampleSessionId = sid
+                    prevSampleDownBytes = down
+                    prevSampleUpBytes = up
+                    prevSampleTimeMs = now
+                }
+        }
+        viewModelScope.launch(Dispatchers.Default) {
+            BootfiVpnService.globalState
+                .map { it.diagnostics.nodes }
+                .distinctUntilChanged()
+                .collect { nodeMap ->
+                    if (nodeMap.isEmpty()) return@collect
+                    val cur = _nodeRttHistory.value.toMutableMap()
+                    var changed = false
+                    for ((nid, snap) in nodeMap) {
+                        val rtt = snap.lastRttMs ?: continue
+                        val list = cur[nid].orEmpty()
+                        if (list.lastOrNull() != rtt) {
+                            cur[nid] = (list + rtt).takeLast(8)
+                            changed = true
+                        }
+                    }
+                    if (changed) _nodeRttHistory.value = cur
+                }
+        }
+        viewModelScope.launch(Dispatchers.IO) {
             BootfiVpnService.globalState
                 .map { it.profileSyncSeq }
                 .distinctUntilChanged()
                 .drop(1)
                 .collect {
-                    val refreshed = withContext(Dispatchers.IO) { profileRepo.loadState(secretStore) }
+                    val refreshed = profileRepo.loadState(secretStore)
                     applyLoadedState(refreshed)
                     _learnedNetworksCount.value = profileRepo.listLearnedNetworkStrategies().size
+                    _learnedNetworks.value = learnedNetworkEntries()
                 }
         }
         viewModelScope.launch {
             BootfiVpnService.globalState
-                .map { listOf(it.sessionId, it.runState, it.diagnostics.policyVersion, it.networkState.generation) }
+                .map { Triple(it.sessionId, it.runState, it.diagnostics.policyVersion to it.networkState.generation) }
                 .distinctUntilChanged()
                 .collect {
                     if (BootfiVpnService.globalState.value.sessionId != null) {
@@ -971,7 +1128,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     }
                 }
         }
-        viewModelScope.launch {
+        viewModelScope.launch(Dispatchers.IO) {
             BootfiVpnService.globalState
                 .map { it.historySyncSeq }
                 .distinctUntilChanged()
@@ -981,6 +1138,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         _privacyConsents.value.historyRetention,
                         System.currentTimeMillis(),
                     )
+                    _learnedNetworks.value = learnedNetworkEntries()
                 }
         }
     }
@@ -1010,8 +1168,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private fun localizedContext(): Context =
         BootfiLocaleHelper.wrapContext(getApplication(), _appLanguage.value)
 
-    private fun isRussianUi(): Boolean =
-        localizedContext().resources.configuration.locales[0].language.equals("ru", ignoreCase = true)
+    private fun isRussianUi(): Boolean {
+        val locales = localizedContext().resources.configuration.locales
+        val loc = if (!locales.isEmpty) locales[0] else java.util.Locale.getDefault()
+        return loc.language.equals("ru", ignoreCase = true)
+    }
 
     private fun appStr(resId: Int, vararg args: Any): String =
         localizedContext().getString(resId, *args)
@@ -1020,6 +1181,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (_appLanguage.value == lang) return
         profileRepo.setAppLanguage(lang)
         _appLanguage.value = lang
+        val curCal = _calendar.value
+        _calendar.value = SeasonalCalendarResolver.resolve(
+            date = curCal.date,
+            source = curCal.source,
+            isRussian = isRussianUi(),
+        )
     }
 
     fun setThemeMode(mode: BootfiThemeMode) {
@@ -1055,6 +1222,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun dismissToast(id: Long) {
         _toasts.value = _toasts.value.filterNot { it.id == id }
+    }
+
+    private var appsLoadedOnce = false
+
+    fun ensureAppsLoaded() {
+        if (!appsLoadedOnce) {
+            appsLoadedOnce = true
+            reloadApps()
+        }
     }
 
     private fun reloadApps() {
@@ -1118,9 +1294,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun onVersionTapped(): Boolean {
-        versionTapCount += 1
-        if (versionTapCount >= 7) {
-            versionTapCount = 0
+        val nextTap = _versionTapCount.value + 1
+        if (nextTap >= 7) {
+            _versionTapCount.value = 0
             val nextEnabled = !_dev.value.devModeEnabled
             setDevModeEnabled(nextEnabled)
             if (nextEnabled) {
@@ -1134,7 +1310,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             )
             return nextEnabled
         }
-        val remaining = 7 - versionTapCount
+        _versionTapCount.value = nextTap
+        val remaining = 7 - nextTap
         if (remaining <= 4) {
             pushToast(
                 title = appStr(R.string.dev_taps_left_fmt, remaining),
@@ -1142,7 +1319,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 durationMs = 1500L,
             )
         }
-        return _dev.value.devModeEnabled
+        return false
     }
 
     fun setDevModeEnabled(enabled: Boolean) {
@@ -1165,6 +1342,161 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun hasVpnConsent(): Boolean = controller.prepareVpnIntent() == null
+
+    fun refreshVpnConsent() {
+        viewModelScope.launch(Dispatchers.IO) {
+            _hasVpnConsent.value = controller.prepareVpnIntent() == null
+        }
+    }
+
+    fun openNodeEditor(nodeId: String?) {
+        _requestedNodeEditorId.value = nodeId ?: "__new__"
+    }
+
+    fun clearRequestedNodeEditor() {
+        _requestedNodeEditorId.value = null
+    }
+
+    suspend fun loadNodeSecretStates(refs: List<String>): Map<String, SecretReadResult> =
+        withContext(Dispatchers.IO) {
+            refs.distinct().associateWith { secretStore.readSecret(it) }
+        }
+
+    fun duplicateNode(nodeId: String) {
+        val original = _profile.value.nodes.firstOrNull { it.id == nodeId } ?: return
+        val copyId = "${original.id}_copy_${UUID.randomUUID().toString().take(6)}"
+        val maxPrio = _profile.value.nodes.maxOfOrNull { it.priority } ?: original.priority
+        val copyPrio = (maxOf(original.priority + 1, maxPrio + 1)).coerceAtMost(999)
+        val slots = linkedMapOf<SecretSlot, String>()
+        val clonedKind: NodeKind = when (val k = original.kind) {
+            is NodeKind.WireGuard -> {
+                secretStore.getSecret(k.privateKeyRef)?.let { slots[SecretSlot.WG_PRIVATE_KEY] = it }
+                k.presharedKeyRef?.let { secretStore.getSecret(it) }?.let { slots[SecretSlot.WG_PRESHARED_KEY] = it }
+                k.copy(privateKeyRef = "${copyId}_priv", presharedKeyRef = k.presharedKeyRef?.let { "${copyId}_psk" })
+            }
+            is NodeKind.Socks5 -> {
+                k.passwordRef?.let { secretStore.getSecret(it) }?.let { slots[SecretSlot.PROXY_PASSWORD] = it }
+                k.copy(passwordRef = k.passwordRef?.let { "${copyId}_pw" })
+            }
+            is NodeKind.HttpProxy -> {
+                k.passwordRef?.let { secretStore.getSecret(it) }?.let { slots[SecretSlot.PROXY_PASSWORD] = it }
+                k.copy(passwordRef = k.passwordRef?.let { "${copyId}_pw" })
+            }
+            is NodeKind.HttpsProxy -> {
+                k.passwordRef?.let { secretStore.getSecret(it) }?.let { slots[SecretSlot.PROXY_PASSWORD] = it }
+                k.copy(passwordRef = k.passwordRef?.let { "${copyId}_pw" })
+            }
+            is NodeKind.WssRelay -> {
+                k.authTokenRef?.let { secretStore.getSecret(it) }?.let { slots[SecretSlot.WSS_AUTH_TOKEN] = it }
+                k.copy(authTokenRef = k.authTokenRef?.let { "${copyId}_wss_tok" })
+            }
+            is NodeKind.Vless -> {
+                secretStore.getSecret(k.uuidRef)?.let { slots[SecretSlot.WSS_AUTH_TOKEN] = it }
+                k.copy(uuidRef = "${copyId}_vless_uuid")
+            }
+            is NodeKind.Hysteria2 -> {
+                secretStore.getSecret(k.passwordRef)?.let { slots[SecretSlot.PROXY_PASSWORD] = it }
+                k.salamanderPasswordRef?.let { secretStore.getSecret(it) }?.let { slots[SecretSlot.WG_PRESHARED_KEY] = it }
+                k.copy(passwordRef = "${copyId}_hy2_pw", salamanderPasswordRef = k.salamanderPasswordRef?.let { "${copyId}_hy2_sal" })
+            }
+            is NodeKind.Warp -> {
+                k.privateKeyRef?.let { secretStore.getSecret(it) }?.let { slots[SecretSlot.WG_PRIVATE_KEY] = it }
+                k.copy(privateKeyRef = k.privateKeyRef?.let { "${copyId}_warp_priv" })
+            }
+            is NodeKind.TrustTunnel -> {
+                k.passwordRef?.let { secretStore.getSecret(it) }?.let { slots[SecretSlot.PROXY_PASSWORD] = it }
+                k.copy(passwordRef = k.passwordRef?.let { "${copyId}_tt_pw" })
+            }
+            is NodeKind.AnyTls -> {
+                secretStore.getSecret(k.passwordRef)?.let { slots[SecretSlot.PROXY_PASSWORD] = it }
+                k.copy(passwordRef = "${copyId}_anytls_pw")
+            }
+            is NodeKind.TurnRelay -> {
+                secretStore.getSecret(k.passwordRef)?.let { slots[SecretSlot.PROXY_PASSWORD] = it }
+                k.copy(passwordRef = "${copyId}_turn_pw")
+            }
+            is NodeKind.WebRtcSfu -> {
+                k.authTokenRef?.let { secretStore.getSecret(it) }?.let { slots[SecretSlot.WSS_AUTH_TOKEN] = it }
+                k.copy(authTokenRef = k.authTokenRef?.let { "${copyId}_sfu_tok" })
+            }
+            is NodeKind.XhttpRelay -> {
+                k.authTokenRef?.let { secretStore.getSecret(it) }?.let { slots[SecretSlot.WSS_AUTH_TOKEN] = it }
+                k.copy(authTokenRef = k.authTokenRef?.let { "${copyId}_xhttp_tok" })
+            }
+            is NodeKind.XdriveRelay -> {
+                k.authTokenRef?.let { secretStore.getSecret(it) }?.let { slots[SecretSlot.WSS_AUTH_TOKEN] = it }
+                k.s3SecretKeyRef?.let { secretStore.getSecret(it) }?.let { slots[SecretSlot.XDRIVE_S3_SECRET_KEY] = it }
+                k.copy(
+                    authTokenRef = k.authTokenRef?.let { "${copyId}_xdrive_tok" },
+                    s3SecretKeyRef = k.s3SecretKeyRef?.let { "${copyId}_xdrive_s3" },
+                )
+            }
+            is NodeKind.WasmTransport -> {
+                k.authTokenRef?.let { secretStore.getSecret(it) }?.let { slots[SecretSlot.WSS_AUTH_TOKEN] = it }
+                k.copy(authTokenRef = k.authTokenRef?.let { "${copyId}_wasm_tok" })
+            }
+            is NodeKind.ProxyPool -> {
+                k.authTokenRef?.let { secretStore.getSecret(it) }?.let { slots[SecretSlot.WSS_AUTH_TOKEN] = it }
+                k.vlessUuidRef?.let { secretStore.getSecret(it) }?.let { slots[SecretSlot.PROXY_POOL_VLESS_UUID] = it }
+                k.copy(
+                    authTokenRef = k.authTokenRef?.let { "${copyId}_pool_tok" },
+                    vlessUuidRef = k.vlessUuidRef?.let { "${copyId}_pool_uuid" },
+                )
+            }
+            is NodeKind.DnsTunnel, NodeKind.Direct, is NodeKind.LocalCompat -> k
+        }
+        val cloned = original.copy(
+            id = copyId,
+            name = "${original.name} (Copy)",
+            priority = copyPrio,
+            kind = clonedKind,
+        )
+        val res = commandExecutor.upsertNode(
+            node = cloned,
+            newSecrets = slots,
+            expectedRevision = _profile.value.revision,
+        )
+        if (handleCommandResult(res)) {
+            pushToast(appStr(R.string.toast_node_saved), detail = cloned.name, tone = ToastTone.OK)
+        }
+    }
+
+    fun buildSafeNodeSummary(nodeId: String): String? {
+        val node = _profile.value.nodes.firstOrNull { it.id == nodeId } ?: return null
+        val (proto, endpoint) = when (val k = node.kind) {
+            NodeKind.Direct -> "Direct" to "isp-direct"
+            is NodeKind.LocalCompat -> "LocalCompat" to "local:${k.desyncMode.name}"
+            is NodeKind.WireGuard -> (if (k.obfuscation != null) "AmneziaWG" else "WireGuard") to "${k.endpointHost}:${k.endpointPort}"
+            is NodeKind.Socks5 -> "SOCKS5" to "${k.host}:${k.port}"
+            is NodeKind.HttpProxy -> "HTTP" to "${k.host}:${k.port}"
+            is NodeKind.HttpsProxy -> "HTTPS" to "${k.host}:${k.port}"
+            is NodeKind.WssRelay -> "WSS Relay" to k.url
+            is NodeKind.XhttpRelay -> "XHTTP Relay" to k.url
+            is NodeKind.XdriveRelay -> "XDRIVE Relay" to k.putUrlTemplate
+            is NodeKind.Vless -> "VLESS" to "${k.host}:${k.port}"
+            is NodeKind.Hysteria2 -> "Hysteria2" to "${k.host}:${k.port}"
+            is NodeKind.Warp -> "WARP" to "${k.endpointHost}:${k.endpointPort}"
+            is NodeKind.TrustTunnel -> "TrustTunnel" to "${k.host}:${k.port}"
+            is NodeKind.AnyTls -> "AnyTLS" to "${k.host}:${k.port}"
+            is NodeKind.TurnRelay -> "TURN Relay" to "${k.host}:${k.port}"
+            is NodeKind.WebRtcSfu -> "WebRTC SFU" to k.signalingUrl
+            is NodeKind.WasmTransport -> "WASM" to k.upstreamUrl
+            is NodeKind.ProxyPool -> "ProxyPool" to k.sourceUrl
+            is NodeKind.DnsTunnel -> "DnsTunnel" to k.domain
+        }
+        return org.bootfi.android.data.formatSafeNodeSummaryJson(
+            name = node.name,
+            protocol = proto,
+            endpoint = endpoint,
+            priority = node.priority,
+            enabled = node.enabled,
+        )
+    }
+
+    fun resetAutoTunePenalties() {
+        BootfiVpnService.partialCooldownRegistry.clearAll()
+        pushToast(title = appStr(R.string.v2_autotune_center_title), detail = "Penalties reset", tone = ToastTone.OK)
+    }
 
     fun requestStartOrToggleVpn(onRequestPermission: (Intent) -> Unit) {
         toggleVpn(onRequestPermission)
@@ -1273,6 +1605,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             controller.reloadPolicy()
             pushToast(appStr(R.string.toast_network_checked), tone = ToastTone.OK)
         }
+    }
+
+    fun openRecoveryScreen() {
+        _recoveryDismissed.value = false
+        retryProfileLoad()
     }
 
     fun retryProfileLoad() {
@@ -2013,10 +2350,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun refreshTelemetryUiStats() {
         val consents = _privacyConsents.value
-        _telemetryBufferedCount.value = telemetryCollector.bufferedCount()
-        _telemetrySentBatches.value = telemetryCollector.sentBatchesCount()
-        _telemetryTotalSent.value = telemetryCollector.totalSentEvents()
-        _telemetryBatchPreview.value = telemetryCollector.previewPendingBatchJson(consents)
+        viewModelScope.launch(Dispatchers.IO) {
+            val snap = telemetryCollector.statsSnapshot(consents)
+            _telemetryBufferedCount.value = snap.buffered
+            _telemetrySentBatches.value = snap.sentBatches
+            _telemetryTotalSent.value = snap.totalSent
+            _telemetryBatchPreview.value = snap.previewJson
+        }
     }
 
     fun setTelemetryManifestUrl(raw: String) {
@@ -2155,6 +2495,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
         _learnedNetworksCount.value = knowledgeStore.count(remember, nowMs)
             .coerceAtLeast(if (remember) profileRepo.listLearnedNetworkStrategies().size else 0)
+        _learnedNetworks.value = learnedNetworkEntries()
         pushToast(title = appStr(R.string.v2_action_forget), detail = networkKey, tone = ToastTone.OK)
     }
 
@@ -2188,6 +2529,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             unlockEasterEgg("logo_5x", "BootFI Liberty: 5× logo")
         } else {
             _logoTapCount.value = next
+            if (next >= 3) {
+                pushToast(title = "BootFI ($next/5)", detail = "Tap ${5 - next} more times…", tone = ToastTone.NEUTRAL, durationMs = 1500L)
+            }
         }
     }
 
@@ -2344,6 +2688,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
         _privacyConsents.value = updated
         _autoCheckUpdates.value = false
+        _learnedNetworks.value = emptyList()
+        _qualityHistory.value = emptyList()
+        refreshTelemetryUiStats()
         controller.syncStrategyControlMode()
         controller.reloadPolicy()
         pushToast(appStr(R.string.privacy_revoked_all_toast), tone = ToastTone.OK)
@@ -3426,6 +3773,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         profileRepo.clearLearnedNetworkStrategies()
         knowledgeStore.clearAll()
         _learnedNetworksCount.value = 0
+        _learnedNetworks.value = emptyList()
         controller.syncStrategyControlMode()
         pushToast(title = appStr(R.string.net_learned_cleared), tone = ToastTone.OK)
     }
@@ -3641,9 +3989,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private suspend fun launchCachedApkInstall(ctx: Context, file: File, sha256Hex: String) {
         val launchResult = withContext(Dispatchers.Main) {
-            runCatching {
+            try {
                 GitHubUpdater.launchApkInstallOrPermissionWithResult(ctx, file)
-            }.getOrDefault(InstallLaunchResult.INCOMPATIBLE_APK)
+            } catch (ce: kotlinx.coroutines.CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+                InstallLaunchResult.LAUNCH_FAILED
+            }
         }
         when (launchResult) {
             InstallLaunchResult.LAUNCHED_INSTALLER -> {
@@ -3662,6 +4014,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         title = appStr(R.string.adv_update_verified),
                         detail = appStr(R.string.upd_perm_resume_hint),
                         tone = ToastTone.WARN,
+                    )
+                }
+            }
+            InstallLaunchResult.LAUNCH_FAILED -> {
+                _updateStatus.value = UpdateStatus.FAILED
+                _updateStatusMsg.value = "INSTALL_LAUNCH_FAILED"
+                withContext(Dispatchers.Main) {
+                    pushToast(
+                        title = appStr(R.string.upd_status_failed),
+                        detail = "INSTALL_LAUNCH_FAILED",
+                        tone = ToastTone.ERR,
                     )
                 }
             }
@@ -4064,6 +4427,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         sniOverride: String? = null,
         desyncMode: TcpDesyncMode = TcpDesyncMode.AUTO,
         allowIpv6: Boolean = false,
+        backupUrls: List<String>? = null,
     ) {
         val id = existingId ?: ("wss_" + UUID.randomUUID().toString().take(8))
         val existing = _profile.value.nodes.firstOrNull { it.id == id }
@@ -4075,7 +4439,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             priority = existing?.priority ?: 15,
             kind = NodeKind.WssRelay(
                 url = url.trim(),
-                backupUrls = existingRelay?.backupUrls.orEmpty(),
+                backupUrls = (backupUrls ?: existingRelay?.backupUrls.orEmpty()).map { it.trim() }.filter { it.isNotEmpty() },
                 sniOverride = sniOverride?.trim()?.takeIf { it.isNotEmpty() },
                 authTokenRef = if (clearToken) null else existingRelay?.authTokenRef,
                 desyncMode = desyncMode,
@@ -4098,16 +4462,29 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    private fun isPrivateIpv4Literal(raw: String): Boolean {
+        val parts = raw.split('.')
+        if (parts.size != 4) return false
+        val octets = parts.map { it.toIntOrNull() ?: return false }
+        if (octets.any { it !in 0..255 }) return false
+        val a = octets[0]
+        val b = octets[1]
+        return a == 10 || a == 127 || (a == 192 && b == 168) || (a == 172 && b in 16..31) || (a == 169 && b == 254)
+    }
+
+    private fun isPrivateIpv6Literal(raw: String): Boolean {
+        val s = raw.removePrefix("[").removeSuffix("]").lowercase()
+        return s == "::1" || s.startsWith("fc") || s.startsWith("fd") || s.startsWith("fe80:")
+    }
+
     fun previewDomainRoute(domain: String, packageName: String? = null) {
         val cleanDomain = domain.trim().lowercase()
         if (cleanDomain.isEmpty()) {
             _domainPreview.value = RoutePreviewState.Idle
             return
         }
-        when (cleanDomain) {
-            "arpanet.1969" -> unlockEasterEgg("dryrun_secret", "ARPANET 1969: UCLA -> SRI 'LO'")
-            "santa.northpole" -> unlockEasterEgg("dryrun_secret", "Santa North Pole Express · Direct")
-            "0x100" -> unlockEasterEgg("dryrun_secret", "0x100 Programmer Day · 256 bytes OK")
+        SecretEasterEggDomains[cleanDomain]?.let { msg ->
+            unlockEasterEgg("secret_domain", msg)
         }
         val svc = BootfiVpnService.globalState.value
         val capturedProfile = _profile.value
@@ -4118,6 +4495,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             } else {
                 PreviewOwnerKindDto.KnownApp(packageName = packageName, installed = true)
             }
+            val dest = when {
+                isPrivateIpv4Literal(cleanDomain) -> PreviewDestinationKindDto.LAN_V4
+                isPrivateIpv6Literal(cleanDomain) -> PreviewDestinationKindDto.LAN_V6
+                else -> PreviewDestinationKindDto.PUBLIC_V4
+            }
             val result = RoutePreviewEvaluator.preview(
                 bridge = NativeRoutePreviewBridge,
                 sessionId = null,
@@ -4127,7 +4509,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 networkState = netState,
                 owner = owner,
                 protocol = "tcp",
-                destination = PreviewDestinationKindDto.PUBLIC_V4,
+                destination = dest,
                 domain = cleanDomain,
             )
             _domainPreview.value = result

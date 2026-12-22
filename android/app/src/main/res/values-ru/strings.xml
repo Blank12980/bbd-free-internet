@@ -907,7 +907,7 @@
     <string name="v2_autotune_center_short">Центр</string>
     <string name="v2_autotune_rate_label">Оценка:</string>
     <string name="v2_autotune_bg_label">Фоновые проверки</string>
-    <string name="v2_autotune_start_fmt">Запустить подбор (%1$s)</string>
+    <string name="v2_autotune_start_fmt">Запустить %1$s (%2$s)</string>
     <string name="v2_autotune_overlay_title">Применённые изменения overlay</string>
     <string name="v2_autotune_ucb_title">Ранжирование UCB1</string>
     <string name="v2_autotune_networks_title">Изученные сети</string>
@@ -934,7 +934,7 @@
     <string name="v2_cal_active_now">АКТИВНА</string>
     <string name="v2_cal_by_date">По дате</string>
     <string name="v2_cal_fact_of_day">Факт дня</string>
-    <string name="v2_cal_next_event_fmt">Ближайшее: %1$s (%2$s, через %3$d дн.)</string>
+    <string name="v2_cal_next_event_fmt">Ближайшая дата: %1$s (через %2$d дн.)</string>
     <string name="v2_cal_history_title">Интернет, компьютеры и Open Source</string>
     <string name="v2_eggs_title_fmt">Пасхалки (%1$d/%2$d)</string>
     <string name="v2_eggs_fireworks_btn">Салют!</string>
@@ -971,7 +971,7 @@
     <string name="v2_tel_record_btn">Записать сэмпл</string>
     <string name="v2_tel_send_btn">Отправить батч</string>
     <string name="v2_quick_tune">Подбор</string>
-    <string name="v2_quick_add">+ Worker / Прокси</string>
+    <string name="v2_quick_add">Worker / Прокси</string>
     <string name="v2_quick_nodes">Узлы</string>
     <string name="v2_quick_apps">Приложения</string>
     <string name="v2_traffic_flow_title">Поток трафика</string>
@@ -993,5 +993,21 @@
     <string name="v2_appearance_open_calendar">Календарь</string>
     <string name="v2_appearance_monet_surfaces">Поверхности Material 3 Monet</string>
     <string name="v2_dev_motion_density">Плотность анимаций Canvas</string>
+    <string name="v2_cal_day_of_year_fmt">%1$s (день %2$d)</string>
+    <string name="v2_cal_day_256">256-й день</string>
+    <string name="v2_egg_logo_title">5× тап по логотипу BootFI</string>
+    <string name="v2_egg_dev_title">7× тап по версии (Dev)</string>
+    <string name="v2_egg_dev_hint">Обновления</string>
+    <string name="v2_egg_domain_title">Секретный домен в Dry-Run</string>
+    <string name="v2_egg_fireworks_title">Праздничный салют</string>
+    <string name="v2_egg_fireworks_hint">Нажмите кнопку фейерверка выше</string>
+    <string name="v2_notif_mark_all_read">Прочитать все</string>
+    <string name="v2_notif_toast_ok_undo">Успех + Undo</string>
+    <string name="v2_notif_scenarios_title">Сценарии ошибок (%1$d)</string>
+    <string name="v2_dns_label_system">Системный туннель</string>
+    <string name="v2_dns_label_doh">DoH (HTTPS)</string>
+    <string name="v2_dns_label_dot">DoT (TLS)</string>
+    <string name="v2_dns_label_plain">Открытый UDP</string>
+    <string name="v2_dns_label_tunnel">DNS-туннель</string>
     <string name="v2_privacy_tel_source_fmt">Источник адреса: %1$s</string>
 </resources>

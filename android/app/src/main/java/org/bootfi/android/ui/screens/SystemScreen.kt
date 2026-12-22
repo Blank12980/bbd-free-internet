@@ -8,6 +8,7 @@ import android.net.Uri
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -40,6 +41,7 @@ import androidx.compose.material.icons.outlined.Check
 import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.Description
 import androidx.compose.material.icons.outlined.Download
+import androidx.compose.material.icons.outlined.KeyboardArrowDown
 import androidx.compose.material.icons.outlined.Language
 import androidx.compose.material.icons.outlined.Lock
 import androidx.compose.material.icons.outlined.MonitorHeart
@@ -64,12 +66,14 @@ import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalConfiguration
@@ -92,6 +96,7 @@ import org.bootfi.android.data.formatBytesHuman
 import org.bootfi.android.model.AvailabilityDiagMode
 import org.bootfi.android.model.AvailabilityDiagReportDto
 import org.bootfi.android.model.DiagnosticExportState
+import org.bootfi.android.model.DnsConfig
 import org.bootfi.android.model.DiagnosticReportLevel
 import org.bootfi.android.model.EngineEventDto
 import org.bootfi.android.model.HistoryRetentionPolicy
@@ -106,6 +111,9 @@ import org.bootfi.android.model.TcpDesyncMode
 import org.bootfi.android.ui.DevUiSettings
 import org.bootfi.android.ui.MainUiState
 import org.bootfi.android.ui.RollbackAttemptResult
+import org.bootfi.android.ui.components.BootfiCard
+import org.bootfi.android.ui.components.BootfiCompactCard
+import org.bootfi.android.ui.components.BootfiElevatedCard
 import org.bootfi.android.ui.components.BootfiLogo
 import org.bootfi.android.ui.components.DiagnosticsSkeleton
 import org.bootfi.android.ui.components.DpiLabSection
@@ -117,6 +125,7 @@ import org.bootfi.android.ui.components.QuietChip
 import org.bootfi.android.ui.components.QuietEmptyState
 import org.bootfi.android.ui.components.QuietRow
 import org.bootfi.android.ui.components.QuietSectionHeader
+import org.bootfi.android.ui.components.QuietSegmentedRow
 import org.bootfi.android.ui.components.QuietSpinner
 import org.bootfi.android.ui.components.QuietSwitchRow
 import org.bootfi.android.ui.components.SemanticTone
@@ -124,6 +133,8 @@ import org.bootfi.android.ui.components.SkeletonBlock
 import org.bootfi.android.ui.components.StatusDot
 import org.bootfi.android.ui.components.ToastTone
 import org.bootfi.android.ui.components.UpdateShaMatrixCanvas
+import org.bootfi.android.ui.components.isRussianLocale
+import org.bootfi.android.ui.components.safeStartActivity
 import org.bootfi.android.ui.theme.BootfiContrastSolver
 import org.bootfi.android.ui.theme.BootfiMonoStyle
 import org.bootfi.android.ui.theme.BootfiThemeMode
@@ -133,7 +144,7 @@ import java.util.Date
 
 enum class SystemDestination { HUB, NET, DIAGNOSTICS, PROFILES, PRIVACY, UPDATES, DEV }
 
-private enum class EventFilter { ALL, BLOCKED }
+private enum class EventFilter { ALL, TUNNEL, BYPASS, DNS, BLOCKED }
 
 private enum class HistoryCategoryFilter { ALL, NETWORK, POLICY, PROBES }
 
@@ -223,6 +234,9 @@ fun SystemScreen(
     onClearTelemetryQueue: () -> Unit = {},
     onRefreshRecentReleases: () -> Unit = {},
     onOpenDpiLab: () -> Unit = {},
+    onOpenCfWorkerWizard: () -> Unit = {},
+    onOpenTelegramCfWizard: () -> Unit = {},
+    onEnsureAppsLoaded: () -> Unit = {},
 ) {
     val colors = LocalBootfiColors.current
     var showLanguageDialog by remember { mutableStateOf(false) }
@@ -294,6 +308,8 @@ fun SystemScreen(
                 onRecordDpiLabSample = onRecordDpiLabSample,
                 onFlushTelemetryNow = onFlushTelemetryNow,
                 onClearTelemetryQueue = onClearTelemetryQueue,
+                onOpenCfWorkerWizard = onOpenCfWorkerWizard,
+                onOpenTelegramCfWizard = onOpenTelegramCfWizard,
             )
             SystemDestination.PROFILES -> ProfilesSubSection(
                 state = state,
@@ -373,6 +389,7 @@ fun SystemScreen(
                 onBuildDiagnosticsReport = onRefreshDiagnostics,
                 onPreviewRoute = onPreviewRoute,
                 onSetMotionDensity = onSetMotionDensity,
+                onEnsureAppsLoaded = onEnsureAppsLoaded,
             )
         }
     }
@@ -440,44 +457,14 @@ fun SystemScreen(
                     )
                 }
             } else {
-                Column(modifier = Modifier.fillMaxSize()) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clickable { onSelectDestination(SystemDestination.HUB) }
-                            .padding(horizontal = 14.dp, vertical = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    ) {
-                        Icon(
-                            imageVector = Icons.AutoMirrored.Outlined.ArrowBack,
-                            contentDescription = stringResource(R.string.settings_back),
-                            tint = colors.accentFg,
-                            modifier = Modifier.size(20.dp),
-                        )
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = stringResource(R.string.settings_back),
-                                style = MaterialTheme.typography.labelSmall,
-                                color = colors.accentFg,
-                            )
-                            Text(
-                                text = destinationTitle(activeDest),
-                                style = MaterialTheme.typography.titleMedium,
-                                color = colors.fg,
-                            )
-                        }
-                    }
-                    HorizontalDivider(thickness = colors.borderWidth, color = colors.border)
-                    Column(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .verticalScroll(rememberScrollState())
-                            .padding(horizontal = 18.dp, vertical = 16.dp),
-                        verticalArrangement = Arrangement.spacedBy(18.dp),
-                    ) {
-                        renderDetailContent(activeDest)
-                    }
+                Column(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .verticalScroll(rememberScrollState())
+                        .padding(horizontal = 18.dp, vertical = 16.dp),
+                    verticalArrangement = Arrangement.spacedBy(18.dp),
+                ) {
+                    renderDetailContent(activeDest)
                 }
             }
         }
@@ -524,8 +511,23 @@ private fun SettingsHubMenu(
         AppLanguage.EN -> stringResource(R.string.lang_en)
     }
 
-    QuietSectionHeader(title = stringResource(R.string.settings_cat_connectivity))
-    Column {
+    val isRussian = isRussianLocale()
+    val enabledBgCount = listOf(
+        state.privacyConsents.autoCheckUpdates,
+        state.privacyConsents.backgroundAutoTuneProbes,
+        state.privacyConsents.allowExternalCfProxyRelay,
+        state.privacyConsents.allowSignedWasmTransports,
+        state.privacyConsents.allowExternalProxyScrapers,
+        state.privacyConsents.allowDnsTunneling,
+        state.privacyConsents.allowUnifiedPushBootstrap,
+        state.privacyConsents.allowExternalUrnetworkSdk,
+        state.privacyConsents.allowAnonymousTelemetry,
+    ).count { it }
+
+    BootfiCard(
+        kicker = if (isRussian) "Настройки системы" else "System settings",
+        contentPadding = 10.dp,
+    ) {
         SettingsHubRow(
             icon = Icons.Outlined.Tune,
             title = stringResource(R.string.settings_hub_net_title),
@@ -549,7 +551,6 @@ private fun SettingsHubMenu(
             title = stringResource(R.string.settings_hub_profiles_title),
             subtitle = "${state.profile.name} · r${state.profile.revision}",
             selected = selectedDestination == SystemDestination.PROFILES,
-            showDivider = true,
             onClick = { onSelectDestination(SystemDestination.PROFILES) },
         )
         SettingsHubRow(
@@ -557,13 +558,8 @@ private fun SettingsHubMenu(
             title = stringResource(R.string.v2_hub_notif_calendar),
             subtitle = stringResource(R.string.v2_hub_notif_calendar_sub),
             selected = false,
-            showDivider = false,
             onClick = onOpenNotificationsCalendar,
         )
-    }
-
-    QuietSectionHeader(title = stringResource(R.string.settings_cat_interface), showTopDivider = true)
-    Column {
         SettingsHubRow(
             icon = Icons.Outlined.Palette,
             title = stringResource(R.string.appearance_title),
@@ -577,30 +573,13 @@ private fun SettingsHubMenu(
             title = stringResource(R.string.settings_language_title),
             subtitle = langSummary,
             selected = false,
-            showDivider = false,
             onClick = onOpenLanguage,
         )
-    }
-
-    QuietSectionHeader(title = stringResource(R.string.settings_cat_app), showTopDivider = true)
-    val enabledBgCount = listOf(
-        state.privacyConsents.autoCheckUpdates,
-        state.privacyConsents.backgroundAutoTuneProbes,
-        state.privacyConsents.allowExternalCfProxyRelay,
-        state.privacyConsents.allowSignedWasmTransports,
-        state.privacyConsents.allowExternalProxyScrapers,
-        state.privacyConsents.allowDnsTunneling,
-        state.privacyConsents.allowUnifiedPushBootstrap,
-        state.privacyConsents.allowExternalUrnetworkSdk,
-        state.privacyConsents.allowAnonymousTelemetry,
-    ).count { it }
-    Column {
         SettingsHubRow(
             icon = Icons.Outlined.Lock,
             title = stringResource(R.string.settings_hub_privacy_title),
             subtitle = stringResource(R.string.settings_hub_privacy_sub_fmt, enabledBgCount),
             selected = selectedDestination == SystemDestination.PRIVACY,
-            showDivider = true,
             onClick = { onSelectDestination(SystemDestination.PRIVACY) },
         )
         SettingsHubRow(
@@ -641,7 +620,7 @@ private fun SettingsHubRow(
         modifier = Modifier
             .fillMaxWidth()
             .heightIn(min = 58.dp)
-            .clip(RoundedCornerShape(8.dp))
+            .clip(RoundedCornerShape(10.dp))
             .background(if (selected) colors.accentSoft else Color.Transparent)
             .clickable(onClick = onClick)
             .padding(horizontal = 8.dp, vertical = 10.dp),
@@ -651,8 +630,8 @@ private fun SettingsHubRow(
         Icon(
             imageVector = icon,
             contentDescription = null,
-            tint = if (selected) colors.accentFg else colors.fgMuted,
-            modifier = Modifier.size(22.dp),
+            tint = colors.accentFg,
+            modifier = Modifier.size(20.dp),
         )
         Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
             Text(
@@ -827,13 +806,15 @@ private fun LogSubSection(
     }
 
     val diag = state.service.diagnostics
-    LogWaterfallCanvas(
-        eventCount = diag.recentEvents.size + state.qualityHistory.size,
-        blockedCount = diag.blockedFlows.toInt(),
-        reducedMotion = state.dev.reducedMotion,
-        slowMotion = state.dev.slowMotion,
-        modifier = Modifier.fillMaxWidth().height(108.dp),
-    )
+    BootfiCard(title = if (isRussianLocale()) "Активность журнала" else "Log Activity", contentPadding = 12.dp) {
+        LogWaterfallCanvas(
+            eventCount = diag.recentEvents.size + state.qualityHistory.size,
+            blockedCount = diag.blockedFlows.toInt(),
+            reducedMotion = state.dev.reducedMotion,
+            slowMotion = state.dev.slowMotion,
+            modifier = Modifier.fillMaxWidth().height(128.dp),
+        )
+    }
     AvailabilityDiagnosticsCard(
         runningMode = state.availabilityDiagRunning,
         report = state.availabilityDiagReport,
@@ -870,30 +851,21 @@ private fun LogSubSection(
     }
 
     QuietSectionHeader(title = stringResource(R.string.diag_report_title), showTopDivider = true)
-    FlowRow(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.spacedBy(6.dp),
-        verticalArrangement = Arrangement.spacedBy(6.dp),
-    ) {
-        QuietChip(
-            label = stringResource(R.string.diag_level_minimal),
-            selected = state.selectedDiagLevel == DiagnosticReportLevel.MINIMAL,
-        ) {
-            onSelectDiagnosticLevel(DiagnosticReportLevel.MINIMAL)
-        }
-        QuietChip(
-            label = stringResource(R.string.diag_level_standard),
-            selected = state.selectedDiagLevel == DiagnosticReportLevel.STANDARD,
-        ) {
-            onSelectDiagnosticLevel(DiagnosticReportLevel.STANDARD)
-        }
-        QuietChip(
-            label = stringResource(R.string.diag_level_extended),
-            selected = state.selectedDiagLevel == DiagnosticReportLevel.EXTENDED,
-        ) {
-            showExtendedConfirm = true
-        }
-    }
+    QuietSegmentedRow(
+        items = listOf(
+            DiagnosticReportLevel.MINIMAL to stringResource(R.string.diag_level_minimal),
+            DiagnosticReportLevel.STANDARD to stringResource(R.string.diag_level_standard),
+            DiagnosticReportLevel.EXTENDED to stringResource(R.string.diag_level_extended),
+        ),
+        selected = state.selectedDiagLevel,
+        onSelect = { lvl ->
+            if (lvl == DiagnosticReportLevel.EXTENDED) {
+                showExtendedConfirm = true
+            } else {
+                onSelectDiagnosticLevel(lvl)
+            }
+        },
+    )
 
     val exportState = state.diagnosticExport
     val isBuilding = exportState is DiagnosticExportState.Building
@@ -1044,7 +1016,7 @@ private fun LogSubSection(
                             putExtra(Intent.EXTRA_SUBJECT, "BootFI Diagnostics")
                             putExtra(Intent.EXTRA_TEXT, art.contentJson)
                         }
-                        context.startActivity(Intent.createChooser(send, context.getString(R.string.action_share)))
+                        safeStartActivity(context, Intent.createChooser(send, context.getString(R.string.action_share)))
                     },
                     shape = RoundedCornerShape(999.dp),
                     border = BorderStroke(colors.borderWidth, colors.borderStrong),
@@ -1071,44 +1043,60 @@ private fun LogSubSection(
         }
     }
 
-    QuietSectionHeader(
-        title = stringResource(R.string.diag_events_title),
-        showTopDivider = true,
-        trailing = {
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                QuietChip(stringResource(R.string.diag_filter_all), eventFilter == EventFilter.ALL) { eventFilter = EventFilter.ALL }
-                QuietChip(stringResource(R.string.diag_filter_blocked), eventFilter == EventFilter.BLOCKED) { eventFilter = EventFilter.BLOCKED }
+    val timeFmt = remember { DateFormat.getTimeInstance(DateFormat.SHORT) }
+    val isRuLog = isRussianLocale()
+    val filteredEvents = remember(state.service.recentEvents, eventFilter) {
+        state.service.recentEvents.filter { ev ->
+            val t = ev.eventType.lowercase()
+            val r = ev.reason.orEmpty().lowercase()
+            when (eventFilter) {
+                EventFilter.ALL -> true
+                EventFilter.TUNNEL -> t.contains("tunnel") || t.contains("proxy") || t.contains("node") || r.contains("tunnel")
+                EventFilter.BYPASS -> t.contains("desync") || t.contains("bypass") || t.contains("dpi") || r.contains("desync")
+                EventFilter.DNS -> t.contains("dns") || r.contains("dns")
+                EventFilter.BLOCKED -> ev.isBlockAction
             }
-        },
-    )
+        }
+    }
+    val visibleEvents = remember(filteredEvents) { filteredEvents.take(25) }
+    val visibleEventJsons = remember(state.service.recentEventJsons, eventFilter) {
+        if (eventFilter == EventFilter.ALL) state.service.recentEventJsons.take(20) else emptyList()
+    }
 
-    val filteredEvents = state.service.recentEvents.filter { eventFilter == EventFilter.ALL || it.isBlockAction }
-    if (filteredEvents.isEmpty() && state.service.recentEventJsons.isEmpty()) {
-        QuietEmptyState(
-            icon = Icons.Outlined.BugReport,
-            title = stringResource(R.string.diag_events_empty),
-            body = stringResource(R.string.diag_events_empty_filter),
-            actionLabel = if (eventFilter != EventFilter.ALL) stringResource(R.string.action_reset_filters) else null,
-            onAction = if (eventFilter != EventFilter.ALL) ({ eventFilter = EventFilter.ALL }) else null,
-        )
-    } else if (filteredEvents.isNotEmpty()) {
-        Column {
-            filteredEvents.take(25).forEachIndexed { idx, ev ->
+    BootfiCard(title = stringResource(R.string.diag_events_title)) {
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            QuietChip(stringResource(R.string.diag_filter_all), eventFilter == EventFilter.ALL) { eventFilter = EventFilter.ALL }
+            QuietChip(if (isRuLog) "Туннель" else "Tunnel", eventFilter == EventFilter.TUNNEL) { eventFilter = EventFilter.TUNNEL }
+            QuietChip(if (isRuLog) "Обход" else "Bypass", eventFilter == EventFilter.BYPASS) { eventFilter = EventFilter.BYPASS }
+            QuietChip("DNS", eventFilter == EventFilter.DNS) { eventFilter = EventFilter.DNS }
+            QuietChip(stringResource(R.string.diag_filter_blocked), eventFilter == EventFilter.BLOCKED) { eventFilter = EventFilter.BLOCKED }
+        }
+        if (visibleEvents.isEmpty() && visibleEventJsons.isEmpty()) {
+            QuietEmptyState(
+                icon = Icons.Outlined.BugReport,
+                title = stringResource(R.string.diag_events_empty),
+                body = stringResource(R.string.diag_events_empty_filter),
+                actionLabel = if (eventFilter != EventFilter.ALL) stringResource(R.string.action_reset_filters) else null,
+                onAction = if (eventFilter != EventFilter.ALL) ({ eventFilter = EventFilter.ALL }) else null,
+            )
+        } else if (visibleEvents.isNotEmpty()) {
+            visibleEvents.forEachIndexed { idx, ev ->
                 QuietRow(
-                    title = formatEventHuman(ev),
+                    title = formatEventHuman(ev, timeFmt),
                     subtitle = ev.eventType,
                     monoSubtitle = true,
-                    showDivider = idx < filteredEvents.take(25).lastIndex,
+                    showDivider = idx < visibleEvents.lastIndex,
                     trailing = { StatusDot(tone = if (ev.isBlockAction) SemanticTone.BLOCKED else SemanticTone.NEUTRAL) },
                 )
             }
-        }
-    } else {
-        Column {
-            state.service.recentEventJsons.take(20).forEachIndexed { idx, ev ->
+        } else {
+            visibleEventJsons.forEachIndexed { idx, ev ->
                 QuietRow(
                     title = ev,
-                    showDivider = idx < state.service.recentEventJsons.take(20).lastIndex,
+                    showDivider = idx < visibleEventJsons.lastIndex,
                 )
             }
         }
@@ -1145,17 +1133,19 @@ private fun LogSubSection(
         )
     }
 
-    val filteredHistory = state.qualityHistory.filter { entry ->
-        when (historyFilter) {
-            HistoryCategoryFilter.ALL -> true
-            HistoryCategoryFilter.NETWORK -> entry.category == QualityEventCategory.NETWORK
-            HistoryCategoryFilter.POLICY -> entry.category == QualityEventCategory.POLICY || entry.category == QualityEventCategory.OVERRIDE
-            HistoryCategoryFilter.PROBES -> entry.category == QualityEventCategory.PROBES
+    val filteredHistory = remember(state.qualityHistory, historyFilter) {
+        state.qualityHistory.filter { entry ->
+            when (historyFilter) {
+                HistoryCategoryFilter.ALL -> true
+                HistoryCategoryFilter.NETWORK -> entry.category == QualityEventCategory.NETWORK
+                HistoryCategoryFilter.POLICY -> entry.category == QualityEventCategory.POLICY || entry.category == QualityEventCategory.OVERRIDE
+                HistoryCategoryFilter.PROBES -> entry.category == QualityEventCategory.PROBES
+            }
         }
     }
-    QuietSectionHeader(
+    val visibleHistory = remember(filteredHistory) { filteredHistory.take(25) }
+    BootfiCard(
         title = "${stringResource(R.string.history_section_title)} · ${pluralStringResource(R.plurals.history_entries_plurals, filteredHistory.size, filteredHistory.size)}",
-        showTopDivider = true,
         trailing = {
             if (state.qualityHistory.isNotEmpty()) {
                 TextButton(onClick = { showClearHistoryDialog = true }) {
@@ -1163,39 +1153,38 @@ private fun LogSubSection(
                 }
             }
         },
-    )
-    FlowRow(
-        horizontalArrangement = Arrangement.spacedBy(6.dp),
-        verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
-        QuietChip(stringResource(R.string.history_filter_all), historyFilter == HistoryCategoryFilter.ALL) {
-            historyFilter = HistoryCategoryFilter.ALL
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            QuietChip(stringResource(R.string.history_filter_all), historyFilter == HistoryCategoryFilter.ALL) {
+                historyFilter = HistoryCategoryFilter.ALL
+            }
+            QuietChip(stringResource(R.string.history_filter_network), historyFilter == HistoryCategoryFilter.NETWORK) {
+                historyFilter = HistoryCategoryFilter.NETWORK
+            }
+            QuietChip(stringResource(R.string.history_filter_policy), historyFilter == HistoryCategoryFilter.POLICY) {
+                historyFilter = HistoryCategoryFilter.POLICY
+            }
+            QuietChip(stringResource(R.string.history_filter_probes), historyFilter == HistoryCategoryFilter.PROBES) {
+                historyFilter = HistoryCategoryFilter.PROBES
+            }
         }
-        QuietChip(stringResource(R.string.history_filter_network), historyFilter == HistoryCategoryFilter.NETWORK) {
-            historyFilter = HistoryCategoryFilter.NETWORK
-        }
-        QuietChip(stringResource(R.string.history_filter_policy), historyFilter == HistoryCategoryFilter.POLICY) {
-            historyFilter = HistoryCategoryFilter.POLICY
-        }
-        QuietChip(stringResource(R.string.history_filter_probes), historyFilter == HistoryCategoryFilter.PROBES) {
-            historyFilter = HistoryCategoryFilter.PROBES
-        }
-    }
-    if (filteredHistory.isEmpty()) {
-        Text(
-            text = stringResource(R.string.history_empty),
-            style = MaterialTheme.typography.bodySmall,
-            color = colors.fgMuted,
-        )
-    } else {
-        Column {
-            filteredHistory.take(25).forEachIndexed { idx, entry ->
-                val timeStr = DateFormat.getTimeInstance(DateFormat.SHORT).format(Date(entry.timestampMs))
+        if (visibleHistory.isEmpty()) {
+            Text(
+                text = stringResource(R.string.history_empty),
+                style = MaterialTheme.typography.bodySmall,
+                color = colors.fgMuted,
+            )
+        } else {
+            visibleHistory.forEachIndexed { idx, entry ->
+                val timeStr = timeFmt.format(Date(entry.timestampMs))
                 QuietRow(
                     title = "$timeStr · ${entry.category.name.lowercase()} · ${entry.outcome}",
                     subtitle = entry.reasonCode ?: entry.detailKey,
                     monoSubtitle = true,
-                    showDivider = idx < filteredHistory.take(25).lastIndex,
+                    showDivider = idx < visibleHistory.lastIndex,
                 )
             }
         }
@@ -1226,6 +1215,8 @@ private fun NetworkSubSection(
     onRecordDpiLabSample: (String, String, Int, Int, Double, Double, Int) -> Unit = { _, _, _, _, _, _, _ -> },
     onFlushTelemetryNow: () -> Unit = {},
     onClearTelemetryQueue: () -> Unit = {},
+    onOpenCfWorkerWizard: () -> Unit = {},
+    onOpenTelegramCfWizard: () -> Unit = {},
 ) {
     val colors = LocalBootfiColors.current
     val context = LocalContext.current
@@ -1319,7 +1310,58 @@ private fun NetworkSubSection(
         else -> stringResource(R.string.net_transport_other)
     }
 
-    QuietSectionHeader(title = stringResource(R.string.net_strategy_section))
+    val isRuNet = isRussianLocale()
+    // Always render DPI_LAB at the top of NetworkSubSection in BOTH Autonomous and Manual modes!
+    DpiLabSection(
+        state = state,
+        currentDesyncMode = desyncMode,
+        splitPos = tcpSplitText.toIntOrNull()?.coerceIn(1, 32) ?: 2,
+        splitDelayMs = splitDelayText.toIntOrNull()?.coerceIn(0, 50) ?: 0,
+        fakeTtl = fakeTtlText.toIntOrNull()?.coerceIn(1, 12) ?: 6,
+        udpDecoyCount = udpDecoyText.toIntOrNull()?.coerceIn(0, 8) ?: 1,
+        udpPadding = udplenText.toIntOrNull()?.coerceIn(0, 128) ?: 0,
+        onSelectDesyncMode = { newMode ->
+            desyncMode = newMode
+            onUpdateLocalCompat(compatEnabled, compat.copy(desyncMode = newMode))
+        },
+        onUpdateMutator = { newSplit, newTtl ->
+            tcpSplitText = newSplit.toString()
+            fakeTtlText = newTtl.toString()
+            onUpdateLocalCompat(
+                compatEnabled,
+                compat.copy(tcpSplitPos = newSplit, fakeTtl = newTtl),
+            )
+        },
+        onUpdateFullMutator = { newSplit, newDelay, newTtl, newDecoys, newPad ->
+            tcpSplitText = newSplit.toString()
+            splitDelayText = newDelay.toString()
+            fakeTtlText = newTtl.toString()
+            udpDecoyText = newDecoys.toString()
+            udplenText = newPad.toString()
+            onUpdateLocalCompat(
+                compatEnabled,
+                compat.copy(
+                    tcpSplitPos = newSplit,
+                    splitDelayMs = newDelay,
+                    fakeTtl = newTtl,
+                    udpDecoyCount = newDecoys,
+                    udplenPadding = newPad,
+                ),
+            )
+        },
+        onOpenAutoTuneCenter = onOpenAutoTuneCenter,
+        onToggleTelemetryConsent = onSetAllowAnonymousTelemetry,
+        onSetTelemetryManifestUrl = onSetTelemetryManifestUrl,
+        onRefreshTelemetryManifest = onRefreshTelemetryManifest,
+        onSetTelemetryCustomUrl = onSetTelemetryEndpointUrl,
+        onRecordTelemetrySample = onRecordDpiLabSample,
+        onFlushTelemetryNow = onFlushTelemetryNow,
+        onClearTelemetryQueue = onClearTelemetryQueue,
+        onOpenCfWorkerWizard = onOpenCfWorkerWizard,
+        onOpenTelegramCfWizard = onOpenTelegramCfWizard,
+    )
+
+    QuietSectionHeader(title = stringResource(R.string.net_strategy_section), showTopDivider = true)
     QuietSwitchRow(
         title = stringResource(R.string.net_strategy_auto_switch),
         subtitle = stringResource(R.string.net_strategy_auto_sub),
@@ -1452,6 +1494,17 @@ private fun NetworkSubSection(
         style = MaterialTheme.typography.bodySmall,
         color = colors.fgMuted,
     )
+    OutlinedButton(
+        onClick = onOpenCfWorkerWizard,
+        shape = RoundedCornerShape(999.dp),
+        border = BorderStroke(colors.borderWidth, colors.accentBorder),
+        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+    ) {
+        Text(
+            text = if (isRuNet) "Мастер Telegram CF Worker (3 шага)" else "Telegram CF Worker Wizard (3 steps)",
+            color = colors.accentFg,
+        )
+    }
     OutlinedTextField(
         value = telegramRelayUrlText,
         onValueChange = { telegramRelayUrlText = it },
@@ -1776,31 +1829,6 @@ private fun NetworkSubSection(
         ) {
             Text(stringResource(R.string.action_save))
         }
-
-        HorizontalDivider(thickness = colors.borderWidth, color = colors.border)
-
-        DpiLabSection(
-            state = state,
-            currentDesyncMode = desyncMode,
-            splitPos = tcpSplitText.toIntOrNull()?.coerceIn(1, 32) ?: 2,
-            fakeTtl = fakeTtlText.toIntOrNull()?.coerceIn(1, 12) ?: 6,
-            onSelectDesyncMode = { newMode ->
-                desyncMode = newMode
-                onUpdateLocalCompat(compatEnabled, compat.copy(desyncMode = newMode))
-            },
-            onUpdateMutator = { newSplit, newTtl ->
-                tcpSplitText = newSplit.toString()
-                fakeTtlText = newTtl.toString()
-            },
-            onOpenAutoTuneCenter = onOpenAutoTuneCenter,
-            onToggleTelemetryConsent = onSetAllowAnonymousTelemetry,
-            onSetTelemetryManifestUrl = onSetTelemetryManifestUrl,
-            onRefreshTelemetryManifest = onRefreshTelemetryManifest,
-            onSetTelemetryCustomUrl = onSetTelemetryEndpointUrl,
-            onRecordTelemetrySample = onRecordDpiLabSample,
-            onFlushTelemetryNow = onFlushTelemetryNow,
-            onClearTelemetryQueue = onClearTelemetryQueue,
-        )
     }
 }
 
@@ -1869,14 +1897,14 @@ private fun ProfilesSubSection(
         }
     }
 
-    val isRussian = LocalConfiguration.current.locales[0].language.equals("ru", ignoreCase = true)
+    val isRussian = isRussianLocale()
     QuietSectionHeader(title = stringResource(R.string.presets_builtin_title))
     Text(
         text = stringResource(R.string.presets_builtin_note),
         style = MaterialTheme.typography.bodyMedium,
         color = colors.fgMuted,
     )
-    val builtinPresets = BootfiDefaultPresets.allPresets()
+    val builtinPresets = remember { BootfiDefaultPresets.allPresets() }
     Column {
         builtinPresets.forEachIndexed { idx, preset ->
             val isActivePreset = state.profile.profileId == preset.id
@@ -1912,9 +1940,15 @@ private fun ProfilesSubSection(
                 isSelected -> stringResource(R.string.profile_badge_selected)
                 else -> null
             }
+            val profDnsLabel = when (prof.dns) {
+                DnsConfig.SystemTunnel -> "SystemTunnel"
+                is DnsConfig.DoH -> "DoH"
+                is DnsConfig.DoT -> "DoT"
+                is DnsConfig.PlainUdp -> "PlainUdp"
+            }
             QuietRow(
                 title = prof.name,
-                subtitle = "r${prof.revision} · ${prof.killSwitch.name} · ${prof.dns::class.simpleName ?: "DNS"}",
+                subtitle = "r${prof.revision} · ${prof.killSwitch.name} · $profDnsLabel",
                 monoSubtitle = true,
                 showDivider = idx < state.savedProfiles.lastIndex,
                 trailing = {
@@ -2120,7 +2154,12 @@ private fun ProfilesSubSection(
             body = stringResource(
                 R.string.adv_import_diff,
                 preview.killSwitch.name,
-                preview.dns::class.simpleName ?: "DNS",
+                when (preview.dns) {
+                    DnsConfig.SystemTunnel -> "SystemTunnel"
+                    is DnsConfig.DoH -> "DoH"
+                    is DnsConfig.DoT -> "DoT"
+                    is DnsConfig.PlainUdp -> "PlainUdp"
+                },
                 preview.appRules.size,
             ),
             tone = if (valid) SemanticTone.PROTECTED else SemanticTone.BLOCKED,
@@ -2153,6 +2192,7 @@ private fun ProfilesSubSection(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun UpdatesSubSection(
     state: MainUiState,
@@ -2167,7 +2207,7 @@ private fun UpdatesSubSection(
 ) {
     val colors = LocalBootfiColors.current
     val context = LocalContext.current
-    val isRussian = LocalConfiguration.current.locales[0].language.equals("ru", ignoreCase = true)
+    val isRussian = isRussianLocale()
     var expandedTag by remember(state.recentReleases) {
         mutableStateOf(state.recentReleases.firstOrNull()?.tag)
     }
@@ -2195,19 +2235,39 @@ private fun UpdatesSubSection(
         UpdateStatus.NOT_CHECKED,
         -> SemanticTone.NEUTRAL
     }
-    val lastCheckText = state.privacyConsents.lastAutoUpdateCheckMs?.let {
-        DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT).format(Date(it))
+    val lastCheckText = remember(state.privacyConsents.lastAutoUpdateCheckMs) {
+        state.privacyConsents.lastAutoUpdateCheckMs?.let {
+            DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT).format(Date(it))
+        }
     } ?: stringResource(R.string.privacy_last_unknown)
 
-    QuietSectionHeader(title = stringResource(R.string.adv_updates_title))
-    UpdateShaMatrixCanvas(
-        progress = state.updateProgress?.fraction ?: if (state.updateCachedApkReady) 1f else 0.25f,
-        verified = state.updateCachedApkReady,
-        reducedMotion = state.dev.reducedMotion,
-        slowMotion = state.dev.slowMotion,
-        modifier = Modifier.fillMaxWidth().height(110.dp),
-    )
-    Column {
+    BootfiElevatedCard(radius = 24.dp, contentPadding = 16.dp) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = stringResource(R.string.adv_updates_title),
+                style = MaterialTheme.typography.titleMedium,
+                color = colors.fg,
+            )
+            InlineStatusTag(
+                text = if (state.dev.devModeEnabled) "DEV ON" else "${state.versionTapCount}/7",
+                tone = if (state.dev.devModeEnabled) SemanticTone.PROTECTED else SemanticTone.NEUTRAL,
+                mono = true,
+            )
+        }
+        UpdateShaMatrixCanvas(
+            progress = state.updateProgress?.fraction ?: if (state.updateCachedApkReady) 1f else 0f,
+            verified = state.updateCachedApkReady,
+            verifying = state.updateStatus == UpdateStatus.VERIFYING,
+            versionLabel = state.updateInfo?.latestTag ?: "v${BuildConfig.VERSION_NAME}",
+            shaHex = state.updateCachedSha256,
+            reducedMotion = state.dev.reducedMotion,
+            slowMotion = state.dev.slowMotion,
+            modifier = Modifier.fillMaxWidth().height(188.dp),
+        )
         QuietRow(
             title = stringResource(R.string.adv_current_version, BuildConfig.VERSION_NAME, BuildConfig.GITHUB_REPO),
             subtitle = stringResource(R.string.version_tap_hint),
@@ -2257,7 +2317,7 @@ private fun UpdatesSubSection(
         } else {
             val releaseUrl = state.updateInfo?.htmlUrl ?: "https://github.com/${BuildConfig.GITHUB_REPO}/releases"
             OutlinedButton(
-                onClick = { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(releaseUrl))) },
+                onClick = { safeStartActivity(context, Intent(Intent.ACTION_VIEW, Uri.parse(releaseUrl))) },
                 shape = RoundedCornerShape(999.dp),
                 border = BorderStroke(colors.borderWidth, colors.borderStrong),
                 modifier = Modifier.weight(1f).heightIn(min = 48.dp),
@@ -2387,7 +2447,22 @@ private fun UpdatesSubSection(
                                 showDot = false,
                             )
                         }
-                        Text(rel.date, style = BootfiMonoStyle, color = colors.fgMuted)
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            val chevronAngle by animateFloatAsState(
+                                targetValue = if (expanded) 180f else 0f,
+                                label = "release_chevron",
+                            )
+                            Text(rel.date, style = BootfiMonoStyle, color = colors.fgMuted)
+                            Icon(
+                                imageVector = Icons.Outlined.KeyboardArrowDown,
+                                contentDescription = null,
+                                tint = colors.fgMuted,
+                                modifier = Modifier.size(18.dp).rotate(chevronAngle),
+                            )
+                        }
                     }
                     if (expanded) {
                         rel.notes(isRussian).forEach { line ->
@@ -2403,94 +2478,139 @@ private fun UpdatesSubSection(
         }
     }
 
-    QuietSectionHeader(title = stringResource(R.string.v2_updates_author_title), showTopDivider = true)
-    Surface(
-        shape = RoundedCornerShape(12.dp),
-        color = colors.surface,
-        border = BorderStroke(colors.borderWidth, colors.border),
-        modifier = Modifier.fillMaxWidth(),
-    ) {
-        Column(
-            modifier = Modifier.padding(14.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
+    BootfiCard(title = stringResource(R.string.v2_updates_author_title)) {
+        // Author row (.author-card)
+        Surface(
+            shape = RoundedCornerShape(14.dp),
+            color = colors.surfaceContainer,
+            border = BorderStroke(colors.borderWidth, colors.border),
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(14.dp))
+                .clickable { safeStartActivity(context, Intent(Intent.ACTION_VIEW, Uri.parse(BootfiProjectInfo.AUTHOR_URL))) },
         ) {
             Row(
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
             ) {
-                BootfiLogo(size = 38.dp, tint = colors.fg)
+                Box(
+                    modifier = Modifier
+                        .size(40.dp)
+                        .clip(CircleShape)
+                        .background(colors.accentSoft)
+                        .border(colors.borderWidth, colors.accentBorder, CircleShape),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = BootfiProjectInfo.AUTHOR.take(1).uppercase(),
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Bold,
+                        color = colors.accentFg,
+                    )
+                }
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = "${BootfiProjectInfo.NAME} · ${BootfiProjectInfo.AUTHOR}",
+                        text = BootfiProjectInfo.AUTHOR,
                         style = MaterialTheme.typography.titleSmall,
                         fontWeight = FontWeight.SemiBold,
                         color = colors.fg,
                     )
                     Text(
-                        text = "${BootfiProjectInfo.REPO} · ${BootfiProjectInfo.LICENSE}",
+                        text = if (isRussian) "Автор и разработчик BootFI" else "Author & creator of BootFI",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = colors.fgMuted,
+                    )
+                }
+                Icon(Icons.AutoMirrored.Outlined.KeyboardArrowRight, contentDescription = null, tint = colors.fgMuted, modifier = Modifier.size(18.dp))
+            }
+        }
+        // GitHub Repo row (.author-card)
+        Surface(
+            shape = RoundedCornerShape(14.dp),
+            color = colors.surfaceContainer,
+            border = BorderStroke(colors.borderWidth, colors.border),
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(14.dp))
+                .clickable { safeStartActivity(context, Intent(Intent.ACTION_VIEW, Uri.parse(BootfiProjectInfo.REPO_URL))) },
+        ) {
+            Row(
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                BootfiLogo(size = 36.dp, tint = colors.accentFg)
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = BootfiProjectInfo.REPO,
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = colors.fg,
+                    )
+                    Text(
+                        text = "GitHub · ${BootfiProjectInfo.LICENSE}",
                         style = BootfiMonoStyle,
                         color = colors.fgMuted,
                     )
                 }
+                Icon(Icons.AutoMirrored.Outlined.KeyboardArrowRight, contentDescription = null, tint = colors.fgMuted, modifier = Modifier.size(18.dp))
             }
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+        }
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            InlineStatusTag("Rust Core", SemanticTone.DIRECT, mono = true, showDot = false)
+            InlineStatusTag("Kotlin", SemanticTone.PROTECTED, mono = true, showDot = false)
+            InlineStatusTag("Jetpack Compose", SemanticTone.CYAN, mono = true, showDot = false)
+            InlineStatusTag(BootfiProjectInfo.LICENSE, SemanticTone.NEUTRAL, mono = true, showDot = false)
+        }
+        Text(
+            text = stringResource(R.string.adv_about_guarantees),
+            style = MaterialTheme.typography.bodySmall,
+            color = colors.fgMuted,
+        )
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            OutlinedButton(
+                onClick = { safeStartActivity(context, Intent(Intent.ACTION_VIEW, Uri.parse(BootfiProjectInfo.REPO_URL))) },
+                shape = RoundedCornerShape(999.dp),
+                border = BorderStroke(colors.borderWidth, colors.accentBorder),
+                modifier = Modifier.weight(1f).heightIn(min = 44.dp),
             ) {
-                OutlinedButton(
-                    onClick = { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(BootfiProjectInfo.REPO_URL))) },
-                    shape = RoundedCornerShape(999.dp),
-                    border = BorderStroke(colors.borderWidth, colors.accentBorder),
-                    modifier = Modifier.weight(1f).heightIn(min = 44.dp),
-                ) {
-                    Text(stringResource(R.string.v2_updates_repo_btn), color = colors.accentFg)
-                }
-                OutlinedButton(
-                    onClick = { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(BootfiProjectInfo.RELEASES_URL))) },
-                    shape = RoundedCornerShape(999.dp),
-                    border = BorderStroke(colors.borderWidth, colors.borderStrong),
-                    modifier = Modifier.weight(1f).heightIn(min = 44.dp),
-                ) {
-                    Text(stringResource(R.string.v2_updates_releases_btn), color = colors.fg)
-                }
+                Text(stringResource(R.string.v2_updates_repo_btn), color = colors.accentFg)
+            }
+            OutlinedButton(
+                onClick = { safeStartActivity(context, Intent(Intent.ACTION_VIEW, Uri.parse(BootfiProjectInfo.RELEASES_URL))) },
+                shape = RoundedCornerShape(999.dp),
+                border = BorderStroke(colors.borderWidth, colors.borderStrong),
+                modifier = Modifier.weight(1f).heightIn(min = 44.dp),
+            ) {
+                Text(stringResource(R.string.v2_updates_releases_btn), color = colors.fg)
             }
         }
     }
 
-    QuietSectionHeader(title = stringResource(R.string.appearance_title), showTopDivider = true)
-    QuietRow(
-        title = stringResource(R.string.adv_appearance_row),
-        showDivider = false,
-        onClick = onOpenAppearance,
-        trailing = {
-            Icon(Icons.AutoMirrored.Outlined.KeyboardArrowRight, contentDescription = null, tint = colors.fgMuted, modifier = Modifier.size(16.dp))
-        },
-    )
-
-    QuietSectionHeader(title = stringResource(R.string.adv_about_title), showTopDivider = true)
-    Row(
-        modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(12.dp),
-    ) {
-        BootfiLogo(size = 34.dp, tint = colors.fg)
-        Text(
-            text = stringResource(R.string.adv_about_body),
-            style = MaterialTheme.typography.bodyMedium,
-            color = colors.fgMuted,
-            modifier = Modifier.weight(1f),
+    BootfiCard(title = stringResource(R.string.appearance_title), contentPadding = 10.dp) {
+        QuietRow(
+            title = stringResource(R.string.adv_appearance_row),
+            showDivider = false,
+            onClick = onOpenAppearance,
+            trailing = {
+                Icon(Icons.AutoMirrored.Outlined.KeyboardArrowRight, contentDescription = null, tint = colors.fgMuted, modifier = Modifier.size(16.dp))
+            },
         )
     }
-    Text(
-        text = stringResource(R.string.adv_about_guarantees),
-        style = MaterialTheme.typography.bodySmall,
-        color = colors.fgMuted,
-        modifier = Modifier.padding(top = 6.dp),
-    )
 }
 
-private fun formatEventHuman(ev: EngineEventDto): String {
-    val time = DateFormat.getTimeInstance(DateFormat.SHORT).format(Date(ev.timestampMs))
+private fun formatEventHuman(
+    ev: EngineEventDto,
+    timeFmt: DateFormat = DateFormat.getTimeInstance(DateFormat.SHORT),
+): String {
+    val time = timeFmt.format(Date(ev.timestampMs))
     val details = buildList {
         ev.appId?.let { add(it) }
         ev.reason?.let { add(it) }
@@ -2667,7 +2787,7 @@ private fun AvailabilityTargetRow(
     target: ServiceTargetReportDto,
     showDivider: Boolean,
 ) {
-    val isRussian = LocalConfiguration.current.locales[0].language.equals("ru", ignoreCase = true)
+    val isRussian = isRussianLocale()
     val (statusText, tone) = when (target.status) {
         ServiceCheckStatus.OK_DIRECT -> stringResource(R.string.avail_status_direct) to SemanticTone.PROTECTED
         ServiceCheckStatus.OK_WITH_DESYNC -> (target.bestDesync ?: "bypass") to SemanticTone.DIRECT

@@ -4,13 +4,16 @@ import android.app.Activity
 import android.content.Context
 import android.content.ContextWrapper
 import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Shapes
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalView
@@ -48,6 +51,12 @@ data class BootfiExtendedColors(
     val accentFg: Color,
     val accentSoft: Color,
     val accentBorder: Color,
+    val accentGlow: Color,
+    val hoverTint: Color,
+    val scrim: Color,
+    val elev1: Dp,
+    val elev2: Dp,
+    val elev3: Dp,
     val okFg: Color,
     val okBg: Color,
     val warnFg: Color,
@@ -65,6 +74,8 @@ data class BootfiExtendedColors(
 private fun buildExtendedColors(mode: BootfiThemeMode, accentHex: String): BootfiExtendedColors {
     val normAccent = BootfiContrastSolver.normalizeHex(accentHex)
     val solved = BootfiContrastSolver.solveAccentTokens(mode, normAccent)
+    val isMono = BootfiContrastSolver.argbToHsl(BootfiContrastSolver.hexToArgb(normAccent)).second < 8.0 ||
+        normAccent.equals("#71717A", ignoreCase = true)
     val m = solved.monet
     val accent = Color(solved.accentArgb)
     val onAccent = Color(solved.onAccentArgb)
@@ -102,6 +113,12 @@ private fun buildExtendedColors(mode: BootfiThemeMode, accentHex: String): Bootf
             accentFg = accentFg,
             accentSoft = accentSoft,
             accentBorder = accentBorder,
+            accentGlow = accent.copy(alpha = if (isMono) 0.16f else 0.20f),
+            hoverTint = Color(0x0F1B1B21),
+            scrim = Color(0x610F111A),
+            elev1 = 1.dp,
+            elev2 = 3.dp,
+            elev3 = 6.dp,
             okFg = Color(0xFF146C2E),
             okBg = Color(0xFFE6F4EA),
             warnFg = Color(0xFF9A5B00),
@@ -144,6 +161,12 @@ private fun buildExtendedColors(mode: BootfiThemeMode, accentHex: String): Bootf
             accentFg = accentFg,
             accentSoft = accentSoft,
             accentBorder = accentBorder,
+            accentGlow = Color.Transparent,
+            hoverTint = Color(0x14000000),
+            scrim = Color(0xB8000000),
+            elev1 = 0.dp,
+            elev2 = 0.dp,
+            elev3 = 0.dp,
             okFg = Color(0xFF005A2B),
             okBg = Color(0xFFFFFFFF),
             warnFg = Color(0xFF6B3600),
@@ -186,18 +209,24 @@ private fun buildExtendedColors(mode: BootfiThemeMode, accentHex: String): Bootf
             accentFg = accentFg,
             accentSoft = accentSoft,
             accentBorder = accentBorder,
+            accentGlow = accent.copy(alpha = if (isMono) 0.18f else 0.30f),
+            hoverTint = Color(0x14E6E7EF),
+            scrim = Color(0x9E000000),
+            elev1 = 1.dp,
+            elev2 = 3.dp,
+            elev3 = 6.dp,
             okFg = Color(0xFF6DD58C),
-            okBg = Color(0xFF1A2F24),
+            okBg = Color(0x246DD58C),
             warnFg = Color(0xFFFFB951),
-            warnBg = Color(0xFF312618),
+            warnBg = Color(0x24FFB951),
             errFg = Color(0xFFF2B8B5),
-            errBg = Color(0xFF361F22),
+            errBg = Color(0x26F2B8B5),
             cyanFg = Color(0xFF67D8EE),
-            cyanBg = Color(0xFF162F38),
+            cyanBg = Color(0x2467D8EE),
             violetFg = Color(0xFFCBBDFD),
-            violetBg = Color(0xFF282342),
+            violetBg = Color(0x24CBBDFD),
             neutralFg = Color(0xFFA4AABF),
-            neutralBg = Color(0xFF232734),
+            neutralBg = Color(0x24A4AABF),
         )
         BootfiThemeMode.DARK_HIGH_CONTRAST -> BootfiExtendedColors(
             mode = mode,
@@ -228,6 +257,12 @@ private fun buildExtendedColors(mode: BootfiThemeMode, accentHex: String): Bootf
             accentFg = accentFg,
             accentSoft = accentSoft,
             accentBorder = accentBorder,
+            accentGlow = Color.Transparent,
+            hoverTint = Color(0x24FFFFFF),
+            scrim = Color(0xE0000000),
+            elev1 = 0.dp,
+            elev2 = 0.dp,
+            elev3 = 0.dp,
             okFg = Color(0xFF5CFF9D),
             okBg = Color(0xFF000000),
             warnFg = Color(0xFFFFD447),
@@ -244,6 +279,14 @@ private fun buildExtendedColors(mode: BootfiThemeMode, accentHex: String): Bootf
     }
 }
 
+val BootfiShapes = Shapes(
+    extraSmall = RoundedCornerShape(8.dp),
+    small = RoundedCornerShape(12.dp),
+    medium = RoundedCornerShape(16.dp),
+    large = RoundedCornerShape(20.dp),
+    extraLarge = RoundedCornerShape(28.dp),
+)
+
 val LocalBootfiColors = staticCompositionLocalOf {
     buildExtendedColors(BootfiThemeMode.DARK, DEFAULT_ACCENT_HEX)
 }
@@ -256,70 +299,96 @@ fun BootfiTheme(
     content: @Composable () -> Unit,
 ) {
     val resolvedMode = themeMode.resolve(isSystemInDarkTheme())
-    val effectiveAccent = if (!resolvedMode.isHighContrast && !seasonalAccentHex.isNullOrBlank()) {
+    val normUser = remember(accentHex) { BootfiContrastSolver.normalizeHex(accentHex) }
+    val effectiveAccent = if (
+        !seasonalAccentHex.isNullOrBlank() &&
+        normUser.equals(DEFAULT_ACCENT_HEX, ignoreCase = true)
+    ) {
         seasonalAccentHex
     } else {
-        accentHex
+        normUser
     }
-    val extended = buildExtendedColors(resolvedMode, effectiveAccent)
-    val colorScheme = if (extended.isDark) {
-        darkColorScheme(
-            primary = extended.accent,
-            onPrimary = extended.onAccent,
-            primaryContainer = extended.accentSoft,
-            onPrimaryContainer = extended.accentFg,
-            secondaryContainer = extended.secondaryContainer,
-            onSecondaryContainer = extended.onSecondaryContainer,
-            tertiary = extended.tertiary,
-            tertiaryContainer = extended.tertiaryContainer,
-            onTertiaryContainer = extended.onTertiaryContainer,
-            background = extended.bg,
-            onBackground = extended.fg,
-            surface = extended.surface,
-            onSurface = extended.fg,
-            surfaceVariant = extended.surfaceHigh,
-            onSurfaceVariant = extended.fgMuted,
-            surfaceContainerLowest = extended.surfaceLowest,
-            surfaceContainerLow = extended.surfaceLow,
-            surfaceContainer = extended.surfaceContainer,
-            surfaceContainerHigh = extended.surfaceHigh,
-            surfaceContainerHighest = extended.surfaceHighest,
-            outline = extended.borderStrong,
-            outlineVariant = extended.border,
-            error = extended.errFg,
-            onError = extended.bg,
-            errorContainer = extended.errBg,
-            onErrorContainer = extended.errFg,
-        )
-    } else {
-        lightColorScheme(
-            primary = extended.accent,
-            onPrimary = extended.onAccent,
-            primaryContainer = extended.accentSoft,
-            onPrimaryContainer = extended.accentFg,
-            secondaryContainer = extended.secondaryContainer,
-            onSecondaryContainer = extended.onSecondaryContainer,
-            tertiary = extended.tertiary,
-            tertiaryContainer = extended.tertiaryContainer,
-            onTertiaryContainer = extended.onTertiaryContainer,
-            background = extended.bg,
-            onBackground = extended.fg,
-            surface = extended.surface,
-            onSurface = extended.fg,
-            surfaceVariant = extended.surfaceHigh,
-            onSurfaceVariant = extended.fgMuted,
-            surfaceContainerLowest = extended.surfaceLowest,
-            surfaceContainerLow = extended.surfaceLow,
-            surfaceContainer = extended.surfaceContainer,
-            surfaceContainerHigh = extended.surfaceHigh,
-            surfaceContainerHighest = extended.surfaceHighest,
-            outline = extended.borderStrong,
-            outlineVariant = extended.border,
-            error = extended.errFg,
-            onError = extended.bg,
-            errorContainer = extended.errBg,
-            onErrorContainer = extended.errFg,
-        )
+    val extended = remember(resolvedMode, effectiveAccent) {
+        buildExtendedColors(resolvedMode, effectiveAccent)
+    }
+    val colorScheme = remember(extended) {
+        val onErrorInk = if (extended.isDark) Color(0xFF101218) else Color(0xFFFFFFFF)
+        val onTertiaryInk = if (extended.isDark) Color(0xFF101218) else Color(0xFFFFFFFF)
+        if (extended.isDark) {
+            darkColorScheme(
+                primary = extended.accent,
+                onPrimary = extended.onAccent,
+                primaryContainer = extended.accentSoft,
+                onPrimaryContainer = extended.accentFg,
+                secondary = extended.accent,
+                onSecondary = extended.onAccent,
+                secondaryContainer = extended.secondaryContainer,
+                onSecondaryContainer = extended.onSecondaryContainer,
+                tertiary = extended.tertiary,
+                onTertiary = onTertiaryInk,
+                tertiaryContainer = extended.tertiaryContainer,
+                onTertiaryContainer = extended.onTertiaryContainer,
+                background = extended.bg,
+                onBackground = extended.fg,
+                surface = extended.bg,
+                onSurface = extended.fg,
+                surfaceVariant = extended.surfaceHigh,
+                onSurfaceVariant = extended.fgMuted,
+                surfaceTint = extended.accent,
+                inverseSurface = Color(0xFFE6E7EF),
+                inverseOnSurface = Color(0xFF1B1B21),
+                inversePrimary = extended.accent,
+                surfaceContainerLowest = extended.surfaceLowest,
+                surfaceContainerLow = extended.surfaceLow,
+                surfaceContainer = extended.surfaceContainer,
+                surfaceContainerHigh = extended.surfaceHigh,
+                surfaceContainerHighest = extended.surfaceHighest,
+                outline = extended.borderStrong,
+                outlineVariant = extended.border,
+                error = extended.errFg,
+                onError = onErrorInk,
+                errorContainer = extended.errBg,
+                onErrorContainer = extended.errFg,
+                scrim = extended.scrim,
+            )
+        } else {
+            lightColorScheme(
+                primary = extended.accent,
+                onPrimary = extended.onAccent,
+                primaryContainer = extended.accentSoft,
+                onPrimaryContainer = extended.accentFg,
+                secondary = extended.accent,
+                onSecondary = extended.onAccent,
+                secondaryContainer = extended.secondaryContainer,
+                onSecondaryContainer = extended.onSecondaryContainer,
+                tertiary = extended.tertiary,
+                onTertiary = onTertiaryInk,
+                tertiaryContainer = extended.tertiaryContainer,
+                onTertiaryContainer = extended.onTertiaryContainer,
+                background = extended.bg,
+                onBackground = extended.fg,
+                surface = extended.bg,
+                onSurface = extended.fg,
+                surfaceVariant = extended.surfaceHigh,
+                onSurfaceVariant = extended.fgMuted,
+                surfaceTint = extended.accent,
+                inverseSurface = Color(0xFF1B1B21),
+                inverseOnSurface = Color(0xFFF3F2F8),
+                inversePrimary = extended.accent,
+                surfaceContainerLowest = extended.surfaceLowest,
+                surfaceContainerLow = extended.surfaceLow,
+                surfaceContainer = extended.surfaceContainer,
+                surfaceContainerHigh = extended.surfaceHigh,
+                surfaceContainerHighest = extended.surfaceHighest,
+                outline = extended.borderStrong,
+                outlineVariant = extended.border,
+                error = extended.errFg,
+                onError = onErrorInk,
+                errorContainer = extended.errBg,
+                onErrorContainer = extended.errFg,
+                scrim = extended.scrim,
+            )
+        }
     }
 
     val view = LocalView.current
@@ -338,6 +407,7 @@ fun BootfiTheme(
         MaterialTheme(
             colorScheme = colorScheme,
             typography = BootfiTypography,
+            shapes = BootfiShapes,
             content = content,
         )
     }

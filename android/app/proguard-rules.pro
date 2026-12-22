@@ -16,6 +16,11 @@
 }
 -keep,includedescriptorclasses class org.bootfi.android.model.**$$serializer { *; }
 -keep,includedescriptorclasses class org.bootfi.android.model.** { *; }
+-keepclassmembers class org.bootfi.android.data.** {
+    *** Companion;
+    kotlinx.serialization.KSerializer serializer(...);
+}
+-keep,includedescriptorclasses class org.bootfi.android.data.**$$serializer { *; }
 -if @kotlinx.serialization.Serializable class **
 -keepclassmembers class <1> {
     static <1>$Companion Companion;

@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -53,7 +54,7 @@ import org.bootfi.android.model.PrivacyConsentState
 import org.bootfi.android.model.ProfileConfig
 import org.bootfi.android.ui.MainUiState
 import org.bootfi.android.ui.PhysicalNetworkKind
-import org.bootfi.android.ui.components.BootfiLogo
+import org.bootfi.android.ui.components.BootfiElevatedCard
 import org.bootfi.android.ui.components.InlineStatusTag
 import org.bootfi.android.ui.components.OnboardingSceneCanvas
 import org.bootfi.android.ui.components.QuietAlertStrip
@@ -63,6 +64,7 @@ import org.bootfi.android.ui.components.QuietSpinner
 import org.bootfi.android.ui.components.QuietSwitchRow
 import org.bootfi.android.ui.components.SemanticTone
 import org.bootfi.android.ui.components.StatusDot
+import org.bootfi.android.ui.components.isRussianLocale
 import org.bootfi.android.ui.theme.BootfiMonoStyle
 import org.bootfi.android.ui.theme.LocalBootfiColors
 
@@ -84,9 +86,10 @@ fun OnboardingScreen(
         list.firstOrNull { it.id == DomainProfileDefaults.PACK_BASE_ID } ?: DomainProfileDefaults.basePackProfile()
     }
     var basePackEnabled by remember(basePackProfile.id) { mutableStateOf(true) }
-    var rememberNetworks by remember { mutableStateOf(true) }
-    var backgroundAutoTune by remember { mutableStateOf(true) }
-    var autoUpdates by remember { mutableStateOf(state.privacyConsents.autoCheckUpdates) }
+    var rememberNetworks by remember(state.privacyConsents.rememberNetworkStrategies) { mutableStateOf(state.privacyConsents.rememberNetworkStrategies) }
+    var backgroundAutoTune by remember(state.privacyConsents.backgroundAutoTuneProbes) { mutableStateOf(state.privacyConsents.backgroundAutoTuneProbes) }
+    var autoUpdates by remember(state.privacyConsents.autoCheckUpdates) { mutableStateOf(state.privacyConsents.autoCheckUpdates) }
+    val isRussian = isRussianLocale()
 
     val buildDraftProfile: () -> ProfileConfig = {
         val seeded = DomainProfileDefaults.seedDefaultsIfEmpty(state.profile)
@@ -115,58 +118,73 @@ fun OnboardingScreen(
         modifier = Modifier
             .fillMaxSize()
             .verticalScroll(rememberScrollState())
-            .padding(horizontal = 20.dp, vertical = 18.dp),
-        verticalArrangement = Arrangement.spacedBy(16.dp),
+            .padding(horizontal = 16.dp, vertical = 16.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically,
+        Column(
+            modifier = Modifier.widthIn(max = 520.dp).fillMaxWidth(),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            Text(
-                text = "0${step + 1} / 03",
-                style = BootfiMonoStyle,
-                color = colors.fgMuted,
-            )
-            TextButton(
-                onClick = {
-                    if (state.calibration.inProgress) onCancelAutoTune()
-                    if (step == 2) {
-                        onCompleteDraft(buildDraftProfile(), buildDraftConsents(), true)
-                    } else {
-                        onSkip()
-                    }
-                },
-                modifier = Modifier.heightIn(min = 44.dp),
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(
-                    text = if (step == 2) stringResource(R.string.onb_skip_calibration) else stringResource(R.string.onb_skip),
-                    color = colors.accentFg,
+                    text = "0${step + 1} / 03",
+                    style = BootfiMonoStyle,
+                    color = colors.fgMuted,
                 )
+                TextButton(
+                    onClick = {
+                        if (state.calibration.inProgress) onCancelAutoTune()
+                        if (step == 2) {
+                            onCompleteDraft(buildDraftProfile(), buildDraftConsents(), false)
+                        } else {
+                            onSkip()
+                        }
+                    },
+                    modifier = Modifier.heightIn(min = 44.dp),
+                ) {
+                    Text(
+                        text = if (step == 2) stringResource(R.string.onb_skip_calibration) else stringResource(R.string.onb_skip),
+                        color = colors.accentFg,
+                    )
+                }
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                for (i in 0 until 3) {
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(4.dp)
+                            .clip(RoundedCornerShape(999.dp))
+                            .background(if (i <= step) colors.accent else colors.surfaceHighest),
+                    )
+                }
             }
         }
 
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        BootfiElevatedCard(
+            radius = 28.dp,
+            contentPadding = 18.dp,
+            modifier = Modifier.widthIn(max = 520.dp),
         ) {
-            for (i in 0 until 3) {
-                Box(
-                    modifier = Modifier
-                        .weight(1f)
-                        .height(3.dp)
-                        .clip(RoundedCornerShape(999.dp))
-                        .background(if (i <= step) colors.accent else colors.border),
-                )
+            val svcPcts = remember(state.calibration.services, state.service.autoTune.services) {
+                val src = state.calibration.services.ifEmpty { state.service.autoTune.services }
+                src.associate { it.category.lowercase() to if (it.confirmed) 100 else if (it.isProbing) state.calibration.progressPct else 50 }
             }
-        }
-
-        OnboardingSceneCanvas(
-            step = step,
-            reducedMotion = state.dev.reducedMotion,
-            slowMotion = state.dev.slowMotion,
-            modifier = Modifier.fillMaxWidth().height(126.dp),
-        )
+            OnboardingSceneCanvas(
+                step = step,
+                reducedMotion = state.dev.reducedMotion,
+                slowMotion = state.dev.slowMotion,
+                servicePcts = svcPcts,
+                modifier = Modifier.fillMaxWidth().height(230.dp),
+            )
 
         when (step) {
             // Step 1: Out-of-the-box Base Pack only + explanation for Social & AI packs
@@ -176,7 +194,6 @@ fun OnboardingScreen(
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    BootfiLogo(size = 72.dp, tint = colors.accentFg)
                     Text(
                         text = stringResource(R.string.onb_step1_title),
                         style = MaterialTheme.typography.headlineMedium,
@@ -237,7 +254,10 @@ fun OnboardingScreen(
                     body = stringResource(R.string.onb_step1_extra_packs_body),
                     tone = SemanticTone.NEUTRAL,
                     actionLabel = stringResource(R.string.profiles_open_nodes_action),
-                    onAction = onOpenConnectionsAfterSkip,
+                    onAction = {
+                        onCompleteDraft(buildDraftProfile(), buildDraftConsents(), false)
+                        onOpenConnectionsAfterSkip()
+                    },
                 )
             }
 
@@ -253,12 +273,12 @@ fun OnboardingScreen(
                     QuietRow(
                         title = stringResource(R.string.onb_pillar1_title),
                         subtitle = stringResource(R.string.onb_pillar1_sub),
-                        trailing = { Text("6h check", style = BootfiMonoStyle, color = colors.fgMuted) },
+                        trailing = { Text(if (isRussian) "каждые 6ч" else "6h check", style = BootfiMonoStyle, color = colors.fgMuted) },
                     )
                     QuietRow(
                         title = stringResource(R.string.onb_pillar2_title),
                         subtitle = stringResource(R.string.onb_pillar2_sub),
-                        trailing = { Text("0 logs", style = BootfiMonoStyle, color = colors.fgMuted) },
+                        trailing = { Text(if (isRussian) "0 логов" else "0 logs", style = BootfiMonoStyle, color = colors.fgMuted) },
                     )
                 }
                 QuietSwitchRow(
@@ -596,5 +616,6 @@ fun OnboardingScreen(
                 }
             }
         }
+    }
     }
 }

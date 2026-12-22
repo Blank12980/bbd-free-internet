@@ -26,11 +26,32 @@ data class ReleaseHistoryEntry(
 object BootfiReleaseHistory {
     val BUNDLED_RELEASES: List<ReleaseHistoryEntry> = listOf(
         ReleaseHistoryEntry(
-            tag = "v1.4.3",
-            date = "2026-12-20",
+            tag = "v1.5.0",
+            date = "2026-12-22",
             badgeRu = "Текущая",
             badgeEn = "Current",
             isCurrent = true,
+            notesRu = listOf(
+                "Новый интерфейс Material 3 Expressive и 25 оптимизированных Canvas-диаграмм на едином корневом таймере.",
+                "Выравнена адаптивная вёрстка всех экранов, карточек, таблиц, диаграмм и шторок под узкие экраны.",
+                "Добавлены DPI Lab, центр AutoTune (UCB1), единый мастер подключений и календарь сезонных тем/IT-хроники.",
+                "Телеметрия переведена на манифест без захардкоженного Worker URL (opt-in по умолчанию выключена).",
+                "Исправлены краш вкладки «Календарь», Noise-хэндшейк WhatsApp, AutoTune/диагностика и 3 итерации BugHunt.",
+            ),
+            notesEn = listOf(
+                "Material 3 Expressive UI overhaul with 25 optimized Compose Canvas diagrams on a unified frame clock.",
+                "Aligned adaptive layouts across screens, cards, diagrams, and bottom sheets for narrow displays.",
+                "Added DPI Lab, AutoTune Center (UCB1), unified Connection Wizard, and seasonal themes / IT history calendar.",
+                "Switched opt-in telemetry to manifest-based config with no hardcoded Worker URL (off by default).",
+                "Fixed Calendar tab crash, WhatsApp Noise handling, AutoTune/diagnostics, and 3 BugHunt iterations.",
+            ),
+        ),
+        ReleaseHistoryEntry(
+            tag = "v1.4.3",
+            date = "2026-12-20",
+            badgeRu = "Безопасность",
+            badgeEn = "Security",
+            isCurrent = false,
             notesRu = listOf(
                 "44 исправления безопасности, транспортов, движка, JNI и Android.",
                 "Закрыты обходы MandatoryTunnel, allow_direct=false и Strict Kill Switch через доменные профили.",

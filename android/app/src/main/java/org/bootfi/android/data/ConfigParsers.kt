@@ -228,7 +228,11 @@ object ConfigParsers {
                 passwordRef = pwRef,
                 allowIpv6 = queryParams["ipv6"] == "true",
                 allowClassicalCurvesFallback = queryParams["classical_fallback"] != "false",
-                connectUdp = queryParams["connect_udp"]?.toBooleanStrict() ?: false,
+                connectUdp = when (val raw = queryParams["connect_udp"]?.trim()?.lowercase(java.util.Locale.ROOT)) {
+                    null, "false", "0", "no" -> false
+                    "true", "1", "yes" -> true
+                    else -> throw IllegalArgumentException("Invalid connect_udp value: $raw")
+                },
             )
             "turn", "turns" -> {
                 val turnUser = username?.takeIf { it.isNotBlank() }

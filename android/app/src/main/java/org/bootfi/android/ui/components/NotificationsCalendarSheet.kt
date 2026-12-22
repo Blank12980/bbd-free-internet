@@ -36,19 +36,40 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.unit.dp
 import org.bootfi.android.R
 import org.bootfi.android.data.DateTimeSource
 import org.bootfi.android.data.SeasonalCalendarResolver
 import org.bootfi.android.data.SeasonalThemeId
 import org.bootfi.android.data.TechHistoryCategory
+import org.bootfi.android.model.DnsConfig
 import org.bootfi.android.service.VpnRunState
 import org.bootfi.android.ui.MainUiState
 import org.bootfi.android.ui.theme.BootfiMonoStyle
 import org.bootfi.android.ui.theme.LocalBootfiColors
 
 enum class NotifSheetTab { ALERTS, ERRORS, CALENDAR }
+
+private data class ErrorScenario(
+    val code: String,
+    val labelRu: String,
+    val labelEn: String,
+    val fixRu: String,
+    val fixEn: String,
+)
+
+private val ErrorScenarios = listOf(
+    ErrorScenario("VPN_REVOKED", "VPN отозван", "VPN revoked", "Повторите запрос разрешения VpnService.", "Re-grant VpnService permission."),
+    ErrorScenario("CAPTIVE", "Captive Portal", "Captive Portal", "Включите временный обход на 5 мин для авторизации.", "Enable 5m temporary bypass to sign in."),
+    ErrorScenario("STRICT_PDNS", "Private DNS", "Private DNS", "Отключите строгий Private DNS в настройках Android.", "Disable strict Private DNS in Android settings."),
+    ErrorScenario("DNS_POISON", "Подмена DNS", "DNS poison", "Переключитесь на DoH/DoT с bootstrap IP.", "Switch to DoH/DoT with bootstrap IPs."),
+    ErrorScenario("DPI_RST", "DPI RST", "DPI RST", "Запустите AutoTune или выберите FAKE_TTL_OOB.", "Run AutoTune or select FAKE_TTL_OOB."),
+    ErrorScenario("HTTP_429", "HTTP 429", "HTTP 429", "Сработает backoff по Retry-After; подождите таймер.", "Retry-After backoff active; wait for cooldown."),
+    ErrorScenario("PROXY_407", "Proxy 407", "Proxy 407", "Проверьте логин/пароль узла в Keystore.", "Check node credentials in Keystore."),
+    ErrorScenario("KEYSTORE_LOCK", "Keystore", "Keystore", "Разблокируйте устройство и повторите загрузку профиля.", "Unlock device and retry profile load."),
+    ErrorScenario("CERT_MITM", "TLS MITM", "TLS MITM", "Обнаружена подмена сертификата; проверьте сеть.", "Certificate interception detected; check network."),
+    ErrorScenario("SHA_FAIL", "SHA-256", "SHA-256", "Хеш APK не совпал — загрузка отклонена.", "APK digest mismatch — download rejected."),
+)
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
@@ -65,32 +86,47 @@ fun NotificationsCalendarSheet(
 ) {
     val colors = LocalBootfiColors.current
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-    val isRussian = LocalConfiguration.current.locales[0].language.equals("ru", ignoreCase = true)
-    val measurer = rememberTextMeasurer()
+    val configuration = LocalConfiguration.current
+    val isRussian = if (!configuration.locales.isEmpty) {
+        configuration.locales[0].language.equals("ru", ignoreCase = true)
+    } else {
+        java.util.Locale.getDefault().language.equals("ru", ignoreCase = true)
+    }
 
     var activeTab by remember(initialTab) { mutableStateOf(initialTab) }
     var lockScreenPublic by remember { mutableStateOf(true) }
     var loaderMode by remember { mutableStateOf(LoaderVisualMode.CONNECTING) }
     var historyCategory by remember { mutableStateOf<TechHistoryCategory?>(null) }
+    var selectedError by remember { mutableStateOf(ErrorScenarios.first()) }
+
+    val filteredHistory = remember(historyCategory) {
+        SeasonalCalendarResolver.EVENTS.filter { historyCategory == null || it.category == historyCategory }
+    }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
-        containerColor = colors.bg,
+        shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
+        containerColor = colors.surfaceLow,
         contentColor = colors.fg,
+        scrimColor = colors.scrim,
     ) {
+        BootfiSheetHeader(
+            title = stringResource(R.string.v2_notif_sheet_title),
+            onDismiss = onDismiss,
+            trailing = if (activeTab == NotifSheetTab.CALENDAR) {
+                { InlineStatusTag(text = "AUTO ONLY", tone = SemanticTone.DIRECT, mono = true) }
+            } else {
+                null
+            },
+        )
         Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .verticalScroll(rememberScrollState())
                 .padding(horizontal = 18.dp, vertical = 10.dp),
-            verticalArrangement = Arrangement.spacedBy(14.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            Text(
-                text = stringResource(R.string.v2_notif_sheet_title),
-                style = MaterialTheme.typography.titleLarge,
-                color = colors.fg,
-            )
 
             QuietSegmentedRow(
                 items = listOf(
@@ -139,45 +175,44 @@ fun NotificationsCalendarSheet(
                         }
                     }
 
-                    // Android lock-screen PRIVATE/PUBLIC preview
-                    Surface(
-                        shape = RoundedCornerShape(16.dp),
-                        color = colors.surfaceContainer,
-                        border = BorderStroke(colors.borderWidth, colors.border),
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                Text(stringResource(R.string.v2_notif_shade_preview), style = MaterialTheme.typography.labelMedium, color = colors.accentFg)
-                                QuietChip(
-                                    label = if (lockScreenPublic) "PUBLIC" else "PRIVATE",
-                                    selected = !lockScreenPublic,
-                                ) { lockScreenPublic = !lockScreenPublic }
-                            }
-                            Text(
-                                text = if (lockScreenPublic) {
-                                    "BootFI · ${stringResource(if (state.service.runState == VpnRunState.RUNNING) R.string.status_running else R.string.status_stopped)}"
-                                } else {
-                                    "BootFI · ${state.profile.name} · ${state.service.diagnostics.activeFlows} flows"
-                                },
-                                style = MaterialTheme.typography.bodyMedium,
-                                fontWeight = FontWeight.SemiBold,
-                                color = colors.fg,
-                            )
-                            Text(
-                                text = if (lockScreenPublic) {
-                                    stringResource(R.string.v2_notif_public_desc)
-                                } else {
-                                    "DNS: ${state.profile.dns::class.simpleName} · ${state.profile.killSwitch.name}"
-                                },
-                                style = MaterialTheme.typography.bodySmall,
-                                color = colors.fgMuted,
-                            )
+                    // Android lock-screen PRIVATE/PUBLIC preview with live ↓ Mbps
+                    BootfiCompactCard(contentPadding = 12.dp) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(stringResource(R.string.v2_notif_shade_preview), style = MaterialTheme.typography.labelMedium, color = colors.accentFg)
+                            QuietChip(
+                                label = if (lockScreenPublic) "PUBLIC" else "PRIVATE",
+                                selected = !lockScreenPublic,
+                            ) { lockScreenPublic = !lockScreenPublic }
                         }
+                        Text(
+                            text = if (lockScreenPublic) {
+                                "BootFI · ${stringResource(if (state.service.runState == VpnRunState.RUNNING) R.string.status_running else R.string.status_stopped)}"
+                            } else {
+                                "BootFI · ${state.profile.name} · ${state.service.diagnostics.activeFlows} flows · ↓ ${String.format(java.util.Locale.US, "%.1f", state.liveDownMbps)} Mbps"
+                            },
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            color = colors.fg,
+                        )
+                        Text(
+                            text = if (lockScreenPublic) {
+                                stringResource(R.string.v2_notif_public_desc)
+                            } else {
+                                val dnsLabel = when (state.profile.dns) {
+                                    is DnsConfig.SystemTunnel -> stringResource(R.string.v2_dns_label_system)
+                                    is DnsConfig.DoH -> stringResource(R.string.v2_dns_label_doh)
+                                    is DnsConfig.DoT -> stringResource(R.string.v2_dns_label_dot)
+                                    is DnsConfig.PlainUdp -> stringResource(R.string.v2_dns_label_plain)
+                                }
+                                "DNS: $dnsLabel · ${state.profile.killSwitch.name}"
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = colors.fgMuted,
+                        )
                     }
 
                     QuietSectionHeader(title = stringResource(R.string.v2_notif_toast_test))
@@ -185,6 +220,8 @@ fun NotificationsCalendarSheet(
                         QuietChip("OK", false) { onTriggerToastDemo(ToastTone.OK) }
                         QuietChip("Warn", false) { onTriggerToastDemo(ToastTone.WARN) }
                         QuietChip("Error", false) { onTriggerToastDemo(ToastTone.ERR) }
+                        QuietChip(stringResource(R.string.v2_notif_toast_ok_undo), false) { onTriggerToastDemo(ToastTone.OK) }
+                        QuietChip("Holiday", false) { onUnlockFireworks() }
                     }
                 }
 
@@ -193,9 +230,9 @@ fun NotificationsCalendarSheet(
                     BootfiExpressiveLoader(
                         mode = loaderMode,
                         progressPct = if (loaderMode == LoaderVisualMode.VERIFYING) 84 else 62,
+                        label = loaderMode.name.lowercase().replaceFirstChar { it.uppercase() },
                         reducedMotion = state.dev.reducedMotion,
                         slowMotion = state.dev.slowMotion,
-                        measurer = measurer,
                         modifier = Modifier.fillMaxWidth().height(150.dp),
                     )
                     FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -204,6 +241,24 @@ fun NotificationsCalendarSheet(
                         QuietChip("SHA-256", loaderMode == LoaderVisualMode.VERIFYING) { loaderMode = LoaderVisualMode.VERIFYING }
                         QuietChip("Recover", loaderMode == LoaderVisualMode.RECOVERING) { loaderMode = LoaderVisualMode.RECOVERING }
                     }
+
+                    QuietSectionHeader(
+                        title = stringResource(R.string.v2_notif_scenarios_title, ErrorScenarios.size),
+                        showTopDivider = true,
+                    )
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        ErrorScenarios.forEach { sc ->
+                            QuietChip(
+                                label = if (isRussian) sc.labelRu else sc.labelEn,
+                                selected = selectedError.code == sc.code,
+                            ) { selectedError = sc }
+                        }
+                    }
+                    QuietAlertStrip(
+                        title = "${selectedError.code} · ${if (isRussian) selectedError.labelRu else selectedError.labelEn}",
+                        body = if (isRussian) selectedError.fixRu else selectedError.fixEn,
+                        tone = SemanticTone.BLOCKED,
+                    )
 
                     QuietSectionHeader(title = stringResource(R.string.v2_skeleton_preview_title), showTopDivider = true)
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -223,46 +278,35 @@ fun NotificationsCalendarSheet(
 
                 NotifSheetTab.CALENDAR -> {
                     val cal = state.calendar
-                    // Date source indicator (auto-only — ZERO manual theme picker!)
-                    Surface(
-                        shape = RoundedCornerShape(14.dp),
-                        color = colors.surfaceContainer,
-                        border = BorderStroke(colors.borderWidth, colors.border),
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(stringResource(R.string.v2_cal_source_title), style = MaterialTheme.typography.labelSmall, color = colors.accentFg)
-                                    Text("${cal.displayDate} (day ${cal.date.dayOfYear})", style = MaterialTheme.typography.titleMedium, color = colors.fg)
-                                }
-                                InlineStatusTag(
-                                    text = stringResource(
-                                        if (cal.source == DateTimeSource.NETWORK_HTTP_DATE) R.string.v2_cal_source_net else R.string.v2_cal_source_clock,
-                                    ),
-                                    tone = if (cal.source == DateTimeSource.NETWORK_HTTP_DATE) SemanticTone.PROTECTED else SemanticTone.WARNING,
-                                )
-                            }
-                            Button(
-                                onClick = onSyncNetworkDate,
-                                enabled = !state.calendarSyncing,
-                                shape = RoundedCornerShape(999.dp),
-                                colors = ButtonDefaults.buttonColors(containerColor = colors.secondaryContainer, contentColor = colors.onSecondaryContainer),
-                                modifier = Modifier.fillMaxWidth().heightIn(min = 44.dp),
-                            ) {
+                    BootfiCompactCard(contentPadding = 12.dp) {
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(stringResource(R.string.v2_cal_source_title), style = MaterialTheme.typography.labelSmall, color = colors.accentFg)
                                 Text(
-                                    text = if (state.calendarSyncing) stringResource(R.string.probing) else stringResource(R.string.v2_cal_sync_btn),
+                                    text = stringResource(R.string.v2_cal_day_of_year_fmt, cal.displayDate, cal.date.dayOfYear),
+                                    style = MaterialTheme.typography.titleMedium,
+                                    color = colors.fg,
                                 )
                             }
-                            Text(
-                                text = stringResource(R.string.v2_cal_auto_only_note),
-                                style = MaterialTheme.typography.bodySmall,
-                                color = colors.fgMuted,
+                            InlineStatusTag(
+                                text = stringResource(
+                                    if (cal.source == DateTimeSource.NETWORK_HTTP_DATE) R.string.v2_cal_source_net else R.string.v2_cal_source_clock,
+                                ),
+                                tone = if (cal.source == DateTimeSource.NETWORK_HTTP_DATE) SemanticTone.PROTECTED else SemanticTone.WARNING,
                             )
                         }
+                        Button(
+                            onClick = onSyncNetworkDate,
+                            enabled = !state.calendarSyncing,
+                            shape = RoundedCornerShape(999.dp),
+                            colors = ButtonDefaults.buttonColors(containerColor = colors.secondaryContainer, contentColor = colors.onSecondaryContainer),
+                            modifier = Modifier.fillMaxWidth().heightIn(min = 44.dp),
+                        ) {
+                            Text(if (state.calendarSyncing) stringResource(R.string.probing) else stringResource(R.string.v2_cal_sync_btn))
+                        }
+                        Text(stringResource(R.string.v2_cal_auto_only_note), style = MaterialTheme.typography.bodySmall, color = colors.fgMuted)
                     }
 
-                    // Automatic schedule list (read-only status badges)
                     QuietSectionHeader(title = stringResource(R.string.v2_cal_windows_title))
                     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         listOf(
@@ -295,7 +339,6 @@ fun NotificationsCalendarSheet(
                         }
                     }
 
-                    // Today's peak fact or upcoming event
                     if (cal.holidayFact.isNotBlank() || cal.todayEvents.isNotEmpty()) {
                         Surface(
                             shape = RoundedCornerShape(14.dp),
@@ -305,9 +348,7 @@ fun NotificationsCalendarSheet(
                         ) {
                             Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                                 Text(stringResource(R.string.v2_cal_fact_of_day), style = MaterialTheme.typography.labelSmall, color = colors.accentFg, fontWeight = FontWeight.Bold)
-                                if (cal.holidayFact.isNotBlank()) {
-                                    Text(cal.holidayFact, style = MaterialTheme.typography.bodyMedium, color = colors.fg)
-                                }
+                                if (cal.holidayFact.isNotBlank()) Text(cal.holidayFact, style = MaterialTheme.typography.bodyMedium, color = colors.fg)
                                 cal.todayEvents.forEach { ev ->
                                     Text("${ev.year} · ${ev.title(isRussian)}", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold, color = colors.fg)
                                     Text(ev.fact(isRussian), style = MaterialTheme.typography.bodySmall, color = colors.accentFg)
@@ -324,7 +365,7 @@ fun NotificationsCalendarSheet(
                         }
                     }
 
-                    // Filterable IT History Chronicle (18 events)
+                    // IT History Chronicle (single smooth scroll inside ModalBottomSheet — no nested verticalScroll)
                     QuietSectionHeader(title = stringResource(R.string.v2_cal_history_title), showTopDivider = true)
                     FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         QuietChip(stringResource(R.string.diag_filter_all), historyCategory == null) { historyCategory = null }
@@ -332,41 +373,84 @@ fun NotificationsCalendarSheet(
                             QuietChip(cat.label(isRussian), historyCategory == cat) { historyCategory = cat }
                         }
                     }
-                    val filtered = SeasonalCalendarResolver.EVENTS.filter { historyCategory == null || it.category == historyCategory }
-                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        filtered.forEach { ev ->
-                            val isToday = ev.matches(cal.date)
-                            Surface(
-                                shape = RoundedCornerShape(10.dp),
-                                color = if (isToday) colors.accentSoft else colors.surfaceContainer,
-                                border = BorderStroke(colors.borderWidth, if (isToday) colors.accentBorder else colors.border),
-                                modifier = Modifier.fillMaxWidth(),
-                            ) {
-                                Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                                        Text("${if (ev.isDay256) "Day 256" else "${ev.day}/${ev.month}"} · ${ev.year}", style = BootfiMonoStyle, color = if (isToday) colors.accentFg else colors.fgMuted)
-                                        Text(ev.category.label(isRussian), style = MaterialTheme.typography.labelSmall, color = if (isToday) colors.accentFg else colors.cyanFg)
+                    BootfiCompactCard(contentPadding = 10.dp) {
+                        Column(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            filteredHistory.forEach { ev ->
+                                val isToday = ev.matches(cal.date)
+                                val dateTag = if (ev.isDay256) {
+                                    stringResource(R.string.v2_cal_day_256)
+                                } else {
+                                    "${ev.day}/${ev.month}"
+                                }
+                                Surface(
+                                    shape = RoundedCornerShape(10.dp),
+                                    color = if (isToday) colors.accentSoft else colors.surfaceLow,
+                                    border = BorderStroke(colors.borderWidth, if (isToday) colors.accentBorder else colors.border),
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) {
+                                    Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                            Text("$dateTag · ${ev.year}", style = BootfiMonoStyle, color = if (isToday) colors.accentFg else colors.fgMuted)
+                                            Text(ev.category.label(isRussian), style = MaterialTheme.typography.labelSmall, color = if (isToday) colors.accentFg else colors.cyanFg)
+                                        }
+                                        Text(ev.title(isRussian) + if (isToday) " ★" else "", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold, color = colors.fg)
+                                        Text(ev.fact(isRussian), style = MaterialTheme.typography.bodySmall, color = if (isToday) colors.accentFg else colors.fgMuted)
                                     }
-                                    Text(ev.title(isRussian) + if (isToday) " ★" else "", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold, color = colors.fg)
-                                    Text(ev.fact(isRussian), style = MaterialTheme.typography.bodySmall, color = if (isToday) colors.accentFg else colors.fgMuted)
                                 }
                             }
                         }
                     }
 
-                    // Easter eggs tracker
-                    QuietSectionHeader(title = stringResource(R.string.v2_eggs_title_fmt, state.easterEggsFound.size), showTopDivider = true)
+                    // Easter eggs tracker (4/4 incl. fireworks)
+                    QuietSectionHeader(title = stringResource(R.string.v2_eggs_title_fmt, state.easterEggsFound.size, 4), showTopDivider = true)
                     OutlinedButton(
                         onClick = onUnlockFireworks,
                         shape = RoundedCornerShape(999.dp),
                         border = BorderStroke(colors.borderWidth, colors.borderStrong),
                         modifier = Modifier.fillMaxWidth().heightIn(min = 44.dp),
-                    ) {
-                        Text(stringResource(R.string.v2_eggs_fireworks_btn), color = colors.fg)
-                    }
-                    QuietRow(title = "5× BootFI logo", trailing = { InlineStatusTag(if ("logo_5x" in state.easterEggsFound) "✓" else "${state.logoTapCount}/5", if ("logo_5x" in state.easterEggsFound) SemanticTone.PROTECTED else SemanticTone.NEUTRAL) })
-                    QuietRow(title = "7× version tap (Dev)", trailing = { InlineStatusTag(if ("dev_7x" in state.easterEggsFound) "✓" else "Updates", if ("dev_7x" in state.easterEggsFound) SemanticTone.PROTECTED else SemanticTone.NEUTRAL) })
-                    QuietRow(title = "Dry-Run secret domain", subtitle = "arpanet.1969 / santa.northpole / 0x100", showDivider = false, trailing = { InlineStatusTag(if ("secret_domain" in state.easterEggsFound) "✓" else "?", if ("secret_domain" in state.easterEggsFound) SemanticTone.PROTECTED else SemanticTone.NEUTRAL) })
+                    ) { Text(stringResource(R.string.v2_eggs_fireworks_btn), color = colors.fg) }
+                    QuietRow(
+                        title = stringResource(R.string.v2_egg_logo_title),
+                        trailing = {
+                            InlineStatusTag(
+                                if ("logo_5x" in state.easterEggsFound) "✓" else "${state.logoTapCount}/5",
+                                if ("logo_5x" in state.easterEggsFound) SemanticTone.PROTECTED else SemanticTone.NEUTRAL,
+                            )
+                        },
+                    )
+                    QuietRow(
+                        title = stringResource(R.string.v2_egg_dev_title),
+                        trailing = {
+                            InlineStatusTag(
+                                if ("dev_7x" in state.easterEggsFound) "✓" else stringResource(R.string.v2_egg_dev_hint),
+                                if ("dev_7x" in state.easterEggsFound) SemanticTone.PROTECTED else SemanticTone.NEUTRAL,
+                            )
+                        },
+                    )
+                    QuietRow(
+                        title = stringResource(R.string.v2_egg_domain_title),
+                        subtitle = "arpanet.1969 / santa.northpole / 0x100",
+                        trailing = {
+                            InlineStatusTag(
+                                if ("secret_domain" in state.easterEggsFound) "✓" else "?",
+                                if ("secret_domain" in state.easterEggsFound) SemanticTone.PROTECTED else SemanticTone.NEUTRAL,
+                            )
+                        },
+                    )
+                    QuietRow(
+                        title = stringResource(R.string.v2_egg_fireworks_title),
+                        subtitle = stringResource(R.string.v2_egg_fireworks_hint),
+                        showDivider = false,
+                        trailing = {
+                            InlineStatusTag(
+                                if ("fireworks" in state.easterEggsFound) "✓" else "?",
+                                if ("fireworks" in state.easterEggsFound) SemanticTone.PROTECTED else SemanticTone.NEUTRAL,
+                            )
+                        },
+                    )
                 }
             }
             Spacer(Modifier.height(14.dp))

@@ -3,6 +3,7 @@ package org.bootfi.android.ui.components
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
@@ -28,6 +29,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.sizeIn
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -47,8 +49,8 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -60,6 +62,7 @@ import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.drawscope.Stroke
@@ -90,28 +93,30 @@ data class BootfiToast(
     val durationMs: Long = 3500L,
 )
 
-private val QuietEaseOut = CubicBezierEasing(0.23f, 1f, 0.32f, 1f)
+private val QuietEaseOut = CubicBezierEasing(0.2f, 0f, 0f, 1f)
 
-fun Modifier.devTouchTargetBorder(enabled: Boolean): Modifier = composed {
-    if (!enabled) return@composed this
-    val colors = LocalBootfiColors.current
-    val density = LocalDensity.current
-    var measuredHeightPx by remember { mutableIntStateOf(0) }
-    val minPx = with(density) { 44.dp.toPx() }
-    this
-        .onSizeChanged { measuredHeightPx = it.height }
-        .drawBehind {
-            val warnSmall = measuredHeightPx in 1 until minPx.toInt()
-            val strokeColor = if (warnSmall) colors.errFg else colors.accentFg
-            val strokeWidth = if (warnSmall) 2.dp.toPx() else 1.dp.toPx()
-            drawRect(
-                color = strokeColor,
-                style = Stroke(
-                    width = strokeWidth,
-                    pathEffect = PathEffect.dashPathEffect(floatArrayOf(8f, 6f), 0f),
-                ),
-            )
-        }
+fun Modifier.devTouchTargetBorder(enabled: Boolean): Modifier {
+    if (!enabled) return this
+    return composed {
+        val colors = LocalBootfiColors.current
+        val density = LocalDensity.current
+        var measuredMinPx by remember { mutableIntStateOf(0) }
+        val minPx = with(density) { 44.dp.toPx() }
+        this
+            .onSizeChanged { measuredMinPx = minOf(it.width, it.height) }
+            .drawBehind {
+                val warnSmall = measuredMinPx in 1 until minPx.toInt()
+                val strokeColor = if (warnSmall) colors.errFg else colors.accentFg
+                val strokeWidth = if (warnSmall) 2.dp.toPx() else 1.dp.toPx()
+                drawRect(
+                    color = strokeColor,
+                    style = Stroke(
+                        width = strokeWidth,
+                        pathEffect = PathEffect.dashPathEffect(floatArrayOf(8f, 6f), 0f),
+                    ),
+                )
+            }
+    }
 }
 
 @Composable
@@ -129,129 +134,134 @@ fun BootfiToastHost(
     Column(
         modifier = modifier
             .fillMaxWidth()
-            .padding(horizontal = 14.dp, vertical = 10.dp),
+            .widthIn(max = 400.dp)
+            .padding(horizontal = 12.dp, vertical = 10.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
         visible.forEach { toast ->
-            LaunchedEffect(toast.id) {
-                delay(toast.durationMs)
-                onDismiss(toast.id)
-            }
+            key(toast.id) {
+                val effDurationMs = toast.durationMs * (if (slowMotion) 2L else 1L)
+                var entered by remember(toast.id) { mutableStateOf(false) }
+                LaunchedEffect(toast.id, effDurationMs) {
+                    entered = true
+                    delay(effDurationMs)
+                    entered = false
+                    if (!reducedMotion) delay(160L)
+                    onDismiss(toast.id)
+                }
 
-            val stripeColor = when (toast.tone) {
-                ToastTone.OK -> colors.okFg
-                ToastTone.WARN -> colors.warnFg
-                ToastTone.ERR -> colors.errFg
-                ToastTone.NEUTRAL -> colors.accentFg
-            }
-            val iconVec = when (toast.tone) {
-                ToastTone.OK -> Icons.Outlined.CheckCircle
-                ToastTone.WARN -> Icons.Outlined.WarningAmber
-                ToastTone.ERR -> Icons.Outlined.ErrorOutline
-                ToastTone.NEUTRAL -> Icons.Outlined.Info
-            }
-            val stripeWidth = if (colors.isHighContrast) 4.dp else 3.dp
+                val stripeColor = when (toast.tone) {
+                    ToastTone.OK -> colors.okFg
+                    ToastTone.WARN -> colors.warnFg
+                    ToastTone.ERR -> colors.errFg
+                    ToastTone.NEUTRAL -> colors.accent
+                }
+                val iconVec = when (toast.tone) {
+                    ToastTone.OK -> Icons.Outlined.CheckCircle
+                    ToastTone.WARN -> Icons.Outlined.WarningAmber
+                    ToastTone.ERR -> Icons.Outlined.ErrorOutline
+                    ToastTone.NEUTRAL -> Icons.Outlined.Info
+                }
 
-            AnimatedVisibility(
-                visible = true,
-                enter = if (reducedMotion) {
-                    fadeIn(tween(1))
-                } else {
-                    fadeIn(tween(enterDur, easing = QuietEaseOut)) +
-                        slideInVertically(tween(enterDur, easing = QuietEaseOut)) { it / 3 } +
-                        scaleIn(tween(enterDur, easing = QuietEaseOut), initialScale = 0.96f)
-                },
-                exit = fadeOut(tween(if (reducedMotion) 1 else 150)),
-            ) {
-                Surface(
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(10.dp),
-                    color = colors.surfaceElev,
-                    border = BorderStroke(colors.borderWidth, colors.borderStrong),
-                    shadowElevation = 0.dp,
+                AnimatedVisibility(
+                    visible = entered,
+                    enter = if (reducedMotion) {
+                        fadeIn(tween(1))
+                    } else {
+                        fadeIn(tween(enterDur, easing = QuietEaseOut)) +
+                            slideInVertically(tween(enterDur, easing = QuietEaseOut)) { -it / 2 } +
+                            scaleIn(tween(enterDur, easing = QuietEaseOut), initialScale = 0.96f)
+                    },
+                    exit = fadeOut(tween(if (reducedMotion) 1 else 150)),
                 ) {
-                    var barStarted by remember(toast.id) { mutableStateOf(false) }
-                    LaunchedEffect(toast.id) { barStarted = true }
-                    val countdownFraction by animateFloatAsState(
-                        targetValue = if (barStarted) 0f else 1f,
-                        animationSpec = tween(
-                            durationMillis = if (reducedMotion) 1 else (toast.durationMs * (if (slowMotion) 2 else 1)).toInt().coerceAtLeast(300),
-                            easing = FastOutSlowInEasing,
-                        ),
-                        label = "toast_countdown",
-                    )
-                    Column(modifier = Modifier.fillMaxWidth()) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .drawBehind {
-                                drawRect(
-                                    color = stripeColor,
-                                    topLeft = Offset.Zero,
-                                    size = size.copy(width = stripeWidth.toPx()),
-                                )
-                            }
-                            .padding(start = 14.dp, end = 4.dp, top = 6.dp, bottom = 6.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    Surface(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(12.dp),
+                        color = colors.surfaceHighest,
+                        border = BorderStroke(colors.borderWidth, if (colors.isHighContrast) stripeColor else colors.border),
+                        shadowElevation = colors.elev2,
                     ) {
-                        Icon(
-                            imageVector = iconVec,
-                            contentDescription = null,
-                            tint = stripeColor,
-                            modifier = Modifier.size(18.dp),
+                        val countdownFraction by animateFloatAsState(
+                            targetValue = if (entered) 0f else 1f,
+                            animationSpec = tween(
+                                durationMillis = if (reducedMotion) 1 else effDurationMs.toInt().coerceAtLeast(300),
+                                easing = LinearEasing,
+                            ),
+                            label = "toast_countdown",
                         )
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = toast.title,
-                                color = colors.fg,
-                                style = MaterialTheme.typography.bodyMedium,
-                                fontWeight = FontWeight.SemiBold,
-                            )
-                            if (!toast.detail.isNullOrBlank()) {
-                                Text(
-                                    text = toast.detail,
-                                    color = colors.fgMuted,
-                                    style = MaterialTheme.typography.labelMedium,
-                                )
-                            }
-                        }
-                        if (!toast.actionLabel.isNullOrBlank() && toast.onAction != null) {
-                            TextButton(
-                                onClick = {
-                                    onDismiss(toast.id)
-                                    toast.onAction.invoke()
-                                },
-                                modifier = Modifier.heightIn(min = 44.dp),
+                        Column(modifier = Modifier.fillMaxWidth()) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .drawBehind {
+                                        drawRect(
+                                            color = stripeColor,
+                                            topLeft = Offset.Zero,
+                                            size = size.copy(width = 4.dp.toPx()),
+                                        )
+                                    }
+                                    .padding(start = 14.dp, end = 4.dp, top = 6.dp, bottom = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
                             ) {
-                                Text(
-                                    text = toast.actionLabel,
-                                    color = colors.accentFg,
-                                    fontWeight = FontWeight.SemiBold,
+                                Icon(
+                                    imageVector = iconVec,
+                                    contentDescription = null,
+                                    tint = stripeColor,
+                                    modifier = Modifier.size(16.dp),
+                                )
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = toast.title,
+                                        color = colors.fg,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        fontWeight = FontWeight.Medium,
+                                    )
+                                    if (!toast.detail.isNullOrBlank()) {
+                                        Text(
+                                            text = toast.detail,
+                                            color = colors.fgMuted,
+                                            style = MaterialTheme.typography.labelMedium,
+                                        )
+                                    }
+                                }
+                                if (!toast.actionLabel.isNullOrBlank() && toast.onAction != null) {
+                                    TextButton(
+                                        onClick = {
+                                            onDismiss(toast.id)
+                                            toast.onAction.invoke()
+                                        },
+                                        modifier = Modifier.heightIn(min = 44.dp),
+                                    ) {
+                                        Text(
+                                            text = toast.actionLabel,
+                                            color = colors.accentFg,
+                                            fontWeight = FontWeight.SemiBold,
+                                        )
+                                    }
+                                }
+                                IconButton(
+                                    onClick = { onDismiss(toast.id) },
+                                    modifier = Modifier.sizeIn(minWidth = 44.dp, minHeight = 44.dp),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Outlined.Close,
+                                        contentDescription = stringResource(R.string.action_dismiss),
+                                        tint = colors.fgMuted,
+                                        modifier = Modifier.size(16.dp),
+                                    )
+                                }
+                            }
+                            if (!reducedMotion) {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth(fraction = countdownFraction.coerceIn(0f, 1f))
+                                        .height(2.dp)
+                                        .background(stripeColor.copy(alpha = 0.70f)),
                                 )
                             }
                         }
-                        IconButton(
-                            onClick = { onDismiss(toast.id) },
-                            modifier = Modifier.sizeIn(minWidth = 44.dp, minHeight = 44.dp),
-                        ) {
-                            Icon(
-                                imageVector = Icons.Outlined.Close,
-                                contentDescription = stringResource(R.string.action_dismiss),
-                                tint = colors.fgMuted,
-                                modifier = Modifier.size(16.dp),
-                            )
-                        }
-                    }
-                    if (!reducedMotion) {
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth(fraction = countdownFraction.coerceIn(0f, 1f))
-                                .height(2.dp)
-                                .background(stripeColor.copy(alpha = 0.55f)),
-                        )
-                    }
                     }
                 }
             }
@@ -266,23 +276,26 @@ fun TopProgressHairline(
     modifier: Modifier = Modifier,
 ) {
     val colors = LocalBootfiColors.current
-    if (!active) return
-    if (reducedMotion) {
-        Box(
-            modifier = modifier
-                .fillMaxWidth()
-                .height(2.dp)
-                .alpha(0.75f)
-                .background(colors.accentFg),
-        )
-    } else {
-        LinearProgressIndicator(
-            modifier = modifier
-                .fillMaxWidth()
-                .height(2.dp),
-            color = colors.accentFg,
-            trackColor = Color.Transparent,
-        )
+    Box(modifier = modifier.fillMaxWidth().height(3.dp)) {
+        if (active) {
+            if (reducedMotion) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(3.dp)
+                        .alpha(0.75f)
+                        .background(colors.accent),
+                )
+            } else {
+                LinearProgressIndicator(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(3.dp),
+                    color = colors.accent,
+                    trackColor = colors.accentSoft,
+                )
+            }
+        }
     }
 }
 
@@ -291,6 +304,7 @@ fun QuietSpinner(
     color: Color,
     size: Dp = 16.dp,
     reducedMotion: Boolean = false,
+    slowMotion: Boolean = false,
 ) {
     if (reducedMotion) {
         Box(
@@ -298,6 +312,20 @@ fun QuietSpinner(
                 .size(size)
                 .alpha(0.75f)
                 .border(2.dp, color, CircleShape),
+        )
+    } else if (slowMotion) {
+        val transition = rememberInfiniteTransition(label = "slow_spinner")
+        val sweep by transition.animateFloat(
+            initialValue = 0f,
+            targetValue = 1f,
+            animationSpec = infiniteRepeatable(tween(2960, easing = LinearEasing)),
+            label = "slow_spinner_sweep",
+        )
+        CircularProgressIndicator(
+            progress = { 0.25f + 0.5f * kotlin.math.abs(kotlin.math.sin(sweep * Math.PI).toFloat()) },
+            modifier = Modifier.size(size),
+            color = color,
+            strokeWidth = 2.dp,
         )
     } else {
         CircularProgressIndicator(
@@ -330,16 +358,17 @@ fun QuietProgressBar(
         SemanticTone.PROTECTED -> colors.okFg
         SemanticTone.WARNING, SemanticTone.DEGRADED -> colors.warnFg
         SemanticTone.BLOCKED -> colors.errFg
-        SemanticTone.DIRECT, SemanticTone.NEUTRAL -> colors.accentFg
+        SemanticTone.DIRECT, SemanticTone.NEUTRAL -> colors.accent
+        SemanticTone.CYAN -> colors.cyanFg
+        SemanticTone.VIOLET -> colors.violetFg
     }
-    val trackHeight = if (colors.isHighContrast) 6.dp else 4.dp
     val trackModifier = modifier
         .fillMaxWidth()
-        .height(trackHeight)
+        .height(6.dp)
         .clip(RoundedCornerShape(99.dp))
-        .background(if (colors.isHighContrast) colors.bg else colors.border)
+        .background(if (colors.isHighContrast) colors.bg else colors.surfaceHighest)
         .let { m ->
-            if (colors.isHighContrast) m.border(1.dp, colors.border, RoundedCornerShape(99.dp)) else m
+            if (colors.isHighContrast) m.border(1.dp, colors.borderStrong, RoundedCornerShape(99.dp)) else m
         }
 
     Box(modifier = trackModifier) {
@@ -357,35 +386,47 @@ fun rememberSkeletonAlpha(
     reducedMotion: Boolean,
     slowMotion: Boolean,
 ): Float {
-    if (reducedMotion) return 0.65f
-    val transition = rememberInfiniteTransition(label = "skel_pulse")
-    val alpha by transition.animateFloat(
-        initialValue = 0.42f,
-        targetValue = 0.85f,
+    if (reducedMotion) return 0.5f
+    val transition = rememberInfiniteTransition(label = "skel_shimmer")
+    val phase by transition.animateFloat(
+        initialValue = 0f,
+        targetValue = 1f,
         animationSpec = infiniteRepeatable(
             animation = tween(
-                durationMillis = if (slowMotion) 5400 else 1350,
-                easing = FastOutSlowInEasing,
+                durationMillis = if (slowMotion) 5600 else 1400,
+                easing = LinearEasing,
             ),
-            repeatMode = RepeatMode.Reverse,
+            repeatMode = RepeatMode.Restart,
         ),
-        label = "skel_alpha",
+        label = "skel_phase",
     )
-    return alpha
+    return phase
 }
 
 @Composable
 fun SkeletonBlock(
     modifier: Modifier = Modifier,
-    shape: RoundedCornerShape = RoundedCornerShape(6.dp),
+    shape: RoundedCornerShape = RoundedCornerShape(12.dp),
     alpha: Float = 0.65f,
 ) {
     val colors = LocalBootfiColors.current
-    val base = modifier.clip(shape).alpha(alpha)
     if (colors.isHighContrast) {
-        Box(modifier = base.border(colors.borderWidth, colors.border, shape))
+        Box(modifier = modifier.clip(shape).border(colors.borderWidth, colors.borderStrong, shape))
     } else {
-        Box(modifier = base.background(colors.border))
+        val base = colors.surfaceHighest
+        val peak = colors.surfaceContainer
+        val shift = (alpha * 1000f) - 350f
+        Box(
+            modifier = modifier
+                .clip(shape)
+                .background(
+                    Brush.linearGradient(
+                        colors = listOf(base, peak, base),
+                        start = Offset(shift - 220f, 0f),
+                        end = Offset(shift + 220f, 120f),
+                    ),
+                ),
+        )
     }
 }
 
@@ -394,34 +435,27 @@ fun HomeSkeleton(
     reducedMotion: Boolean,
     slowMotion: Boolean,
 ) {
-    val colors = LocalBootfiColors.current
-    val alpha = rememberSkeletonAlpha(reducedMotion, slowMotion)
+    val shimmer = rememberSkeletonAlpha(reducedMotion, slowMotion)
     Column(
         modifier = Modifier.fillMaxWidth().padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(20.dp),
+        verticalArrangement = Arrangement.spacedBy(16.dp),
     ) {
-        Column(
-            modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(12.dp),
-        ) {
-            SkeletonBlock(Modifier.size(84.dp), shape = CircleShape, alpha = alpha)
-            SkeletonBlock(Modifier.size(width = 150.dp, height = 18.dp), alpha = alpha)
-            SkeletonBlock(Modifier.size(width = 240.dp, height = 12.dp), alpha = alpha)
-            SkeletonBlock(Modifier.fillMaxWidth(0.75f).height(48.dp), shape = RoundedCornerShape(99.dp), alpha = alpha)
+        BootfiCard(contentPadding = 18.dp) {
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(14.dp),
+            ) {
+                SkeletonBlock(Modifier.size(150.dp), shape = CircleShape, alpha = shimmer)
+                SkeletonBlock(Modifier.fillMaxWidth(0.54f).height(20.dp), alpha = shimmer)
+                SkeletonBlock(Modifier.fillMaxWidth(0.76f).height(14.dp), alpha = shimmer)
+                SkeletonBlock(Modifier.fillMaxWidth(0.68f).height(48.dp), shape = RoundedCornerShape(99.dp), alpha = shimmer)
+            }
         }
-        HorizontalDivider(thickness = colors.borderWidth, color = colors.border)
-        Column {
-            listOf(0.45f, 0.55f, 0.40f, 0.50f).forEachIndexed { idx, w ->
-                Row(
-                    modifier = Modifier.fillMaxWidth().heightIn(min = 54.dp).padding(vertical = 12.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    SkeletonBlock(Modifier.fillMaxWidth(w).height(12.dp), alpha = alpha)
-                    SkeletonBlock(Modifier.size(width = 76.dp, height = 10.dp), alpha = alpha)
-                }
-                if (idx < 3) HorizontalDivider(thickness = colors.borderWidth, color = colors.border)
+        BootfiCard(contentPadding = 16.dp) {
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                SkeletonBlock(Modifier.fillMaxWidth(0.45f).height(14.dp), alpha = shimmer)
+                SkeletonBlock(Modifier.fillMaxWidth().height(92.dp), alpha = shimmer)
             }
         }
     }

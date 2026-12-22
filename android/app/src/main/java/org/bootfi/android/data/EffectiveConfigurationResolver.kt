@@ -81,9 +81,8 @@ object EffectiveConfigurationResolver {
             diffs = emptyList(),
         )
 
-        val diffs = mutableListOf<EffectiveFieldDiff>()
-        val firstCompat = consentMasked.nodes
-            .sortedBy { it.priority }
+        val sortedUserNodes = consentMasked.nodes.sortedBy { it.priority }
+        val firstCompat = sortedUserNodes
             .firstNotNullOfOrNull { it.kind as? NodeKind.LocalCompat }
         val hasDomainWork = validOverlay.resolvedServiceStrategies.isNotEmpty()
         if (firstCompat == null && !hasDomainWork) {
@@ -92,33 +91,6 @@ object EffectiveConfigurationResolver {
                 activeOverlay = null,
                 diffs = emptyList(),
             )
-        }
-
-        if (firstCompat != null) {
-            if (firstCompat.desyncMode != validOverlay.desyncMode) {
-                diffs += EffectiveFieldDiff(
-                    fieldKey = "desync_mode",
-                    userValue = firstCompat.desyncMode.name.lowercase(),
-                    effectiveValue = validOverlay.desyncMode.name.lowercase(),
-                    source = validOverlay.source,
-                )
-            }
-            if (firstCompat.sniStrategyMap != validOverlay.categoryModes && validOverlay.categoryModes.isNotEmpty()) {
-                diffs += EffectiveFieldDiff(
-                    fieldKey = "sni_strategy_map",
-                    userValue = firstCompat.sniStrategyMap.entries.sortedBy { it.key }.joinToString { "${it.key}=${it.value.name.lowercase()}" }.ifEmpty { "default" },
-                    effectiveValue = validOverlay.categoryModes.entries.sortedBy { it.key }.joinToString { "${it.key}=${it.value.name.lowercase()}" },
-                    source = validOverlay.source,
-                )
-            }
-            if (firstCompat.tcpMss != validOverlay.tcpMss) {
-                diffs += EffectiveFieldDiff(
-                    fieldKey = "tcp_mss",
-                    userValue = firstCompat.tcpMss?.toString() ?: "auto",
-                    effectiveValue = validOverlay.tcpMss?.toString() ?: "auto",
-                    source = validOverlay.source,
-                )
-            }
         }
 
         // Only allowlisted LocalCompat parameters are overlaid; scope/dns/killSwitch/rules/CF-consent stay untouched.
@@ -163,10 +135,14 @@ object EffectiveConfigurationResolver {
         } else {
             consentMasked.domainProfiles
         }
-        val effectiveFirstCompat = mergedNodes
-            .sortedBy { it.priority }
-            .firstNotNullOfOrNull { it.kind as? NodeKind.LocalCompat }
-        diffs.clear()
+        val firstCompatIdx = if (firstCompat != null) {
+            val firstId = sortedUserNodes.firstOrNull { it.kind is NodeKind.LocalCompat }?.id
+            mergedNodes.indexOfFirst { it.id == firstId }
+        } else {
+            -1
+        }
+        val effectiveFirstCompat = mergedNodes.getOrNull(firstCompatIdx)?.kind as? NodeKind.LocalCompat
+        val diffs = mutableListOf<EffectiveFieldDiff>()
         if (firstCompat != null && effectiveFirstCompat != null) {
             if (firstCompat.desyncMode != effectiveFirstCompat.desyncMode) {
                 diffs += EffectiveFieldDiff(

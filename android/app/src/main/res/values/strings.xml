@@ -903,7 +903,7 @@
     <string name="v2_autotune_center_short">Center</string>
     <string name="v2_autotune_rate_label">Rate:</string>
     <string name="v2_autotune_bg_label">Background checks</string>
-    <string name="v2_autotune_start_fmt">Run AutoTune (%1$s)</string>
+    <string name="v2_autotune_start_fmt">Run %1$s (%2$s)</string>
     <string name="v2_autotune_overlay_title">Effective Overlay Diffs</string>
     <string name="v2_autotune_ucb_title">UCB1 Bandit Ranking</string>
     <string name="v2_autotune_networks_title">Learned Networks</string>
@@ -930,7 +930,7 @@
     <string name="v2_cal_active_now">ACTIVE</string>
     <string name="v2_cal_by_date">By date</string>
     <string name="v2_cal_fact_of_day">Fact of the day</string>
-    <string name="v2_cal_next_event_fmt">Next: %1$s (%2$s, in %3$d d)</string>
+    <string name="v2_cal_next_event_fmt">Next date: %1$s (in %2$d d)</string>
     <string name="v2_cal_history_title">Internet, Computers &amp; Open Source</string>
     <string name="v2_eggs_title_fmt">Easter eggs (%1$d/%2$d)</string>
     <string name="v2_eggs_fireworks_btn">Burst!</string>
@@ -967,7 +967,7 @@
     <string name="v2_tel_record_btn">Record sample</string>
     <string name="v2_tel_send_btn">Flush batch</string>
     <string name="v2_quick_tune">AutoTune</string>
-    <string name="v2_quick_add">+ Worker / Proxy</string>
+    <string name="v2_quick_add">Worker / Proxy</string>
     <string name="v2_quick_nodes">Nodes</string>
     <string name="v2_quick_apps">Apps</string>
     <string name="v2_traffic_flow_title">Traffic Flow</string>
@@ -989,5 +989,21 @@
     <string name="v2_appearance_open_calendar">Calendar</string>
     <string name="v2_appearance_monet_surfaces">Material 3 Monet surfaces</string>
     <string name="v2_dev_motion_density">Canvas Motion Density</string>
+    <string name="v2_cal_day_of_year_fmt">%1$s (day %2$d)</string>
+    <string name="v2_cal_day_256">Day 256</string>
+    <string name="v2_egg_logo_title">5× BootFI logo</string>
+    <string name="v2_egg_dev_title">7× version tap (Dev)</string>
+    <string name="v2_egg_dev_hint">Updates</string>
+    <string name="v2_egg_domain_title">Dry-Run secret domain</string>
+    <string name="v2_egg_fireworks_title">Holiday fireworks burst</string>
+    <string name="v2_egg_fireworks_hint">Tap the fireworks button above</string>
+    <string name="v2_notif_mark_all_read">Mark all read</string>
+    <string name="v2_notif_toast_ok_undo">OK + Undo</string>
+    <string name="v2_notif_scenarios_title">Error Scenarios (%1$d)</string>
+    <string name="v2_dns_label_system">System Tunnel</string>
+    <string name="v2_dns_label_doh">DoH (HTTPS)</string>
+    <string name="v2_dns_label_dot">DoT (TLS)</string>
+    <string name="v2_dns_label_plain">Plain UDP</string>
+    <string name="v2_dns_label_tunnel">DNS Tunnel</string>
     <string name="v2_privacy_tel_source_fmt">Endpoint source: %1$s</string>
 </resources>

@@ -104,8 +104,8 @@ object PolicyStrictnessGuard {
             out += ProfileDifferenceItem(
                 section = "privacy",
                 fieldKey = "captive_portal_policy",
-                currentValue = baseline.captivePortalPolicy::class.simpleName.orEmpty(),
-                candidateValue = candidate.captivePortalPolicy::class.simpleName.orEmpty(),
+                currentValue = describeCaptivePolicy(baseline.captivePortalPolicy),
+                candidateValue = describeCaptivePolicy(candidate.captivePortalPolicy),
                 affectsPrivacy = true,
             )
         }
@@ -138,7 +138,7 @@ object PolicyStrictnessGuard {
                             section = "domain_profiles",
                             fieldKey = "domain.${baseDr.id}",
                             currentValue = "Block",
-                            candidateValue = if (!candDr.enabled) "Disabled" else candDr.action::class.simpleName.orEmpty(),
+                            candidateValue = if (!candDr.enabled) "Disabled" else describeDomainAction(candDr.action),
                             affectsPrivacy = true,
                         )
                     }
@@ -291,5 +291,19 @@ object PolicyStrictnessGuard {
         is DnsConfig.DoH -> "DoH(${dns.url})"
         is DnsConfig.DoT -> "DoT(${dns.host}:${dns.port})"
         is DnsConfig.PlainUdp -> "PlainUdp(${dns.servers.joinToString(",")})"
+    }
+
+    internal fun describeCaptivePolicy(policy: CaptivePortalPolicy): String = when (policy) {
+        CaptivePortalPolicy.BlockUntilUserAction -> "BlockUntilUserAction"
+        is CaptivePortalPolicy.TemporaryBypass -> "TemporaryBypass"
+    }
+
+    private fun describeDomainAction(action: DomainRouteAction): String = when (action) {
+        DomainRouteAction.Auto -> "Auto"
+        DomainRouteAction.Direct -> "Direct"
+        is DomainRouteAction.DpiDesync -> "DpiDesync"
+        is DomainRouteAction.SmartDns -> "SmartDns"
+        is DomainRouteAction.Node -> "Node"
+        DomainRouteAction.Block -> "Block"
     }
 }

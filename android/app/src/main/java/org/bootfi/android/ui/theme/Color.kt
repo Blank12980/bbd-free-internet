@@ -30,17 +30,19 @@ enum class BootfiThemeMode(
 data class AccentPreset(
     val id: String,
     val hex: String,
+    val labelRu: String,
+    val labelEn: String,
     val isMono: Boolean = false,
 )
 
 val BootfiAccentPresets: List<AccentPreset> = listOf(
-    AccentPreset(id = "indigo", hex = "#6366F1"),
-    AccentPreset(id = "ocean", hex = "#2563EB"),
-    AccentPreset(id = "teal", hex = "#0D9488"),
-    AccentPreset(id = "emerald", hex = "#10B981"),
-    AccentPreset(id = "amber", hex = "#D97706"),
-    AccentPreset(id = "crimson", hex = "#DC2626"),
-    AccentPreset(id = "mono", hex = "#71717A", isMono = true),
+    AccentPreset(id = "indigo", hex = "#6366F1", labelRu = "Индиго", labelEn = "Indigo"),
+    AccentPreset(id = "ocean", hex = "#2563EB", labelRu = "Синий", labelEn = "Ocean Blue"),
+    AccentPreset(id = "teal", hex = "#0D9488", labelRu = "Бирюзовый", labelEn = "Teal"),
+    AccentPreset(id = "emerald", hex = "#10B981", labelRu = "Изумрудный", labelEn = "Emerald"),
+    AccentPreset(id = "amber", hex = "#D97706", labelRu = "Янтарный", labelEn = "Amber"),
+    AccentPreset(id = "crimson", hex = "#DC2626", labelRu = "Алый", labelEn = "Crimson"),
+    AccentPreset(id = "mono", hex = "#71717A", labelRu = "Монохром", labelEn = "Monochrome", isMono = true),
 )
 
 data class MonetSurfaces(
@@ -320,7 +322,7 @@ object BootfiContrastSolver {
             hslToArgb(hue, min(68.0, sat), 91.0)
         }
 
-        // 1. Solve accentFg against baseBg, baseSurface, monet.surface, monet.high, AND soft.
+        // 1. Solve accentFg against baseBg, baseSurface, monet.surface, monet.low, monet.high, AND soft.
         var accentFg = argb
         var lFg = lit
         var sFg = max(sat, if (isHc) 78.0 else 65.0)
@@ -330,6 +332,7 @@ object BootfiContrastSolver {
                 contrastRatio(cand, bg) >= minRatio &&
                 contrastRatio(cand, surface) >= minRatio &&
                 contrastRatio(cand, monet.surface) >= minRatio &&
+                contrastRatio(cand, monet.low) >= minRatio &&
                 contrastRatio(cand, monet.high) >= minRatio &&
                 contrastRatio(cand, soft) >= minRatio
             ) {
@@ -344,6 +347,7 @@ object BootfiContrastSolver {
             contrastRatio(accentFg, bg) < minRatio ||
             contrastRatio(accentFg, surface) < minRatio ||
             contrastRatio(accentFg, monet.surface) < minRatio ||
+            contrastRatio(accentFg, monet.low) < minRatio ||
             contrastRatio(accentFg, monet.high) < minRatio ||
             contrastRatio(accentFg, soft) < minRatio
         ) {

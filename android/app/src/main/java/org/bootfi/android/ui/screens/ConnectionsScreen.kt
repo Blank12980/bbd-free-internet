@@ -1,9 +1,11 @@
 package org.bootfi.android.ui.screens
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.net.Uri
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.rememberCoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -23,9 +25,11 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -35,18 +39,28 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.ArrowDownward
 import androidx.compose.material.icons.outlined.ArrowUpward
+import androidx.compose.material.icons.outlined.Bolt
+import androidx.compose.material.icons.outlined.Cloud
+import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.Delete
 import androidx.compose.material.icons.outlined.Description
+import androidx.compose.material.icons.outlined.FileCopy
 import androidx.compose.material.icons.outlined.Hub
 import androidx.compose.material.icons.outlined.KeyboardArrowDown
 import androidx.compose.material.icons.outlined.KeyboardArrowUp
 import androidx.compose.material.icons.outlined.MonitorHeart
+import androidx.compose.material.icons.outlined.QrCodeScanner
+import androidx.compose.material.icons.outlined.Router
 import androidx.compose.material.icons.outlined.Visibility
 import androidx.compose.material.icons.outlined.VisibilityOff
 import androidx.compose.material3.AlertDialog
@@ -60,8 +74,6 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.Switch
-import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
@@ -72,13 +84,16 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import org.bootfi.android.R
 import org.bootfi.android.data.BootfiErrorTranslator
 import org.bootfi.android.model.NodeConfig
@@ -86,7 +101,18 @@ import org.bootfi.android.model.NodeHealthBadge
 import org.bootfi.android.model.NodeKind
 import org.bootfi.android.model.TcpDesyncMode
 import org.bootfi.android.ui.MainUiState
+import org.bootfi.android.ui.components.BootfiCard
+import org.bootfi.android.ui.components.BootfiCompactCard
+import org.bootfi.android.ui.components.BootfiDangerOutlineButton
+import org.bootfi.android.ui.components.BootfiExtendedFab
+import org.bootfi.android.ui.components.BootfiGhostButton
+import org.bootfi.android.ui.components.BootfiSheetHeader
+import org.bootfi.android.ui.components.BootfiStatTile
+import org.bootfi.android.ui.components.BootfiSwitch
+import org.bootfi.android.ui.components.BootfiTextField
+import org.bootfi.android.ui.components.BootfiTonalButton
 import org.bootfi.android.ui.components.InlineStatusTag
+import org.bootfi.android.ui.components.LocalBootfiBurstController
 import org.bootfi.android.ui.components.NodeRttSparkCanvas
 import org.bootfi.android.ui.components.NodeTopologyCanvas
 import org.bootfi.android.ui.components.NodesSkeleton
@@ -101,6 +127,7 @@ import org.bootfi.android.ui.components.QuietSwitchRow
 import org.bootfi.android.ui.components.SemanticTone
 import org.bootfi.android.ui.components.StatusDot
 import org.bootfi.android.ui.components.WizardView
+import org.bootfi.android.ui.components.isRussianLocale
 import org.bootfi.android.ui.theme.BootfiMonoStyle
 import org.bootfi.android.ui.theme.LocalBootfiColors
 import java.util.UUID
@@ -144,201 +171,328 @@ fun ConnectionsScreen(
         sniOverride: String?,
         desyncMode: TcpDesyncMode,
         allowIpv6: Boolean,
-    ) -> Unit = { _, _, _, _, _, _, _, _ -> },
+        backupUrls: List<String>?,
+    ) -> Unit = { _, _, _, _, _, _, _, _, _ -> },
     onGetSecret: (String?) -> String,
     onGetSecretStatus: (String?) -> SecretReadResult = { SecretReadResult.Missing },
     onImportNodeText: (String) -> Boolean,
     onImportNodeUri: (Uri, (Boolean, String?) -> Unit) -> Unit = { _, _ -> },
     onCancelImport: () -> Unit = {},
     onOpenWizard: (WizardView) -> Unit = {},
+    onDuplicateNode: (String) -> Unit = {},
+    onCopySafeNode: (String) -> String? = { null },
+    onLoadSecretStates: suspend (List<String>) -> Map<String, SecretReadResult> = { emptyMap() },
+    onClearRequestedNodeEditor: () -> Unit = {},
 ) {
     val colors = LocalBootfiColors.current
     val context = LocalContext.current
-    val isRussian = LocalConfiguration.current.locales[0].language.equals("ru", ignoreCase = true)
+    val burstController = LocalBootfiBurstController.current
+    val isRussian = isRussianLocale()
 
     var detailNodeId by remember { mutableStateOf<String?>(null) }
     var nodeSearch by remember { mutableStateOf("") }
     var nodeCategory by remember { mutableStateOf("all") }
     var editingNode by remember { mutableStateOf<NodeConfig?>(null) }
     var showEditorSheet by remember { mutableStateOf(false) }
-    var showImportSheet by remember { mutableStateOf(false) }
-    var importText by remember { mutableStateOf("") }
     var pendingDeleteNode by remember { mutableStateOf<NodeConfig?>(null) }
 
-    val openConfLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.OpenDocument(),
-    ) { uri ->
-        if (uri != null) {
-            onImportNodeUri(uri) { ok, failedText ->
-                if (ok) {
-                    showImportSheet = false
-                    importText = ""
-                } else if (!failedText.isNullOrBlank()) {
-                    importText = failedText
-                    showImportSheet = true
+    LaunchedEffect(state.requestedNodeEditorId) {
+        val req = state.requestedNodeEditorId ?: return@LaunchedEffect
+        editingNode = if (req == "__new__") null else state.profile.nodes.firstOrNull { it.id == req }
+        showEditorSheet = true
+        onClearRequestedNodeEditor()
+    }
+
+    val sortedNodes = remember(state.profile.nodes) { state.profile.nodes.sortedBy { it.priority } }
+    val pp = state.probeAllProgress
+
+    val filteredNodes = remember(sortedNodes, nodeSearch, nodeCategory, state.probeResults, state.service.diagnostics.nodes) {
+        sortedNodes.filter { n ->
+            val desc = describeNode(n)
+            val matchesSearch = nodeSearch.isBlank() ||
+                n.name.contains(nodeSearch, ignoreCase = true) ||
+                desc.contains(nodeSearch, ignoreCase = true)
+            val matchesCat = when (nodeCategory) {
+                "workers" -> n.kind is NodeKind.WssRelay ||
+                    n.kind is NodeKind.XhttpRelay ||
+                    n.kind is NodeKind.XdriveRelay ||
+                    n.kind is NodeKind.Warp ||
+                    n.kind is NodeKind.TurnRelay ||
+                    n.kind is NodeKind.WebRtcSfu ||
+                    n.kind is NodeKind.WasmTransport ||
+                    n.kind is NodeKind.DnsTunnel
+                "proxy" -> n.kind is NodeKind.Socks5 || n.kind is NodeKind.HttpProxy || n.kind is NodeKind.HttpsProxy || n.kind is NodeKind.ProxyPool
+                "vpn" -> n.kind is NodeKind.WireGuard || n.kind is NodeKind.Vless || n.kind is NodeKind.Hysteria2 || n.kind is NodeKind.AnyTls || n.kind is NodeKind.TrustTunnel
+                "healthy" -> {
+                    val probe = state.probeResults[n.id]
+                    val diagHealth = state.service.diagnostics.nodes[n.id]?.parsedHealth()?.first
+                    val okByProbe = if (probe != null) probe.ok else (diagHealth == NodeHealthBadge.HEALTHY)
+                    n.enabled && okByProbe && diagHealth != NodeHealthBadge.COOLDOWN && diagHealth != NodeHealthBadge.NEEDS_FIX
+                }
+                else -> true
+            }
+            matchesSearch && matchesCat
+        }
+    }
+
+    val nodeHealthMap = remember(sortedNodes, state.probeResults, state.service.diagnostics.nodes) {
+        sortedNodes.associate { n ->
+            val probe = state.probeResults[n.id]
+            val diagHealth = state.service.diagnostics.nodes[n.id]?.parsedHealth()?.first
+            val key = when {
+                !n.enabled -> "off"
+                diagHealth == NodeHealthBadge.COOLDOWN -> "cooldown"
+                diagHealth == NodeHealthBadge.NEEDS_FIX -> "needs_fix"
+                probe != null -> if (probe.ok) "healthy" else "needs_fix"
+                diagHealth == NodeHealthBadge.HEALTHY -> "healthy"
+                else -> "unknown"
+            }
+            n.id to key
+        }
+    }
+    val nodeRttMap = remember(sortedNodes, state.probeResults, state.service.diagnostics.nodes) {
+        buildMap {
+            sortedNodes.forEach { n ->
+                val rtt = state.probeResults[n.id]?.rttMs ?: state.service.diagnostics.nodes[n.id]?.lastRttMs
+                if (rtt != null && rtt > 0) put(n.id, rtt)
+            }
+        }
+    }
+    val nodeEncryptedMap = remember(sortedNodes, state.service.diagnostics.nodes) {
+        sortedNodes.associate { n ->
+            val diag = state.service.diagnostics.nodes[n.id]
+            val enc = diag?.capabilities?.verified?.encryptedToNode
+                ?: diag?.capabilities?.declared?.encryptedToNode
+                ?: (n.kind !is NodeKind.Direct && n.kind !is NodeKind.LocalCompat && n.kind !is NodeKind.HttpProxy)
+            n.id to enc
+        }
+    }
+    val boundPackNodeIds = remember(state.profile.domainProfiles) {
+        buildSet {
+            state.profile.domainProfiles.forEach { dp ->
+                dp.rules.forEach { r ->
+                    (r.action as? org.bootfi.android.model.DomainRouteAction.Node)?.nodeId?.let(::add)
                 }
             }
         }
     }
 
-    val sortedNodes = state.profile.nodes.sortedBy { it.priority }
-    val pp = state.probeAllProgress
-
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .verticalScroll(rememberScrollState())
-            .padding(horizontal = 18.dp, vertical = 18.dp),
-        verticalArrangement = Arrangement.spacedBy(16.dp),
-    ) {
-        QuietSectionHeader(title = stringResource(R.string.home_nodes_card))
-        FlowRow(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalArrangement = Arrangement.spacedBy(4.dp),
+    Box(modifier = Modifier.fillMaxSize()) {
+        LazyColumn(
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 14.dp, bottom = 88.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            OutlinedButton(
-                onClick = onProbeAllNodes,
-                enabled = pp == null && sortedNodes.isNotEmpty(),
-                shape = RoundedCornerShape(999.dp),
-                border = BorderStroke(colors.borderWidth, colors.borderStrong),
-                modifier = Modifier.heightIn(min = 44.dp),
-            ) {
-                if (pp != null) {
-                    QuietSpinner(color = colors.fg, reducedMotion = state.dev.reducedMotion)
-                } else {
-                    Icon(Icons.Outlined.MonitorHeart, contentDescription = null, tint = colors.fg, modifier = Modifier.size(16.dp))
-                }
-                Spacer(Modifier.width(6.dp))
-                Text(
-                    text = if (pp != null) "${pp.done}/${pp.total}…" else stringResource(R.string.action_probe_all),
-                    color = colors.fg,
-                    maxLines = 1,
-                )
-            }
-            OutlinedButton(
-                onClick = { showImportSheet = true },
-                shape = RoundedCornerShape(999.dp),
-                border = BorderStroke(colors.borderWidth, colors.borderStrong),
-                modifier = Modifier.heightIn(min = 44.dp),
-            ) {
-                Text(stringResource(R.string.action_import_uri), color = colors.accentFg, maxLines = 1)
-            }
-            OutlinedButton(
-                onClick = { onOpenWizard(WizardView.HUB) },
-                shape = RoundedCornerShape(999.dp),
-                border = BorderStroke(colors.borderWidth, colors.accentBorder),
-                modifier = Modifier.heightIn(min = 44.dp),
-            ) {
-                Text(stringResource(R.string.v2_quick_add), color = colors.accentFg, maxLines = 1)
-            }
-            OutlinedButton(
-                onClick = { onOpenWizard(WizardView.CF_WORKER) },
-                shape = RoundedCornerShape(999.dp),
-                border = BorderStroke(colors.borderWidth, colors.borderStrong),
-                modifier = Modifier.heightIn(min = 44.dp),
-            ) {
-                Text("CF Worker", color = colors.fg, maxLines = 1)
-            }
-            OutlinedButton(
-                onClick = {
-                    editingNode = null
-                    showEditorSheet = true
-                },
-                shape = RoundedCornerShape(999.dp),
-                border = BorderStroke(colors.borderWidth, colors.borderStrong),
-                modifier = Modifier.heightIn(min = 44.dp),
-            ) {
-                Text("+ ${stringResource(R.string.action_add_node)}", color = colors.accentFg, maxLines = 1)
-            }
-        }
-
-        if (sortedNodes.isNotEmpty()) {
-            NodeTopologyCanvas(
-                nodes = sortedNodes,
-                selectedNodeId = detailNodeId,
-                reducedMotion = state.dev.reducedMotion,
-                slowMotion = state.dev.slowMotion,
-                onSelectNode = { nid -> detailNodeId = nid },
-                modifier = Modifier.fillMaxWidth().height(168.dp),
-            )
-            OutlinedTextField(
-                value = nodeSearch,
-                onValueChange = { nodeSearch = it },
-                label = { Text(stringResource(R.string.v2_nodes_search_hint)) },
-                singleLine = true,
-                modifier = Modifier.fillMaxWidth(),
-            )
-            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                listOf("all" to "All", "proxy" to "Proxy", "cf" to "CF/WS", "local" to "Local").forEach { (id, lbl) ->
-                    QuietChip(lbl, nodeCategory == id) { nodeCategory = id }
-                }
-                QuietChip(stringResource(R.string.v2_nodes_best_btn), false) {
-                    val best = sortedNodes
-                        .filter { it.enabled }
-                        .minByOrNull { state.probeResults[it.id]?.rttMs ?: state.service.diagnostics.nodes[it.id]?.lastRttMs ?: Int.MAX_VALUE }
-                    if (best != null) detailNodeId = best.id
-                }
-            }
-        }
-
-        if (pp != null) {
-            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
+            // Topology Card
+            item(key = "topology") {
+                BootfiCard(
+                    kicker = stringResource(R.string.home_nodes_card),
+                    title = if (isRussian) "Топология (18 протоколов)" else "Topology (18 protocols)",
+                    trailing = {
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                            BootfiGhostButton(
+                                text = if (isRussian) "Лучший" else "Best",
+                                icon = Icons.Outlined.Bolt,
+                                enabled = sortedNodes.isNotEmpty(),
+                                compact = true,
+                                onClick = {
+                                    val best = sortedNodes
+                                        .filter { n ->
+                                            val diagH = state.service.diagnostics.nodes[n.id]?.parsedHealth()?.first
+                                            val pr = state.probeResults[n.id]
+                                            n.enabled &&
+                                                n.kind !is NodeKind.Direct &&
+                                                diagH != NodeHealthBadge.COOLDOWN &&
+                                                diagH != NodeHealthBadge.NEEDS_FIX &&
+                                                (pr?.ok != false)
+                                        }
+                                        .minByOrNull { nodeRttMap[it.id] ?: Int.MAX_VALUE }
+                                    if (best != null) {
+                                        detailNodeId = best.id
+                                        burstController?.emit(colors.okFg)
+                                    }
+                                },
+                            )
+                            BootfiTonalButton(
+                                text = if (pp != null) "${pp.done}/${pp.total}" else (if (isRussian) "Проверить" else "Probe"),
+                                icon = if (pp == null) Icons.Outlined.MonitorHeart else null,
+                                enabled = pp == null && sortedNodes.isNotEmpty(),
+                                compact = true,
+                                onClick = onProbeAllNodes,
+                            )
+                        }
+                    },
                 ) {
-                    Text(
-                        text = "${stringResource(R.string.probing)} ${pp.currentNodeName}",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = colors.fgMuted,
-                    )
-                    Text("${pp.done} / ${pp.total}", style = BootfiMonoStyle, color = colors.fgMuted)
-                }
-                QuietProgressBar(
-                    progress = if (pp.total > 0) pp.done.toFloat() / pp.total.toFloat() else 0f,
-                    tone = SemanticTone.DIRECT,
-                    reducedMotion = state.dev.reducedMotion,
-                    slowMotion = state.dev.slowMotion,
-                )
-            }
-        }
-
-        if (state.isSkeletonForced) {
-            NodesSkeleton(
-                reducedMotion = state.dev.reducedMotion,
-                slowMotion = state.dev.slowMotion,
-            )
-        } else if (sortedNodes.isEmpty()) {
-            QuietEmptyState(
-                icon = Icons.Outlined.Hub,
-                title = stringResource(R.string.nodes_empty_title),
-                body = stringResource(R.string.nodes_empty_body),
-                actionLabel = stringResource(R.string.action_add_node),
-                onAction = {
-                    editingNode = null
-                    showEditorSheet = true
-                },
-            )
-        } else {
-            Column {
-                val filteredNodes = sortedNodes.filter { n ->
-                    val matchesSearch = nodeSearch.isBlank() ||
-                        n.name.contains(nodeSearch, ignoreCase = true) ||
-                        describeNode(n).contains(nodeSearch, ignoreCase = true)
-                    val matchesCat = when (nodeCategory) {
-                        "proxy" -> n.kind.isExternalTunnel()
-                        "cf" -> n.kind is NodeKind.WssRelay || n.kind is NodeKind.XhttpRelay || n.kind is NodeKind.Warp
-                        "local" -> n.kind is NodeKind.LocalCompat || n.kind is NodeKind.Direct
-                        else -> true
+                    if (sortedNodes.isNotEmpty()) {
+                        NodeTopologyCanvas(
+                            nodes = sortedNodes,
+                            selectedNodeId = detailNodeId,
+                            reducedMotion = state.dev.reducedMotion,
+                            slowMotion = state.dev.slowMotion,
+                            onSelectNode = { nid -> detailNodeId = nid },
+                            nodeHealthMap = nodeHealthMap,
+                            nodeRttMap = nodeRttMap,
+                            nodeEncryptedMap = nodeEncryptedMap,
+                            nodeProbeWave = pp?.done ?: 0,
+                            boundPackNodeIds = boundPackNodeIds,
+                            modifier = Modifier.fillMaxWidth().height(344.dp),
+                        )
                     }
-                    matchesSearch && matchesCat
+                    // Semantic topology legend (.topo-legend) matching canvas colors
+                    FlowRow(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(colors.surfaceContainer)
+                            .border(colors.borderWidth, colors.border, RoundedCornerShape(10.dp))
+                            .padding(horizontal = 10.dp, vertical = 7.dp),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        listOf(
+                            (if (isRussian) "AI/Соц. · VPN" else "AI/Social · VPN") to colors.okFg,
+                            "Base / DPI" to colors.accentFg,
+                            "Direct / LAN" to colors.cyanFg,
+                            (if (isRussian) "Пауза" else "Cooldown") to colors.warnFg,
+                            "Needs Fix" to colors.errFg,
+                        ).forEach { (lbl, col) ->
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                Box(Modifier.size(7.dp).background(col, CircleShape))
+                                Text(lbl, style = BootfiMonoStyle.copy(fontSize = 11.sp), color = colors.fgMuted)
+                            }
+                        }
+                    }
+                    // 4 Icon wizard chips
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        QuietChip(
+                            label = if (isRussian) "CF Worker" else "CF Worker",
+                            selected = false,
+                            leadingIcon = Icons.Outlined.Cloud,
+                            onClick = { onOpenWizard(WizardView.CF_WORKER) },
+                        )
+                        QuietChip(
+                            label = if (isRussian) "Прокси" else "Proxy",
+                            selected = false,
+                            leadingIcon = Icons.Outlined.Router,
+                            onClick = { onOpenWizard(WizardView.PROXY) },
+                        )
+                        QuietChip(
+                            label = if (isRussian) "Импорт / QR" else "Import / QR",
+                            selected = false,
+                            leadingIcon = Icons.Outlined.QrCodeScanner,
+                            onClick = { onOpenWizard(WizardView.SMART_IMPORT) },
+                        )
+                        QuietChip(
+                            label = "WARP",
+                            selected = false,
+                            leadingIcon = Icons.Outlined.Bolt,
+                            onClick = { onOpenWizard(WizardView.WARP) },
+                        )
+                    }
+                    if (pp != null) {
+                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                Text(
+                                    text = "${stringResource(R.string.probing)} ${pp.currentNodeName}",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = colors.fgMuted,
+                                )
+                                Text("${pp.done} / ${pp.total}", style = BootfiMonoStyle, color = colors.fgMuted)
+                            }
+                            QuietProgressBar(
+                                progress = if (pp.total > 0) pp.done.toFloat() / pp.total.toFloat() else 0f,
+                                tone = SemanticTone.DIRECT,
+                                reducedMotion = state.dev.reducedMotion,
+                                slowMotion = state.dev.slowMotion,
+                            )
+                        }
+                    }
                 }
-                filteredNodes.forEachIndexed { idx, node ->
+            }
+
+            // Carded search + 5 filter chips
+            item(key = "filters") {
+                BootfiCard(contentPadding = 12.dp) {
+                    BootfiTextField(
+                        value = nodeSearch,
+                        onValueChange = { nodeSearch = it },
+                        label = stringResource(R.string.v2_nodes_search_hint),
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        listOf(
+                            "all" to (if (isRussian) "Все" else "All"),
+                            "workers" to "Workers",
+                            "proxy" to (if (isRussian) "Прокси" else "Proxy"),
+                            "vpn" to "VPN",
+                            "healthy" to (if (isRussian) "Рабочие" else "Healthy"),
+                        ).forEach { (id, lbl) ->
+                            QuietChip(lbl, nodeCategory == id) { nodeCategory = id }
+                        }
+                    }
+                }
+            }
+
+            if (state.isSkeletonForced) {
+                item(key = "skeleton") {
+                    NodesSkeleton(
+                        reducedMotion = state.dev.reducedMotion,
+                        slowMotion = state.dev.slowMotion,
+                    )
+                }
+            } else if (filteredNodes.isEmpty()) {
+                item(key = "empty") {
+                    QuietEmptyState(
+                        icon = Icons.Outlined.Hub,
+                        title = stringResource(R.string.nodes_empty_title),
+                        body = stringResource(R.string.nodes_empty_body),
+                        actionLabel = stringResource(R.string.action_add_node),
+                        onAction = {
+                            editingNode = null
+                            showEditorSheet = true
+                        },
+                    )
+                }
+            } else {
+                items(filteredNodes, key = { it.id }) { node ->
                     val probe = state.probeResults[node.id]
                     val probing = node.id in state.probingNodes
                     val diag = state.service.diagnostics.nodes[node.id]
                     val (healthBadge, cooldownUntil) = diag?.parsedHealth() ?: (NodeHealthBadge.UNKNOWN to null)
+                    val nodeDesc = remember(node) { describeNode(node) }
+                    val protoLabel = remember(node.kind) {
+                        when (node.kind) {
+                            is NodeKind.Direct -> "DIRECT"
+                            is NodeKind.LocalCompat -> "DPI"
+                            is NodeKind.WireGuard -> "WG/AWG"
+                            is NodeKind.Socks5 -> "SOCKS5"
+                            is NodeKind.HttpProxy -> "HTTP"
+                            is NodeKind.HttpsProxy -> "HTTPS"
+                            is NodeKind.WssRelay -> "WSS"
+                            is NodeKind.Vless -> "VLESS"
+                            is NodeKind.Hysteria2 -> "HY2"
+                            is NodeKind.Warp -> "WARP"
+                            is NodeKind.TrustTunnel -> "TRUST"
+                            is NodeKind.AnyTls -> "ANYTLS"
+                            is NodeKind.TurnRelay -> "TURN"
+                            is NodeKind.WebRtcSfu -> "WEBRTC"
+                            is NodeKind.XhttpRelay -> "XHTTP"
+                            is NodeKind.XdriveRelay -> "XDRIVE"
+                            is NodeKind.WasmTransport -> "WASM"
+                            is NodeKind.ProxyPool -> "POOL"
+                            is NodeKind.DnsTunnel -> "DNSTUN"
+                        }
+                    }
 
                     val (subStatus, tone) = when {
                         probing -> stringResource(R.string.probing) to SemanticTone.DIRECT
@@ -366,185 +520,163 @@ fun ConnectionsScreen(
                         else -> stringResource(R.string.enabled) to SemanticTone.DIRECT
                     }
 
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clickable { detailNodeId = node.id }
-                            .padding(vertical = 12.dp, horizontal = 2.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically,
+                    val nodeMissingKey = remember(node.kind, state.missingSecretRefs) {
+                        when (val k = node.kind) {
+                            is NodeKind.WireGuard -> k.privateKeyRef in state.missingSecretRefs ||
+                                ProfileSchemaCodec.isUnboundImportRef(k.privateKeyRef) ||
+                                (k.presharedKeyRef != null && k.presharedKeyRef in state.missingSecretRefs)
+                            is NodeKind.Socks5 -> k.passwordRef != null && k.passwordRef in state.missingSecretRefs
+                            is NodeKind.HttpProxy -> k.passwordRef != null && k.passwordRef in state.missingSecretRefs
+                            is NodeKind.HttpsProxy -> k.passwordRef != null && k.passwordRef in state.missingSecretRefs
+                            is NodeKind.WssRelay -> k.authTokenRef != null && k.authTokenRef in state.missingSecretRefs
+                            is NodeKind.Vless -> k.uuidRef in state.missingSecretRefs
+                            is NodeKind.Hysteria2 -> k.passwordRef in state.missingSecretRefs ||
+                                (k.salamanderPasswordRef != null && k.salamanderPasswordRef in state.missingSecretRefs)
+                            is NodeKind.Warp -> k.privateKeyRef != null && k.privateKeyRef in state.missingSecretRefs
+                            is NodeKind.TrustTunnel -> k.passwordRef != null && k.passwordRef in state.missingSecretRefs
+                            is NodeKind.AnyTls -> k.passwordRef in state.missingSecretRefs
+                            is NodeKind.TurnRelay -> k.passwordRef in state.missingSecretRefs
+                            is NodeKind.WebRtcSfu -> k.authTokenRef != null && k.authTokenRef in state.missingSecretRefs
+                            is NodeKind.XhttpRelay -> k.authTokenRef != null && k.authTokenRef in state.missingSecretRefs
+                            is NodeKind.XdriveRelay -> (k.authTokenRef != null && k.authTokenRef in state.missingSecretRefs) ||
+                                (k.s3SecretKeyRef != null && k.s3SecretKeyRef in state.missingSecretRefs)
+                            is NodeKind.WasmTransport -> k.authTokenRef != null && k.authTokenRef in state.missingSecretRefs
+                            is NodeKind.ProxyPool -> (k.authTokenRef != null && k.authTokenRef in state.missingSecretRefs) ||
+                                (k.vlessUuidRef != null && k.vlessUuidRef in state.missingSecretRefs)
+                            is NodeKind.DnsTunnel -> false
+                            else -> false
+                        }
+                    }
+
+                    val rttHist = state.nodeRttHistory[node.id]
+                    val fallbackRtt = probe?.rttMs ?: diag?.lastRttMs
+                    val sparkHistory = remember(rttHist, fallbackRtt) {
+                        when {
+                            !rttHist.isNullOrEmpty() -> rttHist
+                            fallbackRtt != null && fallbackRtt > 0 -> listOf(fallbackRtt, fallbackRtt)
+                            else -> emptyList()
+                        }
+                    }
+                    val sortedIdx = sortedNodes.indexOfFirst { it.id == node.id }
+
+                    BootfiCompactCard(
+                        selected = detailNodeId == node.id,
+                        onClick = { detailNodeId = node.id },
+                        contentPadding = 12.dp,
+                        modifier = Modifier.alpha(if (node.enabled) 1f else 0.62f),
                     ) {
-                        Column(
-                            modifier = Modifier.weight(1f).padding(end = 12.dp),
-                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                        // Row 1 (.node-top): Node info + Switch
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            Text(
-                                text = "#${node.priority} ${node.name}",
-                                color = colors.fg,
-                                style = MaterialTheme.typography.bodyMedium,
-                                fontWeight = FontWeight.Medium,
-                            )
-                            Text(
-                                text = describeNode(node),
-                                color = colors.fgMuted,
-                                style = BootfiMonoStyle,
-                            )
-                            val nodeMissingKey = when (val k = node.kind) {
-                                is NodeKind.WireGuard -> k.privateKeyRef in state.missingSecretRefs ||
-                                    ProfileSchemaCodec.isUnboundImportRef(k.privateKeyRef) ||
-                                    (k.presharedKeyRef != null && k.presharedKeyRef in state.missingSecretRefs)
-                                is NodeKind.Socks5 -> k.passwordRef != null && k.passwordRef in state.missingSecretRefs
-                                is NodeKind.HttpProxy -> k.passwordRef != null && k.passwordRef in state.missingSecretRefs
-                                is NodeKind.HttpsProxy -> k.passwordRef != null && k.passwordRef in state.missingSecretRefs
-                                is NodeKind.WssRelay -> k.authTokenRef != null && k.authTokenRef in state.missingSecretRefs
-                                is NodeKind.Vless -> k.uuidRef in state.missingSecretRefs
-                                is NodeKind.Hysteria2 -> k.passwordRef in state.missingSecretRefs ||
-                                    (k.salamanderPasswordRef != null && k.salamanderPasswordRef in state.missingSecretRefs)
-                                is NodeKind.Warp -> k.privateKeyRef != null && k.privateKeyRef in state.missingSecretRefs
-                                is NodeKind.TrustTunnel -> k.passwordRef != null && k.passwordRef in state.missingSecretRefs
-                                is NodeKind.AnyTls -> k.passwordRef in state.missingSecretRefs
-                                is NodeKind.TurnRelay -> k.passwordRef in state.missingSecretRefs
-                                is NodeKind.WebRtcSfu -> k.authTokenRef != null && k.authTokenRef in state.missingSecretRefs
-                                is NodeKind.XhttpRelay -> k.authTokenRef != null && k.authTokenRef in state.missingSecretRefs
-                                is NodeKind.XdriveRelay -> (k.authTokenRef != null && k.authTokenRef in state.missingSecretRefs) ||
-                                    (k.s3SecretKeyRef != null && k.s3SecretKeyRef in state.missingSecretRefs)
-                                is NodeKind.WasmTransport -> k.authTokenRef != null && k.authTokenRef in state.missingSecretRefs
-                                is NodeKind.ProxyPool -> (k.authTokenRef != null && k.authTokenRef in state.missingSecretRefs) ||
-                                    (k.vlessUuidRef != null && k.vlessUuidRef in state.missingSecretRefs)
-                                is NodeKind.DnsTunnel -> false
-                                else -> false
-                            }
-                            if (nodeMissingKey) {
-                                InlineStatusTag(
-                                    text = stringResource(R.string.secret_missing_badge),
-                                    tone = SemanticTone.WARNING,
-                                )
-                            }
-                            if (!node.enabled) {
-                                InlineStatusTag(
-                                    text = stringResource(R.string.disabled),
-                                    tone = SemanticTone.NEUTRAL,
-                                )
-                            }
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            Column(
+                                modifier = Modifier.weight(1f).padding(end = 10.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp),
                             ) {
-                                if (probing) {
-                                    QuietSpinner(color = colors.accentFg, size = 12.dp, reducedMotion = state.dev.reducedMotion)
-                                } else {
-                                    StatusDot(tone = tone)
-                                }
-                                Text(
-                                    text = subStatus,
-                                    color = when (tone) {
-                                        SemanticTone.PROTECTED -> colors.okFg
-                                        SemanticTone.WARNING, SemanticTone.DEGRADED -> colors.warnFg
-                                        SemanticTone.BLOCKED -> colors.errFg
-                                        SemanticTone.DIRECT -> colors.accentFg
-                                        SemanticTone.NEUTRAL -> colors.fgMuted
-                                    },
-                                    style = BootfiMonoStyle,
-                                )
-                            }
-                            val rttVal = probe?.rttMs ?: diag?.lastRttMs
-                            if (rttVal != null && rttVal > 0) {
-                                NodeRttSparkCanvas(
-                                    history = listOf((rttVal * 1.15f).toInt(), (rttVal * 0.92f).toInt(), (rttVal * 1.04f).toInt(), rttVal),
-                                    color = if (tone == SemanticTone.PROTECTED) colors.okFg else colors.accentFg,
-                                    modifier = Modifier.width(86.dp).height(18.dp),
-                                )
-                            }
-                            if (probe != null && probe.serviceChecks.isNotEmpty()) {
                                 FlowRow(
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
                                     verticalArrangement = Arrangement.spacedBy(4.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
                                 ) {
-                                    probe.serviceChecks.forEach { chk ->
-                                        val svcText = if (chk.ok) {
-                                            "${chk.service} ✓ ${chk.rttMs ?: 0}ms"
-                                        } else {
-                                            "${chk.service} ✗"
-                                        }
-                                        Row(
-                                            modifier = Modifier
-                                                .background(colors.surface, RoundedCornerShape(6.dp))
-                                                .border(colors.borderWidth, colors.border, RoundedCornerShape(6.dp))
-                                                .padding(horizontal = 6.dp, vertical = 3.dp),
-                                            horizontalArrangement = Arrangement.spacedBy(4.dp),
-                                            verticalAlignment = Alignment.CenterVertically,
-                                        ) {
-                                            StatusDot(tone = if (chk.ok) SemanticTone.PROTECTED else SemanticTone.BLOCKED)
-                                            Text(
-                                                text = svcText,
-                                                style = BootfiMonoStyle,
-                                                color = if (chk.ok) colors.fg else colors.errFg,
-                                            )
-                                        }
+                                    StatusDot(tone = tone)
+                                    Text(
+                                        text = "#${node.priority} ${node.name}",
+                                        color = colors.fg,
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        fontWeight = FontWeight.SemiBold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    InlineStatusTag(text = protoLabel, tone = SemanticTone.DIRECT, showDot = false, mono = true)
+                                    if (nodeMissingKey) {
+                                        InlineStatusTag(
+                                            text = stringResource(R.string.secret_missing_badge),
+                                            tone = SemanticTone.BLOCKED,
+                                        )
                                     }
                                 }
+                                Text(
+                                    text = "$nodeDesc · ✓${diag?.successCount ?: 0} / ✕${diag?.failureCount ?: 0}",
+                                    color = colors.fgMuted,
+                                    style = BootfiMonoStyle.copy(fontSize = 11.5.sp),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
                             }
+                            BootfiSwitch(
+                                checked = node.enabled,
+                                onCheckedChange = { onToggleNode(node.id) },
+                            )
                         }
-                        Switch(
-                            checked = node.enabled,
-                            onCheckedChange = { onToggleNode(node.id) },
-                            colors = SwitchDefaults.colors(
-                                checkedThumbColor = colors.onAccent,
-                                checkedTrackColor = colors.accent,
-                                checkedBorderColor = colors.accentBorder,
-                                uncheckedThumbColor = colors.fgMuted,
-                                uncheckedTrackColor = colors.surface,
-                                uncheckedBorderColor = colors.borderStrong,
-                            ),
-                        )
-                    }
-                    if (idx < sortedNodes.lastIndex) {
-                        HorizontalDivider(thickness = colors.borderWidth, color = colors.border)
+                        // Row 2 (.node-spark-row): [↑][↓] + sparkline box + status pill
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            IconButton(
+                                onClick = { onMoveNodePriority(node.id, -1) },
+                                enabled = sortedIdx > 0,
+                                modifier = Modifier.size(44.dp),
+                            ) {
+                                Icon(
+                                    Icons.Outlined.KeyboardArrowUp,
+                                    contentDescription = stringResource(R.string.node_move_up),
+                                    tint = if (sortedIdx > 0) colors.fg else colors.fgMuted.copy(alpha = 0.3f),
+                                    modifier = Modifier.size(18.dp),
+                                )
+                            }
+                            IconButton(
+                                onClick = { onMoveNodePriority(node.id, 1) },
+                                enabled = sortedIdx in 0 until sortedNodes.lastIndex,
+                                modifier = Modifier.size(44.dp),
+                            ) {
+                                Icon(
+                                    Icons.Outlined.KeyboardArrowDown,
+                                    contentDescription = stringResource(R.string.node_move_down),
+                                    tint = if (sortedIdx in 0 until sortedNodes.lastIndex) colors.fg else colors.fgMuted.copy(alpha = 0.3f),
+                                    modifier = Modifier.size(18.dp),
+                                )
+                            }
+                            Box(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(28.dp)
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(colors.surfaceLow)
+                                    .padding(horizontal = 6.dp, vertical = 3.dp),
+                            ) {
+                                if (sparkHistory.isNotEmpty()) {
+                                    NodeRttSparkCanvas(
+                                        history = sparkHistory,
+                                        color = if (tone == SemanticTone.PROTECTED) colors.okFg else colors.accentFg,
+                                        modifier = Modifier.fillMaxSize(),
+                                    )
+                                }
+                            }
+                            if (probing) {
+                                QuietSpinner(color = colors.accentFg, size = 14.dp, reducedMotion = state.dev.reducedMotion)
+                            }
+                            InlineStatusTag(
+                                text = subStatus,
+                                tone = tone,
+                                mono = true,
+                            )
+                        }
                     }
                 }
             }
         }
 
-        if (pp != null) {
-            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                ) {
-                    Text(
-                        text = "${stringResource(R.string.probing)} ${pp.currentNodeName}",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = colors.fgMuted,
-                    )
-                    Text("${pp.done} / ${pp.total}", style = BootfiMonoStyle, color = colors.fgMuted)
-                }
-                QuietProgressBar(
-                    progress = if (pp.total > 0) pp.done.toFloat() / pp.total.toFloat() else 0f,
-                    tone = SemanticTone.DIRECT,
-                    reducedMotion = state.dev.reducedMotion,
-                    slowMotion = state.dev.slowMotion,
-                )
-            }
-        }
-
-        OutlinedButton(
-            onClick = onProbeAllNodes,
-            enabled = pp == null && sortedNodes.isNotEmpty(),
-            shape = RoundedCornerShape(999.dp),
-            border = BorderStroke(colors.borderWidth, colors.borderStrong),
-            modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
-        ) {
-            if (pp != null) {
-                QuietSpinner(color = colors.fg, reducedMotion = state.dev.reducedMotion)
-            } else {
-                Icon(Icons.Outlined.MonitorHeart, contentDescription = null, tint = colors.fg, modifier = Modifier.size(18.dp))
-            }
-            Spacer(Modifier.width(8.dp))
-            Text(
-                text = if (pp != null) "${pp.done} / ${pp.total}…" else stringResource(R.string.action_probe_all),
-                color = colors.fg,
-            )
-        }
+        BootfiExtendedFab(
+            icon = Icons.Outlined.Add,
+            label = if (isRussian) "Добавить узел" else stringResource(R.string.action_add_node),
+            onClick = { onOpenWizard(WizardView.HUB) },
+            modifier = Modifier
+                .align(Alignment.BottomEnd)
+                .padding(16.dp),
+        )
     }
 
     val selectedNode = detailNodeId?.let { id -> state.profile.nodes.firstOrNull { it.id == id } }
@@ -552,107 +684,138 @@ fun ConnectionsScreen(
         val sortedIdx = sortedNodes.indexOfFirst { it.id == selectedNode.id }
         val diag = state.service.diagnostics.nodes[selectedNode.id]
         val isBuiltIn = selectedNode.kind is NodeKind.Direct || selectedNode.kind is NodeKind.LocalCompat
+        val selectedProbe = state.probeResults[selectedNode.id]
+        val boundPacks = remember(state.profile.domainProfiles, selectedNode.id) {
+            state.profile.domainProfiles.filter { dp ->
+                dp.rules.any { r ->
+                    val act = r.action as? org.bootfi.android.model.DomainRouteAction.Node
+                    act?.nodeId == selectedNode.id
+                }
+            }
+        }
         val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
 
         ModalBottomSheet(
             onDismissRequest = { detailNodeId = null },
             sheetState = sheetState,
-            containerColor = colors.bg,
+            shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
+            scrimColor = colors.scrim,
+            containerColor = colors.surfaceLow,
             contentColor = colors.fg,
         ) {
+            BootfiSheetHeader(
+                title = selectedNode.name,
+                onDismiss = { detailNodeId = null },
+            )
             Column(
-                modifier = Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 8.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
+                    .padding(horizontal = 18.dp, vertical = 10.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
-                Text(selectedNode.name, style = MaterialTheme.typography.titleMedium, color = colors.fg)
                 Text(describeNode(selectedNode), style = BootfiMonoStyle, color = colors.fgMuted)
 
-                Column {
-                    QuietRow(
-                        title = stringResource(R.string.node_detail_stats),
-                        trailing = {
-                            Text(
-                                text = stringResource(R.string.node_stats_line, diag?.successCount ?: 0, diag?.failureCount ?: 0),
-                                style = BootfiMonoStyle,
-                                color = colors.fgMuted,
-                            )
-                        },
+                // 2-tile stat grid
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    BootfiStatTile(
+                        label = stringResource(R.string.node_detail_stats),
+                        value = "${diag?.successCount ?: 0} OK / ${diag?.failureCount ?: 0} FAIL",
+                        modifier = Modifier.weight(1f),
                     )
-                    (selectedNode.kind as? NodeKind.WireGuard)?.obfuscation?.let { awg ->
-                        QuietRow(
-                            title = stringResource(R.string.wg_awg_detail_label),
-                            trailing = {
-                                Text(
-                                    text = "Jc=${awg.jc} (${awg.jmin}–${awg.jmax}) · S1=${awg.s1} S2=${awg.s2} · H=${awg.h1}/${awg.h2}/${awg.h3}/${awg.h4}",
-                                    style = BootfiMonoStyle,
-                                    color = colors.accentFg,
-                                )
-                            },
-                        )
+                    val rtt = selectedProbe?.rttMs ?: diag?.lastRttMs
+                    BootfiStatTile(
+                        label = "RTT",
+                        value = rtt?.let { "$it ms" } ?: "—",
+                        valueColor = if (rtt != null && rtt < 250) colors.okFg else colors.fg,
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+
+                // Declared vs Verified capability pills
+                val declaredCaps = diag?.capabilities?.declared
+                val verifiedCaps = diag?.capabilities?.verified
+                if (declaredCaps != null) {
+                    Text(if (isRussian) "Заявлено" else "Declared", style = MaterialTheme.typography.labelSmall, color = colors.fgMuted)
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        InlineStatusTag("TCP", if (declaredCaps.tcp) SemanticTone.DIRECT else SemanticTone.NEUTRAL, mono = true)
+                        InlineStatusTag("UDP", if (declaredCaps.udp) SemanticTone.DIRECT else SemanticTone.NEUTRAL, mono = true)
+                        InlineStatusTag("IPv6", if (declaredCaps.ipv6) SemanticTone.DIRECT else SemanticTone.NEUTRAL, mono = true)
+                        InlineStatusTag("ENC", if (declaredCaps.encryptedToNode) SemanticTone.DIRECT else SemanticTone.WARNING, mono = true)
                     }
-                    diag?.capabilities?.declared?.let { decl ->
-                        QuietRow(
-                            title = stringResource(R.string.caps_declared, buildCapSummary(decl.tcp, decl.udp, decl.ipv6, decl.encryptedToNode)),
-                            trailing = null,
-                        )
-                    }
-                    diag?.capabilities?.verified?.let { ver ->
-                        QuietRow(
-                            title = stringResource(R.string.caps_verified, buildCapSummary(ver.tcp, ver.udp, ver.ipv6, ver.encryptedToNode)),
-                            showDivider = false,
-                            trailing = null,
-                        )
+                }
+                if (verifiedCaps != null) {
+                    Text(if (isRussian) "Подтверждено" else "Verified", style = MaterialTheme.typography.labelSmall, color = colors.fgMuted)
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        InlineStatusTag("TCP", if (verifiedCaps.tcp) SemanticTone.PROTECTED else SemanticTone.NEUTRAL, mono = true)
+                        InlineStatusTag("UDP", if (verifiedCaps.udp) SemanticTone.PROTECTED else SemanticTone.NEUTRAL, mono = true)
+                        InlineStatusTag("IPv6", if (verifiedCaps.ipv6) SemanticTone.PROTECTED else SemanticTone.NEUTRAL, mono = true)
+                        InlineStatusTag("ENC", if (verifiedCaps.encryptedToNode) SemanticTone.PROTECTED else SemanticTone.WARNING, mono = true)
                     }
                 }
 
-                val selectedProbe = state.probeResults[selectedNode.id]
-                if (selectedProbe != null && selectedProbe.serviceChecks.isNotEmpty()) {
-                    QuietSectionHeader(title = stringResource(R.string.node_services_title), showTopDivider = true)
-                    Column {
-                        selectedProbe.serviceChecks.forEachIndexed { cIdx, chk ->
-                            val detailLine = buildString {
-                                append(chk.host)
-                                chk.strategy?.let { append(" · $it") }
-                                chk.detail?.let { rawDet ->
-                                    append("\n")
-                                    append(BootfiErrorTranslator.translateError(rawDet, isRussian))
-                                }
-                            }
-                            QuietRow(
-                                title = chk.service,
-                                subtitle = detailLine,
-                                monoSubtitle = true,
-                                showDivider = cIdx < selectedProbe.serviceChecks.lastIndex,
-                                trailing = {
-                                    InlineStatusTag(
-                                        text = if (chk.ok) {
-                                            chk.rttMs?.let { "${it} ms" } ?: stringResource(R.string.node_reach_ok)
-                                        } else {
-                                            stringResource(R.string.node_reach_blocked)
-                                        },
-                                        tone = if (chk.ok) SemanticTone.PROTECTED else SemanticTone.BLOCKED,
-                                        mono = true,
-                                    )
-                                },
-                            )
+                // Pack Binding chips
+                if (boundPacks.isNotEmpty()) {
+                    Text(if (isRussian) "Привязан к пакетам" else "Bound packs", style = MaterialTheme.typography.labelMedium, color = colors.fgMuted)
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        boundPacks.forEach { dp ->
+                            InlineStatusTag(dp.name, SemanticTone.DIRECT)
                         }
                     }
                 }
 
-                if (state.importBusy) {
-                    OutlinedButton(
-                        onClick = onCancelImport,
-                        shape = RoundedCornerShape(999.dp),
-                        border = BorderStroke(colors.borderWidth, colors.borderStrong),
-                        modifier = Modifier.fillMaxWidth().heightIn(min = 44.dp),
-                    ) {
-                        Text(stringResource(R.string.action_cancel), color = colors.errFg)
+                if (selectedProbe != null && selectedProbe.serviceChecks.isNotEmpty()) {
+                    QuietSectionHeader(title = stringResource(R.string.node_services_title), showTopDivider = true)
+                    selectedProbe.serviceChecks.forEach { chk ->
+                        BootfiCompactCard(contentPadding = 10.dp) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(chk.service, style = MaterialTheme.typography.labelMedium, color = colors.fg, fontWeight = FontWeight.SemiBold)
+                                    Text(chk.host, style = BootfiMonoStyle, color = colors.fgMuted)
+                                }
+                                InlineStatusTag(
+                                    text = if (chk.ok) chk.rttMs?.let { "${it} ms" } ?: "OK" else "FAIL",
+                                    tone = if (chk.ok) SemanticTone.PROTECTED else SemanticTone.BLOCKED,
+                                    mono = true,
+                                )
+                            }
+                        }
                     }
                 }
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
+
+                // Copy safe (without secrets) + Duplicate
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    BootfiGhostButton(
+                        text = if (isRussian) "Без секретов" else "Copy safe",
+                        icon = Icons.Outlined.ContentCopy,
+                        onClick = {
+                            val safe = onCopySafeNode(selectedNode.id)
+                                ?: "${selectedNode.name} · ${describeNode(selectedNode)}"
+                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                            cm.setPrimaryClip(ClipData.newPlainText("BootFI Node", safe))
+                        },
+                        compact = true,
+                        modifier = Modifier.weight(1f),
+                    )
+                    if (!isBuiltIn) {
+                        BootfiTonalButton(
+                            text = if (isRussian) "Дублировать" else "Duplicate",
+                            icon = Icons.Outlined.FileCopy,
+                            onClick = {
+                                onDuplicateNode(selectedNode.id)
+                                detailNodeId = null
+                            },
+                            compact = true,
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                }
+
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Button(
                         onClick = {
                             detailNodeId = null
@@ -661,78 +824,46 @@ fun ConnectionsScreen(
                         shape = RoundedCornerShape(999.dp),
                         colors = ButtonDefaults.buttonColors(containerColor = colors.accent, contentColor = colors.onAccent),
                         modifier = Modifier.weight(1f).heightIn(min = 48.dp),
-                    ) {
-                        Text(stringResource(R.string.action_probe))
-                    }
+                    ) { Text(stringResource(R.string.action_probe)) }
                     if (!isBuiltIn) {
-                        OutlinedButton(
+                        BootfiGhostButton(
+                            text = stringResource(R.string.action_edit),
                             onClick = {
                                 detailNodeId = null
                                 editingNode = selectedNode
                                 showEditorSheet = true
                             },
-                            shape = RoundedCornerShape(999.dp),
-                            border = BorderStroke(colors.borderWidth, colors.borderStrong),
                             modifier = Modifier.weight(1f).heightIn(min = 48.dp),
-                        ) {
-                            Text(stringResource(R.string.action_edit), color = colors.fg)
-                        }
+                        )
                     }
                 }
 
-                if (state.importBusy) {
-                    OutlinedButton(
-                        onClick = onCancelImport,
-                        shape = RoundedCornerShape(999.dp),
-                        border = BorderStroke(colors.borderWidth, colors.borderStrong),
-                        modifier = Modifier.fillMaxWidth().heightIn(min = 44.dp),
-                    ) {
-                        Text(stringResource(R.string.action_cancel), color = colors.errFg)
-                    }
-                }
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    OutlinedButton(
-                        onClick = { onMoveNodePriority(selectedNode.id, -1) },
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    BootfiGhostButton(
+                        text = stringResource(R.string.node_move_up),
+                        icon = Icons.Outlined.ArrowUpward,
                         enabled = sortedIdx > 0,
-                        shape = RoundedCornerShape(999.dp),
-                        border = BorderStroke(colors.borderWidth, colors.borderStrong),
-                        modifier = Modifier.weight(1f).heightIn(min = 48.dp),
-                    ) {
-                        Icon(Icons.Outlined.ArrowUpward, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text(stringResource(R.string.node_move_up))
-                    }
-                    OutlinedButton(
-                        onClick = { onMoveNodePriority(selectedNode.id, 1) },
+                        onClick = { onMoveNodePriority(selectedNode.id, -1) },
+                        compact = true,
+                        modifier = Modifier.weight(1f),
+                    )
+                    BootfiGhostButton(
+                        text = stringResource(R.string.node_move_down),
+                        icon = Icons.Outlined.ArrowDownward,
                         enabled = sortedIdx in 0 until sortedNodes.lastIndex,
-                        shape = RoundedCornerShape(999.dp),
-                        border = BorderStroke(colors.borderWidth, colors.borderStrong),
-                        modifier = Modifier.weight(1f).heightIn(min = 48.dp),
-                    ) {
-                        Icon(Icons.Outlined.ArrowDownward, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text(stringResource(R.string.node_move_down))
-                    }
+                        onClick = { onMoveNodePriority(selectedNode.id, 1) },
+                        compact = true,
+                        modifier = Modifier.weight(1f),
+                    )
                     if (selectedNode.id != "direct" && !isBuiltIn) {
-                        OutlinedButton(
+                        BootfiDangerOutlineButton(
+                            text = stringResource(R.string.action_delete),
+                            icon = Icons.Outlined.Delete,
                             onClick = { pendingDeleteNode = selectedNode },
-                            shape = RoundedCornerShape(999.dp),
-                            border = BorderStroke(colors.borderWidth, colors.errFg),
-                            modifier = Modifier.heightIn(min = 48.dp),
-                        ) {
-                            Icon(
-                                imageVector = Icons.Outlined.Delete,
-                                contentDescription = stringResource(R.string.action_delete),
-                                tint = colors.errFg,
-                                modifier = Modifier.size(18.dp),
-                            )
-                        }
+                            compact = true,
+                        )
                     }
                 }
-
                 Spacer(modifier = Modifier.height(14.dp))
             }
         }
@@ -775,15 +906,17 @@ fun ConnectionsScreen(
                 editingNode = null
             },
             sheetState = sheetState,
-            containerColor = colors.bg,
+            scrimColor = colors.scrim,
+            containerColor = colors.surfaceLow,
             contentColor = colors.fg,
         ) {
             NodeEditorSheetContent(
                 initial = editingNode,
                 onGetSecret = onGetSecret,
                 onGetSecretStatus = onGetSecretStatus,
-                onSaveWssRelay = { existingId, name, url, authToken, clearToken, sniOverride, desyncMode, allowIpv6 ->
-                    onSaveWssRelay(existingId, name, url, authToken, clearToken, sniOverride, desyncMode, allowIpv6)
+                onLoadSecretStates = onLoadSecretStates,
+                onSaveWssRelay = { existingId, name, url, authToken, clearToken, sniOverride, desyncMode, allowIpv6, backupUrls ->
+                    onSaveWssRelay(existingId, name, url, authToken, clearToken, sniOverride, desyncMode, allowIpv6, backupUrls)
                     showEditorSheet = false
                     editingNode = null
                 },
@@ -793,71 +926,6 @@ fun ConnectionsScreen(
                     editingNode = null
                 },
             )
-        }
-    }
-
-    if (showImportSheet) {
-        val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-        ModalBottomSheet(
-            onDismissRequest = { showImportSheet = false },
-            sheetState = sheetState,
-            containerColor = colors.bg,
-            contentColor = colors.fg,
-        ) {
-            Column(
-                modifier = Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 8.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
-            ) {
-                Text(stringResource(R.string.import_node_title), style = MaterialTheme.typography.titleMedium, color = colors.fg)
-                OutlinedTextField(
-                    value = importText,
-                    onValueChange = { importText = it },
-                    label = { Text(stringResource(R.string.import_node_hint)) },
-                    textStyle = BootfiMonoStyle,
-                    modifier = Modifier.fillMaxWidth(),
-                    minLines = 4,
-                    maxLines = 8,
-                )
-                if (state.importBusy) {
-                    OutlinedButton(
-                        onClick = onCancelImport,
-                        shape = RoundedCornerShape(999.dp),
-                        border = BorderStroke(colors.borderWidth, colors.borderStrong),
-                        modifier = Modifier.fillMaxWidth().heightIn(min = 44.dp),
-                    ) {
-                        Text(stringResource(R.string.action_cancel), color = colors.errFg)
-                    }
-                }
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    Button(
-                        onClick = {
-                            if (onImportNodeText(importText)) {
-                                importText = ""
-                                showImportSheet = false
-                            }
-                        },
-                        shape = RoundedCornerShape(999.dp),
-                        colors = ButtonDefaults.buttonColors(containerColor = colors.accent, contentColor = colors.onAccent),
-                        modifier = Modifier.weight(1f).heightIn(min = 48.dp),
-                    ) {
-                        Text(stringResource(R.string.action_apply))
-                    }
-                    OutlinedButton(
-                        onClick = { openConfLauncher.launch(arrayOf("*/*")) },
-                        shape = RoundedCornerShape(999.dp),
-                        border = BorderStroke(colors.borderWidth, colors.borderStrong),
-                        modifier = Modifier.weight(1f).heightIn(min = 48.dp),
-                    ) {
-                        Icon(Icons.Outlined.Description, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text(stringResource(R.string.action_import_file), color = colors.fg)
-                    }
-                }
-                Spacer(modifier = Modifier.height(12.dp))
-            }
         }
     }
 }
@@ -876,6 +944,7 @@ private fun NodeEditorSheetContent(
     initial: NodeConfig?,
     onGetSecret: (String?) -> String,
     onGetSecretStatus: (String?) -> SecretReadResult,
+    onLoadSecretStates: suspend (List<String>) -> Map<String, SecretReadResult> = { emptyMap() },
     onSaveWssRelay: (
         existingId: String?,
         name: String,
@@ -885,12 +954,13 @@ private fun NodeEditorSheetContent(
         sniOverride: String?,
         desyncMode: TcpDesyncMode,
         allowIpv6: Boolean,
-    ) -> Unit = { _, _, _, _, _, _, _, _ -> },
+        backupUrls: List<String>?,
+    ) -> Unit = { _, _, _, _, _, _, _, _, _ -> },
     onSave: (NodeConfig, Map<String, String>) -> Unit,
 ) {
     val colors = LocalBootfiColors.current
     val context = LocalContext.current
-    val isRussian = LocalConfiguration.current.locales[0].language.equals("ru", ignoreCase = true)
+    val isRussian = isRussianLocale()
     val initType = when (initial?.kind) {
         is NodeKind.WireGuard -> NewNodeType.WIREGUARD
         is NodeKind.Socks5 -> NewNodeType.SOCKS5
@@ -933,8 +1003,49 @@ private fun NodeEditorSheetContent(
     var port by remember { mutableStateOf(initPort) }
 
     val initWg = initial?.kind as? NodeKind.WireGuard
-    val wgPrivStatus = remember(initWg?.privateKeyRef) { onGetSecretStatus(initWg?.privateKeyRef) }
-    val wgPskStatus = remember(initWg?.presharedKeyRef) { onGetSecretStatus(initWg?.presharedKeyRef) }
+    val secretRefsToLoad = remember(initial?.id, initial?.kind) {
+        buildList {
+            when (val k = initial?.kind) {
+                is NodeKind.WireGuard -> {
+                    add(k.privateKeyRef)
+                    k.presharedKeyRef?.let(::add)
+                }
+                is NodeKind.Socks5 -> k.passwordRef?.let(::add)
+                is NodeKind.HttpProxy -> k.passwordRef?.let(::add)
+                is NodeKind.HttpsProxy -> k.passwordRef?.let(::add)
+                is NodeKind.WssRelay -> k.authTokenRef?.let(::add)
+                is NodeKind.Vless -> add(k.uuidRef)
+                is NodeKind.Hysteria2 -> {
+                    add(k.passwordRef)
+                    k.salamanderPasswordRef?.let(::add)
+                }
+                is NodeKind.Warp -> k.privateKeyRef?.let(::add)
+                is NodeKind.TrustTunnel -> k.passwordRef?.let(::add)
+                is NodeKind.AnyTls -> add(k.passwordRef)
+                is NodeKind.TurnRelay -> add(k.passwordRef)
+                is NodeKind.WebRtcSfu -> k.authTokenRef?.let(::add)
+                is NodeKind.XhttpRelay -> k.authTokenRef?.let(::add)
+                is NodeKind.XdriveRelay -> {
+                    k.authTokenRef?.let(::add)
+                    k.s3SecretKeyRef?.let(::add)
+                }
+                is NodeKind.WasmTransport -> k.authTokenRef?.let(::add)
+                is NodeKind.ProxyPool -> {
+                    k.authTokenRef?.let(::add)
+                    k.vlessUuidRef?.let(::add)
+                }
+                else -> Unit
+            }
+        }.distinct()
+    }
+    var asyncSecretStates by remember(initial?.id) { mutableStateOf<Map<String, SecretReadResult>>(emptyMap()) }
+    LaunchedEffect(secretRefsToLoad) {
+        if (secretRefsToLoad.isNotEmpty()) {
+            asyncSecretStates = onLoadSecretStates(secretRefsToLoad)
+        }
+    }
+    val wgPrivStatus = initWg?.privateKeyRef?.let { asyncSecretStates[it] ?: onGetSecretStatus(it) } ?: SecretReadResult.Missing
+    val wgPskStatus = initWg?.presharedKeyRef?.let { asyncSecretStates[it] ?: onGetSecretStatus(it) } ?: SecretReadResult.Missing
     var wgPeerPub by remember { mutableStateOf(initWg?.peerPublicKeyB64.orEmpty()) }
     var wgPriv by remember { mutableStateOf("") }
     var wgPsk by remember { mutableStateOf("") }
@@ -1092,7 +1203,7 @@ private fun NodeEditorSheetContent(
         is NodeKind.ProxyPool -> k.authTokenRef
         else -> null
     }
-    val pwStatus = remember(initPwRef) { onGetSecretStatus(initPwRef) }
+    val pwStatus = initPwRef?.let { asyncSecretStates[it] ?: onGetSecretStatus(it) } ?: SecretReadResult.Missing
     var username by remember { mutableStateOf(initUser) }
     var password by remember { mutableStateOf("") }
     var showSecret by remember { mutableStateOf(false) }
@@ -1110,6 +1221,7 @@ private fun NodeEditorSheetContent(
 
     val initWss = initial?.kind as? NodeKind.WssRelay
     var wssUrl by remember { mutableStateOf(initWss?.url.orEmpty()) }
+    var wssBackupUrls by remember { mutableStateOf(initWss?.backupUrls?.joinToString(", ").orEmpty()) }
     var clearWssToken by remember { mutableStateOf(false) }
     var wssDesyncMode by remember { mutableStateOf(initWss?.desyncMode ?: TcpDesyncMode.AUTO) }
 
@@ -1596,10 +1708,16 @@ private fun NodeEditorSheetContent(
                         awgJmax = gen.jmax.toString()
                         awgS1 = gen.s1.toString()
                         awgS2 = gen.s2.toString()
+                        awgS3 = gen.s3.toString()
+                        awgS4 = gen.s4.toString()
                         awgH1 = gen.h1.toString()
+                        awgH1Max = gen.h1Max?.toString().orEmpty()
                         awgH2 = gen.h2.toString()
+                        awgH2Max = gen.h2Max?.toString().orEmpty()
                         awgH3 = gen.h3.toString()
+                        awgH3Max = gen.h3Max?.toString().orEmpty()
                         awgH4 = gen.h4.toString()
+                        awgH4Max = gen.h4Max?.toString().orEmpty()
                         validationError = null
                     },
                     modifier = Modifier.heightIn(min = 44.dp),
@@ -1612,6 +1730,14 @@ private fun NodeEditorSheetContent(
                 value = sniOverride,
                 onValueChange = { sniOverride = it },
                 label = { Text(stringResource(R.string.field_sni_override)) },
+                textStyle = BootfiMonoStyle,
+                modifier = Modifier.fillMaxWidth(),
+                singleLine = true,
+            )
+            OutlinedTextField(
+                value = wssBackupUrls,
+                onValueChange = { wssBackupUrls = it },
+                label = { Text("backup_urls (comma-separated, optional)") },
                 textStyle = BootfiMonoStyle,
                 modifier = Modifier.fillMaxWidth(),
                 singleLine = true,
@@ -1717,7 +1843,12 @@ private fun NodeEditorSheetContent(
                 textStyle = BootfiMonoStyle,
                 visualTransformation = if (showSecret) VisualTransformation.None else PasswordVisualTransformation(),
                 trailingIcon = {
-                    IconButton(onClick = { showSecret = !showSecret }) {
+                    IconButton(onClick = {
+                        if (!showSecret && password.isEmpty() && pwStatus is SecretReadResult.Present) {
+                            password = onGetSecret(initPwRef)
+                        }
+                        showSecret = !showSecret
+                    }) {
                         Icon(
                             imageVector = if (showSecret) Icons.Outlined.VisibilityOff else Icons.Outlined.Visibility,
                             contentDescription = null,
@@ -1812,7 +1943,12 @@ private fun NodeEditorSheetContent(
                 label = { Text("Password (secret)") },
                 visualTransformation = if (showSecret) VisualTransformation.None else PasswordVisualTransformation(),
                 trailingIcon = {
-                    IconButton(onClick = { showSecret = !showSecret }) {
+                    IconButton(onClick = {
+                        if (!showSecret && password.isEmpty() && pwStatus is SecretReadResult.Present) {
+                            password = onGetSecret(initPwRef)
+                        }
+                        showSecret = !showSecret
+                    }) {
                         Icon(
                             imageVector = if (showSecret) Icons.Outlined.VisibilityOff else Icons.Outlined.Visibility,
                             contentDescription = null,
@@ -1828,7 +1964,13 @@ private fun NodeEditorSheetContent(
                 label = { Text("Salamander password (optional)") },
                 visualTransformation = if (showSecret) VisualTransformation.None else PasswordVisualTransformation(),
                 trailingIcon = {
-                    IconButton(onClick = { showSecret = !showSecret }) {
+                    IconButton(onClick = {
+                        val salRef = initHy2?.salamanderPasswordRef
+                        if (!showSecret && hy2Salamander.isEmpty() && salRef != null) {
+                            hy2Salamander = onGetSecret(salRef)
+                        }
+                        showSecret = !showSecret
+                    }) {
                         Icon(
                             imageVector = if (showSecret) Icons.Outlined.VisibilityOff else Icons.Outlined.Visibility,
                             contentDescription = null,
@@ -1860,9 +2002,13 @@ private fun NodeEditorSheetContent(
                             override fun getPackageForUid(uid: Int): String = ""
                             override fun onEngineEvent(eventJson: String) {}
                         }
-                        val raw = runCatching {
+                        val raw = try {
                             withContext(Dispatchers.IO) { NativeEngine.nativeRegisterWarpAccount(cb) }
-                        }.getOrElse { """{"ok":false,"error":"${it.message ?: "failed"}"}""" }
+                        } catch (ce: kotlinx.coroutines.CancellationException) {
+                            throw ce
+                        } catch (t: Throwable) {
+                            """{"ok":false,"error":"${t.message?.replace("\"", "'") ?: "failed"}"}"""
+                        }
                         val parsed = runCatching {
                             val obj = org.bootfi.android.data.BootfiJson.parseToJsonElement(raw).jsonObject
                             val ok = obj["ok"]?.jsonPrimitive?.content == "true"
@@ -1901,7 +2047,12 @@ private fun NodeEditorSheetContent(
                 label = { Text("Private Key (base64, optional for MASQUE)") },
                 visualTransformation = if (showSecret) VisualTransformation.None else PasswordVisualTransformation(),
                 trailingIcon = {
-                    IconButton(onClick = { showSecret = !showSecret }) {
+                    IconButton(onClick = {
+                        if (!showSecret && password.isEmpty() && pwStatus is SecretReadResult.Present) {
+                            password = onGetSecret(initPwRef)
+                        }
+                        showSecret = !showSecret
+                    }) {
                         Icon(
                             imageVector = if (showSecret) Icons.Outlined.VisibilityOff else Icons.Outlined.Visibility,
                             contentDescription = null,
@@ -1926,7 +2077,12 @@ private fun NodeEditorSheetContent(
                 label = { Text("Password (optional)") },
                 visualTransformation = if (showSecret) VisualTransformation.None else PasswordVisualTransformation(),
                 trailingIcon = {
-                    IconButton(onClick = { showSecret = !showSecret }) {
+                    IconButton(onClick = {
+                        if (!showSecret && password.isEmpty() && pwStatus is SecretReadResult.Present) {
+                            password = onGetSecret(initPwRef)
+                        }
+                        showSecret = !showSecret
+                    }) {
                         Icon(
                             imageVector = if (showSecret) Icons.Outlined.VisibilityOff else Icons.Outlined.Visibility,
                             contentDescription = null,
@@ -1952,7 +2108,12 @@ private fun NodeEditorSheetContent(
                 label = { Text("Password (secret)") },
                 visualTransformation = if (showSecret) VisualTransformation.None else PasswordVisualTransformation(),
                 trailingIcon = {
-                    IconButton(onClick = { showSecret = !showSecret }) {
+                    IconButton(onClick = {
+                        if (!showSecret && password.isEmpty() && pwStatus is SecretReadResult.Present) {
+                            password = onGetSecret(initPwRef)
+                        }
+                        showSecret = !showSecret
+                    }) {
                         Icon(
                             imageVector = if (showSecret) Icons.Outlined.VisibilityOff else Icons.Outlined.Visibility,
                             contentDescription = null,
@@ -1974,7 +2135,12 @@ private fun NodeEditorSheetContent(
                 label = { Text("Password (secret)") },
                 visualTransformation = if (showSecret) VisualTransformation.None else PasswordVisualTransformation(),
                 trailingIcon = {
-                    IconButton(onClick = { showSecret = !showSecret }) {
+                    IconButton(onClick = {
+                        if (!showSecret && password.isEmpty() && pwStatus is SecretReadResult.Present) {
+                            password = onGetSecret(initPwRef)
+                        }
+                        showSecret = !showSecret
+                    }) {
                         Icon(
                             imageVector = if (showSecret) Icons.Outlined.VisibilityOff else Icons.Outlined.Visibility,
                             contentDescription = null,
@@ -1999,7 +2165,12 @@ private fun NodeEditorSheetContent(
                 label = { Text("Auth Token (optional)") },
                 visualTransformation = if (showSecret) VisualTransformation.None else PasswordVisualTransformation(),
                 trailingIcon = {
-                    IconButton(onClick = { showSecret = !showSecret }) {
+                    IconButton(onClick = {
+                        if (!showSecret && password.isEmpty() && pwStatus is SecretReadResult.Present) {
+                            password = onGetSecret(initPwRef)
+                        }
+                        showSecret = !showSecret
+                    }) {
                         Icon(
                             imageVector = if (showSecret) Icons.Outlined.VisibilityOff else Icons.Outlined.Visibility,
                             contentDescription = null,
@@ -2073,6 +2244,19 @@ private fun NodeEditorSheetContent(
                 label = { Text(stringResource(R.string.field_wss_token_opt)) },
                 textStyle = BootfiMonoStyle,
                 visualTransformation = if (showSecret) VisualTransformation.None else PasswordVisualTransformation(),
+                trailingIcon = {
+                    IconButton(onClick = {
+                        if (!showSecret && password.isEmpty() && pwStatus is SecretReadResult.Present) {
+                            password = onGetSecret(initPwRef)
+                        }
+                        showSecret = !showSecret
+                    }) {
+                        Icon(
+                            imageVector = if (showSecret) Icons.Outlined.VisibilityOff else Icons.Outlined.Visibility,
+                            contentDescription = null,
+                        )
+                    }
+                },
                 modifier = Modifier.fillMaxWidth(),
                 singleLine = true,
             )
@@ -2131,6 +2315,19 @@ private fun NodeEditorSheetContent(
                 label = { Text(stringResource(R.string.field_wss_token_opt)) },
                 textStyle = BootfiMonoStyle,
                 visualTransformation = if (showSecret) VisualTransformation.None else PasswordVisualTransformation(),
+                trailingIcon = {
+                    IconButton(onClick = {
+                        if (!showSecret && password.isEmpty() && pwStatus is SecretReadResult.Present) {
+                            password = onGetSecret(initPwRef)
+                        }
+                        showSecret = !showSecret
+                    }) {
+                        Icon(
+                            imageVector = if (showSecret) Icons.Outlined.VisibilityOff else Icons.Outlined.Visibility,
+                            contentDescription = null,
+                        )
+                    }
+                },
                 modifier = Modifier.fillMaxWidth(),
                 singleLine = true,
             )
@@ -2204,6 +2401,19 @@ private fun NodeEditorSheetContent(
                 label = { Text(stringResource(R.string.field_wss_token_opt)) },
                 textStyle = BootfiMonoStyle,
                 visualTransformation = if (showSecret) VisualTransformation.None else PasswordVisualTransformation(),
+                trailingIcon = {
+                    IconButton(onClick = {
+                        if (!showSecret && password.isEmpty() && pwStatus is SecretReadResult.Present) {
+                            password = onGetSecret(initPwRef)
+                        }
+                        showSecret = !showSecret
+                    }) {
+                        Icon(
+                            imageVector = if (showSecret) Icons.Outlined.VisibilityOff else Icons.Outlined.Visibility,
+                            contentDescription = null,
+                        )
+                    }
+                },
                 modifier = Modifier.fillMaxWidth(),
                 singleLine = true,
             )
@@ -2351,6 +2561,10 @@ private fun NodeEditorSheetContent(
                     }
                     validationError = null
                     val displayName = name.trim().ifBlank { "WSS Relay" }
+                    val parsedBackups = wssBackupUrls
+                        .split(',', '\n', ';')
+                        .map { it.trim() }
+                        .filter { it.isNotEmpty() }
                     onSaveWssRelay(
                         initial?.id,
                         displayName,
@@ -2360,6 +2574,7 @@ private fun NodeEditorSheetContent(
                         sniOverride.trim().ifEmpty { null },
                         wssDesyncMode,
                         allowIpv6,
+                        parsedBackups,
                     )
                     return@Button
                 }

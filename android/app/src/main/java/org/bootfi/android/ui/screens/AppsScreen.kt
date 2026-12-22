@@ -1,10 +1,13 @@
 package org.bootfi.android.ui.screens
 
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -21,7 +24,6 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.KeyboardArrowRight
 import androidx.compose.material.icons.outlined.Apps
-import androidx.compose.material.icons.outlined.Check
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -35,14 +37,19 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import kotlin.math.abs
 import org.bootfi.android.R
 import org.bootfi.android.data.InstalledAppEntry
 import org.bootfi.android.model.AppRule
@@ -57,6 +64,11 @@ import org.bootfi.android.model.RulePrecedenceMode
 import org.bootfi.android.model.ScopeConfig
 import org.bootfi.android.ui.MainUiState
 import org.bootfi.android.ui.components.AppsSkeleton
+import org.bootfi.android.ui.components.BootfiCard
+import org.bootfi.android.ui.components.BootfiCompactCard
+import org.bootfi.android.ui.components.BootfiSheetHeader
+import org.bootfi.android.ui.components.BootfiTextField
+import org.bootfi.android.ui.components.BootfiTonalButton
 import org.bootfi.android.ui.components.InlineStatusTag
 import org.bootfi.android.ui.components.QuietAlertStrip
 import org.bootfi.android.ui.components.QuietChip
@@ -66,6 +78,7 @@ import org.bootfi.android.ui.components.QuietSectionHeader
 import org.bootfi.android.ui.components.QuietSegmentedRow
 import org.bootfi.android.ui.components.QuietSwitchRow
 import org.bootfi.android.ui.components.SemanticTone
+import org.bootfi.android.ui.components.ServiceBrandIcon
 import org.bootfi.android.ui.theme.BootfiMonoStyle
 import org.bootfi.android.ui.theme.LocalBootfiColors
 
@@ -79,6 +92,15 @@ private fun isCapturedByScope(packageName: String, scope: ScopeConfig): Boolean 
     is ScopeConfig.AllowList -> packageName in scope.packages
 }
 
+private val AppBadgePalette = listOf(
+    Color(0xFF38BDF8),
+    Color(0xFF4ADE80),
+    Color(0xFFA78BFA),
+    Color(0xFFF59E0B),
+    Color(0xFFF472B6),
+    Color(0xFF2DD4BF),
+)
+
 @OptIn(ExperimentalLayoutApi::class, ExperimentalMaterial3Api::class)
 @Composable
 fun AppsScreen(
@@ -87,10 +109,14 @@ fun AppsScreen(
     onToggleScopePackage: (String, Boolean) -> Unit,
     onIncludeSystemApps: (Boolean) -> Unit,
     onSetAppRule: (String, AppRule?) -> Unit,
-    onSetAppDnsOverride: (String, org.bootfi.android.model.DnsConfig?) -> Unit = { _, _ -> },
+    onSetAppDnsOverride: (String, DnsConfig?) -> Unit = { _, _ -> },
     onPreviewRoute: (String?, String, PreviewDestinationKindDto, Boolean) -> Unit,
     onClearRoutePreview: () -> Unit,
+    onEnsureAppsLoaded: () -> Unit = {},
 ) {
+    LaunchedEffect(Unit) {
+        onEnsureAppsLoaded()
+    }
     val colors = LocalBootfiColors.current
     var query by remember { mutableStateOf("") }
     var ruleFilter by remember { mutableStateOf(RuleFilter.ALL) }
@@ -107,8 +133,11 @@ fun AppsScreen(
         is ScopeConfig.DenyList -> ScopeTab.DENY
         is ScopeConfig.AllowList -> ScopeTab.ALLOW
     }
-    val externalNodes = state.profile.nodes.filter {
-        it.enabled && it.kind !is NodeKind.Direct
+    val externalNodes = remember(state.profile.nodes) {
+        state.profile.nodes.filter { it.enabled && it.kind !is NodeKind.Direct }
+    }
+    val nodeById = remember(state.profile.nodes) {
+        state.profile.nodes.associateBy { it.id }
     }
 
     val installedSet = remember(state.installedApps) {
@@ -146,22 +175,22 @@ fun AppsScreen(
     }
 
     LazyColumn(
-        modifier = Modifier
-            .fillMaxSize()
-            .padding(horizontal = 18.dp, vertical = 14.dp),
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        item {
-            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                val precedenceLabel = when (state.profile.rulePrecedence) {
-                    RulePrecedenceMode.APP_RULES_FIRST -> stringResource(R.string.profiles_precedence_apps_first)
-                    RulePrecedenceMode.DOMAIN_PROFILES_FIRST -> stringResource(R.string.profiles_precedence_domains_first)
-                }
+        item(key = "controls") {
+            val precedenceLabel = when (state.profile.rulePrecedence) {
+                RulePrecedenceMode.APP_RULES_FIRST -> stringResource(R.string.profiles_precedence_apps_first)
+                RulePrecedenceMode.DOMAIN_PROFILES_FIRST -> stringResource(R.string.profiles_precedence_domains_first)
+            }
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 QuietAlertStrip(
                     title = stringResource(R.string.apps_manual_only_title),
                     body = stringResource(R.string.apps_manual_only_body_fmt, precedenceLabel),
-                    tone = SemanticTone.NEUTRAL,
+                    tone = SemanticTone.DIRECT,
                 )
+                BootfiCard(title = stringResource(R.string.apps_scope_title)) {
 
                 QuietSegmentedRow(
                     items = listOf(
@@ -205,11 +234,11 @@ fun AppsScreen(
                     )
                 }
 
-                OutlinedTextField(
+                BootfiTextField(
                     value = query,
                     onValueChange = { query = it },
                     modifier = Modifier.fillMaxWidth(),
-                    label = { Text(stringResource(R.string.apps_search_hint)) },
+                    label = stringResource(R.string.apps_search_hint),
                     singleLine = true,
                     trailingIcon = {
                         if (query.isNotEmpty()) {
@@ -255,6 +284,7 @@ fun AppsScreen(
                     onCheckedChange = onIncludeSystemApps,
                     showDivider = false,
                 )
+                }
             }
         }
 
@@ -279,62 +309,106 @@ fun AppsScreen(
                 )
             }
         } else {
-            itemsIndexed(filtered, key = { _, a -> a.packageName }) { idx, app ->
+            itemsIndexed(filtered, key = { _, a -> a.packageName }) { _, app ->
                 val rule = state.profile.appRules[app.packageName]
                 val kind = rule?.kind ?: AppRuleKind.AUTO
                 val quality = rule?.quality ?: QualityProfile.DEFAULT
-                val inScope = app.packageName in scopePackages
-
                 val captured = isCapturedByScope(app.packageName, scope)
+                val badgeColor = AppBadgePalette[abs(app.packageName.hashCode()) % AppBadgePalette.size]
+
                 val (ruleText, tone) = when {
                     !captured -> stringResource(R.string.apps_badge_outside_vpn) to SemanticTone.NEUTRAL
                     kind == AppRuleKind.AUTO -> {
-                        val pinnedName = rule?.allowedNodes?.firstOrNull()?.let { nid ->
-                            state.profile.nodes.firstOrNull { it.id == nid }?.name
-                        }
-                        if (pinnedName != null) {
-                            pinnedName to SemanticTone.DIRECT
-                        } else {
-                            stringResource(R.string.rule_default) to SemanticTone.NEUTRAL
-                        }
+                        val pinnedName = rule?.allowedNodes?.firstOrNull()?.let { nid -> nodeById[nid]?.name }
+                        if (pinnedName != null) pinnedName to SemanticTone.DIRECT
+                        else stringResource(R.string.rule_default) to SemanticTone.NEUTRAL
                     }
                     kind == AppRuleKind.DIRECT_ONLY -> stringResource(R.string.rule_direct) to SemanticTone.DIRECT
                     kind == AppRuleKind.MANDATORY_TUNNEL -> stringResource(R.string.rule_tunnel) to SemanticTone.PROTECTED
                     kind == AppRuleKind.MANDATORY_NODE -> {
-                        val nodeName = state.profile.nodes.firstOrNull { it.id == rule?.allowedNodes?.firstOrNull() }?.name
+                        val nodeName = rule?.allowedNodes?.firstOrNull()?.let { nid -> nodeById[nid]?.name }
                             ?: stringResource(R.string.rule_pin_node)
                         nodeName to SemanticTone.PROTECTED
                     }
                     else -> stringResource(R.string.rule_block) to SemanticTone.BLOCKED
                 }
 
-                val sub = buildString {
-                    append(app.packageName)
-                    append(" · ")
-                    append(quality.name)
-                    if (scope !is ScopeConfig.AllApps && inScope) {
-                        append(if (scope is ScopeConfig.DenyList) " · ${stringResource(R.string.scope_deny_short)}" else " · ${stringResource(R.string.scope_allow_short)}")
-                    }
+                val dnsShort = when (rule?.dnsOverride) {
+                    is DnsConfig.DoH -> "DoH"
+                    is DnsConfig.DoT -> "DoT"
+                    DnsConfig.SystemTunnel -> "SysDNS"
+                    is DnsConfig.PlainUdp -> "UDP"
+                    null -> "DNS: INHERIT"
+                }
+                val sub = "${app.packageName} · $dnsShort"
+                val knownBrand = when {
+                    app.packageName.contains("youtube", ignoreCase = true) -> "youtube"
+                    app.packageName.contains("telegram", ignoreCase = true) -> "telegram"
+                    app.packageName.contains("discord", ignoreCase = true) -> "discord"
+                    app.packageName.contains("whatsapp", ignoreCase = true) -> "whatsapp"
+                    app.packageName.contains("instagram", ignoreCase = true) -> "instagram"
+                    app.packageName.contains("twitter", ignoreCase = true) -> "twitter"
+                    app.packageName.contains("openai", ignoreCase = true) || app.packageName.contains("chatgpt", ignoreCase = true) -> "chatgpt"
+                    else -> null
                 }
 
-                QuietRow(
-                    title = app.label,
-                    subtitle = sub,
-                    monoSubtitle = true,
-                    showDivider = idx < filtered.lastIndex,
-                    onClick = { editingApp = app },
-                    trailing = {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            InlineStatusTag(text = ruleText, tone = tone, showDot = false)
-                            Icon(
-                                imageVector = Icons.AutoMirrored.Outlined.KeyboardArrowRight,
-                                contentDescription = null,
-                                tint = colors.fgMuted,
-                                modifier = Modifier.size(16.dp),
+                BootfiCompactCard(onClick = { editingApp = app }, contentPadding = 10.dp) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        if (knownBrand != null) {
+                            ServiceBrandIcon(category = knownBrand, size = 32.dp)
+                        } else {
+                            Box(
+                                modifier = Modifier
+                                    .size(32.dp)
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(badgeColor.copy(alpha = 0.2f)),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text(
+                                    text = app.label.take(1).uppercase(),
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    color = badgeColor,
+                                )
+                            }
+                        }
+                        Column(modifier = Modifier.weight(1f)) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Text(
+                                    text = app.label,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = colors.fg,
+                                    maxLines = 1,
+                                    modifier = Modifier.weight(1f, fill = false),
+                                )
+                                if (!captured) {
+                                    InlineStatusTag(text = stringResource(R.string.apps_badge_outside_vpn), tone = SemanticTone.NEUTRAL, showDot = false)
+                                }
+                            }
+                            Text(
+                                text = sub,
+                                style = BootfiMonoStyle,
+                                color = colors.fgMuted,
+                                maxLines = 1,
                             )
                         }
-                    },
-                )
+                        InlineStatusTag(text = ruleText, tone = tone, showDot = false)
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Outlined.KeyboardArrowRight,
+                            contentDescription = null,
+                            tint = colors.fgMuted,
+                            modifier = Modifier.size(16.dp),
+                        )
+                    }
+                }
             }
         }
     }
@@ -349,15 +423,25 @@ fun AppsScreen(
                 onClearRoutePreview()
             },
             sheetState = sheetState,
-            containerColor = colors.bg,
+            shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
+            scrimColor = colors.scrim,
+            containerColor = colors.surfaceLow,
             contentColor = colors.fg,
         ) {
+            BootfiSheetHeader(
+                title = activeApp.label,
+                onDismiss = {
+                    editingApp = null
+                    onClearRoutePreview()
+                },
+            )
             AppRuleSheetContent(
                 app = activeApp,
                 scope = scope,
                 inScope = activeApp.packageName in scopePackages,
                 capturedByVpn = isCapturedByScope(activeApp.packageName, scope),
                 rule = currentRule,
+                defaultAllowDirect = state.profile.defaultRule.allowDirect,
                 externalNodes = externalNodes,
                 sessionActive = state.service.sessionId != null,
                 routePreview = state.routePreview,
@@ -384,6 +468,7 @@ private fun AppRuleSheetContent(
     inScope: Boolean,
     capturedByVpn: Boolean,
     rule: AppRule?,
+    defaultAllowDirect: Boolean,
     externalNodes: List<NodeConfig>,
     sessionActive: Boolean,
     routePreview: RoutePreviewState,
@@ -397,7 +482,7 @@ private fun AppRuleSheetContent(
     val kind = rule?.kind ?: AppRuleKind.AUTO
     val quality = rule?.quality ?: QualityProfile.DEFAULT
     var previewDest by remember { mutableStateOf(PreviewDestinationKindDto.PUBLIC_V4) }
-    var previewUseActive by remember { mutableStateOf(sessionActive) }
+    var previewUseActive by remember(sessionActive) { mutableStateOf(sessionActive) }
 
     val pinnedNodeId = rule?.allowedNodes?.firstOrNull()
     val pinnedNodeMissing = kind == AppRuleKind.MANDATORY_NODE &&
@@ -410,7 +495,6 @@ private fun AppRuleSheetContent(
             .padding(horizontal = 18.dp, vertical = 8.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        Text(text = app.label, style = MaterialTheme.typography.titleMedium, color = colors.fg)
         Text(text = app.packageName, style = BootfiMonoStyle, color = colors.fgMuted)
 
         if (scope !is ScopeConfig.AllApps) {
@@ -437,40 +521,59 @@ private fun AppRuleSheetContent(
             add(AppRuleKind.BLOCKED to stringResource(R.string.rule_block))
         }
 
-        Column {
-            options.forEachIndexed { idx, (optKind, label) ->
-                val selected = kind == optKind
-                QuietRow(
-                    title = label,
-                    showDivider = idx < options.lastIndex,
-                    onClick = {
-                        when (optKind) {
-                            AppRuleKind.AUTO -> onSetRule(null)
-                            AppRuleKind.DIRECT_ONLY -> onSetRule(AppRule(kind = AppRuleKind.DIRECT_ONLY, quality = quality))
-                            AppRuleKind.MANDATORY_TUNNEL -> onSetRule(
-                                AppRule(kind = AppRuleKind.MANDATORY_TUNNEL, quality = quality, allowDirect = false),
-                            )
-                            AppRuleKind.MANDATORY_NODE -> onSetRule(
-                                AppRule(
-                                    kind = AppRuleKind.MANDATORY_NODE,
-                                    quality = quality,
-                                    allowDirect = false,
-                                    allowedNodes = listOfNotNull(rule?.allowedNodes?.firstOrNull() ?: externalNodes.firstOrNull()?.id),
-                                ),
-                            )
-                            AppRuleKind.BLOCKED -> onSetRule(
-                                AppRule(kind = AppRuleKind.BLOCKED, allowDirect = false),
-                            )
-                        }
-                    },
-                    trailing = {
-                        if (selected) {
-                            Icon(Icons.Outlined.Check, contentDescription = null, tint = colors.accentFg, modifier = Modifier.size(18.dp))
-                        }
-                    },
-                )
-            }
-        }
+        QuietSegmentedRow(
+            items = options,
+            selected = kind,
+            onSelect = { optKind ->
+                val existingDns = rule?.dnsOverride
+                when (optKind) {
+                    AppRuleKind.AUTO -> if (existingDns == null && quality == QualityProfile.DEFAULT) {
+                        onSetRule(null)
+                    } else {
+                        onSetRule(
+                            AppRule(
+                                kind = AppRuleKind.AUTO,
+                                quality = quality,
+                                allowDirect = defaultAllowDirect,
+                                dnsOverride = existingDns,
+                            ),
+                        )
+                    }
+                    AppRuleKind.DIRECT_ONLY -> onSetRule(
+                        AppRule(
+                            kind = AppRuleKind.DIRECT_ONLY,
+                            quality = quality,
+                            allowDirect = true,
+                            dnsOverride = existingDns,
+                        ),
+                    )
+                    AppRuleKind.MANDATORY_TUNNEL -> onSetRule(
+                        AppRule(
+                            kind = AppRuleKind.MANDATORY_TUNNEL,
+                            quality = quality,
+                            allowDirect = false,
+                            dnsOverride = existingDns,
+                        ),
+                    )
+                    AppRuleKind.MANDATORY_NODE -> onSetRule(
+                        AppRule(
+                            kind = AppRuleKind.MANDATORY_NODE,
+                            quality = quality,
+                            allowDirect = false,
+                            allowedNodes = listOfNotNull(rule?.allowedNodes?.firstOrNull() ?: externalNodes.firstOrNull()?.id),
+                            dnsOverride = existingDns,
+                        ),
+                    )
+                    AppRuleKind.BLOCKED -> onSetRule(
+                        AppRule(
+                            kind = AppRuleKind.BLOCKED,
+                            allowDirect = false,
+                            dnsOverride = existingDns,
+                        ),
+                    )
+                }
+            },
+        )
 
         if (kind == AppRuleKind.MANDATORY_NODE && externalNodes.isNotEmpty()) {
             Text(
@@ -560,15 +663,17 @@ private fun AppRuleSheetContent(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                OutlinedTextField(
+                BootfiTextField(
                     value = customDoh,
                     onValueChange = { customDoh = it },
-                    label = { Text(stringResource(R.string.apps_dns_custom_doh)) },
+                    label = stringResource(R.string.apps_dns_custom_doh),
+                    placeholder = "https://dns.quad9.net/dns-query",
                     textStyle = BootfiMonoStyle,
                     modifier = Modifier.weight(1f),
                     singleLine = true,
                 )
-                OutlinedButton(
+                BootfiTonalButton(
+                    text = stringResource(R.string.action_save),
                     onClick = {
                         val trimmed = customDoh.trim()
                         if (trimmed.startsWith("https://", ignoreCase = true)) {
@@ -576,10 +681,8 @@ private fun AppRuleSheetContent(
                         }
                     },
                     enabled = customDoh.trim().startsWith("https://", ignoreCase = true),
-                    modifier = Modifier.heightIn(min = 44.dp),
-                ) {
-                    Text(stringResource(R.string.action_save))
-                }
+                    compact = true,
+                )
             }
         }
 
@@ -622,14 +725,11 @@ private fun AppRuleSheetContent(
                 onPreviewRoute(previewDest, false)
             }
         }
-        OutlinedButton(
+        BootfiTonalButton(
+            text = stringResource(R.string.dev_dry_run_btn),
             onClick = { onPreviewRoute(previewDest, previewUseActive) },
-            shape = RoundedCornerShape(999.dp),
-            border = BorderStroke(colors.borderWidth, colors.borderStrong),
-            modifier = Modifier.fillMaxWidth().heightIn(min = 44.dp),
-        ) {
-            Text(stringResource(R.string.dev_dry_run_btn), color = colors.fg)
-        }
+            modifier = Modifier.fillMaxWidth(),
+        )
         when (routePreview) {
             RoutePreviewState.Idle -> Unit
             is RoutePreviewState.Unavailable -> {

@@ -29,10 +29,9 @@ fn telegram_ws_host_role(host_norm: &str) -> Option<&'static str> {
     let sub = host_norm.strip_suffix(".web.telegram.org")?;
     let (media, rest) = if let Some(r) = sub.strip_prefix("kws") {
         (false, r)
-    } else if let Some(r) = sub.strip_prefix("zws") {
-        (true, r)
     } else {
-        return None;
+        let r = sub.strip_prefix("zws")?;
+        (true, r)
     };
     let dc_str = rest.split('-').next()?;
     let dc = dc_str.parse::<u8>().ok()?;

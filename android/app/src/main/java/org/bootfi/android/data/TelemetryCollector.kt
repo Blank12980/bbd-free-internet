@@ -107,6 +107,7 @@ object HttpTelemetryTransport : TelemetryTransport {
             conn.requestMethod = "POST"
             conn.connectTimeout = 8_000
             conn.readTimeout = 8_000
+            conn.instanceFollowRedirects = false
             conn.doOutput = true
             conn.setRequestProperty("Content-Type", "application/json; charset=utf-8")
             conn.setRequestProperty("Content-Encoding", "gzip")
@@ -218,12 +219,20 @@ class TelemetryCollector(
         return true
     }
 
-    fun previewPendingBatchJson(consents: PrivacyConsentState): String = synchronized(lock) {
+    data class TelemetryStatsSnapshot(
+        val buffered: Int = 0,
+        val sentBatches: Int = 0,
+        val totalSent: Int = 0,
+        val previewJson: String = "",
+    )
+
+    /** Reads telemetry queue once to produce all UI counters + preview JSON. */
+    fun statsSnapshot(consents: PrivacyConsentState): TelemetryStatsSnapshot = synchronized(lock) {
         val state = loadState()
         val target = resolveEndpoint(consents) ?: "(tbd: configure manifest or custom worker)"
         val source = endpointSource(consents)
         val eventsJson = BootfiJson.encodeToString(state.events.take(MAX_EVENTS_PER_BATCH))
-        """
+        val preview = """
 {
   "schema": "bootfi.dpi-lab.telemetry/v1",
   "app_version": "$appVersion",
@@ -234,7 +243,16 @@ class TelemetryCollector(
   "events": $eventsJson
 }
         """.trimIndent()
+        TelemetryStatsSnapshot(
+            buffered = state.events.size,
+            sentBatches = state.sentBatches,
+            totalSent = state.totalSentEvents,
+            previewJson = preview,
+        )
     }
+
+    fun previewPendingBatchJson(consents: PrivacyConsentState): String =
+        statsSnapshot(consents).previewJson
 
     fun flushNow(
         consents: PrivacyConsentState,

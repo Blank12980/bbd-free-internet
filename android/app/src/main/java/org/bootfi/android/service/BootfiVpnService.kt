@@ -168,6 +168,9 @@ class BootfiVpnService : VpnService() {
     private var activeSessionProfile: ProfileConfig? = null
 
     @Volatile
+    private var cachedUserProfileForHealth: ProfileConfig? = null
+
+    @Volatile
     private var appliedOverlayActiveInRust: Boolean = false
 
     @Volatile
@@ -265,7 +268,11 @@ class BootfiVpnService : VpnService() {
     }
 
     private fun isRussianUi(): Boolean =
-        resources.configuration.locales[0].language.equals("ru", ignoreCase = true)
+        if (!resources.configuration.locales.isEmpty) {
+            resources.configuration.locales[0].language.equals("ru", ignoreCase = true)
+        } else {
+            java.util.Locale.getDefault().language.equals("ru", ignoreCase = true)
+        }
 
     private fun updateRulePackageCache(profile: ProfileConfig) {
         activeRulePackages = profile.appRules.keys.toSet()
@@ -514,6 +521,7 @@ class BootfiVpnService : VpnService() {
         }
         val sid = activeSessionIdRef.getAndSet(null)
         activeSessionProfile = null
+        cachedUserProfileForHealth = null
         appliedOverlayActiveInRust = false
         activeTunSignature = null
         if (sid != null) {
@@ -837,6 +845,7 @@ class BootfiVpnService : VpnService() {
 
             activeSessionId = resp.sessionId
             activeSessionProfile = runtimeProfile
+            cachedUserProfileForHealth = canonicalProfileForRollback ?: runtimeProfile
             appliedOverlayActiveInRust = (currentAutoOverlay != null)
             activeTunSignature = tunSig
             synchronized(schedulerLock) {
@@ -953,6 +962,7 @@ class BootfiVpnService : VpnService() {
 
         val sid = activeSessionIdRef.getAndSet(null)
         activeSessionProfile = null
+        cachedUserProfileForHealth = null
         appliedOverlayActiveInRust = false
         activeTunSignature = null
         if (sid != null) {
@@ -1079,6 +1089,7 @@ class BootfiVpnService : VpnService() {
                     .getOrNull()
                 if (parsed?.ok == true) {
                     activeSessionProfile = readyProfile
+                    cachedUserProfileForHealth = readyProfileRaw
                     appliedOverlayActiveInRust = (currentAutoOverlay != null)
                     val diagSnap = globalState.value.diagnostics
                     applyTracker.onApplySucceeded(
@@ -2426,7 +2437,7 @@ class BootfiVpnService : VpnService() {
             net.transport == "none" || net.captivePortal || (!net.hasIpv4 && !net.hasIpv6)
         ) return
         if (heldForSession) return
-        val profile = loadNormalizedReadyProfile() ?: return
+        val profile = cachedUserProfileForHealth ?: loadNormalizedReadyProfile() ?: return
         if (!AutonomousStrategyPlanner.hasManagedLocalCompat(profile) &&
             !AutonomousStrategyPlanner.hasDomainProfilesToCalibrate(profile)
         ) return

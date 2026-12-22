@@ -523,10 +523,9 @@ pub fn parse_and_patch_mtproto_init(initial: &[u8], dst_ip: IpAddr) -> Option<Mt
         (abs_dc as u8, raw_dc < 0, false)
     } else if abs_dc == 203 {
         (2, raw_dc < 0, true)
-    } else if let Some((mapped_dc, mapped_media)) = telegram_ip_to_dc(dst_ip) {
-        (mapped_dc, mapped_media, true)
     } else {
-        return None;
+        let (mapped_dc, mapped_media) = telegram_ip_to_dc(dst_ip)?;
+        (mapped_dc, mapped_media, true)
     };
 
     let mut patched_init = initial.to_vec();

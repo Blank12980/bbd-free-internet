@@ -135,8 +135,8 @@ object PresetMigrationEngine {
             diffs += ProfileDifferenceItem(
                 section = "privacy",
                 fieldKey = "captive_portal_policy",
-                currentValue = current.captivePortalPolicy::class.simpleName ?: "policy",
-                candidateValue = candidate.captivePortalPolicy::class.simpleName ?: "policy",
+                currentValue = describeCaptivePolicy(current.captivePortalPolicy),
+                candidateValue = describeCaptivePolicy(candidate.captivePortalPolicy),
                 affectsPrivacy = true,
             )
         }
@@ -346,5 +346,10 @@ object PresetMigrationEngine {
         is DnsConfig.DoH -> "DoH(${dns.url})"
         is DnsConfig.DoT -> "DoT(${dns.host}:${dns.port})"
         is DnsConfig.PlainUdp -> "PlainUdp(${dns.servers.joinToString(",")})"
+    }
+
+    private fun describeCaptivePolicy(policy: org.bootfi.android.model.CaptivePortalPolicy): String = when (policy) {
+        org.bootfi.android.model.CaptivePortalPolicy.BlockUntilUserAction -> "BlockUntilUserAction"
+        is org.bootfi.android.model.CaptivePortalPolicy.TemporaryBypass -> "TemporaryBypass"
     }
 }

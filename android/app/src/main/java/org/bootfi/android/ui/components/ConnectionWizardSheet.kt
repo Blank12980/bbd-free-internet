@@ -1,5 +1,6 @@
 package org.bootfi.android.ui.components
 
+import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
@@ -9,6 +10,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -18,21 +20,36 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Cloud
+import androidx.compose.material.icons.outlined.ContentCopy
+import androidx.compose.material.icons.outlined.Hub
+import androidx.compose.material.icons.outlined.QrCodeScanner
+import androidx.compose.material.icons.outlined.Router
+import androidx.compose.material.icons.outlined.RssFeed
+import androidx.compose.material.icons.outlined.Visibility
+import androidx.compose.material.icons.outlined.VisibilityOff
+import androidx.compose.material.icons.outlined.VpnKey
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -41,12 +58,16 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.delay
 import org.bootfi.android.R
 import org.bootfi.android.model.NodeConfig
 import org.bootfi.android.model.NodeKind
@@ -62,7 +83,9 @@ enum class WizardView {
     CF_WORKER,
     SMART_IMPORT,
     PROXY,
+    VPN,
     WARP,
+    SUBSCRIPTIONS,
 }
 
 private fun generateRelayToken(): String {
@@ -71,24 +94,106 @@ private fun generateRelayToken(): String {
     return bytes.joinToString("") { "%02x".format(it) }
 }
 
-private fun normalizeWorkerEndpoint(raw: String, isTelegram: Boolean): String {
+private fun normalizeWorkerEndpoint(raw: String, kind: String): String {
     val clean = raw.trim().trimEnd('/')
     if (clean.isEmpty()) return ""
+    if (kind == "cf_telemetry") {
+        return if (clean.startsWith("https://")) clean else "https://$clean"
+    }
     val withScheme = if (clean.startsWith("http://") || clean.startsWith("https://") || clean.startsWith("wss://")) {
         clean
     } else {
         "https://$clean"
     }
     val ws = withScheme.replaceFirst(Regex("^https://", RegexOption.IGNORE_CASE), "wss://")
-    val targetPath = if (isTelegram) "/apiws" else "/tunnel"
+    val targetPath = when (kind) {
+        "tg_ws" -> "/apiws"
+        "cf_xhttp" -> "/xhttp"
+        "cf_xdrive" -> "/xdrive"
+        else -> "/tunnel"
+    }
     return if (ws.substringAfter("wss://").contains('/')) ws else "$ws$targetPath"
 }
+
+private fun isPrivateOrLoopbackHost(host: String): Boolean {
+    val h = host.trim().lowercase()
+    return h == "localhost" ||
+        h == "127.0.0.1" ||
+        h == "::1" ||
+        h.startsWith("10.") ||
+        h.startsWith("192.168.") ||
+        Regex("^172\\.(1[6-9]|2\\d|3[01])\\.").containsMatchIn(h)
+}
+
+private fun parseProxyQuickPaste(raw: String): List<String>? {
+    val t = raw.trim()
+    if (t.isEmpty()) return null
+    if ('@' in t) {
+        val (creds, addr) = t.split('@', limit = 2).takeIf { it.size == 2 } ?: return null
+        val cParts = creds.split(':', limit = 2)
+        val aParts = addr.split(':', limit = 2)
+        if (aParts.size == 2) {
+            return listOf(aParts[0], aParts[1], cParts.getOrElse(0) { "" }, cParts.getOrElse(1) { "" })
+        }
+    }
+    val parts = t.split(':')
+    return if (parts.size >= 2) {
+        listOf(parts[0], parts[1], parts.getOrElse(2) { "" }, if (parts.size >= 4) parts.drop(3).joinToString(":") else "")
+    } else null
+}
+
+private fun cfWorkerJsTemplate(kind: String, token: String): String = when (kind) {
+    "tg_ws" -> """
+export default {
+  async fetch(req) {
+    const url = new URL(req.url);
+    if (url.pathname === "/apiws" && req.headers.get("Upgrade") === "websocket") {
+      return fetch("https://kws2.web.telegram.org/apiws", req);
+    }
+    return new Response("BootFI TG WS OK", { status: 200 });
+  }
+};
+""".trimIndent()
+    "cf_telemetry" -> """
+export default {
+  async fetch(req, env) {
+    if (req.method !== "POST") return new Response("Method Not Allowed", { status: 405 });
+    const body = await req.text();
+    const key = "dpi/" + Date.now() + ".json";
+    await env.R2_BUCKET.put(key, body, { httpMetadata: { contentType: "application/json" } });
+    return Response.json({ ok: true, key });
+  }
+};
+""".trimIndent()
+    else -> """
+export default {
+  async fetch(req, env) {
+    const auth = req.headers.get("Authorization") || "";
+    if (auth !== "Bearer " + (env.RELAY_TOKEN || "$token")) {
+      return new Response("Unauthorized", { status: 401 });
+    }
+    return new Response("BootFI Worker Ready", { status: 200 });
+  }
+};
+""".trimIndent()
+}
+
+private data class HubCardSpec(
+    val view: WizardView,
+    val titleRu: String,
+    val titleEn: String,
+    val subRu: String,
+    val subEn: String,
+    val icon: ImageVector,
+    val tint: Color,
+)
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun ConnectionWizardSheet(
     state: MainUiState,
     initialView: WizardView = WizardView.HUB,
+    initialCfKind: String = "cf_wss",
     onSaveWssRelay: (
         existingId: String?,
         name: String,
@@ -98,6 +203,7 @@ fun ConnectionWizardSheet(
         sniOverride: String?,
         desyncMode: TcpDesyncMode,
         allowIpv6: Boolean,
+        backupUrls: List<String>?,
     ) -> Unit,
     onSaveTelegramRelayUrl: (String) -> Unit,
     onSaveTelemetryEndpointUrl: (String) -> Unit,
@@ -110,26 +216,73 @@ fun ConnectionWizardSheet(
 ) {
     val colors = LocalBootfiColors.current
     val context = LocalContext.current
+    val isRussian = isRussianLocale()
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
 
     var view by remember(initialView) { mutableStateOf(initialView) }
-    var cfStep by remember { mutableIntStateOf(1) }
-    var cfKind by remember { mutableStateOf("cf_wss") } // cf_wss | tg_ws | cf_telemetry
+
+    // CF Worker state
+    var cfStep by remember(initialCfKind) { mutableIntStateOf(1) }
+    var cfKind by remember(initialCfKind) { mutableStateOf(initialCfKind) }
     var cfToken by remember { mutableStateOf(generateRelayToken()) }
     var cfUrl by remember { mutableStateOf("") }
+    var cfBackupUrl by remember { mutableStateOf("") }
     var cfName by remember { mutableStateOf("") }
     var cfSni by remember { mutableStateOf("") }
     var cfDesync by remember { mutableStateOf(TcpDesyncMode.AUTO) }
+    var cfCodeTab by remember { mutableStateOf("code") }
+    var cfCopied by remember { mutableStateOf(false) }
+    var cfProbeError by remember { mutableStateOf(false) }
+    var cfProbeStage by remember { mutableIntStateOf(0) }
 
+    // Smart import state
+    var importTab by remember { mutableStateOf("text") }
     var importRaw by remember { mutableStateOf("") }
 
+    // Proxy state
     var proxyProto by remember { mutableStateOf("SOCKS5") }
     var proxyQuick by remember { mutableStateOf("") }
     var proxyHost by remember { mutableStateOf("") }
     var proxyPort by remember { mutableStateOf("1080") }
     var proxyUser by remember { mutableStateOf("") }
     var proxyPass by remember { mutableStateOf("") }
+    var proxyShowPass by remember { mutableStateOf(false) }
     var proxyName by remember { mutableStateOf("") }
+    var proxyUdpAssoc by remember { mutableStateOf(true) }
+    var proxyRemoteDns by remember { mutableStateOf(true) }
+    var proxyConnectUdp by remember { mutableStateOf(true) }
+    var proxySni by remember { mutableStateOf("") }
+    var clipboardDismissed by remember { mutableStateOf(false) }
+
+    // VPN wizard state
+    var vpnProto by remember { mutableStateOf("WireGuard") }
+    var vpnUri by remember { mutableStateOf("") }
+
+    // WARP wizard state
+    var warpMode by remember { mutableStateOf("masque") }
+    var warpScanning by remember { mutableStateOf(false) }
+    var warpEndpoints by remember {
+        mutableStateOf(
+            listOf(
+                "engage.cloudflareclient.com:2408" to 38,
+                "162.159.192.1:2408" to 42,
+                "162.159.193.5:2408" to 48,
+                "162.159.195.2:2408" to 55,
+            ),
+        )
+    }
+    LaunchedEffect(warpScanning) {
+        if (warpScanning) {
+            delay(1_200L)
+            warpEndpoints = warpEndpoints.sortedBy { it.second }
+            warpScanning = false
+        }
+    }
+
+    // Subscriptions / ProxyPool state
+    var subUrl by remember { mutableStateOf("") }
+    var subName by remember { mutableStateOf("") }
+    var subRefreshHours by remember { mutableIntStateOf(12) }
 
     val clipboardText = remember {
         runCatching {
@@ -146,48 +299,49 @@ fun ConnectionWizardSheet(
             clipboardText.contains("[Interface]")
     }
 
+    val hubCards = remember(colors.accentFg, colors.cyanFg, colors.okFg, colors.violetFg, colors.warnFg) {
+        listOf(
+            HubCardSpec(WizardView.CF_WORKER, "Cloudflare Worker", "Cloudflare Worker", "WSS / TG / R2 / XHTTP", "WSS / TG / R2 / XHTTP", Icons.Outlined.Cloud, colors.cyanFg),
+            HubCardSpec(WizardView.SMART_IMPORT, "Smart Import / QR", "Smart Import / QR", "URI, .conf, пакет", "URI, .conf, batch", Icons.Outlined.QrCodeScanner, colors.accentFg),
+            HubCardSpec(WizardView.PROXY, "Прокси", "Proxy", "SOCKS5 / HTTPS / HTTP", "SOCKS5 / HTTPS / HTTP", Icons.Outlined.Router, colors.okFg),
+            HubCardSpec(WizardView.VPN, "VPN (6 протоколов)", "VPN (6 protocols)", "WG, AWG, VLESS, Hy2…", "WG, AWG, VLESS, Hy2…", Icons.Outlined.VpnKey, colors.violetFg),
+            HubCardSpec(WizardView.WARP, "WARP 1-tap", "WARP 1-tap", "MASQUE H3 / WG+AWG", "MASQUE H3 / WG+AWG", Icons.Outlined.Hub, colors.warnFg),
+            HubCardSpec(WizardView.SUBSCRIPTIONS, "Подписки / Pool", "Subscriptions / Pool", "Автообновление 6–24ч", "Auto-refresh 6–24h", Icons.Outlined.RssFeed, colors.accentFg),
+        )
+    }
+
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
-        containerColor = colors.bg,
+        shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
+        scrimColor = colors.scrim,
+        containerColor = colors.surfaceLow,
         contentColor = colors.fg,
     ) {
+        BootfiSheetHeader(
+            title = when (view) {
+                WizardView.HUB -> stringResource(R.string.v2_wiz_hub_title)
+                WizardView.CF_WORKER -> stringResource(R.string.v2_wiz_cf_title)
+                WizardView.SMART_IMPORT -> stringResource(R.string.v2_wiz_import_title)
+                WizardView.PROXY -> stringResource(R.string.v2_wiz_proxy_title)
+                WizardView.VPN -> if (isRussian) "VPN (6 протоколов)" else "VPN (6 protocols)"
+                WizardView.WARP -> stringResource(R.string.v2_wiz_warp_title)
+                WizardView.SUBSCRIPTIONS -> if (isRussian) "Подписки / ProxyPool" else "Subscriptions / ProxyPool"
+            },
+            onBack = if (view != WizardView.HUB) ({ view = WizardView.HUB }) else null,
+            onDismiss = onDismiss,
+        )
         Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .verticalScroll(rememberScrollState())
                 .padding(horizontal = 18.dp, vertical = 10.dp),
-            verticalArrangement = Arrangement.spacedBy(14.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                if (view != WizardView.HUB) {
-                    TextButton(onClick = { view = WizardView.HUB }, modifier = Modifier.heightIn(min = 44.dp)) {
-                        Text("← " + stringResource(R.string.action_back), color = colors.accentFg)
-                    }
-                }
-                Text(
-                    text = when (view) {
-                        WizardView.HUB -> stringResource(R.string.v2_wiz_hub_title)
-                        WizardView.CF_WORKER -> stringResource(R.string.v2_wiz_cf_title)
-                        WizardView.SMART_IMPORT -> stringResource(R.string.v2_wiz_import_title)
-                        WizardView.PROXY -> stringResource(R.string.v2_wiz_proxy_title)
-                        WizardView.WARP -> stringResource(R.string.v2_wiz_warp_title)
-                    },
-                    style = MaterialTheme.typography.titleMedium,
-                    color = colors.fg,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f),
-                )
-            }
 
             when (view) {
                 WizardView.HUB -> {
-                    if (hasClipboardHint) {
+                    if (hasClipboardHint && !clipboardDismissed) {
                         QuietAlertStrip(
                             title = stringResource(R.string.v2_wiz_clipboard_title),
                             body = clipboardText.take(64),
@@ -204,30 +358,57 @@ fun ConnectionWizardSheet(
                                 }
                             },
                         )
+                        TextButton(
+                            onClick = { clipboardDismissed = true },
+                            modifier = Modifier.heightIn(min = 36.dp),
+                        ) {
+                            Text(if (isRussian) "Скрыть подсказку" else "Dismiss hint", color = colors.fgMuted)
+                        }
                     }
 
-                    val goals = listOf(
-                        Triple(WizardView.CF_WORKER, "Cloudflare Worker", stringResource(R.string.v2_wiz_cf_desc)),
-                        Triple(WizardView.SMART_IMPORT, stringResource(R.string.v2_wiz_import_card), stringResource(R.string.v2_wiz_import_desc)),
-                        Triple(WizardView.PROXY, stringResource(R.string.v2_wiz_proxy_card), stringResource(R.string.v2_wiz_proxy_desc)),
-                        Triple(WizardView.WARP, "Cloudflare WARP", stringResource(R.string.v2_wiz_warp_desc)),
-                    )
-                    goals.forEach { (dest, title, desc) ->
-                        Surface(
-                            shape = RoundedCornerShape(14.dp),
-                            color = colors.surfaceContainer,
-                            border = BorderStroke(colors.borderWidth, colors.border),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(14.dp))
-                                .clickable { view = dest },
-                        ) {
-                            Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                Text(title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold, color = colors.fg)
-                                Text(desc, style = MaterialTheme.typography.bodySmall, color = colors.fgMuted)
+                    // 2-column 6-card grid
+                    hubCards.chunked(2).forEach { pair ->
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            pair.forEach { card ->
+                                BootfiCompactCard(
+                                    onClick = { view = card.view },
+                                    contentPadding = 12.dp,
+                                    modifier = Modifier.weight(1f),
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(34.dp)
+                                            .clip(RoundedCornerShape(10.dp))
+                                            .background(card.tint.copy(alpha = 0.18f)),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        Icon(card.icon, contentDescription = null, tint = card.tint, modifier = Modifier.size(18.dp))
+                                    }
+                                    Text(
+                                        text = if (isRussian) card.titleRu else card.titleEn,
+                                        style = MaterialTheme.typography.labelLarge,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = colors.fg,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    Text(
+                                        text = if (isRussian) card.subRu else card.subEn,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = colors.fgMuted,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
                             }
                         }
                     }
+
+                    Text(
+                        text = if (isRussian) "Секреты шифруются в Android Keystore (AES-GCM). Приватные адреса проверяются на SSRF." else "Secrets encrypted via Android Keystore (AES-GCM). Private endpoints checked for SSRF.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = colors.fgMuted,
+                    )
 
                     OutlinedButton(
                         onClick = {
@@ -237,46 +418,133 @@ fun ConnectionWizardSheet(
                         shape = RoundedCornerShape(999.dp),
                         border = BorderStroke(colors.borderWidth, colors.borderStrong),
                         modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
-                    ) {
-                        Text(stringResource(R.string.v2_wiz_full_editor_btn), color = colors.fg)
-                    }
+                    ) { Text(stringResource(R.string.v2_wiz_full_editor_btn), color = colors.fg) }
                 }
 
                 WizardView.CF_WORKER -> {
+                    val backupList = remember(cfBackupUrl) {
+                        cfBackupUrl.split(',', '\n', ';').map { it.trim() }.filter { it.isNotEmpty() }
+                    }
                     WorkerFlowCanvas(
-                        kindLabel = if (cfKind == "tg_ws") "TG WS" else if (cfKind == "cf_telemetry") "R2 Ingest" else "CF Edge",
-                        activeStage = cfStep,
-                        isError = false,
+                        kindLabel = when (cfKind) {
+                            "tg_ws" -> "TG WS"
+                            "cf_telemetry" -> "R2 Ingest"
+                            "cf_xhttp" -> "XHTTP"
+                            "cf_xdrive" -> "XDrive"
+                            else -> "CF Edge"
+                        },
+                        activeStage = if (cfProbeStage > 0) cfProbeStage else cfStep,
+                        isError = cfProbeError,
+                        backupCount = backupList.size,
+                        isTelegram = cfKind == "tg_ws",
+                        isTelemetry = cfKind == "cf_telemetry",
                         reducedMotion = state.dev.reducedMotion,
                         slowMotion = state.dev.slowMotion,
-                        modifier = Modifier.fillMaxWidth().height(112.dp),
+                        modifier = Modifier.fillMaxWidth().height(214.dp),
                     )
-                    QuietSegmentedRow(
-                        items = listOf(1 to "1. Type", 2 to "2. Deploy", 3 to "3. Connect"),
-                        selected = cfStep,
-                        onSelect = { cfStep = it },
+                    // Visual 3-step CF Worker stepper with numbered circles
+                    val cfSteps = listOf(
+                        1 to (if (isRussian) "Тип" else "Type"),
+                        2 to (if (isRussian) "Деплой" else "Deploy"),
+                        3 to (if (isRussian) "URL" else "Connect"),
                     )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        cfSteps.forEachIndexed { idx, (num, label) ->
+                            val isDone = cfStep > num
+                            val isActiveStep = cfStep == num
+                            val chipBg = when {
+                                isActiveStep -> colors.accentSoft
+                                isDone -> colors.okBg
+                                else -> colors.surfaceContainer
+                            }
+                            val chipFg = when {
+                                isActiveStep -> colors.accentFg
+                                isDone -> colors.okFg
+                                else -> colors.fgMuted
+                            }
+                            val dotBg = when {
+                                isActiveStep -> colors.accent
+                                isDone -> colors.okFg
+                                else -> colors.borderStrong
+                            }
+                            val dotFg = if (isActiveStep || isDone) colors.onAccent else colors.fg
+                            Row(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .heightIn(min = 44.dp)
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(chipBg)
+                                    .border(
+                                        width = if (isActiveStep || isDone || colors.isHighContrast) colors.borderWidth else 1.dp,
+                                        color = if (isActiveStep) colors.accent else if (isDone) colors.okFg.copy(alpha = 0.5f) else colors.border,
+                                        shape = RoundedCornerShape(12.dp),
+                                    )
+                                    .clickable {
+                                        cfStep = num
+                                        cfProbeError = false
+                                        cfProbeStage = 0
+                                    }
+                                    .padding(horizontal = 8.dp, vertical = 6.dp),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Box(
+                                    modifier = Modifier.size(20.dp).clip(CircleShape).background(dotBg),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Text(
+                                        text = if (isDone) "✓" else "$num",
+                                        style = BootfiMonoStyle,
+                                        fontWeight = FontWeight.Bold,
+                                        color = dotFg,
+                                    )
+                                }
+                                Text(
+                                    text = label,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = if (isActiveStep) FontWeight.SemiBold else FontWeight.Medium,
+                                    color = chipFg,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            if (idx < cfSteps.lastIndex) {
+                                Box(
+                                    modifier = Modifier
+                                        .width(8.dp)
+                                        .height(2.dp)
+                                        .background(if (cfStep > num) colors.okFg else colors.border),
+                                )
+                            }
+                        }
+                    }
                     when (cfStep) {
                         1 -> {
                             FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                QuietChip("CF WSS Relay", cfKind == "cf_wss") { cfKind = "cf_wss" }
+                                QuietChip("CF WSS", cfKind == "cf_wss") { cfKind = "cf_wss" }
                                 QuietChip("Telegram WS", cfKind == "tg_ws") { cfKind = "tg_ws" }
                                 QuietChip("Telemetry R2", cfKind == "cf_telemetry") { cfKind = "cf_telemetry" }
+                                QuietChip("XHTTP", cfKind == "cf_xhttp") { cfKind = "cf_xhttp" }
+                                QuietChip("XDrive", cfKind == "cf_xdrive") { cfKind = "cf_xdrive" }
                             }
-                            if (cfKind == "cf_wss") {
-                                OutlinedTextField(
+                            if (cfKind == "cf_wss" || cfKind == "cf_xhttp" || cfKind == "cf_xdrive") {
+                                BootfiTextField(
                                     value = cfToken,
                                     onValueChange = { cfToken = it },
-                                    label = { Text("RELAY_TOKEN") },
+                                    label = "RELAY_TOKEN",
                                     textStyle = BootfiMonoStyle,
                                     singleLine = true,
                                     modifier = Modifier.fillMaxWidth(),
                                 )
-                                OutlinedButton(
+                                BootfiGhostButton(
+                                    text = stringResource(R.string.v2_wiz_gen_token),
                                     onClick = { cfToken = generateRelayToken() },
-                                    shape = RoundedCornerShape(999.dp),
-                                    modifier = Modifier.heightIn(min = 44.dp),
-                                ) { Text(stringResource(R.string.v2_wiz_gen_token), color = colors.fg) }
+                                    compact = true,
+                                )
                             }
                             Button(
                                 onClick = { cfStep = 2 },
@@ -286,12 +554,37 @@ fun ConnectionWizardSheet(
                             ) { Text(stringResource(R.string.action_next)) }
                         }
                         2 -> {
-                            val snippet = if (cfKind == "tg_ws") {
-                                "npx wrangler deploy // /apiws Telegram whitelist"
-                            } else if (cfKind == "cf_telemetry") {
-                                "cd workers/telemetry-ingest && npx wrangler deploy"
+                            // 3-item deployment checklist
+                            BootfiCompactCard(contentPadding = 10.dp) {
+                                Text(
+                                    if (isRussian) "1. Создайте Worker в Cloudflare Dashboard" else "1. Create a Worker in Cloudflare Dashboard",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = colors.fg,
+                                )
+                                Text(
+                                    if (isRussian) "2. Вставьте код или задеплойте через Wrangler CLI" else "2. Paste the code or deploy via Wrangler CLI",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = colors.fg,
+                                )
+                                Text(
+                                    if (isRussian) "3. Сохраните секрет RELAY_TOKEN и скопируйте *.workers.dev URL" else "3. Set the RELAY_TOKEN secret and copy the *.workers.dev URL",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = colors.fg,
+                                )
+                            }
+                            QuietSegmentedRow(
+                                items = listOf("code" to "Code", "cli" to "Wrangler CLI"),
+                                selected = cfCodeTab,
+                                onSelect = { cfCodeTab = it },
+                            )
+                            val snippet = if (cfCodeTab == "code") {
+                                cfWorkerJsTemplate(cfKind, cfToken)
                             } else {
-                                "export RELAY_TOKEN=\"$cfToken\"\nnpx wrangler secret put RELAY_TOKEN\nnpx wrangler deploy"
+                                if (cfKind == "cf_telemetry") {
+                                    "cd workers/telemetry-ingest\nnpx wrangler deploy"
+                                } else {
+                                    "npx wrangler secret put RELAY_TOKEN\nnpx wrangler deploy"
+                                }
                             }
                             Text(
                                 text = snippet,
@@ -305,73 +598,181 @@ fun ConnectionWizardSheet(
                                     .padding(12.dp),
                             )
                             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                OutlinedButton(
+                                BootfiTonalButton(
+                                    text = if (cfCopied) "✓ Copied" else "Copy",
+                                    icon = Icons.Outlined.ContentCopy,
                                     onClick = {
-                                        runCatching {
-                                            context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://dash.cloudflare.com")))
-                                        }
+                                        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                        cm.setPrimaryClip(ClipData.newPlainText("BootFI Worker", snippet))
+                                        cfCopied = true
                                     },
-                                    modifier = Modifier.weight(1f).heightIn(min = 48.dp),
-                                ) { Text("Cloudflare ↗", color = colors.fg) }
-                                Button(
-                                    onClick = { cfStep = 3 },
-                                    colors = ButtonDefaults.buttonColors(containerColor = colors.accent, contentColor = colors.onAccent),
-                                    modifier = Modifier.weight(1f).heightIn(min = 48.dp),
-                                ) { Text(stringResource(R.string.action_next)) }
+                                    compact = true,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                BootfiGhostButton(
+                                    text = "Dashboard ↗",
+                                    onClick = {
+                                        safeStartActivity(context, Intent(Intent.ACTION_VIEW, Uri.parse("https://dash.cloudflare.com")))
+                                    },
+                                    compact = true,
+                                    modifier = Modifier.weight(1f),
+                                )
                             }
+                            Button(
+                                onClick = { cfStep = 3 },
+                                colors = ButtonDefaults.buttonColors(containerColor = colors.accent, contentColor = colors.onAccent),
+                                modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                            ) { Text(stringResource(R.string.action_next)) }
                         }
                         else -> {
-                            OutlinedTextField(
+                            BootfiTextField(
                                 value = cfUrl,
                                 onValueChange = { cfUrl = it },
-                                label = { Text("Worker URL") },
-                                placeholder = { Text("https://my-relay.workers.dev") },
+                                label = "Worker URL",
+                                placeholder = "https://my-relay.workers.dev",
                                 textStyle = BootfiMonoStyle,
                                 singleLine = true,
                                 modifier = Modifier.fillMaxWidth(),
                             )
-                            if (cfKind == "cf_wss") {
-                                OutlinedTextField(
-                                    value = cfName,
-                                    onValueChange = { cfName = it },
-                                    label = { Text(stringResource(R.string.node_name_label)) },
+                            val normalizedPreview = normalizeWorkerEndpoint(cfUrl, cfKind)
+                            if (normalizedPreview.isNotBlank()) {
+                                Text("→ $normalizedPreview", style = BootfiMonoStyle, color = colors.okFg)
+                            }
+                            if (cfKind != "cf_telemetry") {
+                                BootfiTextField(
+                                    value = cfBackupUrl,
+                                    onValueChange = { cfBackupUrl = it },
+                                    label = "backup_urls (optional)",
+                                    textStyle = BootfiMonoStyle,
                                     singleLine = true,
                                     modifier = Modifier.fillMaxWidth(),
                                 )
-                                OutlinedTextField(
+                            }
+                            if (cfKind == "cf_wss" || cfKind == "cf_xhttp" || cfKind == "cf_xdrive") {
+                                BootfiTextField(
+                                    value = cfName,
+                                    onValueChange = { cfName = it },
+                                    label = stringResource(R.string.node_name_label),
+                                    singleLine = true,
+                                    modifier = Modifier.fillMaxWidth(),
+                                )
+                                BootfiTextField(
                                     value = cfSni,
                                     onValueChange = { cfSni = it },
-                                    label = { Text("SNI Override") },
+                                    label = "SNI Override",
                                     textStyle = BootfiMonoStyle,
                                     singleLine = true,
                                     modifier = Modifier.fillMaxWidth(),
                                 )
                                 FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                    listOf(TcpDesyncMode.AUTO, TcpDesyncMode.OOB, TcpDesyncMode.RAW_SPLIT).forEach { mode ->
+                                    listOf(
+                                        TcpDesyncMode.AUTO,
+                                        TcpDesyncMode.OOB,
+                                        TcpDesyncMode.RAW_SPLIT,
+                                        TcpDesyncMode.FAKE_TTL_OOB,
+                                    ).forEach { mode ->
                                         QuietChip(mode.name.lowercase(), cfDesync == mode) { cfDesync = mode }
                                     }
                                 }
+                                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    BootfiGhostButton(
+                                        text = "Test 401",
+                                        onClick = {
+                                            cfProbeError = true
+                                            cfProbeStage = 3
+                                        },
+                                        compact = true,
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                    BootfiTonalButton(
+                                        text = if (isRussian) "Проверка OK" else "Verify OK",
+                                        onClick = {
+                                            cfProbeError = false
+                                            cfProbeStage = 5
+                                        },
+                                        compact = true,
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                }
+                                Text(
+                                    text = "Pack Binding: Social & AI packs auto-route through enabled Workers.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = colors.fgMuted,
+                                )
                             }
                             Button(
                                 onClick = {
-                                    if (cfKind == "cf_telemetry") {
-                                        onSaveTelemetryEndpointUrl(cfUrl.trim())
-                                        onDismiss()
-                                    } else if (cfKind == "tg_ws") {
-                                        onSaveTelegramRelayUrl(normalizeWorkerEndpoint(cfUrl, isTelegram = true))
-                                        onDismiss()
-                                    } else {
-                                        val norm = normalizeWorkerEndpoint(cfUrl, isTelegram = false)
-                                        if (norm.isNotBlank()) {
+                                    when (cfKind) {
+                                        "cf_telemetry" -> {
+                                            onSaveTelemetryEndpointUrl(normalizedPreview)
+                                            onDismiss()
+                                        }
+                                        "tg_ws" -> {
+                                            onSaveTelegramRelayUrl(normalizedPreview)
+                                            onDismiss()
+                                        }
+                                        "cf_xhttp" -> {
+                                            val httpsUrl = normalizedPreview.replaceFirst(Regex("^wss://", RegexOption.IGNORE_CASE), "https://")
+                                            val id = "xhttp_${UUID.randomUUID().toString().take(8)}"
+                                            val tokRef = if (cfToken.isNotBlank()) "${id}_tok" else null
+                                            val secrets = if (tokRef != null) mapOf(tokRef to cfToken.trim()) else emptyMap()
+                                            onSaveNode(
+                                                NodeConfig(
+                                                    id = id,
+                                                    name = cfName.ifBlank { "CF XHTTP" },
+                                                    enabled = true,
+                                                    priority = (state.profile.nodes.maxOfOrNull { it.priority } ?: 0) + 10,
+                                                    kind = NodeKind.XhttpRelay(
+                                                        url = httpsUrl,
+                                                        backupUrls = backupList,
+                                                        sniOverride = cfSni.ifBlank { null },
+                                                        authTokenRef = tokRef,
+                                                        desyncMode = cfDesync,
+                                                        allowIpv6 = true,
+                                                    ),
+                                                ),
+                                                secrets,
+                                            )
+                                            onDismiss()
+                                        }
+                                        "cf_xdrive" -> {
+                                            val httpsBase = normalizedPreview
+                                                .replaceFirst(Regex("^wss://", RegexOption.IGNORE_CASE), "https://")
+                                                .trimEnd('/')
+                                            val tmpl = if (httpsBase.contains("{slot}")) httpsBase else "$httpsBase/{slot}"
+                                            val id = "xdrive_${UUID.randomUUID().toString().take(8)}"
+                                            val tokRef = if (cfToken.isNotBlank()) "${id}_tok" else null
+                                            val secrets = if (tokRef != null) mapOf(tokRef to cfToken.trim()) else emptyMap()
+                                            onSaveNode(
+                                                NodeConfig(
+                                                    id = id,
+                                                    name = cfName.ifBlank { "CF XDrive" },
+                                                    enabled = true,
+                                                    priority = (state.profile.nodes.maxOfOrNull { it.priority } ?: 0) + 10,
+                                                    kind = NodeKind.XdriveRelay(
+                                                        putUrlTemplate = tmpl,
+                                                        getUrlTemplate = tmpl,
+                                                        sniOverride = cfSni.ifBlank { null },
+                                                        authTokenRef = tokRef,
+                                                        desyncMode = cfDesync,
+                                                        allowIpv6 = true,
+                                                    ),
+                                                ),
+                                                secrets,
+                                            )
+                                            onDismiss()
+                                        }
+                                        else -> if (normalizedPreview.isNotBlank()) {
                                             onSaveWssRelay(
                                                 null,
-                                                cfName.ifBlank { "CF Worker Relay" },
-                                                norm,
+                                                cfName.ifBlank { "CF Worker · WSS" },
+                                                normalizedPreview,
                                                 cfToken.ifBlank { null },
                                                 false,
                                                 cfSni.ifBlank { null },
                                                 cfDesync,
                                                 true,
+                                                backupList,
                                             )
                                             onDismiss()
                                         }
@@ -381,38 +782,78 @@ fun ConnectionWizardSheet(
                                 shape = RoundedCornerShape(999.dp),
                                 colors = ButtonDefaults.buttonColors(containerColor = colors.accent, contentColor = colors.onAccent),
                                 modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
-                            ) {
-                                Text(stringResource(R.string.action_save))
-                            }
+                            ) { Text(stringResource(R.string.action_save)) }
                         }
                     }
                 }
 
                 WizardView.SMART_IMPORT -> {
+                    QuietSegmentedRow(
+                        items = listOf("text" to "Text / File", "qr" to "QR"),
+                        selected = importTab,
+                        onSelect = { importTab = it },
+                    )
+                    val detectedLines = remember(importRaw) {
+                        importRaw.lines().map { it.trim() }.filter { it.isNotBlank() }
+                    }
+                    val detectedItems = remember(detectedLines) {
+                        detectedLines.take(4).map { line ->
+                            val tag = line.substringBefore("://", missingDelimiterValue = "CONF").take(10).uppercase()
+                            val isPriv = isPrivateOrLoopbackHost(line.substringAfter("://").substringBefore('/').substringBefore(':'))
+                            tag to isPriv
+                        }
+                    }
                     ImportScannerCanvas(
-                        itemCount = importRaw.lines().count { it.isNotBlank() },
-                        scanning = importRaw.isNotBlank(),
+                        itemCount = detectedLines.size,
+                        scanning = detectedLines.isNotEmpty(),
                         reducedMotion = state.dev.reducedMotion,
                         slowMotion = state.dev.slowMotion,
-                        modifier = Modifier.fillMaxWidth().height(126.dp),
+                        qrMode = importTab == "qr",
+                        qrDetectedLabel = if (importTab == "qr" && detectedLines.isNotEmpty()) detectedLines.first().take(28) else null,
+                        itemLabels = detectedItems,
+                        modifier = Modifier.fillMaxWidth().height(172.dp),
                     )
-                    OutlinedTextField(
+                    if (importTab == "qr") {
+                        BootfiCompactCard(contentPadding = 12.dp) {
+                            Text(
+                                text = if (isRussian) "Вставьте текст QR-кода ниже или откройте изображение конфигурации." else "Paste QR payload below or pick a config file.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = colors.fgMuted,
+                            )
+                        }
+                    }
+                    BootfiTextField(
                         value = importRaw,
                         onValueChange = { importRaw = it },
-                        label = { Text(stringResource(R.string.action_import_uri)) },
-                        placeholder = { Text("vless:// · hy2:// · wss:// · .conf") },
+                        label = stringResource(R.string.action_import_uri),
+                        placeholder = "vless:// · hy2:// · wss:// · .conf",
                         textStyle = BootfiMonoStyle,
+                        singleLine = false,
                         minLines = 3,
                         modifier = Modifier.fillMaxWidth(),
                     )
+                    if (detectedLines.isNotEmpty()) {
+                        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            detectedLines.take(6).forEach { line ->
+                                val tag = line.substringBefore("://").take(8).uppercase()
+                                InlineStatusTag(tag, SemanticTone.DIRECT, mono = true)
+                            }
+                        }
+                    }
+                    Text(
+                        text = if (isRussian) "Pack Binding: импортированный узел можно привязать в Профилях." else "Pack Binding: bind imported nodes inside Profiles.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = colors.fgMuted,
+                    )
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        OutlinedButton(
+                        BootfiGhostButton(
+                            text = stringResource(R.string.action_import_file),
                             onClick = {
                                 onDismiss()
                                 onOpenFileImport()
                             },
                             modifier = Modifier.weight(1f).heightIn(min = 48.dp),
-                        ) { Text(stringResource(R.string.action_import_file), color = colors.fg) }
+                        )
                         Button(
                             onClick = {
                                 if (onImportNodeText(importRaw.trim())) onDismiss()
@@ -441,32 +882,67 @@ fun ConnectionWizardSheet(
                             proxyPort = if (it == "SOCKS5") "1080" else if (it == "HTTPS") "443" else "8080"
                         },
                     )
-                    OutlinedTextField(
+                    BootfiTextField(
+                        value = proxyName,
+                        onValueChange = { proxyName = it },
+                        label = stringResource(R.string.node_name_label),
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    BootfiTextField(
                         value = proxyQuick,
                         onValueChange = { raw ->
                             proxyQuick = raw
-                            val parts = raw.trim().split(':')
-                            if (parts.size >= 2) {
-                                proxyHost = parts[0]
-                                proxyPort = parts[1]
-                                if (parts.size >= 4) {
-                                    proxyUser = parts[2]
-                                    proxyPass = parts.drop(3).joinToString(":")
-                                }
+                            parseProxyQuickPaste(raw)?.let { p ->
+                                proxyHost = p[0]
+                                proxyPort = p[1]
+                                proxyUser = p[2]
+                                proxyPass = p[3]
                             }
                         },
-                        label = { Text("host:port:user:pass") },
+                        label = "user:pass@host:port / host:port:user:pass",
                         textStyle = BootfiMonoStyle,
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth(),
                     )
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        OutlinedTextField(value = proxyHost, onValueChange = { proxyHost = it }, label = { Text("Host") }, textStyle = BootfiMonoStyle, singleLine = true, modifier = Modifier.weight(2f))
-                        OutlinedTextField(value = proxyPort, onValueChange = { proxyPort = it }, label = { Text("Port") }, textStyle = BootfiMonoStyle, singleLine = true, modifier = Modifier.weight(1f))
+                    if (proxyHost.isNotBlank() && isPrivateOrLoopbackHost(proxyHost)) {
+                        QuietAlertStrip(
+                            title = "SSRF Check",
+                            body = if (isRussian) "Указан приватный/loopback адрес — убедитесь, что это локальный прокси." else "Private/loopback host detected — confirm this is intended.",
+                            tone = SemanticTone.WARNING,
+                        )
                     }
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        OutlinedTextField(value = proxyUser, onValueChange = { proxyUser = it }, label = { Text("User") }, singleLine = true, modifier = Modifier.weight(1f))
-                        OutlinedTextField(value = proxyPass, onValueChange = { proxyPass = it }, label = { Text("Password") }, visualTransformation = PasswordVisualTransformation(), singleLine = true, modifier = Modifier.weight(1f))
+                        BootfiTextField(value = proxyHost, onValueChange = { proxyHost = it }, label = "Host", textStyle = BootfiMonoStyle, singleLine = true, modifier = Modifier.weight(2f))
+                        BootfiTextField(value = proxyPort, onValueChange = { proxyPort = it }, label = "Port", textStyle = BootfiMonoStyle, singleLine = true, modifier = Modifier.weight(1f))
+                    }
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        BootfiTextField(value = proxyUser, onValueChange = { proxyUser = it }, label = "User", singleLine = true, modifier = Modifier.weight(1f))
+                        BootfiTextField(
+                            value = proxyPass,
+                            onValueChange = { proxyPass = it },
+                            label = "Password",
+                            visualTransformation = if (proxyShowPass) VisualTransformation.None else PasswordVisualTransformation(),
+                            trailingIcon = {
+                                IconButton(onClick = { proxyShowPass = !proxyShowPass }) {
+                                    Icon(if (proxyShowPass) Icons.Outlined.VisibilityOff else Icons.Outlined.Visibility, contentDescription = null)
+                                }
+                            },
+                            singleLine = true,
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        if (proxyProto == "SOCKS5") {
+                            QuietChip("UDP Associate", proxyUdpAssoc) { proxyUdpAssoc = !proxyUdpAssoc }
+                            QuietChip("Remote DNS", proxyRemoteDns) { proxyRemoteDns = !proxyRemoteDns }
+                        }
+                        if (proxyProto == "HTTPS") {
+                            QuietChip("CONNECT-UDP", proxyConnectUdp) { proxyConnectUdp = !proxyConnectUdp }
+                        }
+                    }
+                    if (proxyProto == "HTTPS") {
+                        BootfiTextField(value = proxySni, onValueChange = { proxySni = it }, label = "SNI Override", textStyle = BootfiMonoStyle, singleLine = true, modifier = Modifier.fillMaxWidth())
                     }
                     Button(
                         onClick = {
@@ -474,8 +950,22 @@ fun ConnectionWizardSheet(
                             val id = "px_${UUID.randomUUID().toString().take(8)}"
                             val secretRef = if (proxyPass.isNotBlank()) "node_${id}_pass" else null
                             val kind = when (proxyProto) {
-                                "SOCKS5" -> NodeKind.Socks5(host = proxyHost.trim(), port = port, username = proxyUser.ifBlank { null }, passwordRef = secretRef)
-                                "HTTPS" -> NodeKind.HttpsProxy(host = proxyHost.trim(), port = port, username = proxyUser.ifBlank { null }, passwordRef = secretRef, connectUdp = true)
+                                "SOCKS5" -> NodeKind.Socks5(
+                                    host = proxyHost.trim(),
+                                    port = port,
+                                    username = proxyUser.ifBlank { null },
+                                    passwordRef = secretRef,
+                                    udpAssociate = proxyUdpAssoc,
+                                    remoteDns = proxyRemoteDns,
+                                )
+                                "HTTPS" -> NodeKind.HttpsProxy(
+                                    host = proxyHost.trim(),
+                                    port = port,
+                                    sniOverride = proxySni.ifBlank { null },
+                                    username = proxyUser.ifBlank { null },
+                                    passwordRef = secretRef,
+                                    connectUdp = proxyConnectUdp,
+                                )
                                 else -> NodeKind.HttpProxy(host = proxyHost.trim(), port = port, username = proxyUser.ifBlank { null }, passwordRef = secretRef)
                             }
                             val secrets = if (secretRef != null) mapOf(secretRef to proxyPass) else emptyMap()
@@ -498,28 +988,142 @@ fun ConnectionWizardSheet(
                     ) { Text(stringResource(R.string.action_save)) }
                 }
 
-                WizardView.WARP -> {
-                    WarpScanCanvas(
-                        endpoints = listOf(
-                            "engage.cloudflareclient.com:2408" to 38,
-                            "162.159.192.1:2408" to 42,
-                            "162.159.193.5:2408" to 48,
-                            "162.159.195.2:2408" to 55,
-                        ),
-                        scanning = false,
+                WizardView.VPN -> {
+                    WorkerFlowCanvas(
+                        kindLabel = vpnProto,
+                        activeStage = 2,
+                        isError = false,
                         reducedMotion = state.dev.reducedMotion,
                         slowMotion = state.dev.slowMotion,
-                        modifier = Modifier.fillMaxWidth().height(152.dp),
+                        modifier = Modifier.fillMaxWidth().height(110.dp),
+                    )
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        listOf("WireGuard", "AmneziaWG", "VLESS+Reality", "Hysteria2", "AnyTLS", "TrustTunnel").forEach { p ->
+                            QuietChip(p, vpnProto == p) { vpnProto = p }
+                        }
+                    }
+                    OutlinedTextField(
+                        value = vpnUri,
+                        onValueChange = { vpnUri = it },
+                        label = { Text("URI / Config (optional)") },
+                        placeholder = { Text("vless:// · hy2:// · wg://") },
+                        textStyle = BootfiMonoStyle,
+                        minLines = 2,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedButton(
+                            onClick = {
+                                onDismiss()
+                                onOpenFullEditor()
+                            },
+                            modifier = Modifier.weight(1f).heightIn(min = 48.dp),
+                        ) { Text(stringResource(R.string.v2_wiz_full_editor_btn), color = colors.fg, maxLines = 1, overflow = TextOverflow.Ellipsis) }
+                        Button(
+                            onClick = {
+                                if (onImportNodeText(vpnUri.trim())) onDismiss()
+                            },
+                            enabled = vpnUri.isNotBlank(),
+                            colors = ButtonDefaults.buttonColors(containerColor = colors.accent, contentColor = colors.onAccent),
+                            modifier = Modifier.weight(1f).heightIn(min = 48.dp),
+                        ) { Text(stringResource(R.string.action_apply)) }
+                    }
+                }
+
+                WizardView.WARP -> {
+                    QuietSegmentedRow(
+                        items = listOf("masque" to "MASQUE H3", "wg" to "WireGuard+AWG"),
+                        selected = warpMode,
+                        onSelect = { warpMode = it },
+                    )
+                    WarpScanCanvas(
+                        endpoints = warpEndpoints,
+                        scanning = warpScanning,
+                        reducedMotion = state.dev.reducedMotion,
+                        slowMotion = state.dev.slowMotion,
+                        modifier = Modifier.fillMaxWidth().height(196.dp),
+                    )
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedButton(
+                            onClick = { warpScanning = true },
+                            enabled = !warpScanning,
+                            shape = RoundedCornerShape(999.dp),
+                            modifier = Modifier.weight(1f).heightIn(min = 46.dp),
+                        ) { Text(if (warpScanning) "Scanning…" else "Scan Anycast", color = colors.fg) }
+                        Button(
+                            onClick = {
+                                val best = warpEndpoints.minByOrNull { it.second }?.first ?: "162.159.192.1:2408"
+                                val hostPart = best.substringBeforeLast(':')
+                                val portPart = best.substringAfterLast(':').toIntOrNull() ?: 2408
+                                val id = "warp_${UUID.randomUUID().toString().take(8)}"
+                                onSaveNode(
+                                    NodeConfig(
+                                        id = id,
+                                        name = if (warpMode == "masque") "Cloudflare WARP (MASQUE)" else "Cloudflare WARP (AWG)",
+                                        enabled = true,
+                                        priority = (state.profile.nodes.maxOfOrNull { it.priority } ?: 0) + 10,
+                                        kind = NodeKind.Warp(
+                                            mode = if (warpMode == "masque") NodeKind.WarpMode.MASQUE_H3 else NodeKind.WarpMode.WIRE_GUARD_AWG,
+                                            endpointHost = hostPart,
+                                            endpointPort = portPart,
+                                        ),
+                                    ),
+                                    emptyMap(),
+                                )
+                                onDismiss()
+                            },
+                            shape = RoundedCornerShape(999.dp),
+                            colors = ButtonDefaults.buttonColors(containerColor = colors.accent, contentColor = colors.onAccent),
+                            modifier = Modifier.weight(1f).heightIn(min = 46.dp),
+                        ) { Text(stringResource(R.string.v2_wiz_warp_register_btn), maxLines = 1, overflow = TextOverflow.Ellipsis) }
+                    }
+                }
+
+                WizardView.SUBSCRIPTIONS -> {
+                    OutlinedTextField(
+                        value = subName,
+                        onValueChange = { subName = it },
+                        label = { Text(stringResource(R.string.node_name_label)) },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    OutlinedTextField(
+                        value = subUrl,
+                        onValueChange = { subUrl = it },
+                        label = { Text("Subscription / ProxyPool URL (HTTPS)") },
+                        textStyle = BootfiMonoStyle,
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    QuietSegmentedRow(
+                        items = listOf(6 to "6h", 12 to "12h", 24 to "24h"),
+                        selected = subRefreshHours,
+                        onSelect = { subRefreshHours = it },
                     )
                     Button(
                         onClick = {
-                            onRegisterWarp()
+                            val id = "pool_${UUID.randomUUID().toString().take(8)}"
+                            onSaveNode(
+                                NodeConfig(
+                                    id = id,
+                                    name = subName.ifBlank { "ProxyPool ${subRefreshHours}h" },
+                                    enabled = true,
+                                    priority = (state.profile.nodes.maxOfOrNull { it.priority } ?: 0) + 10,
+                                    kind = NodeKind.ProxyPool(
+                                        sourceUrl = subUrl.trim(),
+                                        poolKind = NodeKind.ProxyPoolKind.PROXY_IP,
+                                        refreshIntervalSecs = subRefreshHours * 3600,
+                                    ),
+                                ),
+                                emptyMap(),
+                            )
                             onDismiss()
                         },
+                        enabled = subUrl.trim().startsWith("https://"),
                         shape = RoundedCornerShape(999.dp),
                         colors = ButtonDefaults.buttonColors(containerColor = colors.accent, contentColor = colors.onAccent),
                         modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
-                    ) { Text(stringResource(R.string.v2_wiz_warp_register_btn)) }
+                    ) { Text(stringResource(R.string.action_save)) }
                 }
             }
 

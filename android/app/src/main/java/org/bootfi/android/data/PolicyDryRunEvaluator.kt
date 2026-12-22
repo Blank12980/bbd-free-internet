@@ -477,8 +477,23 @@ fun formatBytesHuman(bytes: Long): String {
     val gb = mb * 1024.0
     return when {
         bytes < 1024L -> "$bytes Б"
-        bytes < 1024L * 1024L -> "%.1f КБ".format(bytes / kb)
-        bytes < 1024L * 1024L * 1024L -> "%.1f МБ".format(bytes / mb)
-        else -> "%.2f ГБ".format(bytes / gb)
+        bytes < 1024L * 1024L -> String.format(java.util.Locale.US, "%.1f КБ", bytes / kb)
+        bytes < 1024L * 1024L * 1024L -> String.format(java.util.Locale.US, "%.1f МБ", bytes / mb)
+        else -> String.format(java.util.Locale.US, "%.2f ГБ", bytes / gb)
     }
 }
+
+fun formatSafeNodeSummaryJson(
+    name: String,
+    protocol: String,
+    endpoint: String,
+    priority: Int,
+    enabled: Boolean,
+): String = kotlinx.serialization.json.buildJsonObject {
+    put("name", kotlinx.serialization.json.JsonPrimitive(name))
+    put("protocol", kotlinx.serialization.json.JsonPrimitive(protocol))
+    put("endpoint", kotlinx.serialization.json.JsonPrimitive(endpoint))
+    put("priority", kotlinx.serialization.json.JsonPrimitive(priority))
+    put("enabled", kotlinx.serialization.json.JsonPrimitive(enabled))
+    put("secretsIncluded", kotlinx.serialization.json.JsonPrimitive(false))
+}.toString()

@@ -61,7 +61,7 @@ object ServiceAvailabilityCalculator {
                 totalChecks = if (pct > 0 || badge.status == "offline") 1 else 0,
                 layers = layers,
                 hostChecks = emptyList(),
-                avgRttMs = null,
+                avgRttMs = badge.rttMs?.takeIf { it > 0 },
             )
         }
 
@@ -171,8 +171,8 @@ object ServiceAvailabilityCalculator {
             passedChecks = passed,
             totalChecks = scoredHosts.size,
             layers = layers,
-            hostChecks = hosts,
-            avgRttMs = if (rtts.isNotEmpty()) rtts.average().toInt() else null,
+            hostChecks = scoredHosts,
+            avgRttMs = if (rtts.isNotEmpty()) rtts.average().toInt() else badge.rttMs?.takeIf { it > 0 },
         )
     }
 }

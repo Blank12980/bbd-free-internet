@@ -32,6 +32,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -60,19 +61,22 @@ import org.bootfi.android.service.QuickTilePolicy
 import org.bootfi.android.service.VpnRunState
 import org.bootfi.android.ui.DevUiSettings
 import org.bootfi.android.ui.MainUiState
+import org.bootfi.android.ui.components.BootfiCard
 import org.bootfi.android.ui.components.BootfiLogo
+import org.bootfi.android.ui.components.InlineStatusTag
 import org.bootfi.android.ui.components.MotionDensity
 import org.bootfi.android.ui.components.QuietAlertStrip
 import org.bootfi.android.ui.components.QuietChip
 import org.bootfi.android.ui.components.QuietRow
-import org.bootfi.android.ui.components.QuietSectionHeader
 import org.bootfi.android.ui.components.QuietSegmentedRow
 import org.bootfi.android.ui.components.QuietSwitchRow
 import org.bootfi.android.ui.components.SemanticTone
 import org.bootfi.android.ui.components.ToastTone
+import org.bootfi.android.ui.components.isRussianLocale
 import org.bootfi.android.ui.theme.BootfiContrastSolver
 import org.bootfi.android.ui.theme.BootfiMonoStyle
 import org.bootfi.android.ui.theme.LocalBootfiColors
+import java.util.Locale
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -93,69 +97,121 @@ fun DeveloperSection(
     onBuildDiagnosticsReport: (DiagnosticReportLevel) -> Unit,
     onPreviewRoute: (String?, String, PreviewDestinationKindDto, Boolean) -> Unit,
     onSetMotionDensity: (MotionDensity) -> Unit = {},
+    onEnsureAppsLoaded: () -> Unit = {},
 ) {
+    LaunchedEffect(Unit) { onEnsureAppsLoaded() }
     val colors = LocalBootfiColors.current
     val context = LocalContext.current
+    val isRussian = isRussianLocale()
     val d = state.dev
 
     var dryPkg by remember { mutableStateOf<String?>(state.installedApps.firstOrNull()?.packageName) }
     var dryProto by remember { mutableStateOf(DryRunProtocol.TCP) }
     var dryDest by remember { mutableStateOf(DryRunDestination.PUBLIC) }
     var appMenuOpen by remember { mutableStateOf(false) }
+    var shadePrivate by remember { mutableStateOf(false) }
 
-    val wcagRatio = BootfiContrastSolver.contrastRatio(colors.accentFg.toArgb(), colors.bg.toArgb())
-    val wcagTier = if (wcagRatio >= 7.0) "AAA" else "AA"
-    val tunSig = TunSignatureHash.compute(state.profile)
-    val unhealthyNodes = state.service.diagnostics.nodes.values.count {
-        val h = it.parsedHealth().first
-        h == NodeHealthBadge.COOLDOWN || h == NodeHealthBadge.NEEDS_FIX
+    val wcagRatio = remember(colors.accentFg, colors.bg) {
+        BootfiContrastSolver.contrastRatio(colors.accentFg.toArgb(), colors.bg.toArgb())
+    }
+    val wcagTier = when {
+        wcagRatio >= 7.0 -> "AAA"
+        wcagRatio >= 4.5 -> "AA"
+        else -> "LOW"
+    }
+    val tunSig = remember(state.profile) { TunSignatureHash.compute(state.profile) }
+    val unhealthyNodes = remember(state.service.diagnostics.nodes) {
+        state.service.diagnostics.nodes.values.count {
+            val h = it.parsedHealth().first
+            h == NodeHealthBadge.COOLDOWN || h == NodeHealthBadge.NEEDS_FIX
+        }
     }
 
-    val projection = BootfiSurfaceProjection.project(
-        service = state.service,
-        profileLoadResult = state.profileLoadResult,
-        hasVpnConsent = hasVpnConsent,
-    )
+    val projection = remember(state.service, state.profileLoadResult, hasVpnConsent) {
+        BootfiSurfaceProjection.project(
+            service = state.service,
+            profileLoadResult = state.profileLoadResult,
+            hasVpnConsent = hasVpnConsent,
+        )
+    }
     val isRun = projection.isActiveOrTransitioning
-    val tileDecision = QuickTilePolicy.decide(
-        isRunning = projection.tileActive,
-        hasVpnConsent = hasVpnConsent,
-        isLockdownEnabled = state.service.isLockdownEnabled,
-        runState = state.service.runState,
-    )
+    val tileDecision = remember(projection.tileActive, hasVpnConsent, state.service.isLockdownEnabled, state.service.runState) {
+        QuickTilePolicy.decide(
+            isRunning = projection.tileActive,
+            hasVpnConsent = hasVpnConsent,
+            isLockdownEnabled = state.service.isLockdownEnabled,
+            runState = state.service.runState,
+        )
+    }
 
-    Column(verticalArrangement = Arrangement.spacedBy(20.dp)) {
-        QuietSectionHeader(title = stringResource(R.string.dev_sec_general))
-        Column {
+    Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
+        // Card 1: Motion & Canvas Lab (MotionDensity segmented control at top!)
+        BootfiCard(
+            kicker = stringResource(R.string.dev_sec_general),
+            title = "Motion & Canvas Lab",
+            trailing = {
+                InlineStatusTag(
+                    text = "${BuildConfig.VERSION_NAME} (${BuildConfig.BUILD_TYPE})",
+                    tone = SemanticTone.DIRECT,
+                    mono = true,
+                )
+            },
+        ) {
+            Text(
+                text = stringResource(R.string.v2_dev_motion_density),
+                style = MaterialTheme.typography.labelMedium,
+                color = colors.fgMuted,
+            )
+            QuietSegmentedRow(
+                items = listOf(
+                    MotionDensity.MAX to if (isRussian) "МАКС" else "MAX",
+                    MotionDensity.BALANCED to if (isRussian) "БАЛ" else "BAL",
+                    MotionDensity.ECO to if (isRussian) "ЭКО" else "ECO",
+                    MotionDensity.REDUCED to if (isRussian) "ВЫКЛ" else "OFF",
+                ),
+                selected = d.motionDensity,
+                onSelect = { md ->
+                    onSetMotionDensity(md)
+                    if (md == MotionDensity.REDUCED) {
+                        onUpdateDev { it.copy(reducedMotion = true, slowMotion = false, motionDensity = md) }
+                    } else if (d.reducedMotion) {
+                        onUpdateDev { it.copy(reducedMotion = false, motionDensity = md) }
+                    }
+                },
+            )
             QuietSwitchRow(
                 title = stringResource(R.string.dev_enable_switch),
                 subtitle = stringResource(R.string.dev_enable_sub),
                 checked = d.devModeEnabled,
                 onCheckedChange = onSetDevModeEnabled,
             )
-            QuietRow(
-                title = "Build / Version",
-                showDivider = false,
-                trailing = {
-                    Text(
-                        text = "${BuildConfig.VERSION_NAME} (${BuildConfig.BUILD_TYPE})",
-                        style = BootfiMonoStyle,
-                        color = colors.fgMuted,
-                    )
+            QuietSwitchRow(
+                title = stringResource(R.string.dev_slow_mo),
+                checked = d.slowMotion,
+                onCheckedChange = { v ->
+                    onUpdateDev { it.copy(slowMotion = v, reducedMotion = if (v) false else it.reducedMotion) }
                 },
             )
-        }
-
-        QuietSectionHeader(title = stringResource(R.string.dev_sec_ui_lab), showTopDivider = true)
-        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            QuietSwitchRow(
+                title = stringResource(R.string.dev_reduced_motion),
+                checked = d.reducedMotion,
+                onCheckedChange = { v ->
+                    val nextDensity = if (v) MotionDensity.REDUCED else if (d.motionDensity == MotionDensity.REDUCED) MotionDensity.MAX else d.motionDensity
+                    onUpdateDev { it.copy(reducedMotion = v, slowMotion = if (v) false else it.slowMotion, motionDensity = nextDensity) }
+                    onSetMotionDensity(nextDensity)
+                },
+            )
+            QuietSwitchRow(
+                title = stringResource(R.string.dev_touch_targets),
+                checked = d.debugTouchTargets,
+                onCheckedChange = { v -> onUpdateDev { it.copy(debugTouchTargets = v) } },
+            )
             Text(stringResource(R.string.dev_delay_label), style = MaterialTheme.typography.labelMedium, color = colors.fgMuted)
             QuietSegmentedRow(
                 items = listOf(0L to "0 ms", 600L to "600 ms", 2000L to "2000 ms"),
                 selected = d.artificialDelayMs,
                 onSelect = { ms -> onUpdateDev { it.copy(artificialDelayMs = ms) } },
             )
-        }
-        Column {
             QuietSwitchRow(
                 title = stringResource(R.string.dev_force_skeleton),
                 checked = d.forceSkeleton,
@@ -170,68 +226,66 @@ fun DeveloperSection(
                 title = stringResource(R.string.dev_simulate_offline),
                 checked = d.simulateOffline,
                 onCheckedChange = { v -> onUpdateDev { it.copy(simulateOffline = v) } },
-                showDivider = false,
             )
-        }
-        FlowRow(
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            QuietChip(stringResource(R.string.dev_btn_skeleton_3s), d.timedSkeleton) { onTriggerTimedSkeleton() }
-            QuietChip(stringResource(R.string.dev_btn_onboarding), false) { onReopenOnboarding() }
-            QuietChip(stringResource(R.string.dev_btn_lockdown_dlg), false) { onOpenLockdownDialog() }
-        }
-
-        Text(stringResource(R.string.dev_toast_test_label), style = MaterialTheme.typography.labelMedium, color = colors.fgMuted)
-        FlowRow(
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            QuietChip("Info", false) {
-                onPushToast("Policy synced", "Policy v${state.service.diagnostics.policyVersion}", ToastTone.NEUTRAL, null, null)
+            QuietRow(
+                title = "Theme / WCAG",
+                showDivider = false,
+                trailing = {
+                    Text(
+                        text = String.format(Locale.US, "%s · %.2f:1 %s", state.themeMode.id, wcagRatio, wcagTier),
+                        style = BootfiMonoStyle,
+                        color = colors.fgMuted,
+                    )
+                },
+            )
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                QuietChip(stringResource(R.string.dev_btn_skeleton_3s), d.timedSkeleton) { onTriggerTimedSkeleton() }
+                QuietChip(stringResource(R.string.dev_btn_onboarding), false) { onReopenOnboarding() }
+                QuietChip(stringResource(R.string.dev_btn_lockdown_dlg), false) { onOpenLockdownDialog() }
             }
-            QuietChip("OK", false) {
-                onPushToast(context.getString(R.string.health_healthy), "WireGuard · 38 ms", ToastTone.OK, null, null)
-            }
-            QuietChip("Warn", false) {
-                onPushToast("UDP Cooldown", "30s hysteresis", ToastTone.WARN, null, null)
-            }
-            QuietChip("Err", false) {
-                onPushToast("407 Proxy Auth", "Keystore credentials", ToastTone.ERR, null, null)
-            }
-            QuietChip("Undo", false) {
-                onPushToast(
-                    context.getString(R.string.toast_node_deleted),
-                    "Test Undo callback",
-                    ToastTone.WARN,
-                    context.getString(R.string.action_undo),
-                ) {
-                    onPushToast(context.getString(R.string.toast_node_saved), null, ToastTone.OK, null, null)
+            Text(stringResource(R.string.dev_toast_test_label), style = MaterialTheme.typography.labelMedium, color = colors.fgMuted)
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                QuietChip("Info", false) {
+                    onPushToast("Policy synced", "Policy v${state.service.diagnostics.policyVersion}", ToastTone.NEUTRAL, null, null)
+                }
+                QuietChip("OK", false) {
+                    onPushToast(context.getString(R.string.health_healthy), "WireGuard · 38 ms", ToastTone.OK, null, null)
+                }
+                QuietChip("Warn", false) {
+                    onPushToast("UDP Cooldown", "30s hysteresis", ToastTone.WARN, null, null)
+                }
+                QuietChip("Err", false) {
+                    onPushToast("407 Proxy Auth", "Keystore credentials", ToastTone.ERR, null, null)
+                }
+                QuietChip("Undo", false) {
+                    onPushToast(
+                        context.getString(R.string.toast_node_deleted),
+                        "Test Undo callback",
+                        ToastTone.WARN,
+                        context.getString(R.string.action_undo),
+                    ) {
+                        onPushToast(context.getString(R.string.toast_node_saved), null, ToastTone.OK, null, null)
+                    }
+                }
+                QuietChip("Stack (3)", false) {
+                    onPushToast("1/3 · NET_CHANGE", "gen ${state.service.diagnostics.networkGeneration}", ToastTone.NEUTRAL, null, null)
+                    onPushToast("2/3 · TUN fd active", null, ToastTone.WARN, null, null)
+                    onPushToast("3/3 · Tunnels ready", null, ToastTone.OK, null, null)
                 }
             }
-            QuietChip("Stack (3)", false) {
-                onPushToast("1/3 · NET_CHANGE", "gen ${state.service.diagnostics.networkGeneration}", ToastTone.NEUTRAL, null, null)
-                onPushToast("2/3 · TUN fd active", null, ToastTone.WARN, null, null)
-                onPushToast("3/3 · Tunnels ready", null, ToastTone.OK, null, null)
-            }
         }
 
-        QuietSectionHeader(title = stringResource(R.string.dev_sec_shade), showTopDivider = true)
-        QuietSwitchRow(
-            title = stringResource(R.string.dev_pin_shade),
-            checked = d.pinAndroidShade,
-            onCheckedChange = { v -> onUpdateDev { it.copy(pinAndroidShade = v) } },
-            showDivider = false,
-        )
-        AndroidShadePreviewCard(
-            state = state,
-            tileDecision = tileDecision,
-            onToggleVpn = onToggleVpn,
-            onProbeAllNodes = onProbeAllNodes,
-        )
-
-        QuietSectionHeader(title = stringResource(R.string.dev_sec_engine), showTopDivider = true)
-        Column {
+        // Card 2: Policy Dry-Run & Engine
+        BootfiCard(
+            kicker = stringResource(R.string.dev_sec_engine),
+            title = "Policy Dry-Run",
+        ) {
             QuietRow(
                 title = "Session / Active",
                 trailing = {
@@ -263,18 +317,15 @@ fun DeveloperSection(
                     Text("$unhealthyNodes · ≥16 KiB/10s", style = BootfiMonoStyle, color = colors.fgMuted)
                 },
             )
-        }
-        FlowRow(
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            QuietChip(stringResource(R.string.dev_action_reload), false) { onReloadPolicy() }
-            QuietChip(stringResource(R.string.dev_action_validate), false) { onValidateProfile() }
-            QuietChip(stringResource(R.string.dev_action_clear_probes), false) { onClearProbes() }
-        }
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                QuietChip(stringResource(R.string.dev_action_reload), false) { onReloadPolicy() }
+                QuietChip(stringResource(R.string.dev_action_validate), false) { onValidateProfile() }
+                QuietChip(stringResource(R.string.dev_action_clear_probes), false) { onClearProbes() }
+            }
 
-        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            Text(stringResource(R.string.dev_dry_run_title), style = MaterialTheme.typography.labelMedium, color = colors.fgMuted)
             val appLabel = dryPkg?.let { pkg ->
                 state.installedApps.firstOrNull { it.packageName == pkg }?.label ?: pkg
             } ?: stringResource(R.string.dev_unknown_uid_label)
@@ -282,7 +333,7 @@ fun DeveloperSection(
             Box {
                 Surface(
                     shape = RoundedCornerShape(10.dp),
-                    color = colors.surface,
+                    color = colors.surfaceContainer,
                     border = BorderStroke(colors.borderWidth, colors.border),
                     modifier = Modifier
                         .fillMaxWidth()
@@ -302,7 +353,7 @@ fun DeveloperSection(
                         text = { Text(stringResource(R.string.dev_unknown_uid_label)) },
                         onClick = { dryPkg = null; appMenuOpen = false },
                     )
-                    state.installedApps.take(16).forEach { app ->
+                    state.installedApps.forEach { app ->
                         DropdownMenuItem(
                             text = { Text("${app.label} (${app.packageName})") },
                             onClick = { dryPkg = app.packageName; appMenuOpen = false },
@@ -325,6 +376,13 @@ fun DeveloperSection(
                 selected = dryDest,
                 onSelect = { dryDest = it },
             )
+            if (dryProto == DryRunProtocol.DNS) {
+                Text(
+                    text = if (isRussian) "DNS использует VIRTUAL_DNS (перехват :53)" else "DNS uses VIRTUAL_DNS (:53 capture override)",
+                    style = BootfiMonoStyle,
+                    color = colors.cyanFg,
+                )
+            }
             Button(
                 onClick = {
                     val destDto = when (dryDest) {
@@ -343,9 +401,7 @@ fun DeveloperSection(
                 shape = RoundedCornerShape(999.dp),
                 colors = ButtonDefaults.buttonColors(containerColor = colors.accent, contentColor = colors.onAccent),
                 modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
-            ) {
-                Text(stringResource(R.string.dev_dry_run_btn))
-            }
+            ) { Text(stringResource(R.string.dev_dry_run_btn)) }
 
             when (val preview = state.routePreview) {
                 RoutePreviewState.Idle -> Unit
@@ -368,116 +424,89 @@ fun DeveloperSection(
                         }
                         else -> SemanticTone.NEUTRAL
                     }
-                    val title = buildString {
-                        append(r.policyDecision.uppercase())
-                        r.selectedNodeId?.let { append(" -> $it") }
-                        append(" [${r.reasonCode}]")
-                    }
-                    val body = buildString {
-                        append("scope=${r.scopeStatus.name.lowercase()} · evidence=${r.evidence} · rev=${r.profileRevision} · pol=${r.policyVersion}")
-                        if (r.limitations.isNotEmpty()) {
-                            append("\n")
-                            append(r.limitations.joinToString(", "))
-                        }
-                    }
-                    QuietAlertStrip(title = title, body = body, tone = tone)
+                    QuietAlertStrip(
+                        title = buildString {
+                            append(r.policyDecision.uppercase())
+                            r.selectedNodeId?.let { append(" -> $it") }
+                            append(" [${r.reasonCode}]")
+                        },
+                        body = buildString {
+                            append("scope=${r.scopeStatus.name.lowercase()} · evidence=${r.evidence} · rev=${r.profileRevision} · pol=${r.policyVersion}")
+                            if (r.limitations.isNotEmpty()) {
+                                append("\n")
+                                append(r.limitations.joinToString(", "))
+                            }
+                        },
+                        tone = tone,
+                    )
                 }
             }
+
+            val readyArtifact = (state.diagnosticExport as? DiagnosticExportState.Ready)?.artifact
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedButton(
+                    onClick = { onBuildDiagnosticsReport(state.selectedDiagLevel) },
+                    enabled = state.diagnosticExport !is DiagnosticExportState.Building,
+                    shape = RoundedCornerShape(999.dp),
+                    modifier = Modifier.weight(1f).heightIn(min = 44.dp),
+                ) { Text(stringResource(R.string.diag_generate_preview), color = colors.fg) }
+                OutlinedButton(
+                    onClick = {
+                        val artifact = readyArtifact ?: return@OutlinedButton
+                        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                        cm.setPrimaryClip(ClipData.newPlainText("BootFI Diagnostics", artifact.contentJson))
+                        onPushToast(
+                            context.getString(R.string.feedback_copied),
+                            context.getString(R.string.diag_report_clipboard_note),
+                            ToastTone.OK,
+                            null,
+                            null,
+                        )
+                    },
+                    enabled = readyArtifact != null,
+                    shape = RoundedCornerShape(999.dp),
+                    modifier = Modifier.weight(1f).heightIn(min = 44.dp),
+                ) {
+                    Icon(Icons.Outlined.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text(stringResource(R.string.action_copy), color = colors.fg)
+                }
+            }
+            val diagExport = state.diagnosticExport
+            if (diagExport is DiagnosticExportState.Failed) {
+                QuietAlertStrip(
+                    title = stringResource(R.string.diag_report_failed),
+                    body = diagExport.reasonCode,
+                    tone = SemanticTone.BLOCKED,
+                )
+            }
         }
 
-        QuietSectionHeader(title = stringResource(R.string.dev_sec_a11y), showTopDivider = true)
-        Column {
-            QuietSwitchRow(
-                title = stringResource(R.string.dev_slow_mo),
-                checked = d.slowMotion,
-                onCheckedChange = { v ->
-                    onUpdateDev { it.copy(slowMotion = v, reducedMotion = if (v) false else it.reducedMotion) }
-                },
-            )
-            QuietSwitchRow(
-                title = stringResource(R.string.dev_reduced_motion),
-                checked = d.reducedMotion,
-                onCheckedChange = { v ->
-                    onUpdateDev { it.copy(reducedMotion = v, slowMotion = if (v) false else it.slowMotion) }
-                },
-            )
-            QuietSwitchRow(
-                title = stringResource(R.string.dev_touch_targets),
-                checked = d.debugTouchTargets,
-                onCheckedChange = { v -> onUpdateDev { it.copy(debugTouchTargets = v) } },
-            )
-            Text(
-                text = stringResource(R.string.v2_dev_motion_density),
-                style = MaterialTheme.typography.labelMedium,
-                color = colors.fgMuted,
-                modifier = Modifier.padding(top = 8.dp, bottom = 4.dp),
-            )
-            QuietSegmentedRow(
-                items = listOf(
-                    MotionDensity.MAX to "MAX",
-                    MotionDensity.BALANCED to "BAL",
-                    MotionDensity.ECO to "ECO",
-                    MotionDensity.REDUCED to "OFF",
-                ),
-                selected = d.motionDensity,
-                onSelect = onSetMotionDensity,
-            )
-            QuietRow(
-                title = "Theme / WCAG",
-                showDivider = false,
-                trailing = {
-                    Text(
-                        text = "${state.themeMode.id} · ${"%.2f".format(wcagRatio)}:1 $wcagTier",
-                        style = BootfiMonoStyle,
-                        color = colors.fgMuted,
-                    )
-                },
-            )
-        }
-
-        val readyArtifact = (state.diagnosticExport as? DiagnosticExportState.Ready)?.artifact
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        // Card 3: Android Notification & Quick Tile
+        BootfiCard(
+            kicker = stringResource(R.string.dev_sec_shade),
+            title = "Android Notification & Quick Tile",
+            trailing = {
+                InlineStatusTag(
+                    text = if (shadePrivate) "PRIVATE" else "PUBLIC",
+                    tone = if (shadePrivate) SemanticTone.WARNING else SemanticTone.PROTECTED,
+                    mono = true,
+                    modifier = Modifier.clip(RoundedCornerShape(8.dp)).clickable { shadePrivate = !shadePrivate },
+                )
+            },
         ) {
-            OutlinedButton(
-                onClick = { onBuildDiagnosticsReport(state.selectedDiagLevel) },
-                enabled = state.diagnosticExport !is DiagnosticExportState.Building,
-                shape = RoundedCornerShape(999.dp),
-                border = BorderStroke(colors.borderWidth, colors.borderStrong),
-                modifier = Modifier.weight(1f).heightIn(min = 48.dp),
-            ) {
-                Text(stringResource(R.string.diag_generate_preview), color = colors.fg)
-            }
-            OutlinedButton(
-                onClick = {
-                    val artifact = readyArtifact ?: return@OutlinedButton
-                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                    cm.setPrimaryClip(ClipData.newPlainText("BootFI Diagnostics", artifact.contentJson))
-                    onPushToast(
-                        context.getString(R.string.feedback_copied),
-                        context.getString(R.string.diag_report_clipboard_note),
-                        ToastTone.OK,
-                        null,
-                        null,
-                    )
-                },
-                enabled = readyArtifact != null,
-                shape = RoundedCornerShape(999.dp),
-                border = BorderStroke(colors.borderWidth, colors.borderStrong),
-                modifier = Modifier.weight(1f).heightIn(min = 48.dp),
-            ) {
-                Icon(Icons.Outlined.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
-                Spacer(Modifier.width(8.dp))
-                Text(stringResource(R.string.action_copy), color = colors.fg)
-            }
-        }
-        val diagExport = state.diagnosticExport
-        if (diagExport is DiagnosticExportState.Failed) {
-            QuietAlertStrip(
-                title = stringResource(R.string.diag_report_failed),
-                body = diagExport.reasonCode,
-                tone = SemanticTone.BLOCKED,
+            QuietSwitchRow(
+                title = stringResource(R.string.dev_pin_shade),
+                checked = d.pinAndroidShade,
+                onCheckedChange = { v -> onUpdateDev { it.copy(pinAndroidShade = v) } },
+                showDivider = false,
+            )
+            AndroidShadePreviewCard(
+                state = state,
+                shadePrivate = shadePrivate,
+                tileDecision = tileDecision,
+                onToggleVpn = onToggleVpn,
+                onProbeAllNodes = onProbeAllNodes,
             )
         }
     }
@@ -486,6 +515,7 @@ fun DeveloperSection(
 @Composable
 private fun AndroidShadePreviewCard(
     state: MainUiState,
+    shadePrivate: Boolean,
     tileDecision: QuickTilePolicy.TileDecision,
     onToggleVpn: () -> Unit,
     onProbeAllNodes: () -> Unit,
@@ -495,12 +525,22 @@ private fun AndroidShadePreviewCard(
         state.service.runState == VpnRunState.DEGRADED_BLOCKING ||
         state.service.runState == VpnRunState.STARTING
 
-    val notifLine = when (state.service.runState) {
+    val notifLine = if (shadePrivate) {
+        when (state.service.runState) {
+            VpnRunState.STARTING -> stringResource(R.string.notif_starting)
+            VpnRunState.RECONFIGURING -> stringResource(R.string.notif_reconfiguring)
+            VpnRunState.STOPPING -> stringResource(R.string.notif_stopping)
+            VpnRunState.AWAITING_PERMISSION -> stringResource(R.string.status_awaiting_permission)
+            VpnRunState.RUNNING -> if (isRussianLocale()) "BootFI · Подключено" else "BootFI · Connected"
+            VpnRunState.DEGRADED_BLOCKING -> if (isRussianLocale()) "BootFI · Ограничено" else "BootFI · Degraded"
+            else -> stringResource(R.string.status_stopped)
+        }
+    } else when (state.service.runState) {
         VpnRunState.STARTING -> stringResource(R.string.notif_starting)
         VpnRunState.RECONFIGURING -> stringResource(R.string.notif_reconfiguring)
         VpnRunState.STOPPING -> stringResource(R.string.notif_stopping)
         VpnRunState.AWAITING_PERMISSION -> stringResource(R.string.status_awaiting_permission)
-        VpnRunState.RUNNING -> stringResource(R.string.notif_running_flows_fmt, state.service.diagnostics.activeFlows)
+        VpnRunState.RUNNING -> "${state.profile.name} · ↓ ${String.format(Locale.US, "%.1f", state.liveDownMbps)} Mbps · ${stringResource(R.string.notif_running_flows_fmt, state.service.diagnostics.activeFlows)}"
         VpnRunState.DEGRADED_BLOCKING -> stringResource(R.string.notif_degraded_fmt, state.service.diagnostics.blockedFlows)
         else -> stringResource(R.string.status_stopped)
     }
@@ -521,7 +561,7 @@ private fun AndroidShadePreviewCard(
             modifier = Modifier
                 .fillMaxWidth()
                 .clip(RoundedCornerShape(14.dp))
-                .background(colors.surface)
+                .background(colors.surfaceContainer)
                 .border(colors.borderWidth, colors.borderStrong, RoundedCornerShape(14.dp))
                 .padding(14.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -538,7 +578,7 @@ private fun AndroidShadePreviewCard(
                     BootfiLogo(size = 16.dp, tint = colors.fg)
                     Text("BootFI", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold, color = colors.fg)
                 }
-                Text("bootfi_vpn_status · LOW", style = BootfiMonoStyle, color = colors.fgMuted)
+                Text("bootfi_vpn_status · ${if (shadePrivate) "PRIVATE" else "PUBLIC"}", style = BootfiMonoStyle, color = colors.fgMuted)
             }
             Text(notifLine, style = MaterialTheme.typography.bodyMedium, color = colors.fg)
             if (isActive) {
@@ -548,17 +588,13 @@ private fun AndroidShadePreviewCard(
                         shape = RoundedCornerShape(8.dp),
                         border = BorderStroke(colors.borderWidth, colors.border),
                         modifier = Modifier.heightIn(min = 44.dp),
-                    ) {
-                        Text(stringResource(R.string.action_stop), color = colors.accentFg)
-                    }
+                    ) { Text(stringResource(R.string.action_stop), color = colors.accentFg) }
                     OutlinedButton(
                         onClick = onProbeAllNodes,
                         shape = RoundedCornerShape(8.dp),
                         border = BorderStroke(colors.borderWidth, colors.border),
                         modifier = Modifier.heightIn(min = 44.dp),
-                    ) {
-                        Text(stringResource(R.string.action_probe_all), color = colors.accentFg)
-                    }
+                    ) { Text(stringResource(R.string.action_probe_all), color = colors.accentFg) }
                 }
             }
         }
@@ -566,7 +602,7 @@ private fun AndroidShadePreviewCard(
         val tileBg = when (state.service.runState) {
             VpnRunState.RUNNING, VpnRunState.STARTING -> colors.accent
             VpnRunState.DEGRADED_BLOCKING -> colors.warnBg
-            else -> colors.surface
+            else -> colors.surfaceContainer
         }
         val tileFg = when (state.service.runState) {
             VpnRunState.RUNNING, VpnRunState.STARTING -> colors.onAccent

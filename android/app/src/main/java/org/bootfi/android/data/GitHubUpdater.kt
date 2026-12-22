@@ -90,6 +90,7 @@ enum class InstallLaunchResult {
     LAUNCHED_INSTALLER,
     OPENED_UNKNOWN_SOURCES_SETTINGS,
     INCOMPATIBLE_APK,
+    LAUNCH_FAILED,
 }
 
 @Serializable
@@ -660,8 +661,11 @@ object GitHubUpdater {
                 Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
                 Uri.parse("package:${context.packageName}"),
             ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            context.startActivity(settingsIntent)
-            return InstallLaunchResult.OPENED_UNKNOWN_SOURCES_SETTINGS
+            return if (runCatching { context.startActivity(settingsIntent) }.isSuccess) {
+                InstallLaunchResult.OPENED_UNKNOWN_SOURCES_SETTINGS
+            } else {
+                InstallLaunchResult.LAUNCH_FAILED
+            }
         }
         val uri = FileProvider.getUriForFile(
             context,
@@ -672,8 +676,11 @@ object GitHubUpdater {
             setDataAndType(uri, "application/vnd.android.package-archive")
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
         }
-        context.startActivity(installIntent)
-        return InstallLaunchResult.LAUNCHED_INSTALLER
+        return if (runCatching { context.startActivity(installIntent) }.isSuccess) {
+            InstallLaunchResult.LAUNCHED_INSTALLER
+        } else {
+            InstallLaunchResult.LAUNCH_FAILED
+        }
     }
 
     fun launchApkInstallOrPermissionSettings(context: Context, apkFile: File): Boolean =

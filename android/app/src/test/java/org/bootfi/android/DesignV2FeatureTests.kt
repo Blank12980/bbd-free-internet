@@ -408,4 +408,331 @@ class DesignV2FeatureTests {
         assertEquals(org.bootfi.android.model.TcpDesyncMode.AUTO, messengers.desyncMode)
         assertNull(messengers.tcpMss)
     }
+
+    @Test
+    fun telemetryCollector_statsSnapshotMatchesIndividualCounters() {
+        val storage = InMemoryProfileStorage()
+        val collector = TelemetryCollector(
+            storage = storage,
+            appVersion = "1.4.3",
+            defaultEndpointUrl = "https://ingest.example.org/v1/telemetry",
+            manifestResolver = TelemetryManifestResolver(storage, defaultManifestUrl = "", fetcher = { null }),
+            transport = { _, _, _ -> true },
+        )
+        val consent = PrivacyConsentState(allowAnonymousTelemetry = true, telemetryEndpointUrl = "https://ingest.example.org/v1/telemetry")
+        assertTrue(collector.recordDpiLabSample(consent, "fake_ttl_oob", "ThreeLockGauntlet", "wifi", false, 7.72, 0.53, 86))
+        val snapBefore = collector.statsSnapshot(consent)
+        assertEquals(collector.bufferedCount(), snapBefore.buffered)
+        assertEquals(collector.sentBatchesCount(), snapBefore.sentBatches)
+        assertEquals(collector.totalSentEvents(), snapBefore.totalSent)
+        assertEquals(collector.previewPendingBatchJson(consent), snapBefore.previewJson)
+
+        val flush = collector.flushNow(consent, metered = false)
+        assertTrue(flush.accepted)
+        val snapAfter = collector.statsSnapshot(consent)
+        assertEquals(0, snapAfter.buffered)
+        assertEquals(1, snapAfter.sentBatches)
+        assertEquals(1, snapAfter.totalSent)
+    }
+
+    @Test
+    fun effectiveConfigurationResolver_singlePassDiffsIncludesOverlay() {
+        val profile = org.bootfi.android.data.BootfiDefaultPresets.defaultServicesProfile()
+        val consents = PrivacyConsentState()
+        val overlay = org.bootfi.android.model.AutoTuneRuntimeOverlay(
+            desyncMode = org.bootfi.android.model.TcpDesyncMode.FAKE_TTL_OOB,
+            source = org.bootfi.android.model.AutoTuneOverlaySource.MEASURED_NOW,
+            appliedAtMs = 1_700_000_000_000L,
+            profileId = profile.profileId,
+            userRevision = profile.revision,
+            consentRevision = consents.consentRevision,
+            networkGeneration = 1L,
+        )
+        val resolved = org.bootfi.android.data.EffectiveConfigurationResolver.resolve(
+            userProfile = profile,
+            consents = consents,
+            overlay = overlay,
+            strategyControlMode = org.bootfi.android.model.StrategyControlMode.AUTONOMOUS,
+            currentNetworkGeneration = 1L,
+        )
+        assertTrue("Expected overlay diff entry for desync mode", resolved.diffs.isNotEmpty())
+        assertTrue(resolved.diffs.any { it.effectiveValue.contains("FAKE_TTL_OOB", ignoreCase = true) })
+    }
+
+    @Test
+    fun secretEasterEggDomains_containsAllSevenDocumentedEntries() {
+        val expected = setOf(
+            "arpanet.1969",
+            "santa.northpole",
+            "0x100",
+            "newyear.bootfi",
+            "boo.halloween",
+            "pumpkin.bootfi",
+            "matrix.bootfi",
+        )
+        assertEquals(expected, org.bootfi.android.ui.SecretEasterEggDomains.keys)
+        org.bootfi.android.ui.SecretEasterEggDomains.values.forEach { msg ->
+            assertTrue(msg.isNotBlank())
+        }
+    }
+
+    @Test
+    fun seasonalCalendar_dec22NoTodayEventsFormatsNextEventSafely() {
+        val ru = SeasonalCalendarResolver.resolve(LocalDate.of(2026, 12, 22), DateTimeSource.DEVICE_CLOCK, isRussian = true)
+        assertTrue(ru.todayEvents.isEmpty())
+        assertNotNull(ru.nextEvent)
+        assertEquals(3, ru.nextEvent!!.daysUntil)
+        assertEquals("25 дек", ru.nextEvent!!.dateLabel)
+        val ruFormatted = String.format(java.util.Locale("ru"), "Ближайшая дата: %1\$s (через %2\$d дн.)", ru.nextEvent!!.dateLabel, ru.nextEvent!!.daysUntil)
+        assertTrue(ruFormatted.contains("25 дек") && ruFormatted.contains("3"))
+
+        val en = SeasonalCalendarResolver.resolve(LocalDate.of(2026, 12, 22), DateTimeSource.DEVICE_CLOCK, isRussian = false)
+        assertTrue(en.todayEvents.isEmpty())
+        assertNotNull(en.nextEvent)
+        assertEquals(3, en.nextEvent!!.daysUntil)
+        assertEquals("Dec 25", en.nextEvent!!.dateLabel)
+        val enFormatted = String.format(java.util.Locale.US, "Next date: %1\$s (in %2\$d d)", en.nextEvent!!.dateLabel, en.nextEvent!!.daysUntil)
+        assertTrue(enFormatted.contains("Dec 25") && enFormatted.contains("3"))
+    }
+
+    @Test
+    fun stringResources_enRuFormatParityAndCallSiteArgCountsMatch() {
+        fun locateFile(rel: String): java.io.File {
+            val candidates = listOf(
+                java.io.File(rel),
+                java.io.File("app/$rel"),
+                java.io.File("android/app/$rel"),
+                java.io.File("../$rel"),
+            )
+            return candidates.firstOrNull { it.exists() }
+                ?: error("Could not locate $rel from ${java.io.File(".").absolutePath}")
+        }
+
+        fun parseStrings(xmlFile: java.io.File): Map<String, String> {
+            val text = xmlFile.readText(Charsets.UTF_8)
+            val re = Regex("""<string\s+name="([^"]+)"[^>]*>(.*?)</string>""", setOf(RegexOption.DOT_MATCHES_ALL))
+            return re.findAll(text).associate { it.groupValues[1] to it.groupValues[2] }
+        }
+
+        fun extractPlaceholders(value: String): Map<Int, String> {
+            val fmtRe = Regex("""%(?:(\d+)\$)?([sd]|(?:\.\d+)?f)""")
+            val out = linkedMapOf<Int, String>()
+            var nextAuto = 1
+            for (m in fmtRe.findAll(value)) {
+                val explicit = m.groupValues[1]
+                val idx = if (explicit.isNotEmpty()) explicit.toInt() else nextAuto++
+                val rawType = m.groupValues[2]
+                val norm = when {
+                    rawType.endsWith("f") -> "f"
+                    else -> rawType
+                }
+                out[idx] = norm
+            }
+            return out
+        }
+
+        val en = parseStrings(locateFile("src/main/res/values/strings.xml"))
+        val ru = parseStrings(locateFile("src/main/res/values-ru/strings.xml"))
+        assertEquals("EN-only keys: ${en.keys - ru.keys}", emptySet<String>(), en.keys - ru.keys)
+        assertEquals("RU-only keys: ${ru.keys - en.keys}", emptySet<String>(), ru.keys - en.keys)
+
+        val expectedArgCounts = mutableMapOf<String, Int>()
+        for ((key, enVal) in en) {
+            val ruVal = ru.getValue(key)
+            val enPh = extractPlaceholders(enVal)
+            val ruPh = extractPlaceholders(ruVal)
+            assertEquals("Format mismatch for $key: EN='$enVal' vs RU='$ruVal'", enPh, ruPh)
+            expectedArgCounts[key] = enPh.keys.maxOrNull() ?: 0
+        }
+
+        // Check Kotlin call sites for stringResource/getString/appStr with R.string.<key>
+        val srcRoot = locateFile("src/main/java")
+        val callRe = Regex("""\b(?:stringResource|getString|appStr)\s*\(\s*R\.string\.([a-zA-Z0-9_]+)""")
+        val mismatches = mutableListOf<String>()
+
+        fun countTopLevelArgsAfterFirstComma(src: String, openParenIdx: Int): Int {
+            var depthParen = 1
+            var depthBrace = 0
+            var depthBracket = 0
+            var inStr = false
+            var escaped = false
+            var commas = 0
+            var sawFirstComma = false
+            var hasTokenAfterComma = false
+            var i = openParenIdx + 1
+            while (i < src.length && depthParen > 0) {
+                val ch = src[i]
+                if (inStr) {
+                    if (escaped) {
+                        escaped = false
+                    } else if (ch == '\\') {
+                        escaped = true
+                    } else if (ch == '"') {
+                        inStr = false
+                    }
+                    i++
+                    continue
+                }
+                when (ch) {
+                    '"' -> {
+                        inStr = true
+                        if (sawFirstComma) hasTokenAfterComma = true
+                    }
+                    '/' -> {
+                        if (i + 1 < src.length && src[i + 1] == '/') {
+                            val nl = src.indexOf('\n', i + 2)
+                            i = if (nl == -1) src.length else nl + 1
+                            continue
+                        } else if (i + 1 < src.length && src[i + 1] == '*') {
+                            val end = src.indexOf("*/", i + 2)
+                            i = if (end == -1) src.length else end + 2
+                            continue
+                        }
+                    }
+                    '(' -> {
+                        depthParen++
+                        if (sawFirstComma && depthParen >= 2) hasTokenAfterComma = true
+                    }
+                    ')' -> depthParen--
+                    '{' -> {
+                        depthBrace++
+                        if (sawFirstComma) hasTokenAfterComma = true
+                    }
+                    '}' -> depthBrace--
+                    '[' -> {
+                        depthBracket++
+                        if (sawFirstComma) hasTokenAfterComma = true
+                    }
+                    ']' -> depthBracket--
+                    ',' -> {
+                        if (depthParen == 1 && depthBrace == 0 && depthBracket == 0) {
+                            if (!sawFirstComma) {
+                                sawFirstComma = true
+                            } else if (hasTokenAfterComma) {
+                                commas++
+                                hasTokenAfterComma = false
+                            }
+                        }
+                    }
+                    else -> {
+                        if (sawFirstComma && !ch.isWhitespace()) {
+                            hasTokenAfterComma = true
+                        }
+                    }
+                }
+                i++
+            }
+            return if (!sawFirstComma || (!hasTokenAfterComma && commas == 0)) 0 else commas + if (hasTokenAfterComma) 1 else 0
+        }
+
+        srcRoot.walkTopDown().filter { it.isFile && it.extension == "kt" }.forEach { ktFile ->
+            val content = ktFile.readText(Charsets.UTF_8)
+            for (m in callRe.findAll(content)) {
+                val key = m.groupValues[1]
+                val expected = expectedArgCounts[key] ?: continue
+                val openParen = content.indexOf('(', m.range.first)
+                if (openParen < 0) continue
+                val actual = countTopLevelArgsAfterFirstComma(content, openParen)
+                if (actual != expected && !(expected == 0 && actual == 0)) {
+                    // Ignore rare spread vararg (*args) or named argument calls
+                    val snippet = content.substring(openParen, minOf(content.length, openParen + 140)).replace('\n', ' ')
+                    if (!snippet.contains("*")) {
+                        val line = content.substring(0, m.range.first).count { it == '\n' } + 1
+                        mismatches += "${ktFile.name}:$line $key expected=$expected actual=$actual ($snippet)"
+                    }
+                }
+            }
+        }
+        assertTrue("Format arg mismatches:\n${mismatches.joinToString("\n")}", mismatches.isEmpty())
+    }
+
+    @Test
+    fun serviceAvailability_telegramWsPassingReturnsFilteredHostsAndBadgeRttFallback() {
+        val badge = org.bootfi.android.model.AutoTuneServiceBadge(
+            category = "telegram",
+            label = "Telegram",
+            status = "working",
+            confirmed = true,
+            rttMs = 64,
+        )
+        val report = org.bootfi.android.model.AvailabilityDiagReportDto(
+            ok = true,
+            mode = org.bootfi.android.model.AvailabilityDiagMode.QUICK,
+            targets = listOf(
+                ServiceTargetReportDto(
+                    id = "tg_dc2",
+                    category = "telegram",
+                    label = "TG DC2",
+                    host = "149.154.167.51",
+                    port = 443,
+                    status = ServiceCheckStatus.IP_TCP_BLOCKED,
+                    serviceId = "telegram",
+                ),
+                ServiceTargetReportDto(
+                    id = "tg_ws",
+                    category = "telegram",
+                    label = "TG WS",
+                    host = "kws2.web.telegram.org",
+                    port = 443,
+                    status = ServiceCheckStatus.OK_DIRECT,
+                    serviceId = "telegram",
+                ),
+            ),
+        )
+        val summary = org.bootfi.android.model.ServiceAvailabilityCalculator.compute(badge, report)
+        assertEquals(1, summary.hostChecks.size)
+        assertEquals("kws2.web.telegram.org", summary.hostChecks.first().host)
+        assertEquals(64, summary.avgRttMs)
+
+        val emptySummary = org.bootfi.android.model.ServiceAvailabilityCalculator.compute(badge, null)
+        assertEquals(64, emptySummary.avgRttMs)
+    }
+
+    @Test
+    fun formatSafeNodeSummaryJson_escapesQuotesAndBackslashesIntoValidJsonWithoutSecrets() {
+        val jsonStr = org.bootfi.android.data.formatSafeNodeSummaryJson(
+            name = "Relay \"EU\" \\ test\nline2",
+            protocol = "WSS Relay",
+            endpoint = "wss://relay.example.com/\"path\"",
+            priority = 10,
+            enabled = true,
+        )
+        val obj = org.bootfi.android.data.BootfiJson.parseToJsonElement(jsonStr) as kotlinx.serialization.json.JsonObject
+        assertEquals("Relay \"EU\" \\ test\nline2", (obj["name"] as kotlinx.serialization.json.JsonPrimitive).content)
+        assertEquals("WSS Relay", (obj["protocol"] as kotlinx.serialization.json.JsonPrimitive).content)
+        assertEquals("false", (obj["secretsIncluded"] as kotlinx.serialization.json.JsonPrimitive).content)
+    }
+
+    @Test
+    fun policyStrictnessGuard_noObfuscatedClassNamesInCaptiveOrDomainDiffs() {
+        val base = org.bootfi.android.data.BootfiDefaultPresets.defaultServicesProfile().copy(
+            captivePortalPolicy = org.bootfi.android.model.CaptivePortalPolicy.BlockUntilUserAction,
+        )
+        val cand = base.copy(
+            captivePortalPolicy = org.bootfi.android.model.CaptivePortalPolicy.TemporaryBypass(expiresAtMs = 99999L),
+        )
+        val diffs = org.bootfi.android.data.PolicyStrictnessGuard.findRelaxations(cand, base)
+        val captiveDiff = diffs.firstOrNull { it.fieldKey == "captive_portal_policy" }
+        assertNotNull(captiveDiff)
+        assertEquals("BlockUntilUserAction", captiveDiff!!.currentValue)
+        assertEquals("TemporaryBypass", captiveDiff.candidateValue)
+    }
+
+    @Test
+    fun httpsProxyUri_connectUdpAcceptsNumericAndTextBooleansWithoutThrowing() {
+        val cases = listOf(
+            "https://user:pw@proxy.example.com:443?connect_udp=1" to true,
+            "https://user:pw@proxy.example.com:443?connect_udp=yes" to true,
+            "https://user:pw@proxy.example.com:443?connect_udp=TRUE" to true,
+            "https://user:pw@proxy.example.com:443?connect_udp=0" to false,
+            "https://user:pw@proxy.example.com:443?connect_udp=no" to false,
+        )
+        for ((uri, expected) in cases) {
+            val res = org.bootfi.android.data.ConfigParsers.parseProxyUri(uri)
+            assertTrue("Expected successful parse for $uri, got $res", res.isSuccess)
+            val kind = res.getOrThrow().node.kind as org.bootfi.android.model.NodeKind.HttpsProxy
+            assertEquals("Mismatch for $uri", expected, kind.connectUdp)
+        }
+        assertTrue(org.bootfi.android.data.ConfigParsers.parseProxyUri("https://user:pw@proxy.example.com:443?connect_udp=invalid").isFailure)
+    }
 }
