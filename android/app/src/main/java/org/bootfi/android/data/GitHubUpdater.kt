@@ -825,9 +825,23 @@ object GitHubUpdater {
         }
     }
 
-    internal fun selectReleaseApkAsset(assets: List<GitHubAssetDto>): GitHubAssetDto? =
-        assets.firstOrNull { it.name.endsWith("-release.apk", ignoreCase = true) }
+    internal fun selectReleaseApkAsset(
+        assets: List<GitHubAssetDto>,
+        buildChannel: String = BuildConfig.BUILD_CHANNEL,
+    ): GitHubAssetDto? {
+        if (buildChannel.equals("research", ignoreCase = true)) {
+            return assets.firstOrNull { it.name.endsWith("-research-release.apk", ignoreCase = true) }
+                ?: assets.firstOrNull { it.name.endsWith("-release.apk", ignoreCase = true) }
+                ?: assets.firstOrNull { it.name.endsWith(".apk", ignoreCase = true) }
+        }
+        return assets.firstOrNull { it.name.endsWith("-universal-release.apk", ignoreCase = true) }
+            ?: assets.firstOrNull {
+                it.name.endsWith("-release.apk", ignoreCase = true) &&
+                    !it.name.contains("-research-", ignoreCase = true)
+            }
+            ?: assets.firstOrNull { it.name.endsWith("-release.apk", ignoreCase = true) }
             ?: assets.firstOrNull { it.name.endsWith(".apk", ignoreCase = true) }
+    }
 
     private fun httpGetText(
         urlStr: String,

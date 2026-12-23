@@ -1276,6 +1276,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             knowledgeStore.clearAll()
             _learnedNetworksCount.value = 0
         }
+        // Sync anonymous telemetry state from onboarding choice
+        if (!draftConsents.allowAnonymousTelemetry) {
+            telemetryCollector.clear()
+        } else if (draftConsents.telemetryEndpointUrl.isBlank()) {
+            refreshTelemetryManifest()
+        }
+        refreshTelemetryUiStats()
         profileRepo.setOnboardingDone(true)
         _onboardingDone.value = true
         if (startVpn) {

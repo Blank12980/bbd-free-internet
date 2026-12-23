@@ -1006,4 +1006,19 @@
     <string name="v2_dns_label_plain">Plain UDP</string>
     <string name="v2_dns_label_tunnel">DNS Tunnel</string>
     <string name="v2_privacy_tel_source_fmt">Endpoint source: %1$s</string>
+    <string name="onb_telemetry_card_title">Improve strategy selection for your ISP (BootFI Research)</string>
+    <string name="onb_telemetry_card_body">Off by default in Release. Sends only anonymized failure signatures, TTL/RTT ratios, and Strategy IR bytecode — never IPs, domains, SNI, app lists, or device IDs.</string>
+    <string name="onb_telemetry_inspect_json">Inspect raw JSON payload</string>
+    <string name="onb_telemetry_choice_enable">Enable &amp; help</string>
+    <string name="onb_telemetry_choice_disable">Keep disabled</string>
+    <string name="onb_telemetry_badge_on">Enabled</string>
+    <string name="onb_telemetry_badge_off">Disabled</string>
+    <string name="onb_telemetry_sample_title">Telemetry v2 raw JSON example</string>
+    <string name="onb_telemetry_sample_caption">This is the exact zero-PII schema sent when anonymous diagnostics telemetry is enabled:</string>
+    <string name="v2_research_badge">RESEARCH</string>
+    <string name="v2_research_banner_title">BootFI Research build (Telemetry v2)</string>
+    <string name="v2_research_banner_on_fmt">Anonymous multi-ASN telemetry is active (%1$d queued). One tap disables collection and wipes the local buffer.</string>
+    <string name="v2_research_banner_off">Anonymous telemetry is disabled and the local buffer is wiped.</string>
+    <string name="v2_research_disable_wipe">Disable &amp; wipe</string>
+    <string name="v2_research_reenable">Re-enable</string>
 </resources>

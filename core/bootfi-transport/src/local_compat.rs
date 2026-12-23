@@ -952,7 +952,7 @@ pub fn resolve_sni_override_mode(
     map.get(cat).copied()
 }
 
-fn is_loopback_ip(ip: IpAddr) -> bool {
+pub(crate) fn is_loopback_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => v4.is_loopback(),
         IpAddr::V6(v6) => {
@@ -968,7 +968,7 @@ fn is_v4_socket(ip: IpAddr) -> bool {
     }
 }
 
-fn set_tcp_ttl(stream: &TcpStream, ttl: u32) -> Option<u32> {
+pub(crate) fn set_tcp_ttl(stream: &TcpStream, ttl: u32) -> Option<u32> {
     let peer = stream.peer_addr().ok()?;
     if is_loopback_ip(peer.ip()) {
         return None;
@@ -985,7 +985,7 @@ fn set_tcp_ttl(stream: &TcpStream, ttl: u32) -> Option<u32> {
     }
 }
 
-fn restore_tcp_ttl(stream: &TcpStream, orig: Option<u32>) {
+pub(crate) fn restore_tcp_ttl(stream: &TcpStream, orig: Option<u32>) {
     let Some(ttl) = orig else {
         return;
     };
@@ -1000,7 +1000,7 @@ fn restore_tcp_ttl(stream: &TcpStream, orig: Option<u32>) {
     }
 }
 
-fn set_udp_ttl(sock: &UdpSocket, target: SocketAddr, ttl: u32) -> Option<u32> {
+pub(crate) fn set_udp_ttl(sock: &UdpSocket, target: SocketAddr, ttl: u32) -> Option<u32> {
     if is_loopback_ip(target.ip()) {
         return None;
     }
@@ -1016,7 +1016,7 @@ fn set_udp_ttl(sock: &UdpSocket, target: SocketAddr, ttl: u32) -> Option<u32> {
     }
 }
 
-fn restore_udp_ttl(sock: &UdpSocket, target: SocketAddr, orig: Option<u32>) {
+pub(crate) fn restore_udp_ttl(sock: &UdpSocket, target: SocketAddr, orig: Option<u32>) {
     let Some(ttl) = orig else {
         return;
     };
@@ -1242,7 +1242,7 @@ fn find_tls_sni_mid_offset(rec_payload: &[u8]) -> Option<usize> {
 
 /// Splits a leading TLS ClientHello record into two valid 5-byte-framed TLS records at an
 /// exact payload byte offset (clamped to `[2, rec_len - 2]`).
-fn split_tls_client_hello_record_at(
+pub(crate) fn split_tls_client_hello_record_at(
     data: &[u8],
     split_offset: usize,
 ) -> Option<(Vec<u8>, Vec<u8>)> {
@@ -3186,7 +3186,7 @@ fn build_desync_chunks(
 
 /// Non-root zero-copy memfd state backing `FakeTtl*` TCP fast-retransmit desync on Linux/Android.
 #[cfg_attr(not(any(target_os = "linux", target_os = "android")), allow(dead_code))]
-struct FakeMemfdState {
+pub(crate) struct FakeMemfdState {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     memfd: std::os::fd::OwnedFd,
     real_data: Vec<u8>,
@@ -3320,7 +3320,7 @@ fn sendfile_step_poll(
     }
 }
 
-async fn send_fake_chunk_async(
+pub(crate) async fn send_fake_chunk_async(
     stream: &mut TcpStream,
     real_data: &[u8],
     fake_ttl: u32,
@@ -3519,7 +3519,7 @@ fn classify_fake_sendfile_failure(sent_offset: usize) -> FakeSendFailureAction {
 pub const WIN_CLAMP_RESTORE_BYTES: usize = 6144;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum FakePayloadKind {
+pub(crate) enum FakePayloadKind {
     FullTlsHello,
     MidSniDecoy,
 }

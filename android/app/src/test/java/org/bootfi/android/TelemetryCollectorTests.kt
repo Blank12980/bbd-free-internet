@@ -1,5 +1,6 @@
 package org.bootfi.android
 
+import org.bootfi.android.BuildConfig
 import org.bootfi.android.data.BootfiJson
 import org.bootfi.android.data.InMemoryProfileStorage
 import org.bootfi.android.data.OutboundConsentMode
@@ -7,6 +8,9 @@ import org.bootfi.android.data.OutboundEndpointCategory
 import org.bootfi.android.data.OutboundEndpointRegistry
 import org.bootfi.android.data.StrategyIrMapper
 import org.bootfi.android.data.TelemetryBatchPayloadDto
+import org.bootfi.android.data.GitHubAssetDto
+import org.bootfi.android.data.GitHubUpdater
+import org.bootfi.android.data.ProfileRepository
 import org.bootfi.android.data.TelemetryCollector
 import org.bootfi.android.data.TelemetryEndpointValidator
 import org.bootfi.android.data.TelemetryTransport
@@ -223,5 +227,50 @@ class TelemetryCollectorTests {
         assertEquals(OutboundConsentMode.OPT_IN_DEFAULT_OFF, entry!!.consentMode)
         assertFalse(entry.isEnabled(PrivacyConsentState()))
         assertTrue(entry.isEnabled(PrivacyConsentState(allowAnonymousTelemetry = true)))
+    }
+
+    @Test
+    fun samplePreviewJson_isZeroPiiAndValidV2() {
+        val sample = TelemetryCollector.samplePreviewJson("1.6.0", BuildConfig.BUILD_CHANNEL)
+        assertTrue(sample.contains("\"schema_version\": 2"))
+        assertTrue(sample.contains("\"ir_version\": 1"))
+        assertTrue(sample.contains("\"strategy_ir\": \"v1:1123110200100100130001\""))
+        assertTrue(sample.contains("\"label_source\": \"desync_counterfactual\""))
+        assertTrue(sample.contains("\"build_channel\": \"${BuildConfig.BUILD_CHANNEL}\""))
+        assertFalse(sample.contains("youtube"))
+        assertFalse(sample.contains("142.251."))
+    }
+
+    @Test
+    fun researchFlavorDefaultsAndUpdaterAssetSelectionMatchChannel() {
+        val expectedDefault = BuildConfig.BUILD_CHANNEL == "research"
+        assertEquals(expectedDefault, BuildConfig.DEFAULT_TELEMETRY_ENABLED)
+
+        val repoResearch = ProfileRepository(
+            storage = InMemoryProfileStorage(),
+            selfPackageName = "org.bootfi.android.research",
+            defaultTelemetryEnabled = true,
+        )
+        assertTrue(repoResearch.getPrivacyConsents().allowAnonymousTelemetry)
+
+        val repoStandard = ProfileRepository(
+            storage = InMemoryProfileStorage(),
+            selfPackageName = "org.bootfi.android",
+            defaultTelemetryEnabled = false,
+        )
+        assertFalse(repoStandard.getPrivacyConsents().allowAnonymousTelemetry)
+
+        val assets = listOf(
+            GitHubAssetDto("bootfi-v1.6.0-universal-release.apk", "u.apk", 10L),
+            GitHubAssetDto("bootfi-v1.6.0-research-release.apk", "r.apk", 10L),
+        )
+        assertEquals(
+            "bootfi-v1.6.0-universal-release.apk",
+            GitHubUpdater.selectReleaseApkAsset(assets, "release")?.name,
+        )
+        assertEquals(
+            "bootfi-v1.6.0-research-release.apk",
+            GitHubUpdater.selectReleaseApkAsset(assets, "research")?.name,
+        )
     }
 }

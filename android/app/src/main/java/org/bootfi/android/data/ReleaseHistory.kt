@@ -26,11 +26,32 @@ data class ReleaseHistoryEntry(
 object BootfiReleaseHistory {
     val BUNDLED_RELEASES: List<ReleaseHistoryEntry> = listOf(
         ReleaseHistoryEntry(
+            tag = "v1.6.0",
+            date = "2026-12-23",
+            badgeRu = "Текущая",
+            badgeEn = "Current",
+            isCurrent = true,
+            notesRu = listOf(
+                "Strategy IR v1: компактный 5–20-байтовый байткод примитивов, валидатор, протокольная Action Mask и единый исполнитель ir_executor.rs.",
+                "Встроенная int8-модель BootFI-Nano v0.1 (4,13 КиБ весов, 0 внешних ML-зависимостей) в Rust-ядре.",
+                "Telemetry v2 + Cloudflare Worker v2: 15-минутное квантирование, TCP_INFO / IP_RECVTTL, rst_latency_ratio, контрфактическая разметка root_cause и 5–10% exploration.",
+                "Общая интеграция ir_executor в стенд dpi_lab.rs с экспортом эпизодов в JSONL формата TelemetryEventV2.",
+                "Каналы сборки Standard и Research: карточка согласия с инспектором сырого JSON в онбординге, бейдж RESEARCH и сброс буфера в 1 тап.",
+            ),
+            notesEn = listOf(
+                "Strategy IR v1: compact 5–20 byte primitive bytecode, validator, protocol Action Mask, and unified ir_executor.rs engine.",
+                "Embedded int8 BootFI-Nano v0.1 model (4.13 KiB weights, zero external ML dependencies) in the Rust core.",
+                "Telemetry v2 + Cloudflare Worker v2: 15-minute bucketing, TCP_INFO / IP_RECVTTL, rst_latency_ratio, counterfactual root_cause labeling, and 5–10% exploration.",
+                "Unified ir_executor integration inside dpi_lab.rs with TelemetryEventV2 JSONL episode export.",
+                "Standard and Research Android flavors: onboarding consent card with raw JSON inspector, RESEARCH badge, and 1-tap disable & buffer wipe.",
+            ),
+        ),
+        ReleaseHistoryEntry(
             tag = "v1.5.0",
             date = "2026-12-22",
             badgeRu = "Текущая",
             badgeEn = "Current",
-            isCurrent = true,
+            isCurrent = false,
             notesRu = listOf(
                 "Новый интерфейс Material 3 Expressive и 25 оптимизированных Canvas-диаграмм на едином корневом таймере.",
                 "Выравнена адаптивная вёрстка всех экранов, карточек, таблиц, диаграмм и шторок под узкие экраны.",

@@ -788,6 +788,83 @@ class TelemetryCollector(
             }
         }
 
+        /** Builds a representative zero-PII Telemetry v2 batch sample for the Onboarding raw JSON inspector. */
+        fun samplePreviewJson(
+            appVersion: String,
+            buildChannel: String = "release",
+        ): String {
+            val bucket = 1_766_400_300L
+            val sampleEvent = TelemetryEventDto(
+                tsMs = bucket * 1000L,
+                tsBucketS = bucket,
+                probeSeq = 1,
+                episodeId = "ep_sample_01",
+                runMode = "quick",
+                isExploration = false,
+                diagMode = "quick",
+                serviceClass = "media",
+                port = 443,
+                networkType = "cellular",
+                ipFamily = "v4",
+                metered = true,
+                strategy = "disorder1_tlsrec_sni",
+                bestDesync = "disorder1_tlsrec_sni",
+                winningMethod = "local_ir",
+                status = "ok_with_desync",
+                rootCause = "tspu_sni_rst",
+                dnsMs = 14,
+                dnsHijacked = false,
+                tcpOk = true,
+                tcpRttMs = 46,
+                tlsOk = true,
+                tlsRttMs = 112,
+                ok = true,
+                net = TelemetryNetContextDto(
+                    transport = "cellular",
+                    ipFamily = "v4",
+                    metered = true,
+                ),
+                target = TelemetryTargetContextDto(
+                    serviceClass = "media",
+                    protocol = "tls13",
+                    portClass = "https_443",
+                    port = 443,
+                ),
+                action = TelemetryActionContextDto(
+                    method = "local_ir",
+                    strategyIr = StrategyIrMapper.toCanonicalIr("disorder1_tlsrec_sni"),
+                    legacyName = "disorder1_tlsrec_sni",
+                    attemptIdx = 1,
+                    isDirectBaseline = false,
+                ),
+                outcome = TelemetryOutcomeDto(
+                    ok = true,
+                    status = "ok_with_desync",
+                    dnsHijacked = false,
+                ),
+                metrics = TelemetryMetricsDto(
+                    dnsMs = 14,
+                    synRttMs = 46,
+                    failOrTtfbMs = 112,
+                    rstLatencyRatio = 0.217,
+                ),
+                diag = TelemetryDiagDto(
+                    rootCause = "tspu_sni_rst",
+                    labelSource = "desync_counterfactual",
+                    labelConfidence = 0.96,
+                ),
+            )
+            val payload = TelemetryBatchPayloadDto(
+                schemaVersion = 2,
+                irVersion = 1,
+                buildChannel = buildChannel,
+                appVersion = appVersion,
+                sessionSalt = "e3b0c44298fc1c14",
+                events = listOf(sampleEvent),
+            )
+            return BootfiPrettyJson.encodeToString(payload)
+        }
+
         internal fun gzip(bytes: ByteArray): ByteArray {
             val bos = ByteArrayOutputStream()
             GZIPOutputStream(bos).use { it.write(bytes) }
