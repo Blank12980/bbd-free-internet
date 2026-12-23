@@ -5,6 +5,7 @@ import org.bootfi.android.data.InMemoryProfileStorage
 import org.bootfi.android.data.OutboundConsentMode
 import org.bootfi.android.data.OutboundEndpointCategory
 import org.bootfi.android.data.OutboundEndpointRegistry
+import org.bootfi.android.data.StrategyIrMapper
 import org.bootfi.android.data.TelemetryBatchPayloadDto
 import org.bootfi.android.data.TelemetryCollector
 import org.bootfi.android.data.TelemetryEndpointValidator
@@ -87,7 +88,7 @@ class TelemetryCollectorTests {
         var sentCount = 0
         val collector = TelemetryCollector(
             storage = storage,
-            appVersion = "1.4.2",
+            appVersion = "1.5.0",
             defaultEndpointUrl = "https://bootfi-telemetry-ingest.demo.workers.dev",
             transport = TelemetryTransport { _, _, _ -> sentCount++; true },
         )
@@ -107,13 +108,13 @@ class TelemetryCollectorTests {
     }
 
     @Test
-    fun optInStripsPiiCompressesGzipAndClearsBufferOnSuccess() {
+    fun optInStripsPiiEmitsV2WithStrategyIrAndCounterfactualLabels() {
         val storage = InMemoryProfileStorage()
         var capturedUrl: String? = null
         var capturedBytes: ByteArray? = null
         val collector = TelemetryCollector(
             storage = storage,
-            appVersion = "1.4.2",
+            appVersion = "1.5.0",
             transport = TelemetryTransport { url, body, _ ->
                 capturedUrl = url
                 capturedBytes = body
@@ -130,7 +131,7 @@ class TelemetryCollectorTests {
             consents = consents,
             networkType = "wifi",
             metered = false,
-            nowMs = 1_700_000_000_000L,
+            nowMs = 1_766_400_456_000L,
         )
         assertTrue(uploaded)
         assertEquals("https://bootfi-telemetry-ingest.demo.workers.dev/v1/telemetry", capturedUrl)
@@ -141,15 +142,49 @@ class TelemetryCollectorTests {
         assertFalse("Must never leak raw IP", gunzipped.contains("142.250.74.14"))
 
         val decoded = BootfiJson.decodeFromString<TelemetryBatchPayloadDto>(gunzipped)
-        assertEquals(1, decoded.schemaVersion)
-        assertEquals("1.4.2", decoded.appVersion)
+        assertEquals(2, decoded.schemaVersion)
+        assertEquals(1, decoded.irVersion)
+        assertEquals("1.5.0", decoded.appVersion)
         assertEquals(32, decoded.sessionSalt.length)
         assertEquals(2, decoded.events.size)
-        assertEquals("media", decoded.events[0].serviceClass)
-        assertEquals("v4", decoded.events[0].ipFamily)
-        assertEquals("conn_reset", decoded.events[0].errorCode)
-        assertEquals("early_two", decoded.events[1].strategy)
-        assertTrue(decoded.events[1].ok)
+
+        val ev0 = decoded.events[0]
+        val ev1 = decoded.events[1]
+        assertEquals(0L, ev0.tsBucketS % 900L)
+        assertTrue(ev0.episodeId.isNotBlank())
+        assertEquals(ev0.episodeId, ev1.episodeId)
+        assertEquals("media", ev0.serviceClass)
+        assertEquals("v4", ev0.ipFamily)
+        assertEquals("conn_reset", ev0.errorCode)
+        assertEquals("v1:1000", ev0.action?.strategyIr)
+        assertEquals("early_two", ev1.strategy)
+        assertEquals("v1:1122100001140100", ev1.action?.strategyIr)
+        assertTrue(ev1.ok)
+        assertEquals("desync_counterfactual", ev1.diag?.labelSource)
+        assertEquals("tspu_sni_rst", ev1.diag?.rootCause)
+        assertNotNull(ev0.metrics?.rstLatencyRatio)
+    }
+
+    @Test
+    fun strategyIrMapperProducesValidCanonicalHex() {
+        val irRegex = Regex("^v1:[0-9a-f]{4,56}$")
+        val names = listOf(
+            "plain",
+            "raw_split",
+            "early_two",
+            "raw_oob",
+            "raw_disorder",
+            "disorder1_tlsrec_sni",
+            "fake_ttl_oob",
+            "winclamp_mss_disorder",
+            "midstream_chunk_cap",
+            "quic_block_fallback",
+        )
+        for (name in names) {
+            val ir = StrategyIrMapper.toCanonicalIr(name)
+            assertNotNull("Missing Strategy IR mapping for $name", ir)
+            assertTrue("Invalid Strategy IR format $ir for $name", irRegex.matches(ir!!))
+        }
     }
 
     @Test
@@ -158,7 +193,7 @@ class TelemetryCollectorTests {
         var sentCount = 0
         val collector = TelemetryCollector(
             storage = storage,
-            appVersion = "1.4.2",
+            appVersion = "1.5.0",
             defaultEndpointUrl = "https://bootfi-telemetry-ingest.demo.workers.dev",
             transport = TelemetryTransport { _, _, _ -> sentCount++; true },
         )
