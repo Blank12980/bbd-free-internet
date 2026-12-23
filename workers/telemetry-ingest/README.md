@@ -1,11 +1,26 @@
 # BootFI Telemetry Ingest (Cloudflare Worker → R2)
 
-Приёмник анонимной opt-in телеметрии диагностик BootFI для обучения моделей подбора стратегий и классификации DPI.
+Приёмник анонимной телеметрии диагностик BootFI (`schema_version = 1` и `schema_version = 2`) для обучения моделей подбора стратегий **BootFI-Base** и **BootFI-Nano**.
 
 ## Приватность и формат хранения
 - **Без PII:** не сохраняются IP-адреса, домены/SNI, `ANDROID_ID` или списки приложений. На edge добавляются только грубые метаданные сети (`cf_asn`, `cf_country`, `cf_colo`).
-- **Партиционирование в R2:** `raw/v1/dt=YYYY-MM-DD/hr=HH/<uuid>.jsonl.gz` (NDJSON, сжатый gzip).
-- **Ограничения:** батч ≤ 64 КиБ, до 100 событий за запрос, строгий allowlist полей (`schema_version = 1`).
+- **Партиционирование в R2:**
+  - `raw/v1/dt=YYYY-MM-DD/hr=HH/<uuid>.jsonl.gz` (обратная совместимость для клиентов v1.4.2–v1.5.0);
+  - `raw/v2/dt=YYYY-MM-DD/hr=HH/<uuid>.jsonl.gz` (структурированная схема Telemetry v2 + Strategy IR v1);
+  - `meta/coverage_v2.json` (агрегированный срез покрытия ASN / colo / доли `inconclusive`).
+- **Ограничения и валидация:**
+  - `POST /v1/telemetry` и `POST /v2/telemetry` принимают обе версии схемы (`1` и `2`);
+  - батч ≤ 96 КиБ (v2) / ≤ 64 КиБ (v1), до 100 событий за запрос;
+  - `strategy_ir` проверяется по регулярному выражению `^v1:[0-9a-f]{4,56}$`;
+  - `ts_bucket_s` принудительно квантируется до 15-минутного окна (`900` с);
+  - строгий allowlist полей на верхнем уровне и в группах `net`, `target`, `action`, `outcome`, `metrics`, `diag`.
+
+## Локальное тестирование (Node.js ≥ 20)
+
+```bash
+cd workers/telemetry-ingest
+node --test test/ingest.test.mjs
+```
 
 ## Быстрый деплой (Wrangler)
 
@@ -19,18 +34,10 @@ npx wrangler deploy
 Проверка:
 ```bash
 curl https://bootfi-telemetry-ingest.<your-subdomain>.workers.dev/health
+curl https://bootfi-telemetry-ingest.<your-subdomain>.workers.dev/v2/coverage
 ```
 
-Рекомендуется включить в R2 **Object Lifecycle Rule** на префикс `raw/` — автоудаление через 60 дней.
-
-## Автодеплой через GitHub Actions
-Добавьте в Settings → Secrets репозитория:
-- `CLOUDFLARE_API_TOKEN` (права: Workers Scripts Edit, Workers R2 Storage Edit)
-- `CLOUDFLARE_ACCOUNT_ID`
-
-Затем запустите workflow **Deploy Telemetry Worker** вручную через вкладку Actions.
-
-## Чтение датасета в Google Colab (DuckDB)
+## Чтение датасета v2 в Google Colab (DuckDB)
 ```python
 import duckdb
 con = duckdb.connect()
@@ -43,5 +50,5 @@ CREATE SECRET r2 (
   ACCOUNT_ID '<CF_ACCOUNT_ID>'
 );
 """)
-df = con.execute("SELECT * FROM read_json_auto('r2://bootfi-telemetry/raw/v1/dt=*/hr=*/*.jsonl.gz')").df()
+df = con.execute("SELECT * FROM read_json_auto('r2://bootfi-telemetry/raw/v2/dt=*/hr=*/*.jsonl.gz')").df()
 ```

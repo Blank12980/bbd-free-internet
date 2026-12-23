@@ -13,8 +13,62 @@ import java.security.SecureRandom
 import java.util.zip.GZIPOutputStream
 
 @Serializable
+data class TelemetryNetContextDto(
+    val transport: String = "other",
+    @SerialName("ip_family") val ipFamily: String? = null,
+    val metered: Boolean = false,
+)
+
+@Serializable
+data class TelemetryTargetContextDto(
+    @SerialName("service_class") val serviceClass: String = "other",
+    val protocol: String = "tls",
+    @SerialName("port_class") val portClass: String = "https_443",
+    val port: Int = 443,
+)
+
+@Serializable
+data class TelemetryActionContextDto(
+    val method: String = "direct",
+    @SerialName("strategy_ir") val strategyIr: String? = null,
+    @SerialName("legacy_name") val legacyName: String? = null,
+    @SerialName("attempt_idx") val attemptIdx: Int = 0,
+    @SerialName("is_direct_baseline") val isDirectBaseline: Boolean = false,
+)
+
+@Serializable
+data class TelemetryOutcomeDto(
+    val ok: Boolean = false,
+    val status: String = "unknown",
+    @SerialName("fail_kind") val failKind: String? = null,
+    @SerialName("fail_stage") val failStage: String? = null,
+    @SerialName("http_status_class") val httpStatusClass: String? = null,
+    @SerialName("dns_hijacked") val dnsHijacked: Boolean = false,
+)
+
+@Serializable
+data class TelemetryMetricsDto(
+    @SerialName("dns_ms") val dnsMs: Int? = null,
+    @SerialName("syn_rtt_ms") val synRttMs: Int? = null,
+    @SerialName("fail_or_ttfb_ms") val failOrTtfbMs: Int? = null,
+    @SerialName("rst_latency_ratio") val rstLatencyRatio: Double? = null,
+)
+
+@Serializable
+data class TelemetryDiagDto(
+    @SerialName("root_cause") val rootCause: String = "none",
+    @SerialName("label_source") val labelSource: String = "heuristic",
+    @SerialName("label_confidence") val labelConfidence: Double = 0.5,
+)
+
+@Serializable
 data class TelemetryEventDto(
     @SerialName("ts_ms") val tsMs: Long,
+    @SerialName("ts_bucket_s") val tsBucketS: Long = (tsMs / 1000L / 900L) * 900L,
+    @SerialName("probe_seq") val probeSeq: Int = 0,
+    @SerialName("episode_id") val episodeId: String = "",
+    @SerialName("run_mode") val runMode: String = "",
+    @SerialName("is_exploration") val isExploration: Boolean = false,
     @SerialName("diag_mode") val diagMode: String,
     @SerialName("service_class") val serviceClass: String,
     val port: Int,
@@ -40,11 +94,19 @@ data class TelemetryEventDto(
     @SerialName("quic_rtt_ms") val quicRttMs: Int? = null,
     val ok: Boolean,
     @SerialName("error_code") val errorCode: String? = null,
+    val net: TelemetryNetContextDto? = null,
+    val target: TelemetryTargetContextDto? = null,
+    val action: TelemetryActionContextDto? = null,
+    val outcome: TelemetryOutcomeDto? = null,
+    val metrics: TelemetryMetricsDto? = null,
+    val diag: TelemetryDiagDto? = null,
 )
 
 @Serializable
 data class TelemetryBatchPayloadDto(
-    @SerialName("schema_version") val schemaVersion: Int = 1,
+    @SerialName("schema_version") val schemaVersion: Int = 2,
+    @SerialName("ir_version") val irVersion: Int = 1,
+    @SerialName("build_channel") val buildChannel: String = "release",
     @SerialName("app_version") val appVersion: String,
     @SerialName("session_salt") val sessionSalt: String,
     val events: List<TelemetryEventDto>,
@@ -67,6 +129,33 @@ data class TelemetryFlushResult(
     val endpointUsed: String? = null,
     val reason: String? = null,
 )
+
+/** Maps legacy BootFI strategy identifiers into canonical Strategy IR v1 hex strings. */
+object StrategyIrMapper {
+    fun toCanonicalIr(legacyName: String?): String? {
+        val norm = legacyName?.trim()?.lowercase().orEmpty()
+        if (norm.isEmpty()) return null
+        return when (norm) {
+            "plain", "direct", "direct_noop", "none" -> "v1:1000"
+            "raw_split", "raw_split_sni", "split_sni" -> "v1:1121100200"
+            "split1_oob_sni", "early_two", "oob_pos1" -> "v1:1122100001140100"
+            "raw_oob", "oob" -> "v1:1121140100"
+            "raw_disorder", "split1_disorder_sni" -> "v1:1122100100130001"
+            "disorder1_tlsrec_sni", "hybrid_disorder_tlsrec" -> "v1:1123110200100100130001"
+            "fake_ttl_oob", "fake_ttl3_tlsrec_oob", "ttl3_disorder_oob" -> "v1:1122200112140100"
+            "geneva_composite", "fake_ttl_tlsrec" -> "v1:1125301606200112110200100100130001"
+            "winclamp_mss_disorder", "ttl2_disorder_mss", "hybrid_winclamp_oob" -> "v1:1124301606311600100100130001"
+            "midstream_chunk_cap", "chunk_cap" -> "v1:1412000833080a301600"
+            "sni_padding_split", "sni_micro_ladder" -> "v1:1122236000100200"
+            "http_host_micro_split", "host_fake_split" -> "v1:1202220f02100400"
+            "quic_block_fallback", "block_quic_443" -> "v1:1501400000"
+            "quic_crypto_frag_fake", "quic_fake_init" -> "v1:1502412320421001"
+            "dns_doh_desync" -> "v1:1701440301"
+            "edge_pool_cf_alt", "cf_clean_edge" -> "v1:1301500101"
+            else -> null
+        }
+    }
+}
 
 object TelemetryEndpointValidator {
     private val ipv4Regex = Regex("""^\d{1,3}(\.\d{1,3}){3}$""")
@@ -124,10 +213,11 @@ object HttpTelemetryTransport : TelemetryTransport {
 }
 
 /**
- * Privacy-first, opt-in anonymous diagnostics telemetry collector.
+ * Privacy-first, opt-in anonymous diagnostics telemetry collector (Telemetry v2 + Strategy IR v1).
  *
  * - Strictly disabled unless [PrivacyConsentState.allowAnonymousTelemetry] is true.
  * - Never records raw domains, SNI, IPs, device IDs, or app lists.
+ * - Quantizes timestamps into 15-minute buckets (`ts_bucket_s`) and rotates `session_salt` every 24h.
  * - Buffers up to [MAX_BUFFERED_EVENTS] events locally and flushes gzipped JSON batches
  *   at most once every [MIN_FLUSH_INTERVAL_MS] on unmetered links.
  * - Immediately wipes buffered events and rotating salt when consent is revoked.
@@ -138,6 +228,7 @@ class TelemetryCollector(
     private val defaultEndpointUrl: String = "",
     private val manifestResolver: TelemetryManifestResolver? = null,
     private val transport: TelemetryTransport = HttpTelemetryTransport,
+    private val buildChannel: String = "release",
 ) {
     private val lock = Any()
     private val rng = SecureRandom()
@@ -183,33 +274,53 @@ class TelemetryCollector(
         if (!consents.allowAnonymousTelemetry) return false
         val safeStrategy = strategy.filter { it.isLetterOrDigit() || it == '_' || it == '-' }.take(48).ifEmpty { "auto" }
         val safeClass = "dpi_${censorProfile.lowercase().filter { it in 'a'..'z' || it in '0'..'9' }.take(16).ifEmpty { "lab" }}"
+        val netType = normalizeNetworkType(networkType)
+        val bucketS = quantizeTsBucketS(nowMs)
+        val episodeId = nextEpisodeId()
+        val passed = passChancePct >= 50
         val event = TelemetryEventDto(
             tsMs = nowMs,
+            tsBucketS = bucketS,
+            probeSeq = 0,
+            episodeId = episodeId,
+            runMode = "dpi_lab",
+            isExploration = false,
             diagMode = "dpi_lab",
             serviceClass = safeClass,
             port = 443,
-            networkType = normalizeNetworkType(networkType),
+            networkType = netType,
             ipFamily = null,
             metered = metered,
             strategy = safeStrategy,
             bestDesync = safeStrategy,
             winningMethod = "dpi_lab",
-            status = if (passChancePct >= 50) "ok_with_desync" else "dpi_tls_block",
+            status = if (passed) "ok_with_desync" else "dpi_tls_block",
             rootCause = "none",
             dnsMs = null,
             dnsHijacked = false,
             tcpOk = true,
             tcpRttMs = null,
-            tlsOk = passChancePct >= 50,
+            tlsOk = passed,
             tlsRttMs = null,
             httpStatus = null,
             httpDpiRedirect = false,
             bodyProbeKb = (entropy * 10.0).toInt(),
-            bodyOk = passChancePct >= 50,
+            bodyOk = passed,
             quicOk = null,
             quicRttMs = null,
             ok = auc <= 0.65,
             errorCode = null,
+            net = TelemetryNetContextDto(transport = netType, metered = metered),
+            target = TelemetryTargetContextDto(serviceClass = safeClass, protocol = "tls", portClass = "https_443", port = 443),
+            action = TelemetryActionContextDto(
+                method = "dpi_lab",
+                strategyIr = StrategyIrMapper.toCanonicalIr(safeStrategy),
+                legacyName = safeStrategy,
+                attemptIdx = 0,
+                isDirectBaseline = false,
+            ),
+            outcome = TelemetryOutcomeDto(ok = auc <= 0.65, status = if (passed) "ok_with_desync" else "dpi_tls_block"),
+            diag = TelemetryDiagDto(rootCause = "none", labelSource = "simulator_ground_truth", labelConfidence = 1.0),
         )
         synchronized(lock) {
             val state = loadState()
@@ -235,6 +346,9 @@ class TelemetryCollector(
         val preview = """
 {
   "schema": "bootfi.dpi-lab.telemetry/v1",
+  "schema_version": 2,
+  "ir_version": 1,
+  "build_channel": "$buildChannel",
   "app_version": "$appVersion",
   "target_worker": "$target",
   "endpoint_source": "$source",
@@ -287,7 +401,13 @@ class TelemetryCollector(
     ): Boolean {
         if (!consents.allowAnonymousTelemetry) return false
         if (report.targets.isEmpty()) return false
-        val extracted = extractEvents(report, networkType, metered, nowMs)
+        val extracted = extractEvents(
+            report = report,
+            networkType = networkType,
+            metered = metered,
+            nowMs = nowMs,
+            episodeId = nextEpisodeId(),
+        )
         if (extracted.isEmpty()) return false
 
         synchronized(lock) {
@@ -322,14 +442,15 @@ class TelemetryCollector(
             val (salt, saltCreated) = ensureSalt(state, nowMs)
             val batchEvents = state.events.take(MAX_EVENTS_PER_BATCH)
             val payload = TelemetryBatchPayloadDto(
-                schemaVersion = 1,
+                schemaVersion = 2,
+                irVersion = 1,
+                buildChannel = buildChannel,
                 appVersion = appVersion,
                 sessionSalt = salt,
                 events = batchEvents,
             )
             val gzipped = gzip(BootfiJson.encodeToString(payload).toByteArray(Charsets.UTF_8))
             if (gzipped.size > MAX_BODY_BYTES) {
-                // Drop oldest events if somehow over 64 KiB cap.
                 saveState(state.copy(events = state.events.takeLast(MAX_EVENTS_PER_BATCH / 2), lastFlushAttemptMs = nowMs))
                 return false
             }
@@ -354,6 +475,12 @@ class TelemetryCollector(
             }
         }
         return accepted
+    }
+
+    private fun nextEpisodeId(): String {
+        val bytes = ByteArray(12)
+        rng.nextBytes(bytes)
+        return bytes.joinToString("") { "%02x".format(it) }
     }
 
     private fun ensureSalt(state: TelemetryQueueStateDto, nowMs: Long): Pair<String, Long> {
@@ -381,28 +508,77 @@ class TelemetryCollector(
         const val KEY_TELEMETRY_QUEUE_V1 = "telemetry_queue_v1"
         const val MAX_BUFFERED_EVENTS = 100
         const val MAX_EVENTS_PER_BATCH = 50
-        const val MAX_BODY_BYTES = 65_536
+        const val MAX_BODY_BYTES = 98_304
         const val MIN_FLUSH_INTERVAL_MS = 15L * 60_000L
         const val SALT_ROTATION_MS = 24L * 60L * 60_000L
+        const val TS_BUCKET_SECONDS = 900L
+
+        fun quantizeTsBucketS(nowMs: Long): Long =
+            ((nowMs / 1000L) / TS_BUCKET_SECONDS) * TS_BUCKET_SECONDS
 
         fun extractEvents(
             report: AvailabilityDiagReportDto,
             networkType: String,
             metered: Boolean,
             nowMs: Long,
+            episodeId: String = "",
         ): List<TelemetryEventDto> {
             val modeName = report.mode.name.lowercase()
             val netType = normalizeNetworkType(networkType)
+            val bucketS = quantizeTsBucketS(nowMs)
+            val epId = episodeId.ifEmpty { "ep_${bucketS}" }
             val out = mutableListOf<TelemetryEventDto>()
+            var seq = 0
+
             for (t in report.targets) {
                 val serviceClass = normalizeServiceClass(t.category)
                 val ipFamily = t.resolvedIp?.let { ip -> if (':' in ip) "v6" else "v4" }
                 val statusStr = t.status.name.lowercase()
-                val rootCauseStr = t.rootCause.name.lowercase()
+                val rawRootCause = t.rootCause.name.lowercase()
                 val winningMethodStr = t.winningMethod?.name?.lowercase()
+                val portClass = classifyPort(t.port)
+                val protocol = if (t.port == 80) "http" else "tls"
+                val httpStatusClass = t.httpStatus?.let { "${it / 100}xx" }
+
+                val directProbe = t.strategies.firstOrNull {
+                    val low = it.strategy.lowercase()
+                    low == "plain" || low == "direct" || low == "direct_noop"
+                }
+                val desyncSucceeded = t.strategies.any {
+                    val low = it.strategy.lowercase()
+                    it.ok && low != "plain" && low != "direct" && low != "direct_noop"
+                }
+                val directFailKind = sanitizeErrorCode(directProbe?.error ?: t.detail)
+                val counterfactualTspu = directProbe != null && !directProbe.ok && desyncSucceeded
+
+                val netCtx = TelemetryNetContextDto(
+                    transport = netType,
+                    ipFamily = ipFamily,
+                    metered = metered,
+                )
+                val targetCtx = TelemetryTargetContextDto(
+                    serviceClass = serviceClass,
+                    protocol = protocol,
+                    portClass = portClass,
+                    port = t.port,
+                )
+
                 if (t.strategies.isEmpty()) {
+                    val errCode = sanitizeErrorCode(t.detail)
+                    val ratio = computeRstRatio(t.tcpRttMs, t.tlsRttMs)
+                    val (resolvedRc, labelSrc, conf) = resolveRootCauseV2(
+                        rawRootCause = rawRootCause,
+                        dnsHijacked = t.dnsHijacked,
+                        counterfactualTspu = false,
+                        failKind = errCode,
+                        rstLatencyRatio = ratio,
+                    )
                     out += TelemetryEventDto(
                         tsMs = nowMs,
+                        tsBucketS = bucketS,
+                        probeSeq = seq++,
+                        episodeId = epId,
+                        runMode = modeName,
                         diagMode = modeName,
                         serviceClass = serviceClass,
                         port = t.port,
@@ -413,7 +589,7 @@ class TelemetryCollector(
                         bestDesync = t.bestDesync,
                         winningMethod = winningMethodStr,
                         status = statusStr,
-                        rootCause = rootCauseStr,
+                        rootCause = rawRootCause,
                         dnsMs = t.dnsMs,
                         dnsHijacked = t.dnsHijacked,
                         tcpOk = t.tcpOk,
@@ -427,29 +603,74 @@ class TelemetryCollector(
                         quicOk = t.quicOk,
                         quicRttMs = t.quicRttMs,
                         ok = t.tcpOk && (t.tlsOk != false),
-                        errorCode = sanitizeErrorCode(t.detail),
+                        errorCode = errCode,
+                        net = netCtx,
+                        target = targetCtx,
+                        action = TelemetryActionContextDto(
+                            method = "direct",
+                            strategyIr = "v1:1000",
+                            legacyName = "direct",
+                            attemptIdx = 0,
+                            isDirectBaseline = true,
+                        ),
+                        outcome = TelemetryOutcomeDto(
+                            ok = t.tcpOk && (t.tlsOk != false),
+                            status = statusStr,
+                            failKind = errCode,
+                            httpStatusClass = httpStatusClass,
+                            dnsHijacked = t.dnsHijacked,
+                        ),
+                        metrics = TelemetryMetricsDto(
+                            dnsMs = t.dnsMs,
+                            synRttMs = t.tcpRttMs,
+                            failOrTtfbMs = t.tlsRttMs,
+                            rstLatencyRatio = ratio,
+                        ),
+                        diag = TelemetryDiagDto(
+                            rootCause = resolvedRc,
+                            labelSource = labelSrc,
+                            labelConfidence = conf,
+                        ),
                     )
                 } else {
-                    for (s in t.strategies) {
+                    for ((idx, s) in t.strategies.withIndex()) {
+                        val safeStrat = s.strategy.take(48)
+                        val isDirect = safeStrat.equals("plain", ignoreCase = true) ||
+                            safeStrat.equals("direct", ignoreCase = true) ||
+                            safeStrat.equals("direct_noop", ignoreCase = true)
+                        val errCode = sanitizeErrorCode(s.error)
+                        val failOrTtfb = s.tlsRttMs ?: t.tlsRttMs
+                        val ratio = computeRstRatio(t.tcpRttMs, failOrTtfb)
+                        val (resolvedRc, labelSrc, conf) = resolveRootCauseV2(
+                            rawRootCause = rawRootCause,
+                            dnsHijacked = t.dnsHijacked,
+                            counterfactualTspu = counterfactualTspu,
+                            failKind = directFailKind ?: errCode,
+                            rstLatencyRatio = ratio,
+                        )
                         out += TelemetryEventDto(
                             tsMs = nowMs,
+                            tsBucketS = bucketS,
+                            probeSeq = seq++,
+                            episodeId = epId,
+                            runMode = modeName,
                             diagMode = modeName,
                             serviceClass = serviceClass,
                             port = t.port,
                             networkType = netType,
                             ipFamily = ipFamily,
                             metered = metered,
-                            strategy = s.strategy.take(48),
+                            strategy = safeStrat,
                             bestDesync = t.bestDesync,
                             winningMethod = winningMethodStr,
                             status = statusStr,
-                            rootCause = rootCauseStr,
+                            rootCause = rawRootCause,
                             dnsMs = t.dnsMs,
                             dnsHijacked = t.dnsHijacked,
                             tcpOk = t.tcpOk,
                             tcpRttMs = t.tcpRttMs,
                             tlsOk = s.ok,
-                            tlsRttMs = s.tlsRttMs ?: t.tlsRttMs,
+                            tlsRttMs = failOrTtfb,
                             httpStatus = t.httpStatus,
                             httpDpiRedirect = t.httpDpiRedirect,
                             bodyProbeKb = t.bodyProbeKb,
@@ -457,12 +678,73 @@ class TelemetryCollector(
                             quicOk = t.quicOk,
                             quicRttMs = t.quicRttMs,
                             ok = s.ok,
-                            errorCode = sanitizeErrorCode(s.error),
+                            errorCode = errCode,
+                            net = netCtx,
+                            target = targetCtx,
+                            action = TelemetryActionContextDto(
+                                method = if (isDirect) "direct" else "desync_ir",
+                                strategyIr = StrategyIrMapper.toCanonicalIr(safeStrat),
+                                legacyName = safeStrat,
+                                attemptIdx = idx,
+                                isDirectBaseline = isDirect,
+                            ),
+                            outcome = TelemetryOutcomeDto(
+                                ok = s.ok,
+                                status = statusStr,
+                                failKind = errCode,
+                                httpStatusClass = httpStatusClass,
+                                dnsHijacked = t.dnsHijacked,
+                            ),
+                            metrics = TelemetryMetricsDto(
+                                dnsMs = t.dnsMs,
+                                synRttMs = t.tcpRttMs,
+                                failOrTtfbMs = failOrTtfb,
+                                rstLatencyRatio = ratio,
+                            ),
+                            diag = TelemetryDiagDto(
+                                rootCause = resolvedRc,
+                                labelSource = labelSrc,
+                                labelConfidence = conf,
+                            ),
                         )
                     }
                 }
             }
             return out
+        }
+
+        private fun computeRstRatio(synRttMs: Int?, failMs: Int?): Double? {
+            if (synRttMs == null || synRttMs <= 0 || failMs == null || failMs < 0) return null
+            val raw = failMs.toDouble() / synRttMs.toDouble()
+            return kotlin.math.round(raw * 1000.0) / 1000.0
+        }
+
+        private fun resolveRootCauseV2(
+            rawRootCause: String,
+            dnsHijacked: Boolean,
+            counterfactualTspu: Boolean,
+            failKind: String?,
+            rstLatencyRatio: Double?,
+        ): Triple<String, String, Double> {
+            if (dnsHijacked) {
+                return Triple("dns_poisoned", "heuristic", 0.95)
+            }
+            if (counterfactualTspu) {
+                val rc = if (failKind == "conn_reset") "tspu_sni_rst" else "tspu_sni_drop"
+                return Triple(rc, "desync_counterfactual", 0.96)
+            }
+            if (failKind == "conn_reset" && rstLatencyRatio != null && rstLatencyRatio < 0.65) {
+                return Triple("tspu_sni_rst", "signature_rst_ratio", 0.84)
+            }
+            return Triple(rawRootCause, "heuristic", 0.60)
+        }
+
+        private fun classifyPort(port: Int): String = when (port) {
+            443 -> "https_443"
+            80 -> "http_80"
+            5222 -> "noise_5222"
+            53, 853 -> "dns"
+            else -> "other"
         }
 
         private fun normalizeNetworkType(raw: String): String {
