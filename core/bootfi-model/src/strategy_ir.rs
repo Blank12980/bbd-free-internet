@@ -261,7 +261,10 @@ impl IrOpcode {
     }
 
     pub fn is_preconnect_option(self) -> bool {
-        matches!(self, Self::WindowClamp | Self::MssClamp | Self::EdgePoolHint)
+        matches!(
+            self,
+            Self::WindowClamp | Self::MssClamp | Self::EdgePoolHint
+        )
     }
 
     pub fn is_l4_tcp_segmentation(self) -> bool {
@@ -304,7 +307,10 @@ pub enum IrValidationError {
     InvalidTrigger(u8),
     ReservedFlagSet,
     TooManyOps(usize),
-    LengthMismatch { expected: usize, actual: usize },
+    LengthMismatch {
+        expected: usize,
+        actual: usize,
+    },
     UnknownOpcode(u8),
     InvalidAnchor(u8),
     TierBNotAllowed(IrOpcode),
@@ -321,8 +327,14 @@ pub enum IrValidationError {
     OobIncompatibleWithMultiSplit(u8),
     DelayBudgetExceeded(u16),
     FakeDecoyBudgetExceeded(u8),
-    MssBelowMinimum { actual: u16, min: u16 },
-    WindowClampBelowMinimum { actual: u16, min: u16 },
+    MssBelowMinimum {
+        actual: u16,
+        min: u16,
+    },
+    WindowClampBelowMinimum {
+        actual: u16,
+        min: u16,
+    },
 }
 
 impl fmt::Display for IrValidationError {
@@ -410,13 +422,15 @@ impl StrategyIr {
         };
 
         let mut ops = Vec::with_capacity(op_count);
-        for chunk in bytes[header_len..].chunks_exact(3) {
-            let opcode = IrOpcode::from_byte(chunk[0])
-                .ok_or(IrValidationError::UnknownOpcode(chunk[0]))?;
+        let tail = &bytes[header_len..];
+        for i in 0..op_count {
+            let base = i * 3;
+            let opcode = IrOpcode::from_byte(tail[base])
+                .ok_or(IrValidationError::UnknownOpcode(tail[base]))?;
             ops.push(IrOp {
                 opcode,
-                arg0: chunk[1],
-                arg1: chunk[2],
+                arg0: tail[base + 1],
+                arg1: tail[base + 2],
             });
         }
 
@@ -557,7 +571,11 @@ fn trigger_allowed_for_protocol(trigger: IrTrigger, protocol: IrProtocolContext)
 }
 
 /// Safely resolves decoy IP_TTL. Never leaks decoy packets with OS default TTL=64 when hop count is unknown.
-pub fn resolve_decoy_ttl(auto_ttl_delta: Option<u8>, estimated_hops: Option<u8>, abs_ttl: Option<u8>) -> u8 {
+pub fn resolve_decoy_ttl(
+    auto_ttl_delta: Option<u8>,
+    estimated_hops: Option<u8>,
+    abs_ttl: Option<u8>,
+) -> u8 {
     if let Some(ttl) = abs_ttl {
         return ttl.clamp(1, 16);
     }
@@ -675,7 +693,6 @@ pub fn validate_strategy_ir(
                 }
             }
             IrOpcode::MssClamp => {
-                // arg0 encodes MSS in 8-byte units (e.g. 0x16 = 176 B, 0x43 = 536 B)
                 let mss_bytes = u16::from(op.arg0) * 8;
                 if mss_bytes < min_mss {
                     return Err(IrValidationError::MssBelowMinimum {
@@ -685,7 +702,6 @@ pub fn validate_strategy_ir(
                 }
             }
             IrOpcode::WindowClamp => {
-                // arg0 encodes TCP_WINDOW_CLAMP in 16-byte units (e.g. 0x16 = 352 B)
                 let win_bytes = u16::from(op.arg0) * 16;
                 if win_bytes < MIN_WINDOW_CLAMP_BYTES {
                     return Err(IrValidationError::WindowClampBelowMinimum {
@@ -750,7 +766,10 @@ mod tests {
         assert_eq!(ir.ops[0], IrOp::new(IrOpcode::Split, 0x00, 0x01));
         assert_eq!(ir.ops[1], IrOp::new(IrOpcode::Oob, 0x01, 0x00));
         assert_eq!(ir.to_canonical_str().unwrap(), "v1:1122100001140100");
-        assert!(validate_strategy_ir(&ir, RuntimeCaps::ANDROID_NON_ROOT, IrProtocolContext::Tls).is_ok());
+        assert!(
+            validate_strategy_ir(&ir, RuntimeCaps::ANDROID_NON_ROOT, IrProtocolContext::Tls)
+                .is_ok()
+        );
     }
 
     #[test]
@@ -766,7 +785,9 @@ mod tests {
             validate_strategy_ir(&ir, RuntimeCaps::ANDROID_NON_ROOT, IrProtocolContext::Tls),
             Err(IrValidationError::TierBNotAllowed(IrOpcode::RawBadSum))
         );
-        assert!(validate_strategy_ir(&ir, RuntimeCaps::LINUX_ROOT_LAB, IrProtocolContext::Tls).is_ok());
+        assert!(
+            validate_strategy_ir(&ir, RuntimeCaps::LINUX_ROOT_LAB, IrProtocolContext::Tls).is_ok()
+        );
     }
 
     #[test]
@@ -789,7 +810,7 @@ mod tests {
             trigger: IrTrigger::TcpFirstPayload,
             flags: IrFlags::default(),
             trigger_arg: None,
-            ops: vec![IrOp::new(IrOpcode::MssClamp, 22, 0)], // 176 B < 536 B
+            ops: vec![IrOp::new(IrOpcode::MssClamp, 22, 0)],
         };
         assert_eq!(
             validate_strategy_ir(
@@ -825,7 +846,11 @@ mod tests {
             ],
         };
         assert_eq!(
-            validate_strategy_ir(&wrong_order, RuntimeCaps::ANDROID_NON_ROOT, IrProtocolContext::Tls),
+            validate_strategy_ir(
+                &wrong_order,
+                RuntimeCaps::ANDROID_NON_ROOT,
+                IrProtocolContext::Tls
+            ),
             Err(IrValidationError::TlsRecSplitAfterTcpSplit)
         );
 
@@ -840,14 +865,21 @@ mod tests {
             ],
         };
         assert_eq!(
-            validate_strategy_ir(&bad_combo, RuntimeCaps::ANDROID_NON_ROOT, IrProtocolContext::Tls),
+            validate_strategy_ir(
+                &bad_combo,
+                RuntimeCaps::ANDROID_NON_ROOT,
+                IrProtocolContext::Tls
+            ),
             Err(IrValidationError::OobIncompatibleWithMultiSplit(6))
         );
     }
 
     #[test]
     fn decoy_ttl_falls_back_safely_without_hop_estimate() {
-        assert_eq!(resolve_decoy_ttl(Some(2), None, None), SAFE_FALLBACK_DECOY_TTL);
+        assert_eq!(
+            resolve_decoy_ttl(Some(2), None, None),
+            SAFE_FALLBACK_DECOY_TTL
+        );
         assert_eq!(resolve_decoy_ttl(Some(2), Some(8), None), 6);
         assert_eq!(resolve_decoy_ttl(None, None, Some(64)), 16);
     }

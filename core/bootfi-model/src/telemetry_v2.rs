@@ -187,7 +187,10 @@ pub const fn quantize_ts_bucket_s(unix_seconds: u64) -> u64 {
 }
 
 /// Computes `fail_after_send_ms / max(syn_rtt_ms, 1)` used to identify on-path TSPU RST injection.
-pub fn compute_rst_latency_ratio(syn_rtt_ms: Option<u32>, fail_after_send_ms: Option<u32>) -> Option<f32> {
+pub fn compute_rst_latency_ratio(
+    syn_rtt_ms: Option<u32>,
+    fail_after_send_ms: Option<u32>,
+) -> Option<f32> {
     let syn = syn_rtt_ms?;
     let fail = fail_after_send_ms?;
     Some((fail as f32) / (syn.max(1) as f32))
@@ -305,7 +308,7 @@ mod tests {
     #[test]
     fn ts_bucket_quantizes_to_15_minutes() {
         assert_eq!(quantize_ts_bucket_s(1_766_400_456) % 900, 0);
-        assert_eq!(quantize_ts_bucket_s(1_766_400_456), 1_766_400_200);
+        assert_eq!(quantize_ts_bucket_s(1_766_400_456), 1_766_400_300);
     }
 
     #[test]
