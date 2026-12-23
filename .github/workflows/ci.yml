@@ -84,7 +84,8 @@ jobs:
       - name: Run unit tests, lint, and assemble standard & research flavors
         run: |
           chmod +x android/gradlew
-          ./android/gradlew -p android testStandardDebugUnitTest testResearchDebugUnitTest lintStandardDebug assembleStandardDebug assembleResearchDebug assembleStandardRelease assembleResearchRelease
+          ./android/gradlew -p android --max-workers=2 testStandardDebugUnitTest lintStandardDebug assembleStandardDebug assembleStandardRelease
+          ./android/gradlew -p android --max-workers=2 testResearchDebugUnitTest assembleResearchDebug assembleResearchRelease
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"

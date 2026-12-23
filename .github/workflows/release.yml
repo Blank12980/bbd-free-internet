@@ -102,7 +102,8 @@ jobs:
           KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           chmod +x android/gradlew
-          ./android/gradlew -p android testStandardDebugUnitTest testResearchDebugUnitTest lintStandardDebug assembleStandardRelease assembleResearchRelease
+          ./android/gradlew -p android --max-workers=2 testStandardDebugUnitTest lintStandardDebug assembleStandardRelease
+          ./android/gradlew -p android --max-workers=2 testResearchDebugUnitTest assembleResearchRelease
 
       - name: Audit Release APKs, verify signatures & compute SHA256SUMS
         id: pkg
