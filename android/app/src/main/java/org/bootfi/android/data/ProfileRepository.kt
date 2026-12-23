@@ -308,16 +308,14 @@ class ProfileRepository(
     private val storage: ProfileStorage,
     private val ownPackageName: String,
     private val clockMs: () -> Long = System::currentTimeMillis,
-,
     private val defaultTelemetryEnabled: Boolean = false,
 ) {
     constructor(context: Context) : this(
-        SharedPrefsProfileStorage(
-            context.getSharedPreferences("bootfi_profiles", Context.MODE_PRIVATE,
-        defaultTelemetryEnabled = BuildConfig.DEFAULT_TELEMETRY_ENABLED,
-    ),
+        storage = SharedPrefsProfileStorage(
+            context.getSharedPreferences("bootfi_profiles", Context.MODE_PRIVATE),
         ),
-        context.packageName,
+        ownPackageName = context.packageName,
+        defaultTelemetryEnabled = BuildConfig.DEFAULT_TELEMETRY_ENABLED,
     )
 
     fun exposeStorage(): ProfileStorage = storage

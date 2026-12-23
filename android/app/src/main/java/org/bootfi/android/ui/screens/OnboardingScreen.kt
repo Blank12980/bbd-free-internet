@@ -798,7 +798,7 @@ fun OnboardingScreen(
             },
             confirmButton = {
                 TextButton(onClick = { showTelemetrySampleDialog = false }) {
-                    Text(stringResource(R.string.action_close), color = colors.accentFg)
+                    Text(stringResource(R.string.action_done), color = colors.accentFg)
                 }
             },
         )

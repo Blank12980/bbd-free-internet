@@ -123,6 +123,7 @@ import org.bootfi.android.ui.components.AppearanceModalSheet
 import org.bootfi.android.ui.components.AutoTuneCenterSheet
 import org.bootfi.android.ui.components.BootfiCanvasClockProvider
 import org.bootfi.android.ui.components.BootfiLogo
+import org.bootfi.android.ui.components.InlineStatusTag
 import org.bootfi.android.ui.components.BootfiToastHost
 import org.bootfi.android.ui.components.ConnectionWizardSheet
 import org.bootfi.android.ui.components.HolidayFxCanvas

@@ -248,14 +248,14 @@ class TelemetryCollectorTests {
 
         val repoResearch = ProfileRepository(
             storage = InMemoryProfileStorage(),
-            selfPackageName = "org.bootfi.android.research",
+            ownPackageName = "org.bootfi.android.research",
             defaultTelemetryEnabled = true,
         )
         assertTrue(repoResearch.getPrivacyConsents().allowAnonymousTelemetry)
 
         val repoStandard = ProfileRepository(
             storage = InMemoryProfileStorage(),
-            selfPackageName = "org.bootfi.android",
+            ownPackageName = "org.bootfi.android",
             defaultTelemetryEnabled = false,
         )
         assertFalse(repoStandard.getPrivacyConsents().allowAnonymousTelemetry)
