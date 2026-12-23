@@ -239,3 +239,290 @@ pub fn create_protected_quinn_endpoint_with_socket(
     endpoint.set_default_client_config(client_config);
     Ok(endpoint)
 }
+
+/// Kernel TCP socket telemetry snapshot read via non-root `getsockopt(TCP_INFO)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SocketTcpInfoSnapshot {
+    pub total_retrans: u32,
+    pub snd_mss: u16,
+    pub rtt_us: u32,
+}
+
+/// Honest non-root peer TTL observation paired with its measurement source.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PeerTtlObservation {
+    pub peer_ttl: Option<u8>,
+    pub ttl_source: bootfi_model::TelemetryTtlSource,
+}
+
+/// Stable Linux/Android UAPI `<linux/tcp.h>` `struct tcp_info` prefix (104 bytes).
+/// Defined explicitly because `libc` omits `libc::tcp_info` on `target_os = "android"`.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[repr(C)]
+#[derive(Default)]
+struct LinuxTcpInfoPrefix {
+    tcpi_state: u8,
+    tcpi_ca_state: u8,
+    tcpi_retransmits: u8,
+    tcpi_probes: u8,
+    tcpi_backoff: u8,
+    tcpi_options: u8,
+    tcpi_snd_wscale_rcv_wscale: u8,
+    tcpi_delivery_rate_app_limited: u8,
+    tcpi_rto: u32,
+    tcpi_ato: u32,
+    tcpi_snd_mss: u32,
+    tcpi_rcv_mss: u32,
+    tcpi_unacked: u32,
+    tcpi_sacked: u32,
+    tcpi_lost: u32,
+    tcpi_retrans: u32,
+    tcpi_fackets: u32,
+    tcpi_last_data_sent: u32,
+    tcpi_last_ack_sent: u32,
+    tcpi_last_data_recv: u32,
+    tcpi_last_ack_recv: u32,
+    tcpi_pmtu: u32,
+    tcpi_rcv_ssthresh: u32,
+    tcpi_rtt: u32,
+    tcpi_rttvar: u32,
+    tcpi_snd_ssthresh: u32,
+    tcpi_snd_cwnd: u32,
+    tcpi_advmss: u32,
+    tcpi_reordering: u32,
+    tcpi_rcv_rtt: u32,
+    tcpi_rcv_space: u32,
+    tcpi_total_retrans: u32,
+}
+
+/// Reads a non-root `TCP_INFO` snapshot from an active TCP socket on Linux/Android.
+pub fn read_tcp_info(stream: &TcpStream) -> Option<SocketTcpInfoSnapshot> {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        use std::os::fd::AsRawFd;
+        let fd = stream.as_raw_fd();
+        let mut info = LinuxTcpInfoPrefix::default();
+        let mut len = std::mem::size_of::<LinuxTcpInfoPrefix>() as libc::socklen_t;
+        // SAFETY: `fd` is an open TCP socket owned by `stream`, and `info` has size `len`.
+        let rc = unsafe {
+            libc::getsockopt(
+                fd,
+                libc::IPPROTO_TCP,
+                libc::TCP_INFO,
+                (&raw mut info).cast::<libc::c_void>(),
+                &raw mut len,
+            )
+        };
+        if rc != 0 || (len as usize) < 32 {
+            return None;
+        }
+        Some(SocketTcpInfoSnapshot {
+            total_retrans: info.tcpi_total_retrans,
+            snd_mss: u16::try_from(info.tcpi_snd_mss).unwrap_or(u16::MAX),
+            rtt_us: info.tcpi_rtt,
+        })
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    {
+        let _ = stream;
+        None
+    }
+}
+
+/// Enables `IP_RECVTTL` / `IPV6_RECVHOPLIMIT` ancillary metadata on a non-root UDP socket.
+pub fn enable_udp_recv_ttl(sock: &UdpSocket, is_v4: bool) -> io::Result<()> {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        use std::os::fd::AsRawFd;
+        let fd = sock.as_raw_fd();
+        let enable: libc::c_int = 1;
+        let (level, optname) = if is_v4 {
+            (libc::IPPROTO_IP, libc::IP_RECVTTL)
+        } else {
+            (libc::IPPROTO_IPV6, libc::IPV6_RECVHOPLIMIT)
+        };
+        // SAFETY: `fd` is an open UDP socket owned by `sock`, and `enable` is a valid c_int.
+        let rc = unsafe {
+            libc::setsockopt(
+                fd,
+                level,
+                optname,
+                (&raw const enable).cast::<libc::c_void>(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            )
+        };
+        if rc != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    {
+        let _ = (sock, is_v4);
+        Ok(())
+    }
+}
+
+/// Receives a UDP datagram and extracts the incoming IP TTL / Hop Limit from ancillary `cmsg` data
+/// when supported (`IP_RECVTTL` / `IPV6_RECVHOPLIMIT`).
+pub async fn recv_udp_with_peer_ttl(
+    sock: &UdpSocket,
+    buf: &mut [u8],
+) -> io::Result<(usize, SocketAddr, PeerTtlObservation)> {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        use std::os::fd::AsRawFd;
+        loop {
+            sock.readable().await?;
+            let fd = sock.as_raw_fd();
+            let res = sock.try_io(tokio::io::Interest::READABLE, || {
+                // SAFETY: `sockaddr_storage` and `msghdr` are POD C structs zero-initialized before recvmsg.
+                let mut storage: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+                let mut iov = libc::iovec {
+                    iov_base: buf.as_mut_ptr().cast::<libc::c_void>(),
+                    iov_len: buf.len(),
+                };
+                let mut cmsg_buf = [0u8; 128];
+                let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+                msg.msg_name = (&raw mut storage).cast::<libc::c_void>();
+                msg.msg_namelen = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+                msg.msg_iov = &raw mut iov;
+                msg.msg_iovlen = 1 as _;
+                msg.msg_control = cmsg_buf.as_mut_ptr().cast::<libc::c_void>();
+                msg.msg_controllen = cmsg_buf.len() as _;
+
+                // SAFETY: `fd` is a valid non-blocking UDP socket and all buffers inside `msg` live for this call.
+                let rc = unsafe { libc::recvmsg(fd, &raw mut msg, 0) };
+                if rc < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+
+                let peer = sockaddr_storage_to_std(&storage, msg.msg_namelen)?;
+                let mut peer_ttl: Option<u8> = None;
+
+                // SAFETY: Iterates kernel-populated control messages strictly within `cmsg_buf`.
+                unsafe {
+                    let mut cmsg = libc::CMSG_FIRSTHDR(&raw const msg);
+                    while !cmsg.is_null() {
+                        let level = (*cmsg).cmsg_level;
+                        let ctype = (*cmsg).cmsg_type;
+                        if (level == libc::IPPROTO_IP
+                            && (ctype == libc::IP_TTL || ctype == libc::IP_RECVTTL))
+                            || (level == libc::IPPROTO_IPV6 && ctype == libc::IPV6_HOPLIMIT)
+                        {
+                            let data_ptr = libc::CMSG_DATA(cmsg);
+                            let mut ttl_val: libc::c_int = 0;
+                            std::ptr::copy_nonoverlapping(
+                                data_ptr,
+                                (&raw mut ttl_val).cast::<u8>(),
+                                std::mem::size_of::<libc::c_int>(),
+                            );
+                            if (1..=255).contains(&ttl_val) {
+                                peer_ttl = Some(ttl_val as u8);
+                                break;
+                            }
+                        }
+                        cmsg = libc::CMSG_NXTHDR(&raw const msg, cmsg);
+                    }
+                }
+
+                let obs = if peer_ttl.is_some() {
+                    PeerTtlObservation {
+                        peer_ttl,
+                        ttl_source: bootfi_model::TelemetryTtlSource::UdpCmsg,
+                    }
+                } else {
+                    PeerTtlObservation::default()
+                };
+                Ok((rc as usize, peer, obs))
+            });
+
+            match res {
+                Ok(v) => return Ok(v),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    {
+        let (n, peer) = sock.recv_from(buf).await?;
+        Ok((n, peer, PeerTtlObservation::default()))
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn sockaddr_storage_to_std(
+    storage: &libc::sockaddr_storage,
+    len: libc::socklen_t,
+) -> io::Result<SocketAddr> {
+    use std::net::{Ipv4Addr, Ipv6Addr, SocketAddrV4, SocketAddrV6};
+    match i32::from(storage.ss_family) {
+        libc::AF_INET if (len as usize) >= std::mem::size_of::<libc::sockaddr_in>() => {
+            // SAFETY: `ss_family == AF_INET` and `len` covers `sockaddr_in`.
+            let sin: libc::sockaddr_in = unsafe {
+                std::ptr::read_unaligned((storage as *const libc::sockaddr_storage).cast())
+            };
+            let ip = Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr));
+            let port = u16::from_be(sin.sin_port);
+            Ok(SocketAddr::V4(SocketAddrV4::new(ip, port)))
+        }
+        libc::AF_INET6 if (len as usize) >= std::mem::size_of::<libc::sockaddr_in6>() => {
+            // SAFETY: `ss_family == AF_INET6` and `len` covers `sockaddr_in6`.
+            let sin6: libc::sockaddr_in6 = unsafe {
+                std::ptr::read_unaligned((storage as *const libc::sockaddr_storage).cast())
+            };
+            let ip = Ipv6Addr::from(sin6.sin6_addr.s6_addr);
+            let port = u16::from_be(sin6.sin6_port);
+            Ok(SocketAddr::V6(SocketAddrV6::new(
+                ip,
+                port,
+                sin6.sin6_flowinfo,
+                sin6.sin6_scope_id,
+            )))
+        }
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "unsupported sockaddr family in recvmsg",
+        )),
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn tcp_info_and_udp_recv_ttl_work_on_loopback() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = listener.accept().await;
+        });
+        let client = TcpStream::connect(addr).await.unwrap();
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            let info = read_tcp_info(&client).expect("TCP_INFO must succeed on Linux/Android");
+            assert!(info.snd_mss >= 88);
+        }
+        let _ = srv.await;
+
+        let rx = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        enable_udp_recv_ttl(&rx, true).unwrap();
+        let rx_addr = rx.local_addr().unwrap();
+        let tx = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        tx.send_to(b"ttl-probe", rx_addr).await.unwrap();
+
+        let mut buf = [0u8; 64];
+        let (n, _peer, obs) = recv_udp_with_peer_ttl(&rx, &mut buf).await.unwrap();
+        assert_eq!(&buf[..n], b"ttl-probe");
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            assert!(obs.peer_ttl.is_some());
+            assert_eq!(obs.ttl_source, bootfi_model::TelemetryTtlSource::UdpCmsg);
+        }
+    }
+}

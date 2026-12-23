@@ -13,8 +13,8 @@ android {
         applicationId = "org.bootfi.android"
         minSdk = 29
         targetSdk = 35
-        versionCode = 20
-        versionName = "1.5.0"
+        versionCode = 21
+        versionName = "1.6.0"
         resourceConfigurations += listOf("en", "ru")
 
         buildConfigField("String", "GITHUB_REPO", "\"Blank12980/bbd-free-internet\"")
@@ -55,6 +55,22 @@ android {
                 this.keyAlias = keyAlias
                 this.keyPassword = keyPassword
             }
+        }
+    }
+
+    flavorDimensions += "channel"
+    productFlavors {
+        create("standard") {
+            dimension = "channel"
+            buildConfigField("String", "BUILD_CHANNEL", "\"release\"")
+            buildConfigField("boolean", "DEFAULT_TELEMETRY_ENABLED", "false")
+        }
+        create("research") {
+            dimension = "channel"
+            applicationIdSuffix = ".research"
+            versionNameSuffix = "-research"
+            buildConfigField("String", "BUILD_CHANNEL", "\"research\"")
+            buildConfigField("boolean", "DEFAULT_TELEMETRY_ENABLED", "true")
         }
     }
 

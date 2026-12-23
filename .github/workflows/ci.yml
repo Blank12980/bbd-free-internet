@@ -15,6 +15,11 @@ jobs:
         with:
           python-version: "3.12"
       - run: python scripts/check-repo-hygiene.py
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - name: Telemetry Worker v2 tests
+        run: node --test workers/telemetry-ingest/test/ingest.test.mjs
 
   rust-checks:
     name: Rust Format, Clippy, Tests & Bench
@@ -76,20 +81,25 @@ jobs:
           cp target/x86_64-linux-android/release/libbootfi_jni.so android/app/src/main/jniLibs/x86_64/
           cp target/armv7-linux-androideabi/release/libbootfi_jni.so android/app/src/main/jniLibs/armeabi-v7a/
       - uses: gradle/actions/setup-gradle@v4
-      - name: Run unit tests, lint, assembleDebug and assembleRelease
+      - name: Run unit tests, lint, and assemble standard & research flavors
         run: |
           chmod +x android/gradlew
-          ./android/gradlew -p android testDebugUnitTest lintDebug assembleDebug assembleRelease
+          ./android/gradlew -p android --max-workers=2 testStandardDebugUnitTest lintStandardDebug assembleStandardDebug assembleStandardRelease
+          ./android/gradlew -p android --max-workers=2 testResearchDebugUnitTest assembleResearchDebug assembleResearchRelease
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Audit Debug APK
-        run: python scripts/audit-apk.py android/app/build/outputs/apk/debug/app-debug.apk
+      - name: Audit Debug APKs (standard & research)
+        run: |
+          python scripts/audit-apk.py android/app/build/outputs/apk/standard/debug/app-standard-debug.apk
+          python scripts/audit-apk.py android/app/build/outputs/apk/research/debug/app-research-debug.apk
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: android-reports-and-apks
           path: |
             android/app/build/reports/
-            android/app/build/outputs/apk/debug/app-debug.apk
-            android/app/build/outputs/apk/release/
+            android/app/build/outputs/apk/standard/debug/app-standard-debug.apk
+            android/app/build/outputs/apk/research/debug/app-research-debug.apk
+            android/app/build/outputs/apk/standard/release/
+            android/app/build/outputs/apk/research/release/

@@ -62,6 +62,7 @@ object BootfiSharedStores {
                 appVersion = BuildConfig.VERSION_NAME,
                 defaultEndpointUrl = BuildConfig.TELEMETRY_ENDPOINT,
                 manifestResolver = telemetryManifestResolver(context),
+                buildChannel = BuildConfig.BUILD_CHANNEL,
             ).also {
                 telemetryInstance = it
             }

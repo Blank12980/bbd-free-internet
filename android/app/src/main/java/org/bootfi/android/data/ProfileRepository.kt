@@ -6,6 +6,7 @@ import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import org.bootfi.android.BuildConfig
 import org.bootfi.android.model.CURRENT_CONTAINER_VERSION
 import org.bootfi.android.model.CURRENT_PRESET_BASE_VERSION
 import org.bootfi.android.model.ConfirmedProfileSnapshot
@@ -307,12 +308,14 @@ class ProfileRepository(
     private val storage: ProfileStorage,
     private val ownPackageName: String,
     private val clockMs: () -> Long = System::currentTimeMillis,
+    private val defaultTelemetryEnabled: Boolean = false,
 ) {
     constructor(context: Context) : this(
-        SharedPrefsProfileStorage(
+        storage = SharedPrefsProfileStorage(
             context.getSharedPreferences("bootfi_profiles", Context.MODE_PRIVATE),
         ),
-        context.packageName,
+        ownPackageName = context.packageName,
+        defaultTelemetryEnabled = BuildConfig.DEFAULT_TELEMETRY_ENABLED,
     )
 
     fun exposeStorage(): ProfileStorage = storage
@@ -990,7 +993,10 @@ class ProfileRepository(
             if (decoded != null) return decoded
         }
         val legacyAutoUpdates = storage.getBoolean(KEY_AUTO_CHECK_UPDATES, true)
-        val initial = PrivacyConsentState(autoCheckUpdates = legacyAutoUpdates)
+        val initial = PrivacyConsentState(
+            autoCheckUpdates = legacyAutoUpdates,
+            allowAnonymousTelemetry = defaultTelemetryEnabled,
+        )
         savePrivacyConsents(initial)
         return initial
     }

@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v0.1.0)"
+        description: "Release tag (e.g. v1.6.0)"
         required: true
         type: string
 
@@ -16,7 +16,7 @@ permissions:
 
 jobs:
   release:
-    name: Build Signed APK & Publish GitHub Release
+    name: Build Signed APKs & Publish GitHub Release
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -90,10 +90,11 @@ jobs:
             exit 1
           fi
           KS_FILE="$RUNNER_TEMP/bootfi-release.keystore"
-          printf '%s' "$ANDROID_KEYSTORE_BASE64" | tr -d '\r\n ' | base64 -d > "$KS_FILE"
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | tr -d '
+ ' | base64 -d > "$KS_FILE"
           echo "path=$KS_FILE" >> "$GITHUB_OUTPUT"
 
-      - name: Run Android tests, lint, and build signed release APK
+      - name: Run Android tests, lint, and build signed standard & research APKs
         env:
           KEYSTORE_PATH: ${{ steps.keystore.outputs.path }}
           KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
@@ -101,9 +102,10 @@ jobs:
           KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           chmod +x android/gradlew
-          ./android/gradlew -p android testDebugUnitTest lintDebug assembleRelease
+          ./android/gradlew -p android --max-workers=2 testStandardDebugUnitTest lintStandardDebug assembleStandardRelease
+          ./android/gradlew -p android --max-workers=2 testResearchDebugUnitTest assembleResearchRelease
 
-      - name: Audit Release APK, verify signature & compute SHA256SUMS
+      - name: Audit Release APKs, verify signatures & compute SHA256SUMS
         id: pkg
         run: |
           TAG="${GITHUB_REF_NAME}"
@@ -113,10 +115,13 @@ jobs:
           mkdir -p dist
           python scripts/extract-release-notes.py "$TAG" dist/RELEASE_NOTES.md
           cat dist/RELEASE_NOTES.md
-          cp android/app/build/outputs/apk/release/app-release.apk "dist/bootfi-${TAG}-universal-release.apk"
+          cp android/app/build/outputs/apk/standard/release/app-standard-release.apk "dist/bootfi-${TAG}-universal-release.apk"
+          cp android/app/build/outputs/apk/research/release/app-research-release.apk "dist/bootfi-${TAG}-research-release.apk"
           python scripts/audit-apk.py --release "dist/bootfi-${TAG}-universal-release.apk"
+          python scripts/audit-apk.py --release "dist/bootfi-${TAG}-research-release.apk"
           "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose "dist/bootfi-${TAG}-universal-release.apk"
-          (cd dist && sha256sum "bootfi-${TAG}-universal-release.apk" > SHA256SUMS.txt)
+          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose "dist/bootfi-${TAG}-research-release.apk"
+          (cd dist && sha256sum "bootfi-${TAG}-universal-release.apk" "bootfi-${TAG}-research-release.apk" > SHA256SUMS.txt)
           cat dist/SHA256SUMS.txt
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
 
@@ -133,4 +138,5 @@ jobs:
           generate_release_notes: true
           files: |
             dist/bootfi-${{ steps.pkg.outputs.tag }}-universal-release.apk
+            dist/bootfi-${{ steps.pkg.outputs.tag }}-research-release.apk
             dist/SHA256SUMS.txt

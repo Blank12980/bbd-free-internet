@@ -75,6 +75,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
 import kotlinx.coroutines.delay
+import org.bootfi.android.BuildConfig
 import org.bootfi.android.R
 import org.bootfi.android.data.BootfiDefaultPresets
 import org.bootfi.android.data.SeasonalThemeId
@@ -436,6 +437,8 @@ fun HomeScreen(
     onOpenConnectionWizard: () -> Unit = {},
     onOpenCalendar: () -> Unit = {},
     onNavigateDpiLab: () -> Unit = onNavigateNetworkSettings,
+    onDisableResearchTelemetry: () -> Unit = {},
+    onEnableResearchTelemetry: () -> Unit = {},
 ) {
     val colors = LocalBootfiColors.current
     val context = LocalContext.current
@@ -1261,6 +1264,31 @@ fun HomeScreen(
             contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
+            if (BuildConfig.BUILD_CHANNEL == "research") {
+                item(key = "research_channel_banner") {
+                    val telOn = state.privacyConsents.allowAnonymousTelemetry
+                    QuietAlertStrip(
+                        title = stringResource(R.string.v2_research_banner_title),
+                        body = if (telOn) {
+                            stringResource(
+                                R.string.v2_research_banner_on_fmt,
+                                state.telemetryBufferedCount,
+                            )
+                        } else {
+                            stringResource(R.string.v2_research_banner_off)
+                        },
+                        tone = if (telOn) SemanticTone.WARNING else SemanticTone.NEUTRAL,
+                        actionLabel = if (telOn) {
+                            stringResource(R.string.v2_research_disable_wipe)
+                        } else {
+                            stringResource(R.string.v2_research_reenable)
+                        },
+                        onAction = {
+                            if (telOn) onDisableResearchTelemetry() else onEnableResearchTelemetry()
+                        },
+                    )
+                }
+            }
             // Holiday Banner (.holiday-banner)
             if (state.calendar.themeId != SeasonalThemeId.NONE) {
                 item(key = "holiday_banner") {

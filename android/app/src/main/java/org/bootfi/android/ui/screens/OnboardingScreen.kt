@@ -20,6 +20,7 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Checkbox
@@ -46,7 +47,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import org.bootfi.android.BuildConfig
 import org.bootfi.android.R
+import org.bootfi.android.data.TelemetryCollector
 import org.bootfi.android.data.DomainProfileDefaults
 import org.bootfi.android.model.AvailabilityDiagMode
 import org.bootfi.android.model.BlockRootCause
@@ -89,6 +92,10 @@ fun OnboardingScreen(
     var rememberNetworks by remember(state.privacyConsents.rememberNetworkStrategies) { mutableStateOf(state.privacyConsents.rememberNetworkStrategies) }
     var backgroundAutoTune by remember(state.privacyConsents.backgroundAutoTuneProbes) { mutableStateOf(state.privacyConsents.backgroundAutoTuneProbes) }
     var autoUpdates by remember(state.privacyConsents.autoCheckUpdates) { mutableStateOf(state.privacyConsents.autoCheckUpdates) }
+    var allowTelemetry by remember(state.privacyConsents.allowAnonymousTelemetry) {
+        mutableStateOf(state.privacyConsents.allowAnonymousTelemetry)
+    }
+    var showTelemetrySampleDialog by remember { mutableStateOf(false) }
     val isRussian = isRussianLocale()
 
     val buildDraftProfile: () -> ProfileConfig = {
@@ -111,6 +118,7 @@ fun OnboardingScreen(
             backgroundAutoTuneProbes = backgroundAutoTune,
             allowSmartDnsRelay = false,
             rememberNetworkStrategies = rememberNetworks,
+            allowAnonymousTelemetry = allowTelemetry,
         )
     }
 
@@ -297,6 +305,129 @@ fun OnboardingScreen(
                     onCheckedChange = { autoUpdates = it },
                     showDivider = false,
                 )
+
+                Spacer(Modifier.height(4.dp))
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = colors.surface,
+                    border = BorderStroke(
+                        1.dp,
+                        if (allowTelemetry) colors.accentBorder else colors.border,
+                    ),
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 12.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                text = stringResource(R.string.onb_telemetry_card_title),
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = colors.fg,
+                                modifier = Modifier.weight(1f),
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            InlineStatusTag(
+                                text = if (BuildConfig.BUILD_CHANNEL == "research") {
+                                    stringResource(R.string.v2_research_badge)
+                                } else if (allowTelemetry) {
+                                    stringResource(R.string.onb_telemetry_badge_on)
+                                } else {
+                                    stringResource(R.string.onb_telemetry_badge_off)
+                                },
+                                tone = if (allowTelemetry) SemanticTone.PROTECTED else SemanticTone.NEUTRAL,
+                                showDot = true,
+                            )
+                        }
+                        Text(
+                            text = stringResource(R.string.onb_telemetry_card_body),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = colors.fgMuted,
+                        )
+                        OutlinedButton(
+                            onClick = { showTelemetrySampleDialog = true },
+                            shape = RoundedCornerShape(999.dp),
+                            border = BorderStroke(colors.borderWidth, colors.borderStrong),
+                            modifier = Modifier.fillMaxWidth().heightIn(min = 42.dp),
+                        ) {
+                            Text(
+                                text = stringResource(R.string.onb_telemetry_inspect_json),
+                                color = colors.accentFg,
+                            )
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            if (allowTelemetry) {
+                                Button(
+                                    onClick = { allowTelemetry = true },
+                                    shape = RoundedCornerShape(999.dp),
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = colors.accent,
+                                        contentColor = colors.onAccent,
+                                    ),
+                                    modifier = Modifier.weight(1f).heightIn(min = 44.dp),
+                                ) {
+                                    Text(
+                                        text = stringResource(R.string.onb_telemetry_choice_enable),
+                                        maxLines = 2,
+                                        textAlign = TextAlign.Center,
+                                    )
+                                }
+                                OutlinedButton(
+                                    onClick = { allowTelemetry = false },
+                                    shape = RoundedCornerShape(999.dp),
+                                    border = BorderStroke(colors.borderWidth, colors.borderStrong),
+                                    modifier = Modifier.weight(1f).heightIn(min = 44.dp),
+                                ) {
+                                    Text(
+                                        text = stringResource(R.string.onb_telemetry_choice_disable),
+                                        color = colors.fg,
+                                        maxLines = 2,
+                                        textAlign = TextAlign.Center,
+                                    )
+                                }
+                            } else {
+                                OutlinedButton(
+                                    onClick = { allowTelemetry = true },
+                                    shape = RoundedCornerShape(999.dp),
+                                    border = BorderStroke(colors.borderWidth, colors.borderStrong),
+                                    modifier = Modifier.weight(1f).heightIn(min = 44.dp),
+                                ) {
+                                    Text(
+                                        text = stringResource(R.string.onb_telemetry_choice_enable),
+                                        color = colors.fg,
+                                        maxLines = 2,
+                                        textAlign = TextAlign.Center,
+                                    )
+                                }
+                                Button(
+                                    onClick = { allowTelemetry = false },
+                                    shape = RoundedCornerShape(999.dp),
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = colors.surfaceHighest,
+                                        contentColor = colors.fg,
+                                    ),
+                                    modifier = Modifier.weight(1f).heightIn(min = 44.dp),
+                                ) {
+                                    Text(
+                                        text = stringResource(R.string.onb_telemetry_choice_disable),
+                                        maxLines = 2,
+                                        textAlign = TextAlign.Center,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
             }
 
             // Step 3 (final): Interactive live Strategy Auto-Tune for Wi-Fi / Mobile
@@ -617,5 +748,59 @@ fun OnboardingScreen(
             }
         }
     }
+    }
+
+    if (showTelemetrySampleDialog) {
+        val sampleJson = remember {
+            TelemetryCollector.samplePreviewJson(
+                appVersion = BuildConfig.VERSION_NAME,
+                buildChannel = BuildConfig.BUILD_CHANNEL,
+            )
+        }
+        AlertDialog(
+            onDismissRequest = { showTelemetrySampleDialog = false },
+            containerColor = colors.surfaceHigh,
+            titleContentColor = colors.fg,
+            textContentColor = colors.fgMuted,
+            title = {
+                Text(
+                    text = stringResource(R.string.onb_telemetry_sample_title),
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.SemiBold,
+                )
+            },
+            text = {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 380.dp)
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        text = stringResource(R.string.onb_telemetry_sample_caption),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = colors.fgMuted,
+                    )
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = colors.surface,
+                        border = BorderStroke(1.dp, colors.border),
+                    ) {
+                        Text(
+                            text = sampleJson,
+                            style = BootfiMonoStyle,
+                            color = colors.fg,
+                            modifier = Modifier.padding(10.dp),
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showTelemetrySampleDialog = false }) {
+                    Text(stringResource(R.string.action_done), color = colors.accentFg)
+                }
+            },
+        )
     }
 }

@@ -123,6 +123,7 @@ import org.bootfi.android.ui.components.AppearanceModalSheet
 import org.bootfi.android.ui.components.AutoTuneCenterSheet
 import org.bootfi.android.ui.components.BootfiCanvasClockProvider
 import org.bootfi.android.ui.components.BootfiLogo
+import org.bootfi.android.ui.components.InlineStatusTag
 import org.bootfi.android.ui.components.BootfiToastHost
 import org.bootfi.android.ui.components.ConnectionWizardSheet
 import org.bootfi.android.ui.components.HolidayFxCanvas
@@ -990,17 +991,30 @@ fun BootfiAppRoot(
                                                 modifier = Modifier.weight(1f, fill = false),
                                                 verticalArrangement = Arrangement.spacedBy(1.dp),
                                             ) {
-                                                Text(
-                                                    text = topBarTitle,
-                                                    color = colors.fg,
-                                                    style = MaterialTheme.typography.titleLarge.copy(
-                                                        fontSize = 18.5.sp,
-                                                        letterSpacing = (-0.3).sp,
-                                                        fontWeight = FontWeight.SemiBold,
-                                                    ),
-                                                    maxLines = 1,
-                                                    overflow = TextOverflow.Ellipsis,
-                                                )
+                                                Row(
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                                ) {
+                                                    Text(
+                                                        text = topBarTitle,
+                                                        color = colors.fg,
+                                                        style = MaterialTheme.typography.titleLarge.copy(
+                                                            fontSize = 18.5.sp,
+                                                            letterSpacing = (-0.3).sp,
+                                                            fontWeight = FontWeight.SemiBold,
+                                                        ),
+                                                        maxLines = 1,
+                                                        overflow = TextOverflow.Ellipsis,
+                                                        modifier = Modifier.weight(1f, fill = false),
+                                                    )
+                                                    if (BuildConfig.BUILD_CHANNEL == "research") {
+                                                        InlineStatusTag(
+                                                            text = stringResource(R.string.v2_research_badge),
+                                                            tone = SemanticTone.WARNING,
+                                                            showDot = true,
+                                                        )
+                                                    }
+                                                }
                                                 Row(
                                                     verticalAlignment = Alignment.CenterVertically,
                                                     horizontalArrangement = Arrangement.spacedBy(5.dp),
@@ -1354,6 +1368,8 @@ fun BootfiAppRoot(
                                     onOpenAutoTuneCenter = { showAutoTuneCenter = true },
                                     onOpenConnectionWizard = { wizardInitialView = WizardView.HUB },
                                     onOpenCalendar = { notifSheetTab = NotifSheetTab.CALENDAR },
+                                    onDisableResearchTelemetry = { vm.setAllowAnonymousTelemetry(false) },
+                                    onEnableResearchTelemetry = { vm.setAllowAnonymousTelemetry(true) },
                                 )
                                 BootfiTab.PROFILES -> ProfilesScreen(
                                     state = state,

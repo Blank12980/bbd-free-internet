@@ -4,6 +4,19 @@
 
 ## [Unreleased]
 
+## [1.6.0] - 2026-12-23
+
+### Добавлено (Strategy IR v1, Telemetry v2, BootFI-Nano v0.1 и Research-канал)
+- **Байткод примитивов и валидатор (`core/bootfi-model/src/strategy_ir.rs`, `docs/strategy-ir-and-telemetry-v2.md`):** бинарный формат Strategy IR v1 (5–20 байт, канонические строки `v1:<hex>`), 6 ортогональных классов опкодов (Tier A non-root / Tier B raw), `validate_strategy_ir`, протокольная `IrActionMask` (защита WhatsApp `BinaryNoise`, порядок `TLSREC_SPLIT` до TCP-сегментации, бюджеты `DELAY_MS`/`FAKE_DECOY`, безопасный fallback `auto_ttl -> 3`) и маппинг `strategy_ir_for_legacy_name`.
+- **Единый исполнитель `ir_executor.rs` и сокетная телеметрия (`core/bootfi-transport`):** компилятор и исполнитель `compile_strategy_ir`, `execute_strategy_ir_tcp`, `execute_strategy_ir_udp` поверх `local_compat.rs` с маскировкой Tier B на `ANDROID_NON_ROOT` и защитой бинарных хэндшейков; добавлены нерутовые `read_tcp_info` (`getsockopt(TCP_INFO)`), `enable_udp_recv_ttl` / `recv_udp_with_peer_ttl` (`IP_RECVTTL` / `IPV6_RECVHOPLIMIT`), конвертер `report_to_telemetry_v2_events` и 5–10% мутатор `mutate_strategy_ir_for_exploration`.
+- **Sim-to-Real `dpi_lab.rs` и встроенный ИИ (`core/bootfi-bench`, `core/bootfi-model/src/nano_model.rs`, `scripts/ai/sim2real_pipeline.py`):** перенос стенда `dpi_lab.rs` на общий `ir_executor` с экспортом эпизодов `run_ir_lab_episode` в JSONL формата `TelemetryEventV2`; встроен чистый Rust `int8`-инференс **BootFI-Nano v0.1** (`4 232` байта весов, 0 внешних ML-зависимостей, 3 головы `root_cause` / `next_probe` / `strategy_ir`).
+- **Telemetry v2 и Cloudflare Worker v2 (`core/bootfi-model/src/telemetry_v2.rs`, `workers/telemetry-ingest`):** 15-минутное квантирование `ts_bucket_s`, `episode_id`, `rst_latency_ratio`, контрфактическая и дифференциальная классификация `classify_root_cause_v2` (устраняет `inconclusive`), двойной приём `schema_version = 1/2` (`raw/v1/...` и `raw/v2/...`), строгий allowlist без PII, агрегат `meta/coverage_v2.json` и эндпоинт `GET /v2/coverage` с автотестами.
+- **Android flavors `standard` + `research` и онбординг (`build.gradle.kts`, `OnboardingScreen`, `HomeScreen`, `MainActivity`, `TelemetryCollector`, `GitHubUpdater`):**
+  - В `standard` (Release / F-Droid) телеметрия выключена по умолчанию; на шаге 2 онбординга добавлена карточка **BootFI Research** с инспектором сырого JSON (`TelemetryCollector.samplePreviewJson`) и равноправными кнопками «Включить и помочь» / «Оставить выключенной».
+  - В `research` (`org.bootfi.android.research`, `BUILD_CHANNEL = "research"`) телеметрия v2 активна по умолчанию с видимым бейджем `RESEARCH` в шапке, компактным баннером на Главной и отключением с мгновенной очисткой кольцевого буфера в 1 тап.
+  - `GitHubUpdater.selectReleaseApkAsset` автоматически выбирает релизный APK своего канала (`-universal-release.apk` для Release и `-research-release.apk` для Research).
+
+
 ## [1.5.0] - 2026-12-22
 
 ### Изменено (выравнивание визуальной системы и адаптивной вёрстки)

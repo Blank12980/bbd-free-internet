@@ -1010,4 +1010,19 @@
     <string name="v2_dns_label_plain">Открытый UDP</string>
     <string name="v2_dns_label_tunnel">DNS-туннель</string>
     <string name="v2_privacy_tel_source_fmt">Источник адреса: %1$s</string>
+    <string name="onb_telemetry_card_title">Улучшить подбор стратегий для вашего оператора (BootFI Research)</string>
+    <string name="onb_telemetry_card_body">Выключена по умолчанию в Release. Отправляются только обезличенные сигнатуры обрывов, TTL/RTT и байткод Strategy IR — без IP, доменов, SNI, списка приложений и ID устройства.</string>
+    <string name="onb_telemetry_inspect_json">Посмотреть пример сырого JSON</string>
+    <string name="onb_telemetry_choice_enable">Включить и помочь</string>
+    <string name="onb_telemetry_choice_disable">Оставить выключенной</string>
+    <string name="onb_telemetry_badge_on">Включена</string>
+    <string name="onb_telemetry_badge_off">Выключена</string>
+    <string name="onb_telemetry_sample_title">Пример сырого JSON (Telemetry v2)</string>
+    <string name="onb_telemetry_sample_caption">Именно в таком обезличенном формате отправляется телеметрия при включённом согласии:</string>
+    <string name="v2_research_badge">RESEARCH</string>
+    <string name="v2_research_banner_title">Сборка BootFI Research (Telemetry v2)</string>
+    <string name="v2_research_banner_on_fmt">Анонимная multi-ASN телеметрия активна (в буфере: %1$d). Отключение в 1 тап мгновенно очищает локальный буфер.</string>
+    <string name="v2_research_banner_off">Анонимная телеметрия выключена, локальный буфер очищен.</string>
+    <string name="v2_research_disable_wipe">Выкл и очистить</string>
+    <string name="v2_research_reenable">Включить снова</string>
 </resources>
