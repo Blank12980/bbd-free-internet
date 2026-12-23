@@ -255,15 +255,54 @@ pub struct PeerTtlObservation {
     pub ttl_source: bootfi_model::TelemetryTtlSource,
 }
 
+/// Stable Linux/Android UAPI `<linux/tcp.h>` `struct tcp_info` prefix (104 bytes).
+/// Defined explicitly because `libc` omits `libc::tcp_info` on `target_os = "android"`.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+#[repr(C)]
+#[derive(Default)]
+struct LinuxTcpInfoPrefix {
+    tcpi_state: u8,
+    tcpi_ca_state: u8,
+    tcpi_retransmits: u8,
+    tcpi_probes: u8,
+    tcpi_backoff: u8,
+    tcpi_options: u8,
+    tcpi_snd_wscale_rcv_wscale: u8,
+    tcpi_delivery_rate_app_limited: u8,
+    tcpi_rto: u32,
+    tcpi_ato: u32,
+    tcpi_snd_mss: u32,
+    tcpi_rcv_mss: u32,
+    tcpi_unacked: u32,
+    tcpi_sacked: u32,
+    tcpi_lost: u32,
+    tcpi_retrans: u32,
+    tcpi_fackets: u32,
+    tcpi_last_data_sent: u32,
+    tcpi_last_ack_sent: u32,
+    tcpi_last_data_recv: u32,
+    tcpi_last_ack_recv: u32,
+    tcpi_pmtu: u32,
+    tcpi_rcv_ssthresh: u32,
+    tcpi_rtt: u32,
+    tcpi_rttvar: u32,
+    tcpi_snd_ssthresh: u32,
+    tcpi_snd_cwnd: u32,
+    tcpi_advmss: u32,
+    tcpi_reordering: u32,
+    tcpi_rcv_rtt: u32,
+    tcpi_rcv_space: u32,
+    tcpi_total_retrans: u32,
+}
+
 /// Reads a non-root `TCP_INFO` snapshot from an active TCP socket on Linux/Android.
 pub fn read_tcp_info(stream: &TcpStream) -> Option<SocketTcpInfoSnapshot> {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     {
         use std::os::fd::AsRawFd;
         let fd = stream.as_raw_fd();
-        // SAFETY: `libc::tcp_info` is a plain-old-data C struct initialized to all zeroes.
-        let mut info: libc::tcp_info = unsafe { std::mem::zeroed() };
-        let mut len = std::mem::size_of::<libc::tcp_info>() as libc::socklen_t;
+        let mut info = LinuxTcpInfoPrefix::default();
+        let mut len = std::mem::size_of::<LinuxTcpInfoPrefix>() as libc::socklen_t;
         // SAFETY: `fd` is an open TCP socket owned by `stream`, and `info` has size `len`.
         let rc = unsafe {
             libc::getsockopt(
@@ -348,7 +387,7 @@ pub async fn recv_udp_with_peer_ttl(
                 msg.msg_name = (&raw mut storage).cast::<libc::c_void>();
                 msg.msg_namelen = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
                 msg.msg_iov = &raw mut iov;
-                msg.msg_iovlen = 1;
+                msg.msg_iovlen = 1 as _;
                 msg.msg_control = cmsg_buf.as_mut_ptr().cast::<libc::c_void>();
                 msg.msg_controllen = cmsg_buf.len() as _;
 
