@@ -742,7 +742,6 @@ pub struct RealityTlsStream<S> {
     read_wire: Vec<u8>,
     write_wire: Vec<u8>,
     write_pos: usize,
-    pending_app_bytes: usize,
     shutdown_sent: bool,
     eof: bool,
 }
@@ -753,9 +752,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for RealityTlsStream<S> {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        if self.write_pos < self.write_wire.len() {
-            let _ = self.flush_pending(cx);
-        }
         if !self.read_plain.is_empty() {
             let take = buf.remaining().min(self.read_plain.len());
             let (h, t) = self.read_plain.as_slices();
@@ -891,18 +887,8 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for RealityTlsStream<S> {
             match self.flush_pending(cx) {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                Poll::Ready(Ok(())) => {
-                    if self.pending_app_bytes > 0 {
-                        let done = self.pending_app_bytes;
-                        self.pending_app_bytes = 0;
-                        return Poll::Ready(Ok(done));
-                    }
-                }
+                Poll::Ready(Ok(())) => {}
             }
-        } else if self.pending_app_bytes > 0 {
-            let done = self.pending_app_bytes;
-            self.pending_app_bytes = 0;
-            return Poll::Ready(Ok(done));
         }
         if buf.is_empty() {
             return Poll::Ready(Ok(0));
@@ -923,11 +909,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for RealityTlsStream<S> {
         self.write_wire = rec;
         self.write_pos = 0;
         match self.flush_pending(cx) {
-            Poll::Pending => {
-                self.pending_app_bytes = take;
-                Poll::Pending
-            }
-            Poll::Ready(Ok(())) => Poll::Ready(Ok(take)),
+            Poll::Pending | Poll::Ready(Ok(())) => Poll::Ready(Ok(take)),
             Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
         }
     }
@@ -1267,7 +1249,6 @@ where
             read_wire: Vec::new(),
             write_wire: Vec::new(),
             write_pos: 0,
-            pending_app_bytes: 0,
             shutdown_sent: false,
             eof: false,
         })

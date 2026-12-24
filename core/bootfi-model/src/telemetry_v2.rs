@@ -55,6 +55,7 @@ pub enum TelemetryRootCauseV2 {
     None,
     TspuSniRst,
     TspuSniDrop,
+    #[serde(rename = "tspu_midstream_16k")]
     TspuMidstream16k,
     TspuQuicDrop,
     TspuHttpBlock,
@@ -68,6 +69,7 @@ pub enum TelemetryRootCauseV2 {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct TelemetryNetContext {
     pub transport: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -82,6 +84,7 @@ pub struct TelemetryNetContext {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct TelemetryTargetContext {
     pub service_class: String,
     pub protocol: String,
@@ -94,6 +97,7 @@ pub struct TelemetryTargetContext {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct TelemetryActionContext {
     pub method: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -105,6 +109,7 @@ pub struct TelemetryActionContext {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct TelemetryOutcome {
     pub ok: bool,
     pub status: String,
@@ -120,6 +125,7 @@ pub struct TelemetryOutcome {
 }
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct TelemetryMetrics {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dns_ms: Option<u32>,
@@ -147,6 +153,7 @@ pub struct TelemetryMetrics {
 }
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct TelemetryDiag {
     pub diff_outcome: TelemetryDiffOutcome,
     pub root_cause: TelemetryRootCauseV2,
@@ -157,6 +164,7 @@ pub struct TelemetryDiag {
 }
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct TelemetryEventV2 {
     pub ts_bucket_s: u64,
     pub probe_seq: u32,
@@ -186,14 +194,18 @@ pub const fn quantize_ts_bucket_s(unix_seconds: u64) -> u64 {
     (unix_seconds / TS_BUCKET_SECONDS) * TS_BUCKET_SECONDS
 }
 
-/// Computes `fail_after_send_ms / max(syn_rtt_ms, 1)` used to identify on-path TSPU RST injection.
+/// Computes `fail_after_send_ms / syn_rtt_ms` used to identify on-path TSPU RST injection.
+/// Returns `None` if `syn_rtt_ms` is absent or `0` to avoid false-positive `0.0` ratios.
 pub fn compute_rst_latency_ratio(
     syn_rtt_ms: Option<u32>,
     fail_after_send_ms: Option<u32>,
 ) -> Option<f32> {
     let syn = syn_rtt_ms?;
+    if syn == 0 {
+        return None;
+    }
     let fail = fail_after_send_ms?;
-    Some((fail as f32) / (syn.max(1) as f32))
+    Some((fail as f32) / (syn as f32))
 }
 
 /// Resolves `TelemetryRootCauseV2` and its provenance (`TelemetryLabelSource`, confidence)
@@ -217,8 +229,16 @@ pub fn classify_root_cause_v2(
         );
     }
 
+    if !direct_failed {
+        return (
+            TelemetryRootCauseV2::None,
+            TelemetryLabelSource::Heuristic,
+            0.90,
+        );
+    }
+
     // Counterfactual gold label: direct failed, Strategy IR passed L7 on the same tuple.
-    if direct_failed && desync_succeeded_same_tuple {
+    if desync_succeeded_same_tuple {
         let rc = if is_quic {
             TelemetryRootCauseV2::TspuQuicDrop
         } else if bytes_recv.is_some_and(|b| (15_000..=20_000).contains(&b)) {
@@ -270,7 +290,9 @@ pub fn classify_root_cause_v2(
         TelemetryDiffOutcome::None => {}
     }
 
-    if fail_kind == Some("conn_reset") && rst_latency_ratio.is_some_and(|r| r < 0.65) {
+    if fail_kind == Some("conn_reset")
+        && rst_latency_ratio.is_some_and(|r| r.is_finite() && (0.0..0.65).contains(&r))
+    {
         return (
             TelemetryRootCauseV2::TspuSniRst,
             TelemetryLabelSource::SignatureRstRatio,
@@ -286,11 +308,11 @@ pub fn classify_root_cause_v2(
         );
     }
 
-    if !direct_failed {
+    if is_quic {
         return (
-            TelemetryRootCauseV2::None,
+            TelemetryRootCauseV2::TspuQuicDrop,
             TelemetryLabelSource::Heuristic,
-            0.90,
+            0.78,
         );
     }
 
@@ -326,5 +348,75 @@ mod tests {
         assert_eq!(rc, TelemetryRootCauseV2::TspuSniRst);
         assert_eq!(src, TelemetryLabelSource::DesyncCounterfactual);
         assert!(conf > 0.9);
+    }
+
+    #[test]
+    fn healthy_direct_and_invalid_ratios_never_misclassify() {
+        let (rc, _src, _conf) = classify_root_cause_v2(
+            false,
+            false,
+            false,
+            TelemetryDiffOutcome::DomesticOkForeignBlocked,
+            Some(0.1),
+            Some("conn_reset"),
+            Some(16_384),
+            false,
+        );
+        assert_eq!(rc, TelemetryRootCauseV2::None);
+        assert_eq!(compute_rst_latency_ratio(Some(0), Some(0)), None);
+
+        let (rc_nan, _, _) = classify_root_cause_v2(
+            false,
+            true,
+            false,
+            TelemetryDiffOutcome::None,
+            Some(f32::NAN),
+            Some("conn_reset"),
+            None,
+            false,
+        );
+        assert_eq!(rc_nan, TelemetryRootCauseV2::Inconclusive);
+
+        let (rc_neg, _, _) = classify_root_cause_v2(
+            false,
+            true,
+            false,
+            TelemetryDiffOutcome::None,
+            Some(-1.0),
+            Some("conn_reset"),
+            None,
+            false,
+        );
+        assert_eq!(rc_neg, TelemetryRootCauseV2::Inconclusive);
+
+        let (rc_quic, _, _) = classify_root_cause_v2(
+            false,
+            true,
+            false,
+            TelemetryDiffOutcome::None,
+            None,
+            Some("timeout"),
+            None,
+            true,
+        );
+        assert_eq!(rc_quic, TelemetryRootCauseV2::TspuQuicDrop);
+
+        let mid_json = serde_json::to_string(&TelemetryRootCauseV2::TspuMidstream16k);
+        assert_eq!(mid_json.ok().as_deref(), Some("\"tspu_midstream_16k\""));
+    }
+
+    #[test]
+    fn deserializes_minimal_android_v2_event() {
+        let raw = r#"{
+            "ts_bucket_s": 1766400300,
+            "episode_id": "ep_1",
+            "net": { "transport": "wifi", "metered": false },
+            "target": { "service_class": "media", "protocol": "tls13", "port_class": "https_443" },
+            "action": { "method": "local_ir", "strategy_ir": "v1:1000" },
+            "outcome": { "ok": true, "status": "ok_direct", "dns_hijacked": false },
+            "diag": { "root_cause": "none", "label_source": "heuristic", "label_confidence": 0.9 }
+        }"#;
+        let parsed: Result<TelemetryEventV2, _> = serde_json::from_str(raw);
+        assert!(parsed.is_ok(), "unexpected error: {:?}", parsed.err());
     }
 }

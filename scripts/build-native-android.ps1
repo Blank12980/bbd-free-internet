@@ -42,6 +42,8 @@ $TargetMap = @{
 $ProfileDir = if ($DebugBuild) { "debug" } else { "release" }
 $JniLibsBase = Join-Path $RepoRoot "android\app\src\main\jniLibs"
 
+Push-Location $RepoRoot
+try {
 foreach ($Abi in $Abis) {
     $Info = $TargetMap[$Abi]
     if (-not $Info) {
@@ -57,7 +59,8 @@ foreach ($Abi in $Abis) {
     Set-Item -Path "Env:CARGO_TARGET_${EnvKey}_LINKER" -Value $Cc
     Set-Item -Path "Env:CARGO_TARGET_${EnvKey}_AR" -Value $ArBin
 
-    $CargoArgs = @("build", "-p", "bootfi-jni", "--target", $Triple)
+    $ManifestPath = Join-Path $RepoRoot "Cargo.toml"
+    $CargoArgs = @("build", "--manifest-path", $ManifestPath, "-p", "bootfi-jni", "--target", $Triple)
     if (-not $DebugBuild) {
         $CargoArgs += "--release"
     }
@@ -78,13 +81,28 @@ foreach ($Abi in $Abis) {
     Copy-Item -Force $BuiltSo $DestSo
 
     if ($Info.Check16K -and (Test-Path $ReadElf)) {
-        $LoadLines = & $ReadElf -l $DestSo | Select-String "LOAD"
-        $BadAlign = $LoadLines | Where-Object { $_.Line -notmatch "0x4000\s*$" }
-        if ($BadAlign) {
-            throw "16 KB ELF alignment check FAILED for $DestSo`:`n$($LoadLines -join "`n")"
+        $ReadElfOut = & $ReadElf -l $DestSo
+        if ($LASTEXITCODE -ne 0) {
+            throw "llvm-readelf failed for $DestSo (exit code $LASTEXITCODE)"
         }
-        Write-Host "Verified 16 KB ELF LOAD alignment (0x4000) for $Abi"
+        $LoadLines = @($ReadElfOut | Select-String "^\s*LOAD\s+")
+        if ($LoadLines.Count -eq 0) {
+            throw "16 KB ELF alignment check FAILED for $DestSo`: no LOAD segments found"
+        }
+        foreach ($Match in $LoadLines) {
+            if ($Match.Line -notmatch "0x([0-9a-fA-F]+)\s*$") {
+                throw "16 KB ELF alignment check FAILED for $DestSo`: could not parse alignment from '$($Match.Line)'"
+            }
+            $Align = [Convert]::ToUInt64($Matches[1], 16)
+            if (($Align -lt 0x4000) -or (($Align % 0x4000) -ne 0)) {
+                throw "16 KB ELF alignment check FAILED for $DestSo`: alignment 0x$($Align.ToString('x')) is not a non-zero multiple of 0x4000`n$($LoadLines -join "`n")"
+            }
+        }
+        Write-Host "Verified 16 KB ELF LOAD alignment (>= 0x4000, multiple of 0x4000) for $Abi"
     }
+}
+} finally {
+    Pop-Location
 }
 
 Write-Host "All Android native libraries built and verified."

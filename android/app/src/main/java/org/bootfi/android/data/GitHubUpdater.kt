@@ -41,6 +41,17 @@ data class SemVer(
     }
 
     companion object {
+        fun stripChannelSuffix(raw: String): String {
+            val base = raw.trim().substringBefore('+')
+            return if (base.endsWith("-research", ignoreCase = true)) {
+                base.dropLast("-research".length)
+            } else {
+                base
+            }
+        }
+
+        fun parseForUpdateComparison(raw: String): SemVer? = parse(stripChannelSuffix(raw))
+
         fun parse(raw: String): SemVer? {
             val cleaned = raw.trim().removePrefix("v").removePrefix("V").substringBefore('+')
             if (cleaned.isEmpty()) return null
@@ -422,7 +433,7 @@ object GitHubUpdater {
         require(cleanRepo.count { it == '/' } == 1 && !cleanRepo.contains("..")) {
             "Invalid GitHub repository coordinate '$repo'"
         }
-        val currentSem = SemVer.parse(currentVersion)
+        val currentSem = SemVer.parseForUpdateComparison(currentVersion)
         val res = httpGetTextWithEtag(
             urlStr = "https://api.github.com/repos/$cleanRepo/releases/latest",
             maxBytes = UpdaterUrlPolicy.MAX_RELEASE_JSON_BYTES,
@@ -431,12 +442,12 @@ object GitHubUpdater {
             isCancelled = isCancelled,
         )
         if (res.notModified && cachedInfo != null) {
-            val cachedSem = SemVer.parse(cachedInfo.latestTag)
+            val cachedSem = SemVer.parseForUpdateComparison(cachedInfo.latestTag)
             val newer = currentSem != null && cachedSem != null && cachedSem > currentSem
             return@runCatching UpdateCheckResult.Success(cachedInfo.copy(isUpdateAvailable = newer))
         }
         val release = BootfiJson.decodeFromString<GitHubReleaseDto>(res.body)
-        val latestSem = SemVer.parse(release.tagName)
+        val latestSem = SemVer.parseForUpdateComparison(release.tagName)
         val newer = !release.draft && !release.prerelease &&
             currentSem != null && latestSem != null && latestSem > currentSem
 
@@ -831,16 +842,20 @@ object GitHubUpdater {
     ): GitHubAssetDto? {
         if (buildChannel.equals("research", ignoreCase = true)) {
             return assets.firstOrNull { it.name.endsWith("-research-release.apk", ignoreCase = true) }
-                ?: assets.firstOrNull { it.name.endsWith("-release.apk", ignoreCase = true) }
-                ?: assets.firstOrNull { it.name.endsWith(".apk", ignoreCase = true) }
+                ?: assets.firstOrNull {
+                    it.name.contains("-research-", ignoreCase = true) &&
+                        it.name.endsWith(".apk", ignoreCase = true)
+                }
         }
         return assets.firstOrNull { it.name.endsWith("-universal-release.apk", ignoreCase = true) }
             ?: assets.firstOrNull {
                 it.name.endsWith("-release.apk", ignoreCase = true) &&
                     !it.name.contains("-research-", ignoreCase = true)
             }
-            ?: assets.firstOrNull { it.name.endsWith("-release.apk", ignoreCase = true) }
-            ?: assets.firstOrNull { it.name.endsWith(".apk", ignoreCase = true) }
+            ?: assets.firstOrNull {
+                it.name.endsWith(".apk", ignoreCase = true) &&
+                    !it.name.contains("-research-", ignoreCase = true)
+            }
     }
 
     private fun httpGetText(

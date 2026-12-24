@@ -590,7 +590,7 @@ private fun CreateDomainProfileDialog(
             Button(
                 onClick = { onCreate(name, description, domainsCsv) },
                 enabled = name.isNotBlank(),
-                colors = ButtonDefaults.buttonColors(containerColor = colors.accentFg, contentColor = colors.onAccent),
+                colors = ButtonDefaults.buttonColors(containerColor = colors.accent, contentColor = colors.onAccent),
             ) {
                 Text(stringResource(R.string.action_save))
             }
@@ -762,16 +762,16 @@ private fun DomainProfileEditorSheet(
                                 }
                             }
                             IconButton(onClick = { onMoveRule(rule.id, -1) }, enabled = idx > 0) {
-                                Icon(Icons.Outlined.KeyboardArrowUp, contentDescription = null, tint = if (idx > 0) colors.fg else colors.fgMuted.copy(alpha = 0.4f))
+                                Icon(Icons.Outlined.KeyboardArrowUp, contentDescription = stringResource(R.string.profiles_move_up), tint = if (idx > 0) colors.fg else colors.fgMuted.copy(alpha = 0.4f))
                             }
                             IconButton(onClick = { onMoveRule(rule.id, +1) }, enabled = idx < profile.rules.lastIndex) {
-                                Icon(Icons.Outlined.KeyboardArrowDown, contentDescription = null, tint = if (idx < profile.rules.lastIndex) colors.fg else colors.fgMuted.copy(alpha = 0.4f))
+                                Icon(Icons.Outlined.KeyboardArrowDown, contentDescription = stringResource(R.string.profiles_move_down), tint = if (idx < profile.rules.lastIndex) colors.fg else colors.fgMuted.copy(alpha = 0.4f))
                             }
                             IconButton(onClick = { editingRule = rule }) {
-                                Icon(Icons.Outlined.Edit, contentDescription = null, tint = colors.accentFg)
+                                Icon(Icons.Outlined.Edit, contentDescription = stringResource(R.string.action_edit), tint = colors.accentFg)
                             }
                             IconButton(onClick = { onDeleteRule(rule.id) }) {
-                                Icon(Icons.Outlined.Delete, contentDescription = null, tint = colors.errFg)
+                                Icon(Icons.Outlined.Delete, contentDescription = stringResource(R.string.action_delete), tint = colors.errFg)
                             }
                         }
                     }
@@ -813,6 +813,9 @@ private fun DomainRuleEditDialog(
     }
     var selectedNodeId by remember {
         mutableStateOf((initial.action as? DomainRouteAction.Node)?.nodeId ?: externalNodes.firstOrNull()?.id.orEmpty())
+    }
+    val preservedCustomDns = initial.dnsPolicy.takeIf {
+        it != DomainDnsPolicy.Auto && it != DomainDnsPolicy.CleanDoh
     }
     var dnsChoice by remember {
         mutableStateOf(
@@ -869,7 +872,11 @@ private fun DomainRuleEditDialog(
                     QuietChip(if (preservedSmartDns != null) "SmartDNS" else "Auto", actionChoice == RuleActionChoice.AUTO) { actionChoice = RuleActionChoice.AUTO }
                     QuietChip(if (isRussian) "Прямой" else "Direct", actionChoice == RuleActionChoice.DIRECT) { actionChoice = RuleActionChoice.DIRECT }
                     QuietChip("Desync", actionChoice == RuleActionChoice.DPI_DESYNC) { actionChoice = RuleActionChoice.DPI_DESYNC }
-                    QuietChip(stringResource(R.string.profiles_action_node), actionChoice == RuleActionChoice.NODE) { actionChoice = RuleActionChoice.NODE }
+                    QuietChip(
+                        label = stringResource(R.string.profiles_action_node),
+                        selected = actionChoice == RuleActionChoice.NODE,
+                        enabled = externalNodes.isNotEmpty() || actionChoice == RuleActionChoice.NODE,
+                    ) { actionChoice = RuleActionChoice.NODE }
                     QuietChip(stringResource(R.string.profiles_action_block), actionChoice == RuleActionChoice.BLOCK) { actionChoice = RuleActionChoice.BLOCK }
                 }
                 if (actionChoice == RuleActionChoice.NODE && externalNodes.isNotEmpty()) {
@@ -892,9 +899,16 @@ private fun DomainRuleEditDialog(
                     style = MaterialTheme.typography.labelMedium,
                     color = colors.fgMuted,
                 )
+                val autoDnsLabel = when (preservedCustomDns) {
+                    is DomainDnsPolicy.CustomDoh -> "Custom DoH"
+                    is DomainDnsPolicy.CustomDot -> "Custom DoT"
+                    is DomainDnsPolicy.SmartDns -> "SmartDNS"
+                    DomainDnsPolicy.SystemTunnel -> "System"
+                    else -> "Auto"
+                }
                 QuietSegmentedRow(
                     items = listOf(
-                        RuleDnsChoice.AUTO to "Auto",
+                        RuleDnsChoice.AUTO to autoDnsLabel,
                         RuleDnsChoice.CLEAN_DOH to "Clean DoH",
                     ),
                     selected = dnsChoice,
@@ -935,7 +949,7 @@ private fun DomainRuleEditDialog(
                         RuleActionChoice.BLOCK -> DomainRouteAction.Block
                     }
                     val dnsPolicy = when (dnsChoice) {
-                        RuleDnsChoice.AUTO -> DomainDnsPolicy.Auto
+                        RuleDnsChoice.AUTO -> preservedCustomDns ?: DomainDnsPolicy.Auto
                         RuleDnsChoice.CLEAN_DOH -> DomainDnsPolicy.CleanDoh
                     }
                     val firstHost = domains.firstOrNull()?.removePrefix("*.")?.trim()
@@ -959,7 +973,7 @@ private fun DomainRuleEditDialog(
                         ),
                     )
                 },
-                colors = ButtonDefaults.buttonColors(containerColor = colors.accentFg, contentColor = colors.onAccent),
+                colors = ButtonDefaults.buttonColors(containerColor = colors.accent, contentColor = colors.onAccent),
             ) {
                 Text(stringResource(R.string.action_save))
             }

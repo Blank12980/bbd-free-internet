@@ -1120,7 +1120,7 @@ private fun LogSubSection(
                         showClearHistoryDialog = false
                         onClearQualityHistory()
                     },
-                    colors = ButtonDefaults.buttonColors(containerColor = colors.errFg, contentColor = colors.onAccent),
+                    colors = ButtonDefaults.buttonColors(containerColor = colors.errFg, contentColor = MaterialTheme.colorScheme.onError),
                 ) {
                     Text(stringResource(R.string.privacy_clear_confirm))
                 }
@@ -1257,7 +1257,7 @@ private fun NetworkSubSection(
                         onSetStrategyControlMode(StrategyControlMode.MANUAL)
                     },
                     shape = RoundedCornerShape(999.dp),
-                    colors = ButtonDefaults.buttonColors(containerColor = colors.errFg, contentColor = colors.bg),
+                    colors = ButtonDefaults.buttonColors(containerColor = colors.errFg, contentColor = MaterialTheme.colorScheme.onError),
                     modifier = Modifier.heightIn(min = 44.dp),
                 ) {
                     Text(stringResource(R.string.net_manual_warn_confirm))
@@ -1495,7 +1495,7 @@ private fun NetworkSubSection(
         color = colors.fgMuted,
     )
     OutlinedButton(
-        onClick = onOpenCfWorkerWizard,
+        onClick = onOpenTelegramCfWizard,
         shape = RoundedCornerShape(999.dp),
         border = BorderStroke(colors.borderWidth, colors.accentBorder),
         modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),

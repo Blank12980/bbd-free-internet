@@ -81,6 +81,10 @@ pub fn match_ip_in_profiles<'a>(
     profiles: &'a [DomainProfileConfig],
     ip: IpAddr,
 ) -> Option<DomainMatch<'a>> {
+    let ip = match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(ip, IpAddr::V4),
+        other => other,
+    };
     for (p_idx, prof) in profiles.iter().enumerate() {
         if !prof.enabled {
             continue;
@@ -126,7 +130,8 @@ fn is_policy_safe_domain_match(
     effective_rule: &AppRule,
     dm: &DomainMatch<'_>,
 ) -> bool {
-    let mandatory_local_only = effective_rule.kind == AppRuleKind::MandatoryNode
+    let mandatory_local_only = profile.kill_switch != KillSwitchMode::Strict
+        && effective_rule.kind == AppRuleKind::MandatoryNode
         && !effective_rule.allowed_nodes.is_empty()
         && effective_rule.allowed_nodes.iter().all(|nid| {
             profile
@@ -135,8 +140,7 @@ fn is_policy_safe_domain_match(
                 .any(|n| n.enabled && n.id == *nid && matches!(n.kind, NodeKind::LocalCompat(_)))
         });
     let needs_protected_tunnel = effective_rule.kind == AppRuleKind::MandatoryTunnel;
-    let needs_allowed_node = (effective_rule.kind == AppRuleKind::MandatoryNode
-        && !mandatory_local_only)
+    let needs_allowed_node = effective_rule.kind == AppRuleKind::MandatoryNode
         || (effective_rule.kind == AppRuleKind::MandatoryTunnel
             && !effective_rule.allowed_nodes.is_empty())
         || (effective_rule.kind == AppRuleKind::Auto
@@ -144,8 +148,8 @@ fn is_policy_safe_domain_match(
             && !effective_rule.allowed_nodes.is_empty());
     let forbids_direct = profile.kill_switch == KillSwitchMode::Strict
         || effective_rule.kind == AppRuleKind::MandatoryTunnel
-        || (effective_rule.kind == AppRuleKind::MandatoryNode && !mandatory_local_only)
-        || (!effective_rule.allow_direct && !mandatory_local_only);
+        || effective_rule.kind == AppRuleKind::MandatoryNode
+        || !effective_rule.allow_direct;
 
     if !forbids_direct && !needs_protected_tunnel && !needs_allowed_node {
         return true;
@@ -158,6 +162,8 @@ fn is_policy_safe_domain_match(
                 && (!needs_allowed_node || effective_rule.allowed_nodes.iter().any(|a| a == nid))
                 && if needs_protected_tunnel {
                     n.kind.is_protected_tunnel()
+                } else if mandatory_local_only {
+                    matches!(n.kind, NodeKind::LocalCompat(_)) || n.kind.is_external_node()
                 } else {
                     n.kind.is_external_node()
                 }
@@ -167,15 +173,20 @@ fn is_policy_safe_domain_match(
     match &dm.rule.action {
         DomainRouteAction::Block => true,
         DomainRouteAction::Node { node_id } => node_satisfies(node_id),
-        DomainRouteAction::Auto => dm.binding.is_some_and(|rb| {
-            matches!(
-                rb.method,
-                DomainStrategyMethod::UserProxy | DomainStrategyMethod::WssRelay
-            ) && rb.proxy_node_id.as_ref().is_some_and(node_satisfies)
+        DomainRouteAction::Auto => dm.binding.is_some_and(|rb| match rb.method {
+            DomainStrategyMethod::UserProxy | DomainStrategyMethod::WssRelay => {
+                rb.proxy_node_id.as_ref().is_some_and(node_satisfies)
+            }
+            DomainStrategyMethod::DpiDesync
+            | DomainStrategyMethod::SmartDns
+            | DomainStrategyMethod::SmartDnsWithDesync
+            | DomainStrategyMethod::TelegramWs => mandatory_local_only,
+            DomainStrategyMethod::Direct => false,
         }),
-        DomainRouteAction::Direct
-        | DomainRouteAction::DpiDesync { .. }
-        | DomainRouteAction::SmartDns { .. } => false,
+        DomainRouteAction::DpiDesync { .. } | DomainRouteAction::SmartDns { .. } => {
+            mandatory_local_only
+        }
+        DomainRouteAction::Direct => false,
     }
 }
 

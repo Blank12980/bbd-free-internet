@@ -8,6 +8,7 @@
 | Android-приложение | Kotlin `2.1.0`, Jetpack Compose (BOM `2024.10.01`), Material 3 | `org.bootfi.android`, `minSdk 29`, `targetSdk 35`, `compileSdk 35` |
 | Инструменты сборки | Cargo workspace, Gradle `8.13`, AGP `8.7.3`, NDK `27.2.12479018` | Требуется JDK 17/21 (`JAVA_HOME`) |
 | Целевые ABI | `arm64-v8a`, `x86_64`, `armeabi-v7a` | 64-битные цели линкуются с `-Wl,-z,max-page-size=16384` (страницы 16 KB) |
+| Product flavors | `standard` (`org.bootfi.android`, `DEFAULT_TELEMETRY_ENABLED = false`), `research` (`org.bootfi.android.research`, `DEFAULT_TELEMETRY_ENABLED = true`) | Два канала сборки для GitHub Releases / F-Droid и Research telemetry v2 |
 | Упаковка и FGS | `useLegacyPackaging = false`, `systemExempted` FGS | Прямая публикация (GitHub Releases / sideload / F-Droid), `dependenciesInfo` отключён |
 | Лицензия | `Apache-2.0` | Контроль через `deny.toml` (запрет GPL/LGPL/AGPL) |
 
@@ -74,16 +75,23 @@ powershell -ExecutionPolicy Bypass -File scripts\build-native-android.ps1
 Убедитесь, что `JAVA_HOME` указывает на JDK 17/21, а `ANDROID_HOME` — на Android SDK:
 
 ```powershell
-.\android\gradlew.bat -p android testDebugUnitTest lintDebug assembleDebug assembleRelease
-python scripts\audit-apk.py android\app\build\outputs\apk\debug\app-debug.apk
-python scripts\audit-apk.py --release android\app\build\outputs\apk\release\app-release.apk
+.\android\gradlew.bat -p android testStandardDebugUnitTest testResearchDebugUnitTest lintStandardDebug lintResearchDebug assembleStandardDebug assembleStandardRelease assembleResearchRelease
+python scripts\audit-apk.py android\app\build\outputs\apk\standard\debug\app-standard-debug.apk
+python scripts\audit-apk.py --release android\app\build\outputs\apk\standard\release\app-standard-release.apk
+python scripts\audit-apk.py --unsigned-release android\app\build\outputs\apk\standard\release\app-standard-release-unsigned.apk
 python scripts\check-repo-hygiene.py
+```
+
+### Cloudflare Worker телеметрии (v2)
+
+```powershell
+node --test workers\telemetry-ingest\test\ingest.test.mjs
 ```
 
 ### Инструментальные тесты на эмуляторе (API 37, 16 KB page-size)
 
 ```powershell
-.\android\gradlew.bat -p android connectedDebugAndroidTest
+.\android\gradlew.bat -p android connectedStandardDebugAndroidTest
 ```
 
 ### Выборочные проверки автоподбора
@@ -95,7 +103,7 @@ cargo test -p bootfi-transport quic_probe
 cargo test -p bootfi-transport masque
 cargo test -p bootfi-transport gateway
 cargo test -p bootfi-transport dns::bindings
-.\android\gradlew.bat -p android :app:testDebugUnitTest --tests "*AutoTune*" --tests "*mobileDesyncModes*"
+.\android\gradlew.bat -p android :app:testStandardDebugUnitTest --tests "*AutoTune*" --tests "*mobileDesyncModes*"
 ```
 
 В `connectedDebugAndroidTest` тест `AutoTuneControlsTest` проверяет адресный повтор, паузу, возобновление и ограничение сервера на главном экране. В набор также входит `AutoTuneNativeTest`. Тест передаёт запрос через JNI и отклоняет защиту сокетов до подключения, чтобы проверить сценарий недоступности сети без зависимости от внешних сервисов.

@@ -626,13 +626,39 @@ pub async fn resolve_dns_udp(
         IpAddr::V6(Ipv6Addr::UNSPECIFIED)
     };
     let sock = bind_udp_protected(SocketAddr::new(bind_ip, 0), protector)?;
-    sock.send_to(query, server).await?;
+    sock.connect(server).await?;
+    sock.send(query).await?;
+    let expected_id = if query.len() >= 2 {
+        Some([query[0], query[1]])
+    } else {
+        None
+    };
+    let deadline = tokio::time::Instant::now() + timeout;
     let mut buf = vec![0u8; 4096];
-    let (n, _) = tokio::time::timeout(timeout, sock.recv_from(&mut buf))
-        .await
-        .map_err(|_| TransportError::Timeout("UDP DNS query timed out".to_string()))??;
-    buf.truncate(n);
-    Ok(buf)
+    loop {
+        let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if rem.is_zero() {
+            return Err(TransportError::Timeout(
+                "UDP DNS query timed out".to_string(),
+            ));
+        }
+        let n = tokio::time::timeout(rem, sock.recv(&mut buf))
+            .await
+            .map_err(|_| TransportError::Timeout("UDP DNS query timed out".to_string()))??;
+        if n < 12 {
+            continue;
+        }
+        if (buf[2] & 0x80) == 0 {
+            continue;
+        }
+        if let Some(id) = expected_id {
+            if buf[0..2] != id {
+                continue;
+            }
+        }
+        buf.truncate(n);
+        return Ok(buf);
+    }
 }
 
 /// Resolves a length-prefixed RFC 1035 TCP DNS query over any connected stream.
@@ -644,14 +670,22 @@ pub async fn resolve_dns_tcp_over_stream<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
+    if query.len() > usize::from(u16::MAX) {
+        return Err(TransportError::InvalidConfig(
+            "TCP/DoT DNS query exceeds 65535 bytes".to_string(),
+        ));
+    }
     let len_prefix = (query.len() as u16).to_be_bytes();
     let mut framed = Vec::with_capacity(2 + query.len());
     framed.extend_from_slice(&len_prefix);
     framed.extend_from_slice(query);
 
-    tokio::time::timeout(timeout, stream.write_all(&framed))
-        .await
-        .map_err(|_| TransportError::Timeout("TCP/DoT DNS write timed out".to_string()))??;
+    tokio::time::timeout(timeout, async {
+        stream.write_all(&framed).await?;
+        stream.flush().await
+    })
+    .await
+    .map_err(|_| TransportError::Timeout("TCP/DoT DNS write timed out".to_string()))??;
 
     let mut resp_len_b = [0u8; 2];
     tokio::time::timeout(timeout, stream.read_exact(&mut resp_len_b))
@@ -760,7 +794,11 @@ where
             "DoH host_header or path contains invalid whitespace/control characters".to_string(),
         ));
     }
-    let sni = host_header.split(':').next().unwrap_or(host_header);
+    let sni = if let Some(rest) = host_header.strip_prefix('[') {
+        rest.split(']').next().unwrap_or(host_header)
+    } else {
+        host_header.split(':').next().unwrap_or(host_header)
+    };
     let mut tls = connect_tls_stream(stream, sni, tls_profile, timeout).await?;
 
     let req_head = format!(
@@ -771,9 +809,12 @@ where
     full.extend_from_slice(req_head.as_bytes());
     full.extend_from_slice(query);
 
-    tokio::time::timeout(timeout, tls.write_all(&full))
-        .await
-        .map_err(|_| TransportError::Timeout("DoH write timed out".to_string()))??;
+    tokio::time::timeout(timeout, async {
+        tls.write_all(&full).await?;
+        tls.flush().await
+    })
+    .await
+    .map_err(|_| TransportError::Timeout("DoH write timed out".to_string()))??;
 
     let mut raw = Vec::with_capacity(4096);
     tokio::time::timeout(

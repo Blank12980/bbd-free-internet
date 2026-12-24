@@ -591,6 +591,9 @@ pub fn candidate_gateway_ips_with_overrides(
     if let Some(custom_ip) = overrides
         .get(&dc_id)
         .and_then(|s| s.trim().parse::<IpAddr>().ok())
+        .filter(|ip| {
+            !bootfi_model::is_private_or_lan_ip(*ip) || crate::wss_relay::allow_test_loopback(*ip)
+        })
     {
         ips.push(custom_ip);
     }
@@ -1124,10 +1127,23 @@ where
          {extra_hdr}\r\n"
     );
 
-    tokio::time::timeout(timeout, stream.write_all(req.as_bytes()))
+    let deadline = tokio::time::Instant::now() + timeout;
+    let rem_write = deadline.saturating_duration_since(tokio::time::Instant::now());
+    if rem_write.is_zero() {
+        return Err(TransportError::Timeout(
+            "WS upgrade timed out before write".to_string(),
+        ));
+    }
+    tokio::time::timeout(rem_write, stream.write_all(req.as_bytes()))
         .await
         .map_err(|_| TransportError::Timeout("WS upgrade write timed out".to_string()))??;
-    tokio::time::timeout(timeout, stream.flush())
+    let rem_flush = deadline.saturating_duration_since(tokio::time::Instant::now());
+    if rem_flush.is_zero() {
+        return Err(TransportError::Timeout(
+            "WS upgrade timed out before flush".to_string(),
+        ));
+    }
+    tokio::time::timeout(rem_flush, stream.flush())
         .await
         .map_err(|_| TransportError::Timeout("WS upgrade flush timed out".to_string()))??;
 
@@ -1142,7 +1158,13 @@ where
                 "WS upgrade response header too large".to_string(),
             ));
         }
-        let n = tokio::time::timeout(timeout, stream.read(&mut tmp))
+        let rem_read = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if rem_read.is_zero() {
+            return Err(TransportError::Timeout(
+                "WS upgrade read timed out".to_string(),
+            ));
+        }
+        let n = tokio::time::timeout(rem_read, stream.read(&mut tmp))
             .await
             .map_err(|_| TransportError::Timeout("WS upgrade read timed out".to_string()))??;
         if n == 0 {
@@ -1333,7 +1355,7 @@ pub fn parse_mtproto_abridged_res_pq(
         return Ok(false);
     }
     let first = plain[0];
-    let (hdr, len) = if first == 0x7f {
+    let (hdr, len) = if (first & 0x7f) == 0x7f {
         if plain.len() < 4 {
             return Ok(false);
         }
@@ -1474,7 +1496,10 @@ pub async fn verify_mtproto_over_ws(
                 }
             }
             Ok(Ok(TelegramWsEvent::Ping(p))) => {
-                let _ = ws.send_pong(&p).await;
+                let rem_pong = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if !rem_pong.is_zero() {
+                    let _ = tokio::time::timeout(rem_pong, ws.send_pong(&p)).await;
+                }
             }
             Ok(Ok(TelegramWsEvent::Close(_))) | Ok(Ok(TelegramWsEvent::Eof)) => {
                 return Err(TransportError::Protocol(
@@ -1576,6 +1601,12 @@ fn try_pop_ws_event(
             ));
         }
 
+        if opcode >= 0x08 && (payload_len > 125 || !fin) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "WS control frame must be unfragmented and <= 125 bytes",
+            ));
+        }
         let mask_offset = hdr_len;
         if masked {
             hdr_len += 4;
@@ -1599,6 +1630,12 @@ fn try_pop_ws_event(
             0x09 => return Ok(Some(TelegramWsEvent::Ping(payload))),
             0x0a => continue,
             0x01 | 0x02 => {
+                if *expecting_cont {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "unexpected WS data frame while expecting continuation",
+                    ));
+                }
                 if frag_buf.len().saturating_add(payload.len()) > 8 * 1024 * 1024 {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
@@ -1625,6 +1662,12 @@ fn try_pop_ws_event(
                     return Ok(Some(TelegramWsEvent::Binary(std::mem::take(frag_buf))));
                 }
             }
+            0x00 => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "unsolicited WS continuation frame",
+                ));
+            }
             _ => continue,
         }
     }
@@ -1646,9 +1689,13 @@ where
         }
         let n = stream.read(&mut tmp).await?;
         if n == 0 {
-            if !frag_buf.is_empty() {
+            if *expecting_cont || !frag_buf.is_empty() {
                 *expecting_cont = false;
-                return Ok(TelegramWsEvent::Binary(std::mem::take(frag_buf)));
+                frag_buf.clear();
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "EOF inside fragmented WS message",
+                ));
             }
             return Ok(TelegramWsEvent::Eof);
         }
@@ -1732,8 +1779,14 @@ where
             }
             Ok(Ok(TelegramWsEvent::Ping(p))) => {
                 let pong = build_ws_frame(0x0a, &p);
-                let _ = stream.write_all(&pong).await;
-                let _ = stream.flush().await;
+                let rem_pong = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if !rem_pong.is_zero() {
+                    let _ = tokio::time::timeout(rem_pong, async {
+                        stream.write_all(&pong).await?;
+                        stream.flush().await
+                    })
+                    .await;
+                }
             }
             Ok(Ok(TelegramWsEvent::Close(_))) | Ok(Ok(TelegramWsEvent::Eof)) => {
                 return Err(TransportError::Protocol(
@@ -3430,13 +3483,16 @@ impl TelegramWsStream {
         let mut relay_ips = Vec::with_capacity(8);
         if let Some((pref_ip, _)) = preferred {
             if !bootfi_model::is_private_or_lan_ip(pref_ip)
-                || relay.host.parse::<IpAddr>().ok() == Some(pref_ip)
+                || crate::wss_relay::allow_test_loopback(pref_ip)
             {
                 relay_ips.push(pref_ip);
             }
         }
         if let Ok(ip) = relay.host.parse::<IpAddr>() {
-            if !relay_ips.contains(&ip) {
+            if (!bootfi_model::is_private_or_lan_ip(ip)
+                || crate::wss_relay::allow_test_loopback(ip))
+                && !relay_ips.contains(&ip)
+            {
                 relay_ips.push(ip);
             }
         } else {
@@ -3459,7 +3515,9 @@ impl TelegramWsStream {
                 .await
                 {
                     for sa in addrs {
-                        if !relay_ips.contains(&sa.ip()) {
+                        if !bootfi_model::is_private_or_lan_ip(sa.ip())
+                            && !relay_ips.contains(&sa.ip())
+                        {
                             relay_ips.push(sa.ip());
                         }
                     }

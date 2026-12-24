@@ -20,6 +20,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
 
       - uses: actions/setup-python@v5
         with:
@@ -84,14 +86,16 @@ jobs:
         id: keystore
         env:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
-          if [ -z "$ANDROID_KEYSTORE_BASE64" ]; then
-            echo "Missing ANDROID_KEYSTORE_BASE64 secret" >&2
+          if [ -z "$ANDROID_KEYSTORE_BASE64" ] || [ -z "$ANDROID_KEYSTORE_PASSWORD" ] || [ -z "$ANDROID_KEY_ALIAS" ] || [ -z "$ANDROID_KEY_PASSWORD" ]; then
+            echo "Missing one or more required signing secrets (ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS, ANDROID_KEY_PASSWORD)" >&2
             exit 1
           fi
           KS_FILE="$RUNNER_TEMP/bootfi-release.keystore"
-          printf '%s' "$ANDROID_KEYSTORE_BASE64" | tr -d '
- ' | base64 -d > "$KS_FILE"
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | tr -d '\r\n ' | base64 -d > "$KS_FILE"
           echo "path=$KS_FILE" >> "$GITHUB_OUTPUT"
 
       - name: Run Android tests, lint, and build signed standard & research APKs
@@ -103,14 +107,16 @@ jobs:
         run: |
           chmod +x android/gradlew
           ./android/gradlew -p android --max-workers=2 testStandardDebugUnitTest lintStandardDebug assembleStandardRelease
-          ./android/gradlew -p android --max-workers=2 testResearchDebugUnitTest assembleResearchRelease
+          ./android/gradlew -p android --max-workers=2 testResearchDebugUnitTest lintResearchDebug assembleResearchRelease
 
       - name: Audit Release APKs, verify signatures & compute SHA256SUMS
         id: pkg
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
         run: |
           TAG="${GITHUB_REF_NAME}"
-          if [ -n "${{ inputs.tag }}" ]; then
-            TAG="${{ inputs.tag }}"
+          if [ -n "$INPUT_TAG" ]; then
+            TAG="$INPUT_TAG"
           fi
           mkdir -p dist
           python scripts/extract-release-notes.py "$TAG" dist/RELEASE_NOTES.md

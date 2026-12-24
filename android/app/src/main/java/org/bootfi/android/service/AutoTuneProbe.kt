@@ -187,6 +187,23 @@ internal class AutoTuneResult private constructor(
         }
         if (outcome == ProbeOutcome.VERIFIED) {
             val prior = previous ?: return measured
+            val testedHostsSet = report.targets.map { it.host.lowercase() }.toSet()
+            val skippedHostsSet = profile.domainProfiles
+                .filter { it.enabled }
+                .flatMap { it.rules.filter { r -> r.enabled } }
+                .flatMap { it.probes.map { p -> p.host.lowercase() } }
+                .filter { it !in testedHostsSet }
+                .toSet()
+            val skippedServiceKeys = profile.domainProfiles
+                .filter { it.enabled }
+                .flatMap { dp ->
+                    dp.rules.filter { r ->
+                        r.enabled &&
+                            r.action !is org.bootfi.android.model.DomainRouteAction.Block &&
+                            r.probes.any { p -> p.host.lowercase() in skippedHostsSet }
+                    }.map { r -> "${dp.id}:${r.id}" }
+                }
+                .toSet()
             val testedServices = report.targets.filter { it.category != "reference" }
                 .groupBy { "${it.profileId}:${it.serviceId ?: it.category}" }
             val fullyPassedServices = testedServices.filter { (_, group) ->
@@ -207,7 +224,7 @@ internal class AutoTuneResult private constructor(
                 // Never overwrite a non-DIRECT service binding with DIRECT when another host wasn't cleanly verified.
                 if ('@' !in k && newB?.method == DomainStrategyMethod.DIRECT &&
                     oldB != null && oldB.method != DomainStrategyMethod.DIRECT &&
-                    k !in fullyPassedServices
+                    (k !in fullyPassedServices || k in skippedServiceKeys)
                 ) {
                     return@filterKeys false
                 }
@@ -241,13 +258,19 @@ internal class AutoTuneResult private constructor(
             .flatMap { it.probes.map { p -> p.host.lowercase() } }
             .filter { it !in testedHosts }
             .toSet()
+        val servicesWithSkippedHosts = profile.domainProfiles
+            .filter { it.enabled }
+            .flatMap { it.rules.filter { r -> r.enabled && r.action !is org.bootfi.android.model.DomainRouteAction.Block } }
+            .filter { r -> r.probes.any { p -> p.host.lowercase() in skippedHosts } }
+            .map { it.id }
+            .toSet()
         // A partial outage or ProbeLimits skip cannot invalidate a sibling's binding or a known-good reserve.
         val unresolved = report.targets.filter {
             it.category != "reference" &&
                 (it.status == ServiceCheckStatus.SERVICE_UNAVAILABLE || AutonomousStrategyPlanner.isBlockedStatus(it.status))
         }
         if (unresolved.isEmpty() && skippedServices.isEmpty() && skippedHosts.isEmpty()) return measured
-        val services = unresolved.map { it.serviceId ?: it.category }.toSet() + skippedServices
+        val services = unresolved.map { it.serviceId ?: it.category }.toSet() + skippedServices + servicesWithSkippedHosts
         val hosts = unresolved.map { it.host.lowercase() }.toSet() + skippedHosts
         val keep = previous.categoryModes.filterKeys { it in services || it in hosts }
         val priorBindings = previous.resolvedServiceStrategies.filterKeys { key ->

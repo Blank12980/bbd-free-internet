@@ -78,8 +78,23 @@ fn parse_ipv4(pkt: &[u8]) -> Option<ParsedIpPacket> {
     let proto_num = pkt[9];
     let src_ip = IpAddr::V4(Ipv4Addr::new(pkt[12], pkt[13], pkt[14], pkt[15]));
     let dst_ip = IpAddr::V4(Ipv4Addr::new(pkt[16], pkt[17], pkt[18], pkt[19]));
+    let frag_off = u16::from_be_bytes([pkt[6], pkt[7]]) & 0x1fff;
+    let mf_set = (pkt[6] & 0x20) != 0;
+    if frag_off != 0 {
+        return Some(ParsedIpPacket {
+            src_ip,
+            dst_ip,
+            proto: L4Proto::Other(proto_num),
+            src_port: 0,
+            dst_port: 0,
+            l4_offset: ihl,
+            payload_offset: ihl,
+            total_len,
+            tcp: None,
+        });
+    }
 
-    parse_l4(pkt, src_ip, dst_ip, proto_num, ihl, total_len)
+    parse_l4(pkt, src_ip, dst_ip, proto_num, ihl, total_len, mf_set)
 }
 
 fn parse_ipv6(pkt: &[u8]) -> Option<ParsedIpPacket> {
@@ -93,6 +108,7 @@ fn parse_ipv6(pkt: &[u8]) -> Option<ParsedIpPacket> {
     }
     let mut proto_num = pkt[6];
     let mut offset = 40usize;
+    let mut is_initial_fragment = false;
     // Skip common IPv6 extension headers (Hop-by-Hop=0, Routing=43, Fragment=44, DestOpts=60).
     for _ in 0..8 {
         match proto_num {
@@ -132,6 +148,9 @@ fn parse_ipv6(pkt: &[u8]) -> Option<ParsedIpPacket> {
                         tcp: None,
                     });
                 }
+                if (frag_off_flags & 0x0001) != 0 {
+                    is_initial_fragment = true;
+                }
             }
             _ => break,
         }
@@ -143,7 +162,15 @@ fn parse_ipv6(pkt: &[u8]) -> Option<ParsedIpPacket> {
     let src_ip = IpAddr::V6(Ipv6Addr::from(s));
     let dst_ip = IpAddr::V6(Ipv6Addr::from(d));
 
-    parse_l4(pkt, src_ip, dst_ip, proto_num, offset, total_len)
+    parse_l4(
+        pkt,
+        src_ip,
+        dst_ip,
+        proto_num,
+        offset,
+        total_len,
+        is_initial_fragment,
+    )
 }
 
 fn parse_l4(
@@ -153,6 +180,7 @@ fn parse_l4(
     proto_num: u8,
     l4_offset: usize,
     total_len: usize,
+    is_initial_fragment: bool,
 ) -> Option<ParsedIpPacket> {
     match proto_num {
         6 => {
@@ -204,6 +232,15 @@ fn parse_l4(
             }
             let src_port = u16::from_be_bytes([pkt[l4_offset], pkt[l4_offset + 1]]);
             let dst_port = u16::from_be_bytes([pkt[l4_offset + 2], pkt[l4_offset + 3]]);
+            let udp_len = u16::from_be_bytes([pkt[l4_offset + 4], pkt[l4_offset + 5]]) as usize;
+            if udp_len < 8 || (!is_initial_fragment && l4_offset + udp_len > total_len) {
+                return None;
+            }
+            let effective_total = if is_initial_fragment {
+                total_len
+            } else {
+                l4_offset + udp_len
+            };
             Some(ParsedIpPacket {
                 src_ip,
                 dst_ip,
@@ -212,7 +249,7 @@ fn parse_l4(
                 dst_port,
                 l4_offset,
                 payload_offset: l4_offset + 8,
-                total_len,
+                total_len: effective_total,
                 tcp: None,
             })
         }
@@ -564,6 +601,8 @@ pub fn rewrite_packet_ip(pkt: &mut [u8], new_src: Option<IpAddr>, new_dst: Optio
 
     match (eff_src, eff_dst) {
         (IpAddr::V4(s4), IpAddr::V4(d4)) if (pkt[0] >> 4) == 4 => {
+            let old_s = [pkt[12], pkt[13], pkt[14], pkt[15]];
+            let old_d = [pkt[16], pkt[17], pkt[18], pkt[19]];
             let ihl = ((pkt[0] & 0x0f) as usize) * 4;
             pkt[12..16].copy_from_slice(&s4.octets());
             pkt[16..20].copy_from_slice(&d4.octets());
@@ -571,51 +610,162 @@ pub fn rewrite_packet_ip(pkt: &mut [u8], new_src: Option<IpAddr>, new_dst: Optio
             let ip_csum = internet_checksum(&pkt[..ihl]);
             pkt[10..12].copy_from_slice(&ip_csum.to_be_bytes());
 
-            match parsed.proto {
-                L4Proto::Tcp if l4 + 20 <= total_len => {
-                    pkt[l4 + 16..l4 + 18].fill(0);
-                    let csum = pseudo_checksum_v4(s4.octets(), d4.octets(), 6, &pkt[l4..total_len]);
-                    pkt[l4 + 16..l4 + 18].copy_from_slice(&csum.to_be_bytes());
+            let frag_off = u16::from_be_bytes([pkt[6], pkt[7]]) & 0x1fff;
+            let mf_set = (pkt[6] & 0x20) != 0;
+            if frag_off == 0 && !mf_set {
+                match parsed.proto {
+                    L4Proto::Tcp if l4 + 20 <= total_len => {
+                        pkt[l4 + 16..l4 + 18].fill(0);
+                        let csum =
+                            pseudo_checksum_v4(s4.octets(), d4.octets(), 6, &pkt[l4..total_len]);
+                        pkt[l4 + 16..l4 + 18].copy_from_slice(&csum.to_be_bytes());
+                    }
+                    L4Proto::Udp if l4 + 8 <= total_len => {
+                        pkt[l4 + 6..l4 + 8].fill(0);
+                        let csum =
+                            pseudo_checksum_v4(s4.octets(), d4.octets(), 17, &pkt[l4..total_len]);
+                        let val = if csum == 0 { 0xffff } else { csum };
+                        pkt[l4 + 6..l4 + 8].copy_from_slice(&val.to_be_bytes());
+                    }
+                    _ => {}
                 }
-                L4Proto::Udp if l4 + 8 <= total_len => {
-                    pkt[l4 + 6..l4 + 8].fill(0);
-                    let csum =
-                        pseudo_checksum_v4(s4.octets(), d4.octets(), 17, &pkt[l4..total_len]);
-                    let val = if csum == 0 { 0xffff } else { csum };
-                    pkt[l4 + 6..l4 + 8].copy_from_slice(&val.to_be_bytes());
+            } else if frag_off == 0 && mf_set {
+                // RFC 1624 incremental checksum adjustment for initial IPv4 fragment.
+                match parsed.proto {
+                    L4Proto::Tcp if l4 + 20 <= total_len => {
+                        let c = u16::from_be_bytes([pkt[l4 + 16], pkt[l4 + 17]]);
+                        let next =
+                            rfc1624_update_addrs(c, &old_s, &s4.octets(), &old_d, &d4.octets());
+                        pkt[l4 + 16..l4 + 18].copy_from_slice(&next.to_be_bytes());
+                    }
+                    L4Proto::Udp if l4 + 8 <= total_len => {
+                        let c = u16::from_be_bytes([pkt[l4 + 6], pkt[l4 + 7]]);
+                        if c != 0 {
+                            let next =
+                                rfc1624_update_addrs(c, &old_s, &s4.octets(), &old_d, &d4.octets());
+                            let val = if next == 0 { 0xffff } else { next };
+                            pkt[l4 + 6..l4 + 8].copy_from_slice(&val.to_be_bytes());
+                        }
+                    }
+                    _ => {}
                 }
-                _ => {}
             }
             true
         }
         (IpAddr::V6(s6), IpAddr::V6(d6)) if (pkt[0] >> 4) == 6 => {
+            let mut old_s = [0u8; 16];
+            let mut old_d = [0u8; 16];
+            old_s.copy_from_slice(&pkt[8..24]);
+            old_d.copy_from_slice(&pkt[24..40]);
             pkt[8..24].copy_from_slice(&s6.octets());
             pkt[24..40].copy_from_slice(&d6.octets());
-            match parsed.proto {
-                L4Proto::Tcp if l4 + 20 <= total_len => {
-                    pkt[l4 + 16..l4 + 18].fill(0);
-                    let csum = pseudo_checksum_v6(s6.octets(), d6.octets(), 6, &pkt[l4..total_len]);
-                    pkt[l4 + 16..l4 + 18].copy_from_slice(&csum.to_be_bytes());
+            let mut is_ipv6_fragment = false;
+            let mut is_initial_v6_fragment = false;
+            {
+                let mut next_hdr = pkt[6];
+                let mut off = 40usize;
+                for _ in 0..8 {
+                    match next_hdr {
+                        0 | 43 | 60 => {
+                            if off + 8 > total_len {
+                                break;
+                            }
+                            next_hdr = pkt[off];
+                            let ext_len = (usize::from(pkt[off + 1]) + 1) * 8;
+                            off = off.saturating_add(ext_len);
+                        }
+                        44 => {
+                            if off + 4 <= total_len {
+                                let frag_off_flags =
+                                    u16::from_be_bytes([pkt[off + 2], pkt[off + 3]]);
+                                if (frag_off_flags & 0xfff8) != 0 || (frag_off_flags & 0x0001) != 0
+                                {
+                                    is_ipv6_fragment = true;
+                                    is_initial_v6_fragment = (frag_off_flags & 0xfff8) == 0
+                                        && (frag_off_flags & 0x0001) != 0;
+                                }
+                            }
+                            break;
+                        }
+                        _ => break,
+                    }
                 }
-                L4Proto::Udp if l4 + 8 <= total_len => {
-                    pkt[l4 + 6..l4 + 8].fill(0);
-                    let csum =
-                        pseudo_checksum_v6(s6.octets(), d6.octets(), 17, &pkt[l4..total_len]);
-                    let val = if csum == 0 { 0xffff } else { csum };
-                    pkt[l4 + 6..l4 + 8].copy_from_slice(&val.to_be_bytes());
+            }
+            if !is_ipv6_fragment {
+                match parsed.proto {
+                    L4Proto::Tcp if l4 + 20 <= total_len => {
+                        pkt[l4 + 16..l4 + 18].fill(0);
+                        let csum =
+                            pseudo_checksum_v6(s6.octets(), d6.octets(), 6, &pkt[l4..total_len]);
+                        pkt[l4 + 16..l4 + 18].copy_from_slice(&csum.to_be_bytes());
+                    }
+                    L4Proto::Udp if l4 + 8 <= total_len => {
+                        pkt[l4 + 6..l4 + 8].fill(0);
+                        let csum =
+                            pseudo_checksum_v6(s6.octets(), d6.octets(), 17, &pkt[l4..total_len]);
+                        let val = if csum == 0 { 0xffff } else { csum };
+                        pkt[l4 + 6..l4 + 8].copy_from_slice(&val.to_be_bytes());
+                    }
+                    L4Proto::Icmp if l4 + 4 <= total_len => {
+                        pkt[l4 + 2..l4 + 4].fill(0);
+                        let csum =
+                            pseudo_checksum_v6(s6.octets(), d6.octets(), 58, &pkt[l4..total_len]);
+                        pkt[l4 + 2..l4 + 4].copy_from_slice(&csum.to_be_bytes());
+                    }
+                    _ => {}
                 }
-                L4Proto::Icmp if l4 + 4 <= total_len => {
-                    pkt[l4 + 2..l4 + 4].fill(0);
-                    let csum =
-                        pseudo_checksum_v6(s6.octets(), d6.octets(), 58, &pkt[l4..total_len]);
-                    pkt[l4 + 2..l4 + 4].copy_from_slice(&csum.to_be_bytes());
+            } else if is_initial_v6_fragment {
+                match parsed.proto {
+                    L4Proto::Tcp if l4 + 20 <= total_len => {
+                        let c = u16::from_be_bytes([pkt[l4 + 16], pkt[l4 + 17]]);
+                        let next =
+                            rfc1624_update_addrs(c, &old_s, &s6.octets(), &old_d, &d6.octets());
+                        pkt[l4 + 16..l4 + 18].copy_from_slice(&next.to_be_bytes());
+                    }
+                    L4Proto::Udp if l4 + 8 <= total_len => {
+                        let c = u16::from_be_bytes([pkt[l4 + 6], pkt[l4 + 7]]);
+                        let next =
+                            rfc1624_update_addrs(c, &old_s, &s6.octets(), &old_d, &d6.octets());
+                        let val = if next == 0 { 0xffff } else { next };
+                        pkt[l4 + 6..l4 + 8].copy_from_slice(&val.to_be_bytes());
+                    }
+                    L4Proto::Icmp if l4 + 4 <= total_len => {
+                        let c = u16::from_be_bytes([pkt[l4 + 2], pkt[l4 + 3]]);
+                        let next =
+                            rfc1624_update_addrs(c, &old_s, &s6.octets(), &old_d, &d6.octets());
+                        pkt[l4 + 2..l4 + 4].copy_from_slice(&next.to_be_bytes());
+                    }
+                    _ => {}
                 }
-                _ => {}
             }
             true
         }
         _ => false,
     }
+}
+
+fn rfc1624_update_addrs(
+    old_csum: u16,
+    old_src: &[u8],
+    new_src: &[u8],
+    old_dst: &[u8],
+    new_dst: &[u8],
+) -> u16 {
+    // RFC 1624 Eq. 3: HC' = ~(~HC + ~m + m')
+    let mut sum = u32::from(!old_csum);
+    for (o, n) in old_src
+        .chunks_exact(2)
+        .zip(new_src.chunks_exact(2))
+        .chain(old_dst.chunks_exact(2).zip(new_dst.chunks_exact(2)))
+    {
+        let m = u16::from_be_bytes([o[0], o[1]]);
+        let m_prime = u16::from_be_bytes([n[0], n[1]]);
+        sum += u32::from(!m) + u32::from(m_prime);
+    }
+    while (sum >> 16) != 0 {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    !(sum as u16)
 }
 
 #[cfg(test)]
@@ -643,6 +793,33 @@ mod tests {
     }
 
     #[test]
+    fn ipv4_non_initial_fragment_does_not_parse_l4_or_corrupt_payload() {
+        let mut pkt = vec![0u8; 20 + 8];
+        pkt[0] = 0x45;
+        let total_len = pkt.len() as u16;
+        pkt[2..4].copy_from_slice(&total_len.to_be_bytes());
+        // Offset = 1 (8 bytes) -> 0x0001
+        pkt[6..8].copy_from_slice(&0x0001u16.to_be_bytes());
+        pkt[9] = 17; // UDP
+        pkt[12..16].copy_from_slice(&[10, 0, 0, 1]);
+        pkt[16..20].copy_from_slice(&[8, 8, 8, 8]);
+        let orig_payload = [0x11u8, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88];
+        pkt[20..28].copy_from_slice(&orig_payload);
+        let Some(parsed) = parse_ip_packet(&pkt) else {
+            panic!("parse failed");
+        };
+        assert_eq!(parsed.proto, L4Proto::Other(17));
+        assert_eq!(parsed.src_port, 0);
+        assert_eq!(parsed.dst_port, 0);
+        assert!(rewrite_packet_ip(
+            &mut pkt,
+            Some(IpAddr::V4(Ipv4Addr::new(10, 88, 0, 2))),
+            None
+        ));
+        assert_eq!(&pkt[20..28], &orig_payload);
+    }
+
+    #[test]
     fn icmpv4_ptb_quotes_full_ip_header_plus_8_bytes_with_options() {
         // IPv4 header with IHL=6 (24 bytes) + 8-byte UDP header = 32 bytes quoted.
         let mut pkt = vec![0u8; 24 + 8];
@@ -654,9 +831,140 @@ mod tests {
         pkt[16..20].copy_from_slice(&[203, 0, 113, 1]);
         pkt[24..26].copy_from_slice(&5555u16.to_be_bytes());
         pkt[26..28].copy_from_slice(&443u16.to_be_bytes());
+        pkt[28..30].copy_from_slice(&8u16.to_be_bytes());
         let Some(ptb) = build_icmp_ptb(&pkt, 1280) else {
             panic!("build_icmp_ptb returned None");
         };
         assert_eq!(ptb.len(), 20 + 8 + 32);
+    }
+
+    #[test]
+    fn iter2_udp_length_validation_and_ipv6_fragment_rewrite() {
+        // UDP length < 8 must be rejected.
+        let mut short_udp = vec![0u8; 20 + 8];
+        short_udp[0] = 0x45;
+        short_udp[2..4].copy_from_slice(&(28u16).to_be_bytes());
+        short_udp[9] = 17;
+        short_udp[12..16].copy_from_slice(&[10, 0, 0, 1]);
+        short_udp[16..20].copy_from_slice(&[8, 8, 8, 8]);
+        short_udp[24..26].copy_from_slice(&4u16.to_be_bytes());
+        assert!(parse_ip_packet(&short_udp).is_none());
+
+        // UDP length exceeding IP total length must be rejected.
+        let mut over_udp = short_udp.clone();
+        over_udp[24..26].copy_from_slice(&64u16.to_be_bytes());
+        assert!(parse_ip_packet(&over_udp).is_none());
+
+        // Trailing IPv4 padding after valid UDP length trims parsed total_len.
+        let mut padded_udp = vec![0u8; 20 + 12];
+        padded_udp[0] = 0x45;
+        padded_udp[2..4].copy_from_slice(&(32u16).to_be_bytes());
+        padded_udp[9] = 17;
+        padded_udp[12..16].copy_from_slice(&[10, 0, 0, 1]);
+        padded_udp[16..20].copy_from_slice(&[8, 8, 8, 8]);
+        padded_udp[20..22].copy_from_slice(&5555u16.to_be_bytes());
+        padded_udp[22..24].copy_from_slice(&53u16.to_be_bytes());
+        padded_udp[24..26].copy_from_slice(&8u16.to_be_bytes());
+        let Some(parsed) = parse_ip_packet(&padded_udp) else {
+            panic!("valid padded UDP should parse");
+        };
+        assert_eq!(parsed.total_len, 28);
+
+        // IPv6 non-initial fragment rewrite updates src IP without corrupting fragment bytes.
+        let mut v6 = vec![0u8; 40 + 8 + 8];
+        v6[0] = 0x60;
+        v6[4..6].copy_from_slice(&(16u16).to_be_bytes());
+        v6[6] = 44; // Fragment header
+        v6[8..24].copy_from_slice(&Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 1).octets());
+        v6[24..40]
+            .copy_from_slice(&Ipv6Addr::new(0x2001, 0x4860, 0x4860, 0, 0, 0, 0, 0x8888).octets());
+        v6[40] = 17; // UDP
+        v6[42..44].copy_from_slice(&0x0008u16.to_be_bytes()); // offset=1, MF=0
+        let payload = [0xaa, 0xbb, 0xcc, 0xdd, 0x11, 0x22, 0x33, 0x44];
+        v6[48..56].copy_from_slice(&payload);
+        assert!(rewrite_packet_ip(
+            &mut v6,
+            None,
+            Some(IpAddr::V6(Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 2)))
+        ));
+        assert_eq!(&v6[48..56], &payload);
+    }
+
+    #[test]
+    fn iter3_initial_udp_fragments_parse_and_update_checksum_rfc1624() {
+        // Build a full IPv4 UDP packet and split conceptually into an initial fragment with MF=1.
+        let full_v4 = build_ipv4_udp_packet(
+            SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, 2), 40000),
+            SocketAddrV4::new(Ipv4Addr::new(1, 1, 1, 1), 53),
+            &[0x11u8; 32],
+        );
+        let full_v4_csum = u16::from_be_bytes([full_v4[26], full_v4[27]]);
+        // Truncate payload to 16 bytes inside initial fragment (udp_len stays 40 > 24).
+        let mut frag_v4 = full_v4[..20 + 8 + 16].to_vec();
+        let frag_len = frag_v4.len() as u16;
+        frag_v4[2..4].copy_from_slice(&frag_len.to_be_bytes());
+        frag_v4[6..8].copy_from_slice(&0x2000u16.to_be_bytes()); // offset=0, MF=1
+        frag_v4[10..12].fill(0);
+        let ip_c = internet_checksum(&frag_v4[..20]);
+        frag_v4[10..12].copy_from_slice(&ip_c.to_be_bytes());
+        let Some(p4) = parse_ip_packet(&frag_v4) else {
+            panic!("initial IPv4 UDP fragment should parse");
+        };
+        assert_eq!(p4.proto, L4Proto::Udp);
+        assert_eq!(p4.total_len, frag_v4.len());
+
+        let new_src_v4 = Ipv4Addr::new(198, 18, 0, 99);
+        assert!(rewrite_packet_ip(
+            &mut frag_v4,
+            Some(IpAddr::V4(new_src_v4)),
+            None
+        ));
+        let expected_v4 = build_ipv4_udp_packet(
+            SocketAddrV4::new(new_src_v4, 40000),
+            SocketAddrV4::new(Ipv4Addr::new(1, 1, 1, 1), 53),
+            &[0x11u8; 32],
+        );
+        let expected_v4_csum = u16::from_be_bytes([expected_v4[26], expected_v4[27]]);
+        assert_ne!(full_v4_csum, expected_v4_csum);
+        assert_eq!(
+            u16::from_be_bytes([frag_v4[26], frag_v4[27]]),
+            expected_v4_csum
+        );
+
+        // Initial IPv6 UDP fragment with Fragment Header (offset=0, MF=1).
+        let old_s6 = Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 2);
+        let new_s6 = Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 99);
+        let d6 = Ipv6Addr::new(0x2606, 0x4700, 0x4700, 0, 0, 0, 0, 0x1111);
+        let full_v6 = build_ipv6_udp_packet(
+            SocketAddrV6::new(old_s6, 40000, 0, 0),
+            SocketAddrV6::new(d6, 53, 0, 0),
+            &[0x22u8; 32],
+        );
+        let mut frag_v6 = Vec::with_capacity(40 + 8 + 8 + 16);
+        frag_v6.extend_from_slice(&full_v6[..40]);
+        frag_v6[4..6].copy_from_slice(&(32u16).to_be_bytes());
+        frag_v6[6] = 44; // Fragment header
+        frag_v6.extend_from_slice(&[17, 0, 0x00, 0x01, 0, 0, 0, 1]); // NH=UDP, offset=0, MF=1
+        frag_v6.extend_from_slice(&full_v6[40..40 + 8 + 16]);
+        let Some(p6) = parse_ip_packet(&frag_v6) else {
+            panic!("initial IPv6 UDP fragment should parse");
+        };
+        assert_eq!(p6.proto, L4Proto::Udp);
+        assert_eq!(p6.total_len, frag_v6.len());
+
+        assert!(rewrite_packet_ip(
+            &mut frag_v6,
+            Some(IpAddr::V6(new_s6)),
+            None
+        ));
+        let expected_v6 = build_ipv6_udp_packet(
+            SocketAddrV6::new(new_s6, 40000, 0, 0),
+            SocketAddrV6::new(d6, 53, 0, 0),
+            &[0x22u8; 32],
+        );
+        assert_eq!(
+            u16::from_be_bytes([frag_v6[48 + 6], frag_v6[48 + 7]]),
+            u16::from_be_bytes([expected_v6[40 + 6], expected_v6[40 + 7]])
+        );
     }
 }

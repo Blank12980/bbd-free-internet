@@ -19,27 +19,32 @@ powershell -ExecutionPolicy Bypass -File scripts\build-native-android.ps1
 ### 2. Подпись релизных APK и секреты GitHub
 
 Ключи подписи **никогда не коммитятся в Git**.
-- Локально при сборке `assembleRelease` передаются `KEYSTORE_PATH`, `KEYSTORE_PASSWORD`, `KEY_ALIAS`, `KEY_PASSWORD` (через переменные окружения или Gradle properties).
+- Локально при сборке `assembleStandardRelease` / `assembleResearchRelease` передаются `KEYSTORE_PATH`, `KEYSTORE_PASSWORD`, `KEY_ALIAS`, `KEY_PASSWORD` (через переменные окружения или Gradle properties).
 - В GitHub Actions (`.github/workflows/release.yml`) используются секреты репозитория:
   - `ANDROID_KEYSTORE_BASE64`
   - `ANDROID_KEYSTORE_PASSWORD`
   - `ANDROID_KEY_ALIAS`
   - `ANDROID_KEY_PASSWORD`
+- Для автоматического деплоя воркера телеметрии (`.github/workflows/deploy-telemetry-worker.yml`) используются секреты:
+  - `CLOUDFLARE_API_TOKEN`
+  - `CLOUDFLARE_ACCOUNT_ID`
 
 ### 3. Обязательные предрелизные проверки
 
 1. `cargo fmt --all -- --check`
 2. `cargo clippy --workspace --all-targets -- -D warnings`
 3. `cargo test --workspace` и `cargo run -p bootfi-bench`
-4. `.\android\gradlew.bat -p android testDebugUnitTest lintDebug assembleDebug assembleRelease`
-5. `python scripts\audit-apk.py --release android\app\build\outputs\apk\release\app-release.apk` — проверяет все 3 ABI, несжатый `STORED` и 16 KB выравнивание ZIP/ELF сегментов `PT_LOAD` (`0x4000`), отсутствие `.debug_*` секций, отсутствие дублей и ключей/секретов в APK, а также наличие подписи (без жёсткого лимита размера APK).
-6. `apksigner verify --verbose android\app\build\outputs\apk\release\app-release.apk`
-7. `python scripts\check-repo-hygiene.py` — чистота индекса Git.
+4. `node --test workers\telemetry-ingest\test\ingest.test.mjs`
+5. `.\android\gradlew.bat -p android testStandardDebugUnitTest testResearchDebugUnitTest lintStandardDebug lintResearchDebug assembleStandardDebug assembleStandardRelease assembleResearchRelease`
+6. `python scripts\audit-apk.py --release android\app\build\outputs\apk\standard\release\app-standard-release.apk` (и `--unsigned-release` для неподписанной проверки в CI) — проверяет все 3 ABI, несжатый `STORED` и 16 KB выравнивание ZIP/ELF сегментов `PT_LOAD` (`0x4000`), отсутствие `.debug_*` секций, отсутствие дублей и ключей/секретов в APK, а также наличие подписи (без жёсткого лимита размера APK).
+7. `apksigner verify --verbose android\app\build\outputs\apk\standard\release\app-standard-release.apk`
+8. `python scripts\check-repo-hygiene.py` — чистота индекса Git.
 
 ## Автоматический выпуск релизов и обновления в приложении
 
 - Отправка тега формата `v*` (например, `git tag -a v0.1.0 -m "Release v0.1.0" && git push origin v0.1.0`) запускает [.github/workflows/release.yml](.github/workflows/release.yml), который собирает, подписывает, проверяет, извлекает release notes для `v<X.Y.Z>` из `CHANGELOG.md` (`scripts/extract-release-notes.py`) и публикует:
-  - `bootfi-<tag>-universal-release.apk`
+  - `bootfi-<tag>-universal-release.apk` (flavor `standard`, `DEFAULT_TELEMETRY_ENABLED = false`)
+  - `bootfi-<tag>-research-release.apk` (flavor `research`, `DEFAULT_TELEMETRY_ENABLED = true`)
   - `SHA256SUMS.txt`
 - Встроенный модуль [GitHubUpdater.kt](android/app/src/main/java/org/bootfi/android/data/GitHubUpdater.kt) обращается к GitHub Releases API репозитория `Blank12980/bbd-free-internet` строго по HTTPS с белым списком хостов GitHub (`<= 5` проверяемых редиректов, лимиты размера JSON/checksums/APK), поддерживает кооперативную отмену и явные состояния `UpdateStatus`, проверяет `SHA-256` по `SHA256SUMS.txt` и совместимость `packageName` / `versionCode >= installed` / SHA-256 подписи APK (`ApkSignatureComparator`) до передачи в системный установщик через `FileProvider`.
 - **Локальные согласия по умолчанию:** фоновая проверка релизов GitHub (`autoCheckUpdates = true`) и шифрованный резервный DoH (`DnsFallbackMode.BALANCED`) включены по умолчанию и управляются/отзываются независимо через `PrivacyCenterScreen` (`privacy_consents_v1`); фоновые DPI-пробы, внешний посредник CF Proxy, долгосрочная память сетей и анонимная телеметрия требуют отдельного opt-in.

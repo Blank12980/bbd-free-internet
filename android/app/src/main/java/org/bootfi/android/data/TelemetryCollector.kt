@@ -10,6 +10,7 @@ import java.net.HttpURLConnection
 import java.net.URI
 import java.net.URL
 import java.security.SecureRandom
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.zip.GZIPOutputStream
 
 @Serializable
@@ -171,9 +172,18 @@ object TelemetryEndpointValidator {
         val uri = runCatching { URI(trimmed) }.getOrNull() ?: return null
         if (!uri.scheme.equals("https", ignoreCase = true)) return null
         if (uri.userInfo != null) return null
+        if (uri.port == 0) return null
         val host = uri.host?.lowercase()?.trimEnd('.') ?: return null
-        if (host.isEmpty() || host == "localhost" || host.endsWith(".local") || ':' in host) return null
+        if (host.isEmpty() ||
+            '.' !in host ||
+            host == "localhost" ||
+            host.endsWith(".localhost") ||
+            host.endsWith(".local") ||
+            host.endsWith(".internal") ||
+            ':' in host
+        ) return null
         if (ipv4Regex.matches(host)) return null
+        if (host.split('.').all { lbl -> lbl.startsWith("0x") || lbl.all(Char::isDigit) }) return null
         val portPart = if (uri.port != -1 && uri.port != 443) ":${uri.port}" else ""
         val rawPath = uri.rawPath.orEmpty()
         val path = when {
@@ -232,6 +242,8 @@ class TelemetryCollector(
 ) {
     private val lock = Any()
     private val rng = SecureRandom()
+    private val uploadInFlight = AtomicBoolean(false)
+    private var clearGeneration: Long = 0L
 
     fun resolveEndpoint(consents: PrivacyConsentState): String? {
         val custom = TelemetryEndpointValidator.normalize(consents.telemetryEndpointUrl)
@@ -257,6 +269,7 @@ class TelemetryCollector(
     fun lastSentAtMs(): Long? = synchronized(lock) { loadState().lastSentAtMs.takeIf { it > 0L } }
 
     fun clear() = synchronized(lock) {
+        clearGeneration += 1L
         storage.putString(KEY_TELEMETRY_QUEUE_V1, "")
     }
 
@@ -273,13 +286,15 @@ class TelemetryCollector(
     ): Boolean {
         if (!consents.allowAnonymousTelemetry) return false
         val safeStrategy = strategy.filter { it.isLetterOrDigit() || it == '_' || it == '-' }.take(48).ifEmpty { "auto" }
+        val baseStrategy = safeStrategy.replace(Regex("_s\\d+_t\\d+$"), "")
         val safeClass = "dpi_${censorProfile.lowercase().filter { it in 'a'..'z' || it in '0'..'9' }.take(16).ifEmpty { "lab" }}"
         val netType = normalizeNetworkType(networkType)
         val bucketS = quantizeTsBucketS(nowMs)
+        val quantizedMs = bucketS * 1000L
         val episodeId = nextEpisodeId()
         val passed = passChancePct >= 50
         val event = TelemetryEventDto(
-            tsMs = nowMs,
+            tsMs = quantizedMs,
             tsBucketS = bucketS,
             probeSeq = 0,
             episodeId = episodeId,
@@ -295,7 +310,7 @@ class TelemetryCollector(
             bestDesync = safeStrategy,
             winningMethod = "dpi_lab",
             status = if (passed) "ok_with_desync" else "dpi_tls_block",
-            rootCause = "none",
+            rootCause = if (passed) "none" else "tspu_sni_drop",
             dnsMs = null,
             dnsHijacked = false,
             tcpOk = true,
@@ -308,19 +323,24 @@ class TelemetryCollector(
             bodyOk = passed,
             quicOk = null,
             quicRttMs = null,
-            ok = auc <= 0.65,
+            ok = passed,
             errorCode = null,
             net = TelemetryNetContextDto(transport = netType, metered = metered),
-            target = TelemetryTargetContextDto(serviceClass = safeClass, protocol = "tls", portClass = "https_443", port = 443),
+            target = TelemetryTargetContextDto(serviceClass = safeClass, protocol = "tls13", portClass = "https_443", port = 443),
             action = TelemetryActionContextDto(
                 method = "dpi_lab",
-                strategyIr = StrategyIrMapper.toCanonicalIr(safeStrategy),
-                legacyName = safeStrategy,
+                strategyIr = StrategyIrMapper.toCanonicalIr(baseStrategy),
+                legacyName = baseStrategy,
                 attemptIdx = 0,
                 isDirectBaseline = false,
             ),
-            outcome = TelemetryOutcomeDto(ok = auc <= 0.65, status = if (passed) "ok_with_desync" else "dpi_tls_block"),
-            diag = TelemetryDiagDto(rootCause = "none", labelSource = "simulator_ground_truth", labelConfidence = 1.0),
+            outcome = TelemetryOutcomeDto(ok = passed, status = if (passed) "ok_with_desync" else "dpi_tls_block"),
+            metrics = TelemetryMetricsDto(),
+            diag = TelemetryDiagDto(
+                rootCause = if (passed) "none" else "tspu_sni_drop",
+                labelSource = "simulator_ground_truth",
+                labelConfidence = 1.0,
+            ),
         )
         synchronized(lock) {
             val state = loadState()
@@ -379,16 +399,14 @@ class TelemetryCollector(
         }
         val endpoint = resolveEndpoint(consents)
             ?: return TelemetryFlushResult(accepted = false, reason = "endpoint_unconfigured")
-        val countBefore = bufferedCount()
-        if (countBefore == 0) {
+        if (bufferedCount() == 0) {
             return TelemetryFlushResult(accepted = false, endpointUsed = endpoint, reason = "empty_queue")
         }
-        val sent = flushIfDue(consents = consents, metered = metered, force = true, nowMs = nowMs)
-        return if (sent) {
-            val sentNow = (countBefore - bufferedCount()).coerceAtLeast(0)
-            TelemetryFlushResult(accepted = true, sentEvents = sentNow, endpointUsed = endpoint)
-        } else {
-            TelemetryFlushResult(accepted = false, endpointUsed = endpoint, reason = "upload_failed")
+        val sentNow = flushIfDueCount(consents = consents, metered = metered, force = true, nowMs = nowMs)
+        return when {
+            sentNow == -1 -> TelemetryFlushResult(accepted = false, endpointUsed = endpoint, reason = "in_flight")
+            sentNow > 0 -> TelemetryFlushResult(accepted = true, sentEvents = sentNow, endpointUsed = endpoint)
+            else -> TelemetryFlushResult(accepted = false, endpointUsed = endpoint, reason = "upload_failed")
         }
     }
 
@@ -423,58 +441,94 @@ class TelemetryCollector(
         metered: Boolean,
         force: Boolean = false,
         nowMs: Long = System.currentTimeMillis(),
-    ): Boolean {
+    ): Boolean = flushIfDueCount(consents, metered, force, nowMs) > 0
+
+    private fun flushIfDueCount(
+        consents: PrivacyConsentState,
+        metered: Boolean,
+        force: Boolean,
+        nowMs: Long,
+    ): Int {
         if (!consents.allowAnonymousTelemetry) {
             clear()
-            return false
+            return 0
         }
-        if (metered && !force) return false
-        val endpoint = resolveEndpoint(consents) ?: return false
+        if (metered && !force) return 0
+        val endpoint = resolveEndpoint(consents) ?: return 0
+        if (!uploadInFlight.compareAndSet(false, true)) return -1
 
-        val payloadBytes: ByteArray
-        val sentCount: Int
-        synchronized(lock) {
-            val state = loadState()
-            if (state.events.isEmpty()) return false
-            if (!force && state.lastFlushAttemptMs > 0L && (nowMs - state.lastFlushAttemptMs) < MIN_FLUSH_INTERVAL_MS) {
-                return false
-            }
-            val (salt, saltCreated) = ensureSalt(state, nowMs)
-            val batchEvents = state.events.take(MAX_EVENTS_PER_BATCH)
-            val payload = TelemetryBatchPayloadDto(
-                schemaVersion = 2,
-                irVersion = 1,
-                buildChannel = buildChannel,
-                appVersion = appVersion,
-                sessionSalt = salt,
-                events = batchEvents,
-            )
-            val gzipped = gzip(BootfiJson.encodeToString(payload).toByteArray(Charsets.UTF_8))
-            if (gzipped.size > MAX_BODY_BYTES) {
-                saveState(state.copy(events = state.events.takeLast(MAX_EVENTS_PER_BATCH / 2), lastFlushAttemptMs = nowMs))
-                return false
-            }
-            saveState(state.copy(sessionSalt = salt, sessionSaltCreatedAtMs = saltCreated, lastFlushAttemptMs = nowMs))
-            payloadBytes = gzipped
-            sentCount = batchEvents.size
-        }
-
-        val accepted = transport.postGzip(endpoint, payloadBytes, appVersion)
-        if (accepted) {
+        try {
+            val payloadBytes: ByteArray
+            val uploadedKeyCounts: Map<Pair<String, Int>, Int>
+            val sentCount: Int
+            val genBefore: Long
             synchronized(lock) {
                 val state = loadState()
-                val remaining = if (state.events.size <= sentCount) emptyList() else state.events.drop(sentCount)
-                saveState(
-                    state.copy(
-                        events = remaining,
-                        sentBatches = state.sentBatches + 1,
-                        totalSentEvents = state.totalSentEvents + sentCount,
-                        lastSentAtMs = nowMs,
-                    ),
+                if (state.events.isEmpty()) return 0
+                if (!force && state.lastFlushAttemptMs > 0L && (nowMs - state.lastFlushAttemptMs) < MIN_FLUSH_INTERVAL_MS) {
+                    return 0
+                }
+                val (salt, saltCreated) = ensureSalt(state, nowMs)
+                val batchEvents = state.events.take(MAX_EVENTS_PER_BATCH)
+                val payload = TelemetryBatchPayloadDto(
+                    schemaVersion = 2,
+                    irVersion = 1,
+                    buildChannel = buildChannel,
+                    appVersion = appVersion,
+                    sessionSalt = salt,
+                    events = batchEvents,
                 )
+                val gzipped = gzip(BootfiJson.encodeToString(payload).toByteArray(Charsets.UTF_8))
+                if (gzipped.size > MAX_BODY_BYTES) {
+                    saveState(state.copy(events = state.events.takeLast(MAX_EVENTS_PER_BATCH / 2), lastFlushAttemptMs = nowMs))
+                    return 0
+                }
+                saveState(state.copy(sessionSalt = salt, sessionSaltCreatedAtMs = saltCreated, lastFlushAttemptMs = nowMs))
+                payloadBytes = gzipped
+                val counts = mutableMapOf<Pair<String, Int>, Int>()
+                for (ev in batchEvents) {
+                    val key = ev.episodeId to ev.probeSeq
+                    counts[key] = (counts[key] ?: 0) + 1
+                }
+                uploadedKeyCounts = counts
+                sentCount = batchEvents.size
+                genBefore = clearGeneration
             }
+
+            val accepted = transport.postGzip(endpoint, payloadBytes, appVersion)
+            if (accepted) {
+                synchronized(lock) {
+                    if (clearGeneration != genBefore) {
+                        // User revoked/wiped telemetry while upload was in flight; do not resurrect counters.
+                        return 0
+                    }
+                    val state = loadState()
+                    val toRemove = uploadedKeyCounts.toMutableMap()
+                    val remaining = state.events.filter { ev ->
+                        val key = ev.episodeId to ev.probeSeq
+                        val left = toRemove[key] ?: 0
+                        if (left > 0) {
+                            toRemove[key] = left - 1
+                            false
+                        } else {
+                            true
+                        }
+                    }
+                    saveState(
+                        state.copy(
+                            events = remaining,
+                            sentBatches = state.sentBatches + 1,
+                            totalSentEvents = state.totalSentEvents + sentCount,
+                            lastSentAtMs = nowMs,
+                        ),
+                    )
+                }
+                return sentCount
+            }
+            return 0
+        } finally {
+            uploadInFlight.set(false)
         }
-        return accepted
     }
 
     private fun nextEpisodeId(): String {
@@ -514,7 +568,7 @@ class TelemetryCollector(
         const val TS_BUCKET_SECONDS = 900L
 
         fun quantizeTsBucketS(nowMs: Long): Long =
-            ((nowMs / 1000L) / TS_BUCKET_SECONDS) * TS_BUCKET_SECONDS
+            Math.floorDiv(Math.floorDiv(nowMs, 1000L), TS_BUCKET_SECONDS) * TS_BUCKET_SECONDS
 
         fun extractEvents(
             report: AvailabilityDiagReportDto,
@@ -526,6 +580,7 @@ class TelemetryCollector(
             val modeName = report.mode.name.lowercase()
             val netType = normalizeNetworkType(networkType)
             val bucketS = quantizeTsBucketS(nowMs)
+            val quantizedMs = bucketS * 1000L
             val epId = episodeId.ifEmpty { "ep_${bucketS}" }
             val out = mutableListOf<TelemetryEventDto>()
             var seq = 0
@@ -537,7 +592,7 @@ class TelemetryCollector(
                 val rawRootCause = t.rootCause.name.lowercase()
                 val winningMethodStr = t.winningMethod?.name?.lowercase()
                 val portClass = classifyPort(t.port)
-                val protocol = if (t.port == 80) "http" else "tls"
+                val protocol = classifyProtocol(t.port)
                 val httpStatusClass = t.httpStatus?.let { "${it / 100}xx" }
 
                 val directProbe = t.strategies.firstOrNull {
@@ -548,8 +603,17 @@ class TelemetryCollector(
                     val low = it.strategy.lowercase()
                     it.ok && low != "plain" && low != "direct" && low != "direct_noop"
                 }
-                val directFailKind = sanitizeErrorCode(directProbe?.error ?: t.detail)
-                val counterfactualTspu = directProbe != null && !directProbe.ok && desyncSucceeded
+                val directFailed = if (directProbe != null) {
+                    !directProbe.ok
+                } else {
+                    t.status != org.bootfi.android.model.ServiceCheckStatus.OK_DIRECT
+                }
+                val directFailKind = if (directFailed) {
+                    sanitizeErrorCode(directProbe?.error ?: t.detail)
+                } else {
+                    sanitizeErrorCode(directProbe?.error)
+                }
+                val counterfactualTspu = directFailed && desyncSucceeded
 
                 val netCtx = TelemetryNetContextDto(
                     transport = netType,
@@ -564,8 +628,13 @@ class TelemetryCollector(
                 )
 
                 if (t.strategies.isEmpty()) {
-                    val errCode = sanitizeErrorCode(t.detail)
-                    val ratio = computeRstRatio(t.tcpRttMs, t.tlsRttMs)
+                    val directOk = t.tcpOk && (t.tlsOk != false)
+                    val errCode = if (!directOk) sanitizeErrorCode(t.detail) else null
+                    val ratio = if (!t.tcpOk || t.tlsOk == false) {
+                        if (errCode == "conn_reset") computeRstRatio(t.tcpRttMs, t.tlsRttMs) else null
+                    } else {
+                        null
+                    }
                     val (resolvedRc, labelSrc, conf) = resolveRootCauseV2(
                         rawRootCause = rawRootCause,
                         dnsHijacked = t.dnsHijacked,
@@ -574,7 +643,7 @@ class TelemetryCollector(
                         rstLatencyRatio = ratio,
                     )
                     out += TelemetryEventDto(
-                        tsMs = nowMs,
+                        tsMs = quantizedMs,
                         tsBucketS = bucketS,
                         probeSeq = seq++,
                         episodeId = epId,
@@ -639,8 +708,12 @@ class TelemetryCollector(
                             safeStrat.equals("direct", ignoreCase = true) ||
                             safeStrat.equals("direct_noop", ignoreCase = true)
                         val errCode = sanitizeErrorCode(s.error)
-                        val failOrTtfb = s.tlsRttMs ?: t.tlsRttMs
-                        val ratio = computeRstRatio(t.tcpRttMs, failOrTtfb)
+                        val failOrTtfb = s.tlsRttMs
+                        val ratio = if (!s.ok && errCode == "conn_reset") {
+                            computeRstRatio(t.tcpRttMs, s.tlsRttMs)
+                        } else {
+                            null
+                        }
                         val (resolvedRc, labelSrc, conf) = resolveRootCauseV2(
                             rawRootCause = rawRootCause,
                             dnsHijacked = t.dnsHijacked,
@@ -649,7 +722,7 @@ class TelemetryCollector(
                             rstLatencyRatio = ratio,
                         )
                         out += TelemetryEventDto(
-                            tsMs = nowMs,
+                            tsMs = quantizedMs,
                             tsBucketS = bucketS,
                             probeSeq = seq++,
                             episodeId = epId,
@@ -682,7 +755,7 @@ class TelemetryCollector(
                             net = netCtx,
                             target = targetCtx,
                             action = TelemetryActionContextDto(
-                                method = if (isDirect) "direct" else "desync_ir",
+                                method = if (isDirect) "direct" else "local_ir",
                                 strategyIr = StrategyIrMapper.toCanonicalIr(safeStrat),
                                 legacyName = safeStrat,
                                 attemptIdx = idx,
@@ -736,7 +809,29 @@ class TelemetryCollector(
             if (failKind == "conn_reset" && rstLatencyRatio != null && rstLatencyRatio < 0.65) {
                 return Triple("tspu_sni_rst", "signature_rst_ratio", 0.84)
             }
-            return Triple(rawRootCause, "heuristic", 0.60)
+            val mapped = when (rawRootCause) {
+                "none" -> "none"
+                "path_dpi_tls" -> "tspu_sni_drop"
+                "path_dpi_16k_throttle" -> "tspu_midstream_16k"
+                "path_ip_blocked" -> "ip_blackhole"
+                "service_geo_blocked" -> "origin_geo_block"
+                "service_rate_limited" -> "origin_rate_limit"
+                "network_offline" -> "local_offline"
+                "dns_hijacked" -> "dns_poisoned"
+                "tspu_sni_rst", "tspu_sni_drop", "tspu_midstream_16k", "tspu_quic_drop",
+                "tspu_http_block", "ip_blackhole", "whitelist_foreign_drop", "dns_poisoned",
+                "origin_geo_block", "origin_rate_limit", "local_offline", "inconclusive",
+                -> rawRootCause
+                else -> "inconclusive"
+            }
+            return Triple(mapped, "heuristic", 0.60)
+        }
+
+        private fun classifyProtocol(port: Int): String = when (port) {
+            80 -> "http11"
+            5222 -> "wa_noise"
+            53, 853 -> "dns"
+            else -> "tls13"
         }
 
         private fun classifyPort(port: Int): String = when (port) {

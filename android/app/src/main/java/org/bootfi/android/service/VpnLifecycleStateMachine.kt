@@ -63,6 +63,7 @@ object VpnLifecycleStateMachine {
             )
         }
         if (current.runState == VpnRunState.RUNNING ||
+            current.runState == VpnRunState.DEGRADED_BLOCKING ||
             current.runState == VpnRunState.STARTING ||
             current.runState == VpnRunState.RECONFIGURING
         ) {

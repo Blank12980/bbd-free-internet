@@ -1021,4 +1021,6 @@
     <string name="v2_research_banner_off">Anonymous telemetry is disabled and the local buffer is wiped.</string>
     <string name="v2_research_disable_wipe">Disable &amp; wipe</string>
     <string name="v2_research_reenable">Re-enable</string>
+    <string name="action_show_secret">Show secret</string>
+    <string name="action_hide_secret">Hide secret</string>
 </resources>

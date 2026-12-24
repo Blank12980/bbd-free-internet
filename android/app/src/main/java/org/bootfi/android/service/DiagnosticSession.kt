@@ -37,7 +37,11 @@ internal class DiagnosticSession {
                 ?: return stopped("no_selected_targets")
             synchronized(ownership) { active = this }
             if (!current()) return stopped("cancelled")
-            val raw = NativeEngine.nativeRunDiagnosticsWithSecrets(BootfiJson.encodeToString(selected), secrets, callbacks)
+            val raw = try {
+                NativeEngine.nativeRunDiagnosticsWithSecrets(BootfiJson.encodeToString(selected), secrets, callbacks)
+            } finally {
+                synchronized(ownership) { active = null }
+            }
             val report = BootfiJson.decodeFromString<AvailabilityDiagReportDto>(raw)
             ProbeLimits.shared.observe(report, SystemClock.elapsedRealtime(), System.currentTimeMillis())
             return raw

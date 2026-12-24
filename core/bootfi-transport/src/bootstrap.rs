@@ -29,12 +29,7 @@ pub const DEFAULT_BOOTSTRAP_CASCADE: &[BootstrapChannel] = &[
     BootstrapChannel::UnifiedPushCache,
 ];
 
-/// Verifies a detached 64-byte Ed25519 signature (128 hex chars) over `payload` against a pinned
-/// 32-byte Ed25519 public key (64 hex chars) using `ring`.
-pub fn verify_ed25519_bootstrap(payload: &[u8], signature_hex: &str, pubkey_hex: &str) -> bool {
-    if payload.is_empty() || payload.len() > 65_536 {
-        return false;
-    }
+fn verify_ed25519_raw(payload: &[u8], signature_hex: &str, pubkey_hex: &str) -> bool {
     let sig_hex = signature_hex.trim();
     let pk_hex = pubkey_hex.trim();
     if sig_hex.len() != 128
@@ -55,6 +50,15 @@ pub fn verify_ed25519_bootstrap(payload: &[u8], signature_hex: &str, pubkey_hex:
         .is_ok()
 }
 
+/// Verifies a detached 64-byte Ed25519 signature (128 hex chars) over `payload` against a pinned
+/// 32-byte Ed25519 public key (64 hex chars) using `ring`.
+pub fn verify_ed25519_bootstrap(payload: &[u8], signature_hex: &str, pubkey_hex: &str) -> bool {
+    if payload.is_empty() || payload.len() > 65_536 {
+        return false;
+    }
+    verify_ed25519_raw(payload, signature_hex, pubkey_hex)
+}
+
 /// Envelope header parsed from domain-separated v2 signed bootstrap payloads.
 #[derive(Debug, Deserialize)]
 struct BootstrapEnvelopeV2 {
@@ -72,14 +76,18 @@ pub fn verify_ed25519_bootstrap_v2(
     now_ms: u64,
     last_seq: u64,
 ) -> Option<u64> {
-    if domain.is_empty() || payload.is_empty() || payload.len() > 65_536 {
+    if domain.is_empty()
+        || domain.as_bytes().contains(&0)
+        || payload.is_empty()
+        || payload.len() > 65_536
+    {
         return None;
     }
     let mut framed = Vec::with_capacity(domain.len() + 1 + payload.len());
     framed.extend_from_slice(domain.as_bytes());
     framed.push(0);
     framed.extend_from_slice(payload);
-    if !verify_ed25519_bootstrap(&framed, signature_hex, pubkey_hex) {
+    if !verify_ed25519_raw(&framed, signature_hex, pubkey_hex) {
         return None;
     }
     let env: BootstrapEnvelopeV2 = serde_json::from_slice(payload).ok()?;
@@ -149,5 +157,37 @@ mod tests {
         );
         let full = select_bootstrap_channels(true, true, true, Some(9050));
         assert_eq!(full.len(), 6);
+    }
+
+    #[test]
+    fn iter3_verify_ed25519_bootstrap_v2_64k_and_nul_domain_rejection() {
+        let Ok(kp) = Ed25519KeyPair::from_seed_unchecked(&[0x42u8; 32]) else {
+            panic!("keygen failed");
+        };
+        let pk_hex = hex::encode(kp.public_key().as_ref());
+        let domain = "bootfi.bootstrap.v2";
+        let prefix = br#"{"seq":7,"expires_at_ms":2000000,"pad":""#;
+        let suffix = br#""}"#;
+        let pad_len = 65_536 - prefix.len() - suffix.len();
+        let mut payload = Vec::with_capacity(65_536);
+        payload.extend_from_slice(prefix);
+        payload.resize(prefix.len() + pad_len, b'a');
+        payload.extend_from_slice(suffix);
+        assert_eq!(payload.len(), 65_536);
+
+        let mut framed = Vec::with_capacity(domain.len() + 1 + payload.len());
+        framed.extend_from_slice(domain.as_bytes());
+        framed.push(0);
+        framed.extend_from_slice(&payload);
+        let sig_hex = hex::encode(kp.sign(&framed).as_ref());
+
+        assert_eq!(
+            verify_ed25519_bootstrap_v2(domain, &payload, &sig_hex, &pk_hex, 1_000, 6),
+            Some(7)
+        );
+        assert_eq!(
+            verify_ed25519_bootstrap_v2("bad\0domain", &payload, &sig_hex, &pk_hex, 1_000, 6),
+            None
+        );
     }
 }

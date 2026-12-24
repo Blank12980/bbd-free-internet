@@ -618,7 +618,7 @@ private fun AppRuleSheetContent(
                         label = qp.name.lowercase(),
                         selected = quality == qp,
                         onClick = {
-                            val base = rule ?: AppRule()
+                            val base = rule ?: AppRule(allowDirect = defaultAllowDirect)
                             onSetRule(base.copy(quality = qp))
                         },
                     )
@@ -677,7 +677,7 @@ private fun AppRuleSheetContent(
                     onClick = {
                         val trimmed = customDoh.trim()
                         if (trimmed.startsWith("https://", ignoreCase = true)) {
-                            onSetDnsOverride(DnsConfig.DoH(url = trimmed))
+                            onSetDnsOverride(DnsConfig.DoH(url = "https://" + trimmed.substring(8)))
                         }
                     },
                     enabled = customDoh.trim().startsWith("https://", ignoreCase = true),

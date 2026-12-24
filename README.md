@@ -46,6 +46,7 @@ BootFI сопоставляет адреса IPv4 и IPv6 по результа�
 - **Rust:** `1.82+` с целями `aarch64-linux-android`, `x86_64-linux-android`, `armv7-linux-androideabi`, компонентами `rustfmt`, `clippy`.
 - **Android SDK и NDK:** платформа `android-35`, Build-Tools `35.0.0`, NDK `27.2.12479018`.
 - **JDK:** JDK 17 или JDK 21 (переменная `JAVA_HOME`).
+- **Node.js:** `20+` (опционально, для локального запуска тестов `workers/telemetry-ingest/`).
 - **Python:** `3.10+` для аудита APK и гигиены репозитория.
 
 ## Быстрый старт (разработка)
@@ -60,11 +61,11 @@ cargo run -p bootfi-bench
 # 2. Кросс-компиляция Rust JNI-ядра для arm64-v8a, x86_64, armeabi-v7a
 powershell -ExecutionPolicy Bypass -File scripts\build-native-android.ps1
 
-# 3. Unit-тесты Android, Lint и сборка APK
-.\android\gradlew.bat -p android testDebugUnitTest lintDebug assembleDebug assembleRelease
+# 3. Unit-тесты Android, Lint и сборка APK (flavors: standard / research)
+.\android\gradlew.bat -p android testStandardDebugUnitTest testResearchDebugUnitTest lintStandardDebug lintResearchDebug assembleStandardDebug assembleStandardRelease
 
 # 4. Аудит APK (ABI, 16 KB ELF/ZIP-выравнивание, без утечек секретов) и гигиена Git
-python scripts\audit-apk.py android\app\build\outputs\apk\debug\app-debug.apk
+python scripts\audit-apk.py android\app\build\outputs\apk\standard\debug\app-standard-debug.apk
 python scripts\check-repo-hygiene.py
 ```
 

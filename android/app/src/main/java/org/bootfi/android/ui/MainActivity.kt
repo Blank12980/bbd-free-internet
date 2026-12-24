@@ -442,6 +442,7 @@ fun BootfiAppRoot(
                     TextButton(
                         onClick = {
                             vm.dismissPendingProbeConsent()
+                            showManualAppsScreen = false
                             currentTab = BootfiTab.SYSTEM
                             systemDest = SystemDestination.PRIVACY
                         },
@@ -520,11 +521,13 @@ fun BootfiAppRoot(
             },
             onOpenDpiLab = {
                 notifSheetTab = null
+                showManualAppsScreen = false
                 currentTab = BootfiTab.SYSTEM
                 systemDest = SystemDestination.NET
             },
             onOpenUpdates = {
                 notifSheetTab = null
+                showManualAppsScreen = false
                 currentTab = BootfiTab.SYSTEM
                 systemDest = SystemDestination.UPDATES
             },
@@ -562,13 +565,16 @@ fun BootfiAppRoot(
             state = state,
             initialView = initView,
             initialCfKind = wizardInitialCfKind,
-            onSaveWssRelay = vm::saveWssRelayNode,
+            onSaveWssRelay = { existingId, name, url, authToken, clearToken, sniOverride, desyncMode, allowIpv6, backupUrls ->
+                vm.saveWssRelayNode(existingId, name, url, authToken, clearToken, sniOverride, desyncMode, allowIpv6, backupUrls, null)
+            },
             onSaveTelegramRelayUrl = vm::updateTelegramWsRelayUrl,
             onSaveTelemetryEndpointUrl = vm::setTelemetryEndpointUrl,
             onSaveNode = vm::addOrUpdateNode,
             onImportNodeText = vm::importNodeFromText,
             onOpenFileImport = {
                 wizardInitialView = null
+                showManualAppsScreen = false
                 runCatching {
                     nodeImportFileLauncher.launch(arrayOf("*/*"))
                 }.onFailure {
@@ -577,11 +583,13 @@ fun BootfiAppRoot(
             },
             onOpenFullEditor = {
                 wizardInitialView = null
+                showManualAppsScreen = false
                 currentTab = BootfiTab.CONNECTIONS
                 vm.openNodeEditor(null)
             },
             onRegisterWarp = {
                 wizardInitialView = null
+                showManualAppsScreen = false
                 currentTab = BootfiTab.CONNECTIONS
                 vm.openNodeEditor(null)
                 vm.pushToast(
@@ -609,6 +617,7 @@ fun BootfiAppRoot(
                 onDownloadOrInstall = vm::downloadAndInstallUpdate,
                 onCancelUpdate = vm::cancelUpdateOperation,
                 onOpenUpdates = {
+                    showManualAppsScreen = false
                     currentTab = BootfiTab.SYSTEM
                     systemDest = SystemDestination.UPDATES
                 },
@@ -1051,6 +1060,7 @@ fun BootfiAppRoot(
                                             if (state.dev.devModeEnabled && hasDevOverride) {
                                                 TextButton(
                                                     onClick = {
+                                                        showManualAppsScreen = false
                                                         currentTab = BootfiTab.SYSTEM
                                                         systemDest = SystemDestination.DEV
                                                     },
@@ -1166,9 +1176,9 @@ fun BootfiAppRoot(
                                                         .devTouchTargetBorder(state.dev.debugTouchTargets),
                                                 ) {
                                                     Icon(
-                                                        imageVector = if (currentTab == BootfiTab.SYSTEM) BootfiTab.SYSTEM.selectedIcon else BootfiTab.SYSTEM.icon,
+                                                        imageVector = if (currentTab == BootfiTab.SYSTEM && !showManualAppsScreen) BootfiTab.SYSTEM.selectedIcon else BootfiTab.SYSTEM.icon,
                                                         contentDescription = stringResource(R.string.tab_system),
-                                                        tint = if (currentTab == BootfiTab.SYSTEM) colors.accentFg else colors.fgMuted,
+                                                        tint = if (currentTab == BootfiTab.SYSTEM && !showManualAppsScreen) colors.accentFg else colors.fgMuted,
                                                         modifier = Modifier.size(20.dp),
                                                     )
                                                 }

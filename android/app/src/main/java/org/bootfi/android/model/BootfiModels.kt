@@ -681,10 +681,11 @@ sealed class NodeKind {
                 val parts = tag.split(Regex("\\s+"))
                 when (parts[0]) {
                     "b" -> {
-                        if (parts.size != 2 || !parts[1].startsWith("0x", ignoreCase = true)) {
+                        if (parts.size != 2) {
                             return "invalid <b> hex tag"
                         }
-                        val hex = parts[1].substring(2)
+                        val rawHex = parts[1]
+                        val hex = if (rawHex.startsWith("0x", ignoreCase = true)) rawHex.substring(2) else rawHex
                         if (hex.isEmpty() || hex.length % 2 != 0 || !hex.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }) {
                             return "invalid <b> hex payload"
                         }

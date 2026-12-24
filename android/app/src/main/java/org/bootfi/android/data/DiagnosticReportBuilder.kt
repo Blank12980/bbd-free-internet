@@ -119,7 +119,7 @@ object DiagnosticReportBuilder {
         }
 
         val rawEvents: List<EngineEventDto> = if (level != DiagnosticReportLevel.MINIMAL && sessionActive) {
-            if (diagSnap.recentEvents.isNotEmpty()) diagSnap.recentEvents else serviceSnapshot.recentEvents
+            if (diagSnap.recentEvents.isNotEmpty()) diagSnap.recentEvents.asReversed() else serviceSnapshot.recentEvents
         } else {
             emptyList()
         }
@@ -136,7 +136,7 @@ object DiagnosticReportBuilder {
         }
 
         var transitions: List<SanitizedEventEntryDto>? = if (level != DiagnosticReportLevel.MINIMAL && sessionActive) {
-            rawEvents.asReversed().take(maxEvents).map { ev ->
+            rawEvents.take(maxEvents).map { ev ->
                 val actionKind = ev.kind["action"]
                     ?.let { el -> runCatching { el.jsonObject["action"]?.jsonPrimitive?.content }.getOrNull() }
                 val rawNodeId = runCatching {

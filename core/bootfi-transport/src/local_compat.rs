@@ -1035,21 +1035,31 @@ pub async fn send_tcp_oob(stream: &mut TcpStream, data_with_oob: &[u8]) -> io::R
         return Ok(());
     }
     #[cfg(unix)]
+    #[cfg(unix)]
     {
         use std::os::fd::AsRawFd;
-        let mut sent = 0usize;
-        while sent < data_with_oob.len() {
+        if data_with_oob.is_empty() {
+            return Ok(());
+        }
+        // Send payload bytes normally first, then send ONLY the final 1-byte decoy with MSG_OOB
+        // so partial TCP writes can never mark a real payload byte as urgent/OOB.
+        if data_with_oob.len() > 1 {
+            stream
+                .write_all(&data_with_oob[..data_with_oob.len() - 1])
+                .await?;
+        }
+        let oob_tail = &data_with_oob[data_with_oob.len() - 1..];
+        loop {
             stream.writable().await?;
             let fd = stream.as_raw_fd();
-            let remaining = &data_with_oob[sent..];
             let res = stream.try_io(tokio::io::Interest::WRITABLE, || {
                 // SAFETY: `fd` is an open, valid TCP stream descriptor owned by `stream`,
-                // and `remaining` is a valid non-empty slice for this synchronous call.
+                // and `oob_tail` is a valid 1-byte slice for this synchronous call.
                 let rc = unsafe {
                     libc::send(
                         fd,
-                        remaining.as_ptr().cast::<libc::c_void>(),
-                        remaining.len(),
+                        oob_tail.as_ptr().cast::<libc::c_void>(),
+                        oob_tail.len(),
                         libc::MSG_OOB,
                     )
                 };
@@ -1066,17 +1076,13 @@ pub async fn send_tcp_oob(stream: &mut TcpStream, data_with_oob: &[u8]) -> io::R
                         "MSG_OOB send wrote 0 bytes",
                     ));
                 }
-                Ok(n) => sent += n,
+                Ok(_) => return stream.flush().await,
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Err(e)
                     if e.raw_os_error() == Some(libc::EOPNOTSUPP)
                         || e.raw_os_error() == Some(libc::EINVAL) =>
                 {
-                    let fallback_end = data_with_oob.len().saturating_sub(1);
-                    if sent < fallback_end {
-                        stream.write_all(&data_with_oob[sent..fallback_end]).await?;
-                    }
                     return stream.flush().await;
                 }
                 Err(e) => return Err(e),
@@ -3312,11 +3318,40 @@ fn sendfile_step_poll(
             state.sent_offset = off as usize;
             Poll::Ready(Ok(n))
         }
-        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+        Err(e)
+            if e.kind() == io::ErrorKind::WouldBlock || e.kind() == io::ErrorKind::Interrupted =>
+        {
             cx.waker().wake_by_ref();
             Poll::Pending
         }
         Err(e) => Poll::Ready(Err(e)),
+    }
+}
+
+struct TcpTtlRestoreGuard<'a> {
+    stream: &'a mut TcpStream,
+    orig_ttl: Option<u32>,
+}
+
+impl Drop for TcpTtlRestoreGuard<'_> {
+    fn drop(&mut self) {
+        if self.orig_ttl.is_some() {
+            restore_tcp_ttl(self.stream, self.orig_ttl.take());
+        }
+    }
+}
+
+struct UdpTtlRestoreGuard<'a> {
+    sock: &'a UdpSocket,
+    target: SocketAddr,
+    orig_ttl: Option<u32>,
+}
+
+impl Drop for UdpTtlRestoreGuard<'_> {
+    fn drop(&mut self) {
+        if self.orig_ttl.is_some() {
+            restore_udp_ttl(self.sock, self.target, self.orig_ttl.take());
+        }
     }
 }
 
@@ -3336,10 +3371,14 @@ pub(crate) async fn send_fake_chunk_async(
             FakePayloadKind::MidSniDecoy => build_fake_sni_slice(real_data.len()),
         };
         if let Some(orig_ttl) = set_tcp_ttl(stream, fake_ttl) {
+            let mut ttl_guard = TcpTtlRestoreGuard {
+                stream,
+                orig_ttl: Some(orig_ttl),
+            };
             if let Some(mut state) = FakeMemfdState::new(&fake, real_data) {
                 let mut sf_ok = true;
                 while !state.is_done() {
-                    if stream.writable().await.is_err() {
+                    if ttl_guard.stream.writable().await.is_err() {
                         sf_ok = false;
                         break;
                     }
@@ -3347,9 +3386,9 @@ pub(crate) async fn send_fake_chunk_async(
                     let rem = state.real_data.len() - state.sent_offset;
                     let res = {
                         use std::os::fd::AsRawFd;
-                        let sock_fd = stream.as_raw_fd();
+                        let sock_fd = ttl_guard.stream.as_raw_fd();
                         let in_fd = state.memfd.as_raw_fd();
-                        stream.try_io(tokio::io::Interest::WRITABLE, || {
+                        ttl_guard.stream.try_io(tokio::io::Interest::WRITABLE, || {
                             // SAFETY: `sock_fd` and `in_fd` are open valid fds for this synchronous nonblocking call.
                             let rc = unsafe { libc::sendfile(sock_fd, in_fd, &mut off, rem) };
                             if rc < 0 {
@@ -3365,7 +3404,12 @@ pub(crate) async fn send_fake_chunk_async(
                             break;
                         }
                         Ok(_) => state.sent_offset = off as usize,
-                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
+                        Err(e)
+                            if e.kind() == io::ErrorKind::WouldBlock
+                                || e.kind() == io::ErrorKind::Interrupted =>
+                        {
+                            continue;
+                        }
                         Err(_) => {
                             sf_ok = false;
                             break;
@@ -3376,15 +3420,17 @@ pub(crate) async fn send_fake_chunk_async(
                     let pause = pause_after.max(Duration::from_millis(4));
                     tokio::time::sleep(pause).await;
                     state.swap_to_real();
-                    restore_tcp_ttl(stream, Some(orig_ttl));
+                    drop(ttl_guard);
                     kept_memfds.push(state);
                     return Ok(());
                 }
-                restore_tcp_ttl(stream, Some(orig_ttl));
-                match classify_fake_sendfile_failure(state.sent_offset) {
+                let action = classify_fake_sendfile_failure(state.sent_offset);
+                let saved_stream = ttl_guard.stream;
+                restore_tcp_ttl(saved_stream, ttl_guard.orig_ttl.take());
+                match action {
                     FakeSendFailureAction::FallbackFullWrite => {
-                        stream.write_all(real_data).await?;
-                        return stream.flush().await;
+                        saved_stream.write_all(real_data).await?;
+                        return saved_stream.flush().await;
                     }
                     FakeSendFailureAction::AbortConnection => {
                         state.swap_to_real();
@@ -3396,7 +3442,7 @@ pub(crate) async fn send_fake_chunk_async(
                     }
                 }
             }
-            restore_tcp_ttl(stream, Some(orig_ttl));
+            drop(ttl_guard);
         }
     }
     let _ = (fake_ttl, fake_kind, pause_after, is_loopback, kept_memfds);
@@ -3431,21 +3477,23 @@ pub async fn write_tcp_initial_with_strategy(
             continue;
         }
         let orig_ttl = chunk.ttl.and_then(|t| set_tcp_ttl(stream, t));
+        let ttl_guard = TcpTtlRestoreGuard { stream, orig_ttl };
+        let had_ttl = ttl_guard.orig_ttl.is_some();
         let send_res = if chunk.use_oob {
-            send_tcp_oob(stream, &chunk.data).await
+            send_tcp_oob(ttl_guard.stream, &chunk.data).await
         } else {
             async {
-                stream.write_all(&chunk.data).await?;
-                stream.flush().await
+                ttl_guard.stream.write_all(&chunk.data).await?;
+                ttl_guard.stream.flush().await
             }
             .await
         };
-        if orig_ttl.is_some() && !chunk.pause_after.is_zero() {
+        if had_ttl && !chunk.pause_after.is_zero() {
             tokio::time::sleep(chunk.pause_after).await;
         }
-        restore_tcp_ttl(stream, orig_ttl);
+        drop(ttl_guard);
         send_res?;
-        if orig_ttl.is_none() && !chunk.pause_after.is_zero() {
+        if !had_ttl && !chunk.pause_after.is_zero() {
             tokio::time::sleep(chunk.pause_after).await;
         }
     }
@@ -3726,7 +3774,6 @@ impl DesyncFirstWriteStream {
             let Some(front) = chunks.front_mut() else {
                 let total = *consumed_len;
                 restore_tcp_ttl(inner, *orig_ttl);
-                self.phase = FirstWritePhase::Done;
                 return Poll::Ready(Ok(total));
             };
 
@@ -3831,13 +3878,20 @@ fn ready_to_write_oob(
     fd: i32,
     chunk: &[u8],
 ) -> Poll<io::Result<usize>> {
+    if chunk.is_empty() {
+        return Poll::Ready(Ok(0));
+    }
+    // Write all bytes before the trailing 1-byte OOB decoy as normal TCP data first.
+    if chunk.len() > 1 {
+        return Pin::new(stream).poll_write(cx, &chunk[..chunk.len() - 1]);
+    }
     match stream.poll_write_ready(cx) {
         Poll::Pending => return Poll::Pending,
         Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
         Poll::Ready(Ok(())) => {}
     }
     let res = stream.try_io(tokio::io::Interest::WRITABLE, || {
-        // SAFETY: `fd` belongs to `stream` and `chunk` is a valid non-empty slice for this call.
+        // SAFETY: `fd` belongs to `stream` and `chunk` is a valid 1-byte slice for this call.
         let rc = unsafe {
             libc::send(
                 fd,
@@ -3854,7 +3908,9 @@ fn ready_to_write_oob(
     });
     match res {
         Ok(n) => Poll::Ready(Ok(n)),
-        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+        Err(e)
+            if e.kind() == io::ErrorKind::WouldBlock || e.kind() == io::ErrorKind::Interrupted =>
+        {
             cx.waker().wake_by_ref();
             Poll::Pending
         }
@@ -3862,12 +3918,7 @@ fn ready_to_write_oob(
             if e.raw_os_error() == Some(libc::EOPNOTSUPP)
                 || e.raw_os_error() == Some(libc::EINVAL) =>
         {
-            let plain = chunk.strip_suffix(b"a").unwrap_or(chunk);
-            if plain.is_empty() {
-                Poll::Ready(Ok(chunk.len()))
-            } else {
-                Pin::new(stream).poll_write(cx, plain)
-            }
+            Poll::Ready(Ok(chunk.len()))
         }
         Err(e) => Poll::Ready(Err(e)),
     }
@@ -3905,8 +3956,21 @@ impl AsyncWrite for DesyncFirstWriteStream {
     ) -> Poll<io::Result<usize>> {
         match &self.phase {
             FirstWritePhase::Done => Pin::new(&mut self.inner).poll_write(cx, buf),
-            FirstWritePhase::Writing { .. } => self.drive_writing(cx),
+            FirstWritePhase::Writing { .. } => match self.drive_writing(cx) {
+                Poll::Pending => Poll::Pending,
+                Poll::Ready(Err(e)) => {
+                    self.phase = FirstWritePhase::Done;
+                    Poll::Ready(Err(e))
+                }
+                Poll::Ready(Ok(_)) => {
+                    self.phase = FirstWritePhase::Done;
+                    Pin::new(&mut self.inner).poll_write(cx, buf)
+                }
+            },
             FirstWritePhase::Ready => {
+                if buf.is_empty() {
+                    return Poll::Ready(Ok(0));
+                }
                 let chunks = build_desync_chunks(buf, &self.compat, self.strategy);
                 self.phase = FirstWritePhase::Writing {
                     chunks,
@@ -3917,7 +3981,17 @@ impl AsyncWrite for DesyncFirstWriteStream {
                     fake_stage: None,
                     consumed_len: buf.len(),
                 };
-                self.drive_writing(cx)
+                match self.drive_writing(cx) {
+                    Poll::Pending => Poll::Ready(Ok(buf.len())),
+                    Poll::Ready(Ok(_)) => {
+                        self.phase = FirstWritePhase::Done;
+                        Poll::Ready(Ok(buf.len()))
+                    }
+                    Poll::Ready(Err(e)) => {
+                        self.phase = FirstWritePhase::Done;
+                        Poll::Ready(Err(e))
+                    }
+                }
             }
         }
     }
@@ -3926,14 +4000,28 @@ impl AsyncWrite for DesyncFirstWriteStream {
         if matches!(self.phase, FirstWritePhase::Writing { .. }) {
             match self.drive_writing(cx) {
                 Poll::Pending => return Poll::Pending,
-                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                Poll::Ready(Ok(_)) => {}
+                Poll::Ready(Err(e)) => {
+                    self.phase = FirstWritePhase::Done;
+                    return Poll::Ready(Err(e));
+                }
+                Poll::Ready(Ok(_)) => {
+                    self.phase = FirstWritePhase::Done;
+                }
             }
         }
         Pin::new(&mut self.inner).poll_flush(cx)
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if matches!(self.phase, FirstWritePhase::Writing { .. }) {
+            match self.drive_writing(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Ready(Ok(_)) => {
+                    self.phase = FirstWritePhase::Done;
+                }
+            }
+        }
         Pin::new(&mut self.inner).poll_shutdown(cx)
     }
 }
@@ -4013,6 +4101,11 @@ pub async fn send_udp_with_compat(
         } else {
             None
         };
+        let ttl_guard = UdpTtlRestoreGuard {
+            sock,
+            target,
+            orig_ttl,
+        };
 
         if profile.quic_upgrade_v2 && is_quic_v1_initial {
             if let Some(decoy) = build_quic_v2_upgrade_decoy(payload) {
@@ -4031,7 +4124,7 @@ pub async fn send_udp_with_compat(
             }
         }
 
-        restore_udp_ttl(sock, target, orig_ttl);
+        drop(ttl_guard);
     }
 
     if is_quic_v1_initial
@@ -4813,5 +4906,54 @@ mod tests {
             resolve_sni_override_mode(Some("sub.example.com."), &map),
             Some(TcpDesyncMode::Split)
         );
+    }
+
+    #[tokio::test]
+    async fn iter3_desync_first_write_stream_preserves_second_write_after_pending_flush() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::{TcpListener, TcpStream};
+
+        let Ok(listener) = TcpListener::bind("127.0.0.1:0").await else {
+            panic!("bind failed");
+        };
+        let Ok(addr) = listener.local_addr() else {
+            panic!("local_addr failed");
+        };
+        let server = tokio::spawn(async move {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                return Vec::new();
+            };
+            let mut out = Vec::new();
+            let _ = sock.read_to_end(&mut out).await;
+            out
+        });
+        let Ok(client) = TcpStream::connect(addr).await else {
+            panic!("connect failed");
+        };
+        let hello = sample_tls_client_hello("example.com");
+        let mut expected = hello.clone();
+        expected.extend_from_slice(b"SECOND");
+
+        let mut s = DesyncFirstWriteStream::with_strategy(
+            client,
+            LocalCompatProfile::default(),
+            DesyncStrategy::RawSplitSni,
+        );
+        if s.write_all(&hello).await.is_err() {
+            panic!("first write failed");
+        }
+        if s.flush().await.is_err() {
+            panic!("flush failed");
+        }
+        if s.write_all(b"SECOND").await.is_err() {
+            panic!("second write failed");
+        }
+        if s.shutdown().await.is_err() {
+            panic!("shutdown failed");
+        }
+        let Ok(got) = server.await else {
+            panic!("server join failed");
+        };
+        assert_eq!(got, expected);
     }
 }

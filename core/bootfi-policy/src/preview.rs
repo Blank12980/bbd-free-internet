@@ -233,38 +233,29 @@ pub fn preview_route_with_engine(
     if let PolicyDecision::Block { reason } =
         evaluate_policy(profile, &flow, &owner, network, ctx, req.now_ms)
     {
-        if matches!(
-            reason,
-            DecisionReason::LanBlockedByPolicy
-                | DecisionReason::NoIpv6SupportOnRoute
-                | DecisionReason::CaptivePortalBlocked
-                | DecisionReason::ExplicitAppBlock
-                | DecisionReason::UnknownOwnerFailClosed
-        ) {
-            return PreviewRouteResponse {
-                preview_schema_version: SUPPORTED_PREVIEW_SCHEMA_VERSION,
-                ok: true,
-                error: None,
-                scope_status,
-                policy_decision: "block".to_string(),
-                eligible_node_ids: Vec::new(),
-                selected_node_id: None,
-                reason_code: reason_code(reason).to_string(),
-                evidence: if from_live_session {
-                    "session_policy".to_string()
-                } else {
-                    "policy_only_not_observed".to_string()
-                },
-                policy_version,
-                network_generation: network.generation,
-                profile_revision: profile.revision,
-                limitations,
-                matched_profile_id: None,
-                matched_rule_id: None,
-                effective_dns: None,
-                precedence_winner: Some("safety_block".to_string()),
-            };
-        }
+        return PreviewRouteResponse {
+            preview_schema_version: SUPPORTED_PREVIEW_SCHEMA_VERSION,
+            ok: true,
+            error: None,
+            scope_status,
+            policy_decision: "block".to_string(),
+            eligible_node_ids: Vec::new(),
+            selected_node_id: None,
+            reason_code: reason_code(reason).to_string(),
+            evidence: if from_live_session {
+                "session_policy".to_string()
+            } else {
+                "policy_only_not_observed".to_string()
+            },
+            policy_version,
+            network_generation: network.generation,
+            profile_revision: profile.revision,
+            limitations,
+            matched_profile_id: None,
+            matched_rule_id: None,
+            effective_dns: None,
+            precedence_winner: Some("safety_block".to_string()),
+        };
     }
 
     let captive_bypass_active = network.captive_portal
@@ -272,8 +263,16 @@ pub fn preview_route_with_engine(
             profile.captive_portal_policy,
             CaptivePortalPolicy::TemporaryBypass { expires_at_ms } if req.now_ms < expires_at_ms
         );
-    if let Some(domain) = req.domain.as_ref().filter(|_| !captive_bypass_active) {
-        let winner = resolve_precedence_for_flow(profile, &owner, Some(domain), flow.dst_ip);
+    if !captive_bypass_active {
+        let effective_rule = match &owner {
+            AppOwner::Known { package_name, .. } => profile
+                .app_rules
+                .get(package_name)
+                .unwrap_or(&profile.default_rule),
+            _ => &profile.default_rule,
+        };
+        let winner =
+            resolve_precedence_for_flow(profile, &owner, req.domain.as_deref(), flow.dst_ip);
         match winner {
             PrecedenceWinner::DomainProfile(dm) => {
                 let eff_dns = describe_domain_effective_dns_with_binding(dm.rule, dm.binding);
@@ -288,7 +287,7 @@ pub fn preview_route_with_engine(
                         candidates: &cands,
                         proto: flow.proto,
                         requested_family: fam,
-                        quality: profile.default_rule.quality,
+                        quality: effective_rule.quality,
                         auto_routing: profile.auto_routing,
                         allow_v6_to_v4_fallback: true,
                         now_ms: req.now_ms,
@@ -510,7 +509,8 @@ fn preview_from_policy(
             let only_l3_wg = candidates.len() == 1
                 && profile.nodes.iter().any(|n| {
                     n.id == candidates[0]
-                        && matches!(n.kind, NodeKind::WireGuard(_) | NodeKind::Warp(_))
+                        && (matches!(n.kind, NodeKind::WireGuard(_))
+                            || matches!(&n.kind, NodeKind::Warp(w) if w.mode == bootfi_model::WarpMode::WireGuardAwg))
                 });
             let sel = route_engine.select_route_readonly(&RouteQuery {
                 candidates: &candidates,

@@ -245,8 +245,19 @@ fn is_valid_pool_hostname(raw: &str) -> bool {
 /// Appends an `EdgeTunnel`-style `proxyip=HOST:PORT` hint onto a `wss://`/`https://` worker URL.
 pub fn build_edgetunnel_worker_url(base_url: &str, entry: &ProxyPoolEntry) -> String {
     let clean = base_url.trim().trim_end_matches('&');
-    let sep = if clean.contains('?') { '&' } else { '?' };
-    format!("{clean}{sep}proxyip={}", entry.as_host_port())
+    let has_path_slash = clean
+        .split_once("://")
+        .is_some_and(|(_, r)| r.split(['?', '#']).next().is_some_and(|a| a.contains('/')));
+    let with_slash = if !has_path_slash && !clean.contains('?') {
+        format!("{clean}/")
+    } else if !has_path_slash {
+        let (head, tail) = clean.split_once('?').unwrap_or((clean, ""));
+        format!("{head}/?{tail}")
+    } else {
+        clean.to_string()
+    };
+    let sep = if with_slash.contains('?') { '&' } else { '?' };
+    format!("{with_slash}{sep}proxyip={}", entry.as_host_port())
 }
 
 /// Fetches and validates a remote proxy/ProxyIP pool list over HTTPS (or literal loopback HTTP in tests).
@@ -280,11 +291,17 @@ pub async fn fetch_proxy_pool(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or(&parsed.host);
-    let auth_hdr = auth_token
-        .map(str::trim)
-        .filter(|t| !t.is_empty())
-        .map(|t| format!("Authorization: Bearer {t}\r\n"))
-        .unwrap_or_default();
+    let auth_hdr = match auth_token.map(str::trim).filter(|t| !t.is_empty()) {
+        Some(t) => {
+            if t.bytes().any(|b| b < 0x20 || b == 0x7f) {
+                return Err(TransportError::InvalidConfig(
+                    "ProxyPool auth token contains control characters".to_string(),
+                ));
+            }
+            format!("Authorization: Bearer {t}\r\n")
+        }
+        None => String::new(),
+    };
     let req_target = source_url
         .split_once("://")
         .and_then(|(_, r)| r.find('/').map(|i| &r[i..]))
@@ -330,7 +347,13 @@ pub async fn fetch_proxy_pool(
         {
             continue;
         }
-        let head = read_http_response_head(&mut stream, timeout, "ProxyPool").await?;
+        let head = match read_http_response_head(&mut stream, timeout, "ProxyPool").await {
+            Ok(h) => h,
+            Err(e) => {
+                last_err = e;
+                continue;
+            }
+        };
         if head.status == 401 || head.status == 403 {
             return Err(TransportError::Auth(format!(
                 "ProxyPool rejected credentials (HTTP {})",
@@ -344,16 +367,26 @@ pub async fn fetch_proxy_pool(
             ));
             continue;
         }
-        let body = read_http_body_bounded(
+        let body = match read_http_body_bounded(
             &mut stream,
             &head,
             MAX_POOL_BODY_BYTES,
             timeout,
             "ProxyPool",
         )
-        .await?;
+        .await
+        {
+            Ok(b) => b,
+            Err(e) => {
+                last_err = e;
+                continue;
+            }
+        };
         let text = String::from_utf8_lossy(&body);
-        let entries = parse_proxy_pool_entries(&text, default_port, max_entries);
+        let mut entries = parse_proxy_pool_entries(&text, default_port, max_entries);
+        if !allow_ipv6 {
+            entries.retain(|e| e.host.parse::<IpAddr>().map_or(true, |ip| ip.is_ipv4()));
+        }
         if entries.is_empty() {
             return Err(TransportError::InvalidConfig(
                 "ProxyPool returned zero valid public entries".to_string(),
@@ -744,7 +777,16 @@ async fn connect_proxy_pool_entries_with_options(
                 )?;
                 let path = url
                     .split_once("://")
-                    .and_then(|(_, r)| r.find('/').map(|i| r[i..].to_string()))
+                    .and_then(|(_, r)| {
+                        r.find(['/', '?']).map(|i| {
+                            let tail = &r[i..];
+                            if tail.starts_with('/') {
+                                tail.to_string()
+                            } else {
+                                format!("/{tail}")
+                            }
+                        })
+                    })
                     .unwrap_or_else(|| "/".to_string());
                 let vcfg = bootfi_model::VlessConfig {
                     host: parsed.host.clone(),
@@ -780,7 +822,7 @@ async fn connect_proxy_pool_entries_with_options(
                         .host
                         .parse::<IpAddr>()
                         .ok()
-                        .filter(|ip| !is_private_or_lan_ip(*ip))
+                        .filter(|ip| !is_private_or_lan_ip(*ip) && (cfg.allow_ipv6 || ip.is_ipv4()))
                         .map(|ip| SocketAddr::new(ip, entry.port))
                 });
                 match crate::vless::connect_vless_stream(
@@ -829,7 +871,7 @@ async fn connect_proxy_pool_entries_with_options(
                     (cfg.pool_kind == ProxyPoolKind::ProxyIp)
                         .then(|| entry.host.parse::<IpAddr>().ok())
                         .flatten()
-                        .filter(|ip| !is_private_or_lan_ip(*ip))
+                        .filter(|ip| !is_private_or_lan_ip(*ip) && (cfg.allow_ipv6 || ip.is_ipv4()))
                         .map(|ip| SocketAddr::new(ip, entry.port))
                 });
                 let relay_cfg = WssRelayConfig {
@@ -876,7 +918,9 @@ async fn connect_proxy_pool_entries_with_options(
             }
             ProxyPoolKind::HttpProxyList => {
                 let addr = match entry.host.parse::<IpAddr>() {
-                    Ok(ip) if !is_private_or_lan_ip(ip) => SocketAddr::new(ip, entry.port),
+                    Ok(ip) if !is_private_or_lan_ip(ip) && (cfg.allow_ipv6 || ip.is_ipv4()) => {
+                        SocketAddr::new(ip, entry.port)
+                    }
                     _ => continue,
                 };
                 let target = crate::proxy::ProxyTarget::Domain {

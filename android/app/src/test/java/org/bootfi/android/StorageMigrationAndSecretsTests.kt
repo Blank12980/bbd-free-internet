@@ -34,11 +34,13 @@ import org.bootfi.android.model.NodeKind
 import org.bootfi.android.model.OperationJournalEntry
 import org.bootfi.android.model.OperationPhase
 import org.bootfi.android.model.ProfileConfig
+import org.bootfi.android.model.ProfileContainerV2
 import org.bootfi.android.model.ProfileLoadResult
 import org.bootfi.android.model.QualityEventCategory
 import org.bootfi.android.model.RecoveryReason
 import org.bootfi.android.model.ScopeConfig
 import org.bootfi.android.model.SmartDnsProvider
+import org.bootfi.android.model.StoredProfileRecord
 import org.bootfi.android.model.TcpDesyncMode
 import org.bootfi.android.model.ValidationErrorDto
 import org.bootfi.android.model.ValidationReportDto
@@ -482,5 +484,110 @@ class StorageMigrationAndSecretsTests {
             existingOrigin = null,
         )
         assertEquals(newDns, updatedOutcome.profile.smartDnsCatalog)
+    }
+
+    @Test
+    fun iter2_configParsersPreservePlusAndDecodeRawFragment() {
+        val vless = "vless://11111111-2222-3333-4444-555555555555@vless.example.com:443?security=tls&sni=cdn.example.com&path=%2Fws%2Ba%20b#Node+One%20%2B%20Fast"
+        val parsed = ConfigParsers.parseImportText(vless).getOrThrow()
+        val kind = parsed.node.kind as NodeKind.Vless
+        assertEquals("/ws+a b", kind.path)
+        assertEquals("Node+One + Fast", parsed.node.name)
+    }
+
+    @Test
+    fun iter2_presetUndoRestoresPreviousActiveProfileAndOrigin() {
+        val storage = InMemoryProfileStorage()
+        val repo = ProfileRepository(storage, "org.bootfi.android")
+        val secretStore = SecretStore(InMemorySecretBackend())
+        val exec = ProfileCommandExecutor(
+            repo,
+            secretStore,
+            "org.bootfi.android",
+            validator = alwaysValidValidator,
+        )
+        // First apply the builtin preset once and customize it so overwriting it is also covered.
+        val firstApply = exec.applyBuiltinPreset(BootfiDefaultPresets.PRESET_SERVICES_ID) as ProfileCommandResult.Success
+        val presetId = firstApply.activeProfile.profileId
+        exec.editActiveProfile { it.copy(name = "Edited Preset") }
+
+        val customCreated = exec.createNamedProfile("My Custom") as ProfileCommandResult.Success
+        val customId = customCreated.activeProfile.profileId
+
+        val applied = exec.applyBuiltinPreset(BootfiDefaultPresets.PRESET_SERVICES_ID) as ProfileCommandResult.Success
+        assertNotNull(applied.undoOpId)
+        assertEquals(presetId, applied.activeProfile.profileId)
+
+        val undone = exec.undo(applied.undoOpId!!) as ProfileCommandResult.Success
+        assertEquals(customId, undone.activeProfile.profileId)
+        assertEquals("My Custom", undone.activeProfile.name)
+        val container = repo.loadContainerOrNull()!!
+        val restoredTarget = container.profiles.firstOrNull { it.profile.profileId == presetId }
+        assertNotNull(restoredTarget)
+        assertEquals("Edited Preset", restoredTarget!!.profile.name)
+        assertEquals(BootfiDefaultPresets.PRESET_SERVICES_ID, restoredTarget.presetOrigin?.presetId)
+    }
+
+    @Test
+    fun iter3_commitPreservePrevious_overwrittenSecretGuard_and_configParsersEmojiIpv6() {
+        val storage = InMemoryProfileStorage()
+        val repo = ProfileRepository(storage, "org.bootfi.android")
+        val p1 = ProfileConfig(profileId = "p1", name = "First", revision = 1)
+        val c1 = ProfileContainerV2(
+            generation = 1,
+            activeProfileId = "p1",
+            profiles = listOf(StoredProfileRecord(profile = p1, userRevision = 1, updatedAtMs = 1L)),
+        )
+        assertTrue(repo.commitContainerAtomically(c1))
+        val p2 = p1.copy(name = "Second", revision = 2)
+        val c2 = c1.copy(
+            generation = 2,
+            profiles = listOf(StoredProfileRecord(profile = p2, userRevision = 2, updatedAtMs = 2L)),
+        )
+        assertTrue(repo.commitContainerAtomically(c2))
+        val savedPrevBefore = storage.getString(ProfileRepository.KEY_CONTAINER_V2_PREV)
+        assertNotNull(savedPrevBefore)
+        val p3 = p1.copy(name = "Third", revision = 3)
+        val c3 = c2.copy(
+            generation = 3,
+            profiles = listOf(StoredProfileRecord(profile = p3, userRevision = 3, updatedAtMs = 3L)),
+        )
+        assertTrue(repo.commitContainerAtomically(c3, preservePrevious = false))
+        assertEquals(savedPrevBefore, storage.getString(ProfileRepository.KEY_CONTAINER_V2_PREV))
+
+        // Overwritten preset target secret must survive undo/prune cycles.
+        val s2 = InMemoryProfileStorage()
+        val r2 = ProfileRepository(s2, "org.bootfi.android")
+        val sec = SecretStore(InMemorySecretBackend())
+        val exec = ProfileCommandExecutor(r2, sec, "org.bootfi.android", validator = alwaysValidValidator)
+        val firstApply = exec.applyBuiltinPreset(BootfiDefaultPresets.PRESET_SERVICES_ID) as ProfileCommandResult.Success
+        val presetId = firstApply.activeProfile.profileId
+        val secretRef = "preset_node_pw"
+        assertTrue(sec.saveSecretChecked(secretRef, "super-secret-value"))
+        exec.editActiveProfile { p ->
+            p.copy(
+                nodes = p.nodes + NodeConfig(
+                    id = "px_saved",
+                    name = "Saved Proxy",
+                    kind = NodeKind.Socks5(host = "proxy.example.com", port = 1080, passwordRef = secretRef),
+                ),
+            )
+        }
+        exec.createNamedProfile("Custom Active")
+        val reApply = exec.applyBuiltinPreset(BootfiDefaultPresets.PRESET_SERVICES_ID) as ProfileCommandResult.Success
+        assertNotNull(reApply.undoOpId)
+        val undone = exec.undo(reApply.undoOpId!!) as ProfileCommandResult.Success
+        assertEquals("Custom Active", undone.activeProfile.name)
+        assertTrue(sec.readSecret(secretRef) is SecretReadResult.Present)
+        val restoredPreset = r2.loadContainerOrNull()!!.profiles.first { it.profile.profileId == presetId }
+        assertTrue(restoredPreset.profile.nodes.any { it.id == "px_saved" })
+
+        // ConfigParsers emoji UTF-16 surrogate pair fragment + IPv6 WSS bracketing.
+        val vlessEmoji = "vless://11111111-2222-3333-4444-555555555555@vless.example.com:443?security=tls#%F0%9F%87%BA%F0%9F%87%B8%20US"
+        val parsedEmoji = ConfigParsers.parseImportText(vlessEmoji).getOrThrow()
+        assertEquals("\uD83C\uDDFA\uD83C\uDDF8 US", parsedEmoji.node.name)
+
+        val wssV6 = ConfigParsers.parseImportText("wss://[2001:db8::1]:8443/tunnel").getOrThrow()
+        assertEquals("wss://[2001:db8::1]:8443/tunnel", (wssV6.node.kind as NodeKind.WssRelay).url)
     }
 }

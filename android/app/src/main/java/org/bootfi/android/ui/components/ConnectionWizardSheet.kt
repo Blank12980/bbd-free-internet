@@ -98,18 +98,31 @@ private fun normalizeWorkerEndpoint(raw: String, kind: String): String {
     val clean = raw.trim().trimEnd('/')
     if (clean.isEmpty()) return ""
     if (kind == "cf_telemetry") {
-        return if (clean.startsWith("https://")) clean else "https://$clean"
+        return when {
+            clean.startsWith("https://", ignoreCase = true) -> "https://" + clean.substring(8)
+            clean.startsWith("http://", ignoreCase = true) -> "https://" + clean.substring(7)
+            else -> "https://$clean"
+        }
     }
-    val withScheme = if (clean.startsWith("http://") || clean.startsWith("https://") || clean.startsWith("wss://")) {
-        clean
-    } else {
-        "https://$clean"
+    if (kind == "cf_xhttp" || kind == "cf_xdrive") {
+        val httpsUrl = when {
+            clean.startsWith("https://", ignoreCase = true) -> "https://" + clean.substring(8)
+            clean.startsWith("http://", ignoreCase = true) -> "https://" + clean.substring(7)
+            clean.startsWith("wss://", ignoreCase = true) -> "https://" + clean.substring(6)
+            else -> "https://$clean"
+        }
+        val targetPath = if (kind == "cf_xhttp") "/xhttp" else "/xdrive"
+        return if (httpsUrl.substringAfter("https://").contains('/')) httpsUrl else "$httpsUrl$targetPath"
+    }
+    val withScheme = when {
+        clean.startsWith("https://", ignoreCase = true) -> "https://" + clean.substring(8)
+        clean.startsWith("http://", ignoreCase = true) -> "https://" + clean.substring(7)
+        clean.startsWith("wss://", ignoreCase = true) -> "wss://" + clean.substring(6)
+        else -> "https://$clean"
     }
     val ws = withScheme.replaceFirst(Regex("^https://", RegexOption.IGNORE_CASE), "wss://")
     val targetPath = when (kind) {
         "tg_ws" -> "/apiws"
-        "cf_xhttp" -> "/xhttp"
-        "cf_xdrive" -> "/xdrive"
         else -> "/tunnel"
     }
     return if (ws.substringAfter("wss://").contains('/')) ws else "$ws$targetPath"
@@ -144,23 +157,34 @@ private fun parseProxyQuickPaste(raw: String): List<String>? {
 
 private fun cfWorkerJsTemplate(kind: String, token: String): String = when (kind) {
     "tg_ws" -> """
+const ALLOWED_DST = /^kws[1-5](-1)?\.web\.telegram\.org$/;
 export default {
   async fetch(req) {
     const url = new URL(req.url);
-    if (url.pathname === "/apiws" && req.headers.get("Upgrade") === "websocket") {
-      return fetch("https://kws2.web.telegram.org/apiws", req);
+    const upgrade = (req.headers.get("Upgrade") || "").toLowerCase();
+    if (url.pathname === "/apiws" && upgrade === "websocket") {
+      const dst = url.searchParams.get("dst") || "kws2.web.telegram.org";
+      if (!ALLOWED_DST.test(dst)) return new Response("Forbidden", { status: 403 });
+      const headers = new Headers(req.headers);
+      headers.set("Host", dst);
+      headers.set("Origin", "https://web.telegram.org");
+      return fetch("https://" + dst + "/apiws", new Request(req, { headers }));
     }
     return new Response("BootFI TG WS OK", { status: 200 });
   }
 };
 """.trimIndent()
     "cf_telemetry" -> """
+// Production multi-ASN ingest worker: workers/telemetry-ingest/src/index.js
 export default {
   async fetch(req, env) {
     if (req.method !== "POST") return new Response("Method Not Allowed", { status: 405 });
-    const body = await req.text();
-    const key = "dpi/" + Date.now() + ".json";
-    await env.R2_BUCKET.put(key, body, { httpMetadata: { contentType: "application/json" } });
+    const body = await req.arrayBuffer();
+    const enc = req.headers.get("Content-Encoding");
+    const key = "dpi/" + Date.now() + (enc === "gzip" ? ".json.gz" : ".json");
+    const httpMetadata = { contentType: "application/json" };
+    if (enc) httpMetadata.contentEncoding = enc;
+    await env.TELEMETRY_BUCKET.put(key, body, { httpMetadata });
     return Response.json({ ok: true, key });
   }
 };
@@ -250,7 +274,8 @@ fun ConnectionWizardSheet(
     var proxyName by remember { mutableStateOf("") }
     var proxyUdpAssoc by remember { mutableStateOf(true) }
     var proxyRemoteDns by remember { mutableStateOf(true) }
-    var proxyConnectUdp by remember { mutableStateOf(true) }
+    var proxyConnectUdp by remember { mutableStateOf(false) }
+    var proxyAllowPlaintextAuth by remember { mutableStateOf(false) }
     var proxySni by remember { mutableStateOf("") }
     var clipboardDismissed by remember { mutableStateOf(false) }
 
@@ -291,11 +316,11 @@ fun ConnectionWizardSheet(
         }.getOrDefault("")
     }
     val hasClipboardHint = remember(clipboardText) {
-        clipboardText.startsWith("vless://") ||
-            clipboardText.startsWith("hy2://") ||
-            clipboardText.startsWith("wg://") ||
-            clipboardText.startsWith("wss://") ||
-            clipboardText.contains(".workers.dev") ||
+        clipboardText.startsWith("vless://", ignoreCase = true) ||
+            clipboardText.startsWith("hy2://", ignoreCase = true) ||
+            clipboardText.startsWith("wg://", ignoreCase = true) ||
+            clipboardText.startsWith("wss://", ignoreCase = true) ||
+            clipboardText.contains(".workers.dev", ignoreCase = true) ||
             clipboardText.contains("[Interface]")
     }
 
@@ -348,7 +373,7 @@ fun ConnectionWizardSheet(
                             tone = SemanticTone.DIRECT,
                             actionLabel = stringResource(R.string.v2_wiz_clipboard_use),
                             onAction = {
-                                if (clipboardText.contains(".workers.dev")) {
+                                if (clipboardText.contains(".workers.dev", ignoreCase = true)) {
                                     cfUrl = clipboardText
                                     cfStep = 3
                                     view = WizardView.CF_WORKER
@@ -422,8 +447,13 @@ fun ConnectionWizardSheet(
                 }
 
                 WizardView.CF_WORKER -> {
-                    val backupList = remember(cfBackupUrl) {
-                        cfBackupUrl.split(',', '\n', ';').map { it.trim() }.filter { it.isNotEmpty() }
+                    val backupList = remember(cfBackupUrl, cfKind) {
+                        cfBackupUrl
+                            .split(',', '\n', ';')
+                            .map { it.trim() }
+                            .filter { it.isNotEmpty() }
+                            .map { normalizeWorkerEndpoint(it, cfKind) }
+                            .filter { it.isNotEmpty() }
                     }
                     WorkerFlowCanvas(
                         kindLabel = when (cfKind) {
@@ -469,9 +499,13 @@ fun ConnectionWizardSheet(
                             val dotBg = when {
                                 isActiveStep -> colors.accent
                                 isDone -> colors.okFg
-                                else -> colors.borderStrong
+                                else -> colors.surfaceHigh
                             }
-                            val dotFg = if (isActiveStep || isDone) colors.onAccent else colors.fg
+                            val dotFg = when {
+                                isActiveStep -> colors.onAccent
+                                isDone -> if (colors.isDark) Color(0xFF101218) else Color(0xFFFFFFFF)
+                                else -> colors.fg
+                            }
                             Row(
                                 modifier = Modifier
                                     .weight(1f)
@@ -638,7 +672,7 @@ fun ConnectionWizardSheet(
                             if (normalizedPreview.isNotBlank()) {
                                 Text("→ $normalizedPreview", style = BootfiMonoStyle, color = colors.okFg)
                             }
-                            if (cfKind != "cf_telemetry") {
+                            if (cfKind == "cf_wss" || cfKind == "cf_xhttp") {
                                 BootfiTextField(
                                     value = cfBackupUrl,
                                     onValueChange = { cfBackupUrl = it },
@@ -870,6 +904,7 @@ fun ConnectionWizardSheet(
                         kindLabel = proxyProto,
                         activeStage = if (proxyHost.isNotBlank()) 2 else 1,
                         isError = false,
+                        isProxy = true,
                         reducedMotion = state.dev.reducedMotion,
                         slowMotion = state.dev.slowMotion,
                         modifier = Modifier.fillMaxWidth().height(104.dp),
@@ -925,7 +960,10 @@ fun ConnectionWizardSheet(
                             visualTransformation = if (proxyShowPass) VisualTransformation.None else PasswordVisualTransformation(),
                             trailingIcon = {
                                 IconButton(onClick = { proxyShowPass = !proxyShowPass }) {
-                                    Icon(if (proxyShowPass) Icons.Outlined.VisibilityOff else Icons.Outlined.Visibility, contentDescription = null)
+                                    Icon(
+                                        if (proxyShowPass) Icons.Outlined.VisibilityOff else Icons.Outlined.Visibility,
+                                        contentDescription = stringResource(if (proxyShowPass) R.string.action_hide_secret else R.string.action_show_secret),
+                                    )
                                 }
                             },
                             singleLine = true,
@@ -940,13 +978,31 @@ fun ConnectionWizardSheet(
                         if (proxyProto == "HTTPS") {
                             QuietChip("CONNECT-UDP", proxyConnectUdp) { proxyConnectUdp = !proxyConnectUdp }
                         }
+                        if ((proxyProto == "SOCKS5" || proxyProto == "HTTP") && (proxyUser.isNotBlank() || proxyPass.isNotBlank())) {
+                            QuietChip(
+                                stringResource(R.string.field_plaintext_auth),
+                                proxyAllowPlaintextAuth,
+                            ) { proxyAllowPlaintextAuth = !proxyAllowPlaintextAuth }
+                        }
                     }
                     if (proxyProto == "HTTPS") {
                         BootfiTextField(value = proxySni, onValueChange = { proxySni = it }, label = "SNI Override", textStyle = BootfiMonoStyle, singleLine = true, modifier = Modifier.fillMaxWidth())
                     }
+                    val trimmedProxyPort = proxyPort.trim()
+                    val parsedProxyPort = if (trimmedProxyPort.isEmpty()) {
+                        when (proxyProto) {
+                            "SOCKS5" -> 1080
+                            "HTTP" -> 8080
+                            else -> 443
+                        }
+                    } else {
+                        trimmedProxyPort.toIntOrNull()
+                    }
+                    val proxyPortValid = parsedProxyPort != null && parsedProxyPort in 1..65535
                     Button(
                         onClick = {
-                            val port = proxyPort.toIntOrNull() ?: if (proxyProto == "SOCKS5") 1080 else 443
+                            val port = parsedProxyPort ?: return@Button
+                            if (port !in 1..65535) return@Button
                             val id = "px_${UUID.randomUUID().toString().take(8)}"
                             val secretRef = if (proxyPass.isNotBlank()) "node_${id}_pass" else null
                             val kind = when (proxyProto) {
@@ -957,6 +1013,7 @@ fun ConnectionWizardSheet(
                                     passwordRef = secretRef,
                                     udpAssociate = proxyUdpAssoc,
                                     remoteDns = proxyRemoteDns,
+                                    allowInsecurePlaintextAuth = proxyAllowPlaintextAuth,
                                 )
                                 "HTTPS" -> NodeKind.HttpsProxy(
                                     host = proxyHost.trim(),
@@ -966,7 +1023,13 @@ fun ConnectionWizardSheet(
                                     passwordRef = secretRef,
                                     connectUdp = proxyConnectUdp,
                                 )
-                                else -> NodeKind.HttpProxy(host = proxyHost.trim(), port = port, username = proxyUser.ifBlank { null }, passwordRef = secretRef)
+                                else -> NodeKind.HttpProxy(
+                                    host = proxyHost.trim(),
+                                    port = port,
+                                    username = proxyUser.ifBlank { null },
+                                    passwordRef = secretRef,
+                                    allowInsecurePlaintextAuth = proxyAllowPlaintextAuth,
+                                )
                             }
                             val secrets = if (secretRef != null) mapOf(secretRef to proxyPass) else emptyMap()
                             onSaveNode(
@@ -981,7 +1044,7 @@ fun ConnectionWizardSheet(
                             )
                             onDismiss()
                         },
-                        enabled = proxyHost.isNotBlank(),
+                        enabled = proxyHost.isNotBlank() && proxyPortValid,
                         shape = RoundedCornerShape(999.dp),
                         colors = ButtonDefaults.buttonColors(containerColor = colors.accent, contentColor = colors.onAccent),
                         modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
@@ -993,6 +1056,7 @@ fun ConnectionWizardSheet(
                         kindLabel = vpnProto,
                         activeStage = 2,
                         isError = false,
+                        isVpn = true,
                         reducedMotion = state.dev.reducedMotion,
                         slowMotion = state.dev.slowMotion,
                         modifier = Modifier.fillMaxWidth().height(110.dp),
@@ -1052,6 +1116,10 @@ fun ConnectionWizardSheet(
                         ) { Text(if (warpScanning) "Scanning…" else "Scan Anycast", color = colors.fg) }
                         Button(
                             onClick = {
+                                if (warpMode != "masque") {
+                                    onRegisterWarp()
+                                    return@Button
+                                }
                                 val best = warpEndpoints.minByOrNull { it.second }?.first ?: "162.159.192.1:2408"
                                 val hostPart = best.substringBeforeLast(':')
                                 val portPart = best.substringAfterLast(':').toIntOrNull() ?: 2408
@@ -1059,11 +1127,11 @@ fun ConnectionWizardSheet(
                                 onSaveNode(
                                     NodeConfig(
                                         id = id,
-                                        name = if (warpMode == "masque") "Cloudflare WARP (MASQUE)" else "Cloudflare WARP (AWG)",
+                                        name = "Cloudflare WARP (MASQUE)",
                                         enabled = true,
                                         priority = (state.profile.nodes.maxOfOrNull { it.priority } ?: 0) + 10,
                                         kind = NodeKind.Warp(
-                                            mode = if (warpMode == "masque") NodeKind.WarpMode.MASQUE_H3 else NodeKind.WarpMode.WIRE_GUARD_AWG,
+                                            mode = NodeKind.WarpMode.MASQUE_H3,
                                             endpointHost = hostPart,
                                             endpointPort = portPart,
                                         ),
@@ -1111,7 +1179,7 @@ fun ConnectionWizardSheet(
                                     priority = (state.profile.nodes.maxOfOrNull { it.priority } ?: 0) + 10,
                                     kind = NodeKind.ProxyPool(
                                         sourceUrl = subUrl.trim(),
-                                        poolKind = NodeKind.ProxyPoolKind.PROXY_IP,
+                                        poolKind = NodeKind.ProxyPoolKind.SUBSCRIPTION_URI_LIST,
                                         refreshIntervalSecs = subRefreshHours * 3600,
                                     ),
                                 ),
@@ -1119,7 +1187,7 @@ fun ConnectionWizardSheet(
                             )
                             onDismiss()
                         },
-                        enabled = subUrl.trim().startsWith("https://"),
+                        enabled = subUrl.trim().startsWith("https://", ignoreCase = true),
                         shape = RoundedCornerShape(999.dp),
                         colors = ButtonDefaults.buttonColors(containerColor = colors.accent, contentColor = colors.onAccent),
                         modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),

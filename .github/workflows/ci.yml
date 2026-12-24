@@ -1,5 +1,8 @@
 name: BootFI CI
 
+permissions:
+  contents: read
+
 on:
   push:
     branches: [main]
@@ -85,14 +88,20 @@ jobs:
         run: |
           chmod +x android/gradlew
           ./android/gradlew -p android --max-workers=2 testStandardDebugUnitTest lintStandardDebug assembleStandardDebug assembleStandardRelease
-          ./android/gradlew -p android --max-workers=2 testResearchDebugUnitTest assembleResearchDebug assembleResearchRelease
+          ./android/gradlew -p android --max-workers=2 testResearchDebugUnitTest lintResearchDebug assembleResearchDebug assembleResearchRelease
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Audit Debug APKs (standard & research)
+      - name: Audit Debug & Unsigned Release APKs (standard & research)
         run: |
           python scripts/audit-apk.py android/app/build/outputs/apk/standard/debug/app-standard-debug.apk
           python scripts/audit-apk.py android/app/build/outputs/apk/research/debug/app-research-debug.apk
+          STD_REL="android/app/build/outputs/apk/standard/release/app-standard-release-unsigned.apk"
+          if [ ! -f "$STD_REL" ]; then STD_REL="android/app/build/outputs/apk/standard/release/app-standard-release.apk"; fi
+          RES_REL="android/app/build/outputs/apk/research/release/app-research-release-unsigned.apk"
+          if [ ! -f "$RES_REL" ]; then RES_REL="android/app/build/outputs/apk/research/release/app-research-release.apk"; fi
+          python scripts/audit-apk.py --unsigned-release "$STD_REL"
+          python scripts/audit-apk.py --unsigned-release "$RES_REL"
       - uses: actions/upload-artifact@v4
         if: always()
         with:

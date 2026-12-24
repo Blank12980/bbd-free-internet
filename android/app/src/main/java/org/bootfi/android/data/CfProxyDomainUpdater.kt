@@ -35,6 +35,7 @@ object CfProxyDomainUpdater {
     fun isAllowedUpstreamUrl(urlStr: String): Boolean {
         val parsed = runCatching { URL(urlStr) }.getOrNull() ?: return false
         return parsed.protocol.equals("https", ignoreCase = true) &&
+            parsed.userInfo.isNullOrBlank() &&
             parsed.host.lowercase() in ALLOWED_UPSTREAM_HOSTS
     }
 
@@ -128,13 +129,10 @@ object CfProxyDomainUpdater {
         var currentUrl = urlStr
         var redirects = 0
         while (true) {
+            require(isAllowedUpstreamUrl(currentUrl)) {
+                "Disallowed upstream URL or redirect host"
+            }
             val parsed = URL(currentUrl)
-            require(parsed.protocol.equals("https", ignoreCase = true)) {
-                "Upstream CF proxy domain list requires https://"
-            }
-            require(parsed.host.lowercase() in ALLOWED_UPSTREAM_HOSTS || currentUrl == urlStr) {
-                "Disallowed upstream redirect host"
-            }
             val conn = (parsed.openConnection() as HttpURLConnection).apply {
                 connectTimeout = timeoutMs
                 readTimeout = timeoutMs

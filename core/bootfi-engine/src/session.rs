@@ -53,7 +53,7 @@ struct RuntimeVipFailover {
     wa: WhatsappVipFallbackCache,
     cf: CloudflareEdgeFallbackCache,
     allow_ipv6: AtomicBool,
-    pool_caches: Mutex<HashMap<NodeId, Arc<bootfi_transport::ProxyIpPoolCache>>>,
+    pool_caches: Arc<Mutex<HashMap<NodeId, Arc<bootfi_transport::ProxyIpPoolCache>>>>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -308,7 +308,10 @@ enum TelemetryMsg {
         used_fallback: bool,
         failure: Option<FailureClass>,
     },
-    UdpNatClosed(FlowKey),
+    UdpNatClosed {
+        key: FlowKey,
+        nat_id: u64,
+    },
     WgDecapsulatedPacket {
         node_id: NodeId,
         packet: Vec<u8>,
@@ -317,7 +320,7 @@ enum TelemetryMsg {
         node_id: NodeId,
         session_id: SessionId,
         net_gen: NetworkGeneration,
-        policy_ver: PolicyVersion,
+        tunnel_id: u64,
         failure: FailureClass,
         fatal: bool,
     },
@@ -394,6 +397,7 @@ impl BootfiSessionHandle {
 }
 
 struct ActiveWgEntry {
+    tunnel_id: u64,
     tunnel: Arc<WireGuardTunnel>,
     tx: mpsc::Sender<Vec<u8>>,
     tx_task: tokio::task::JoinHandle<()>,
@@ -436,6 +440,7 @@ struct WgFlowMeta {
 }
 
 struct UdpNatEntry {
+    nat_id: u64,
     node_id: NodeId,
     app_pkg: String,
     tx: mpsc::Sender<Vec<u8>>,
@@ -449,8 +454,10 @@ struct TcpFlowMeta {
     is_bypass: bool,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct WgDnsNatEntry {
+    node_id: NodeId,
+    target_dns_ip: IpAddr,
     orig_dns_ip: IpAddr,
     orig_dns_port: u16,
     orig_client_ip: IpAddr,
@@ -508,14 +515,18 @@ type WgDnsNatMap = Arc<Mutex<HashMap<(IpAddr, u16), WgDnsNatEntry>>>;
 
 fn rewrite_wg_dns_reply_packet(
     wg_dns_nat: &WgDnsNatMap,
+    node_id: &str,
     now_ms: u64,
     parsed: &crate::ip_parse::ParsedIpPacket,
     packet: &[u8],
 ) -> Option<Vec<u8>> {
     let mut nat = wg_dns_nat.lock();
     nat.retain(|_, v| now_ms.saturating_sub(v.created_ms) < WG_DNS_NAT_TTL_MS);
-    let entry = nat.get(&(parsed.dst_ip, parsed.dst_port)).copied()?;
+    let entry = nat.get(&(parsed.dst_ip, parsed.dst_port)).cloned()?;
     drop(nat);
+    if entry.node_id != node_id || entry.target_dns_ip != parsed.src_ip {
+        return None;
+    }
     let payload = &packet[parsed.payload_offset..parsed.total_len];
     match (
         SocketAddr::new(entry.orig_dns_ip, entry.orig_dns_port),
@@ -603,9 +614,11 @@ struct SessionState {
     netstack_wake: Arc<Notify>,
     tcp_flow_meta: HashMap<FlowKey, TcpFlowMeta>,
     wg_tunnels: HashMap<NodeId, ActiveWgEntry>,
+    next_wg_tunnel_id: u64,
     wg_flows: HashMap<FlowKey, WgFlowMeta>,
     wg_dns_nat: WgDnsNatMap,
     udp_nat: HashMap<FlowKey, UdpNatEntry>,
+    next_udp_nat_id: u64,
     dns_cache: Arc<IsolatedDnsCache>,
     doh_cache: Arc<DohWinnerCache>,
     domain_ip_cache: Arc<DomainIpCache>,
@@ -733,13 +746,21 @@ impl SessionState {
             return None;
         }
         let target = if sink_ip.is_ipv4() {
-            self.direct_dns_server
-                .filter(|sa| sa.is_ipv4() && !is_private_or_lan_ip(sa.ip()))
+            self.wg_dns_server
+                .filter(|sa| sa.is_ipv4())
+                .or_else(|| {
+                    self.direct_dns_server
+                        .filter(|sa| sa.is_ipv4() && !is_private_or_lan_ip(sa.ip()))
+                })
                 .map(|sa| sa.ip())
                 .unwrap_or(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)))
         } else {
-            self.direct_dns_server
-                .filter(|sa| sa.is_ipv6() && !is_private_or_lan_ip(sa.ip()))
+            self.wg_dns_server
+                .filter(|sa| sa.is_ipv6())
+                .or_else(|| {
+                    self.direct_dns_server
+                        .filter(|sa| sa.is_ipv6() && !is_private_or_lan_ip(sa.ip()))
+                })
                 .map(|sa| sa.ip())
                 .unwrap_or_else(|| {
                     IpAddr::V6(Ipv6Addr::new(0x2606, 0x4700, 0x4700, 0, 0, 0, 0, 0x1111))
@@ -875,7 +896,13 @@ impl SessionState {
             );
             if is_healthy {
                 if let Some(wg_entry) = self.wg_tunnels.get(&wg_node_id) {
-                    if !is_ip_in_cidrs(parsed.dst_ip, &wg_entry.allowed_ips) {
+                    let mut wg_dst = parsed.dst_ip;
+                    if let Some(orig) = self.wg_flows.get(&flow_key).and_then(|m| m.orig_dst_ip) {
+                        if let Some(mapped) = self.wg_dns_target_for_sink(orig) {
+                            wg_dst = mapped;
+                        }
+                    }
+                    if !is_ip_in_cidrs(wg_dst, &wg_entry.allowed_ips) {
                         self.wg_flows.remove(&flow_key);
                         self.record_block_event(
                             "active_wg",
@@ -899,12 +926,6 @@ impl SessionState {
                         );
                         return;
                     };
-                    let mut wg_dst = parsed.dst_ip;
-                    if let Some(orig) = self.wg_flows.get(&flow_key).and_then(|m| m.orig_dst_ip) {
-                        if let Some(mapped) = self.wg_dns_target_for_sink(orig) {
-                            wg_dst = mapped;
-                        }
-                    }
                     if wg_local_ip != parsed.src_ip || wg_dst != parsed.dst_ip {
                         let new_dst = (wg_dst != parsed.dst_ip).then_some(wg_dst);
                         if !rewrite_packet_ip(&mut pkt, Some(wg_local_ip), new_dst) {
@@ -954,12 +975,23 @@ impl SessionState {
                 None
             };
             if let Some((_plen, res)) = nat_tx_res {
-                let _ = self.record_queue_drop(res);
-                return;
+                if matches!(res, Err(tokio::sync::mpsc::error::TrySendError::Closed(_))) {
+                    if let Some(dead) = self.udp_nat.remove(&flow_key) {
+                        dead.task.abort();
+                    }
+                } else {
+                    let _ = self.record_queue_drop(res);
+                    return;
+                }
             }
         }
 
-        // 4. New flow (or DNS datagram): resolve owner, evaluate policy, select route.
+        // 4. New flow (or DNS datagram): drop stale non-SYN TCP packets before owner lookup.
+        if let Some(tcp) = parsed.tcp {
+            if !tcp.syn || tcp.ack || tcp.rst {
+                return;
+            }
+        }
         let src_sa = SocketAddr::new(parsed.src_ip, parsed.src_port);
         let dst_sa = SocketAddr::new(parsed.dst_ip, parsed.dst_port);
         let owner = self
@@ -1000,13 +1032,6 @@ impl SessionState {
         } else {
             quality
         };
-
-        // Never retry TCP non-SYN packets if they didn't match an existing flow.
-        if let Some(tcp) = parsed.tcp {
-            if !tcp.syn || tcp.ack {
-                return;
-            }
-        }
 
         let (sel, ordered_candidates) =
             self.route_engine.select_route_with_fallbacks(&RouteQuery {
@@ -1082,6 +1107,10 @@ impl SessionState {
             for out in out_pkts {
                 self.try_send_tun_out(out);
             }
+            if !self.netstack.verify_flow_accepted(&flow_key) {
+                self.tcp_flow_meta.remove(&flow_key);
+                return;
+            }
             self.spawn_tcp_dns_bridge(node_cfg, owner, dst_sa, to_up_rx, from_up_tx, now_ms);
             return;
         }
@@ -1093,7 +1122,6 @@ impl SessionState {
         } else {
             None
         };
-        let mut domain_forces_local = false;
         let domain_override_node: Option<NodeConfig> = if has_enabled_domain_profiles {
             match resolve_precedence_for_flow(
                 &self.profile,
@@ -1129,10 +1157,35 @@ impl SessionState {
                         return;
                     }
                     match &dm.rule.action {
-                        DomainRouteAction::Direct | DomainRouteAction::DpiDesync { .. } => {
-                            domain_forces_local = true;
-                            None
-                        }
+                        DomainRouteAction::Direct => Some(
+                            self.profile
+                                .nodes
+                                .iter()
+                                .find(|n| n.enabled && matches!(n.kind, NodeKind::Direct))
+                                .cloned()
+                                .unwrap_or_else(|| NodeConfig {
+                                    id: "direct".to_string(),
+                                    name: "Direct".to_string(),
+                                    enabled: true,
+                                    priority: 100,
+                                    kind: NodeKind::Direct,
+                                }),
+                        ),
+                        DomainRouteAction::DpiDesync { .. } => self
+                            .profile
+                            .nodes
+                            .iter()
+                            .find(|n| n.enabled && matches!(n.kind, NodeKind::LocalCompat(_)))
+                            .cloned()
+                            .or_else(|| {
+                                Some(NodeConfig {
+                                    id: "local_compat".to_string(),
+                                    name: "LocalCompat".to_string(),
+                                    enabled: true,
+                                    priority: 90,
+                                    kind: NodeKind::LocalCompat(LocalCompatProfile::default()),
+                                })
+                            }),
                         DomainRouteAction::Node { node_id: nid } => {
                             if let Some(cand) = self.node_by_id(nid).cloned() {
                                 let health = self.route_engine.node_health(&cand.id);
@@ -1195,7 +1248,7 @@ impl SessionState {
         });
 
         // 4b. WireGuard IP-tunnel fast path (bypasses smoltcp TCP reassembly).
-        if !domain_forces_local && node_as_wg_config(&effective_node_cfg.kind).is_some() {
+        if node_as_wg_config(&effective_node_cfg.kind).is_some() {
             if self.wg_flows.len() >= self.max_flows {
                 self.evict_stale_wg_flows(now_ms);
             }
@@ -1304,6 +1357,10 @@ impl SessionState {
         for out in out_pkts {
             self.try_send_tun_out(out);
         }
+        if !self.netstack.verify_flow_accepted(&flow_key) {
+            self.tcp_flow_meta.remove(&flow_key);
+            return;
+        }
 
         let mut candidate_configs = Vec::with_capacity(2);
         if let Some(ov_node) = domain_override_node {
@@ -1372,7 +1429,7 @@ impl SessionState {
         let endpoint = resolve_host_port(
             &wg_cfg.endpoint_host,
             wg_cfg.endpoint_port,
-            wg_cfg.local_ipv6.is_some(),
+            self.network.has_ipv6,
             false,
             self.connect_timeout,
         )
@@ -1392,7 +1449,8 @@ impl SessionState {
         let nid_tx = node.id.clone();
         let sid = self.session_id;
         let ngen = self.network.generation;
-        let pver = self.policy_version;
+        let tunnel_id = self.next_wg_tunnel_id;
+        self.next_wg_tunnel_id = self.next_wg_tunnel_id.wrapping_add(1);
         let tx_task = tokio::spawn(async move {
             while let Some(ip_pkt) = wg_rx.recv().await {
                 if let Err(err) = tun_tx_arc.send_ip_packet(&ip_pkt).await {
@@ -1405,7 +1463,7 @@ impl SessionState {
                             node_id: nid_tx.clone(),
                             session_id: sid,
                             net_gen: ngen,
-                            policy_ver: pver,
+                            tunnel_id,
                             failure: err.failure_class(),
                             fatal,
                         })
@@ -1451,7 +1509,7 @@ impl SessionState {
                                     node_id: nid_rx.clone(),
                                     session_id: sid,
                                     net_gen: ngen,
-                                    policy_ver: pver,
+                                    tunnel_id,
                                     failure: FailureClass::NodeUnavailable,
                                     fatal: true,
                                 })
@@ -1465,7 +1523,7 @@ impl SessionState {
                                 node_id: nid_rx.clone(),
                                 session_id: sid,
                                 net_gen: ngen,
-                                policy_ver: pver,
+                                tunnel_id,
                                 failure: err.failure_class(),
                                 fatal: true,
                             })
@@ -1479,6 +1537,7 @@ impl SessionState {
         self.wg_tunnels.insert(
             node.id.clone(),
             ActiveWgEntry {
+                tunnel_id,
                 tunnel: tun_arc,
                 tx: wg_tx,
                 tx_task,
@@ -1552,10 +1611,35 @@ impl SessionState {
             }
             let target_dns = self
                 .wg_dns_server
-                .unwrap_or_else(|| self.active_direct_dns(client_src.ip()));
+                .filter(|sa| IpFamily::from_ip(sa.ip()) == IpFamily::from_ip(client_src.ip()))
+                .or_else(|| {
+                    self.wg_dns_target_for_sink(dns_dst.ip())
+                        .map(|ip| SocketAddr::new(ip, 53))
+                })
+                .unwrap_or_else(|| {
+                    if !self.is_tun_dns_ip(dns_dst.ip())
+                        && !is_private_or_lan_ip(dns_dst.ip())
+                        && IpFamily::from_ip(dns_dst.ip()) == IpFamily::from_ip(client_src.ip())
+                    {
+                        dns_dst
+                    } else if client_src.is_ipv6() {
+                        SocketAddr::new(
+                            IpAddr::V6(Ipv6Addr::new(0x2606, 0x4700, 0x4700, 0, 0, 0, 0, 0x1111)),
+                            53,
+                        )
+                    } else {
+                        SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 53)
+                    }
+                });
             let Some(wg) = self.wg_tunnels.get(&eff_node.id) else {
                 return;
             };
+            if !is_ip_in_cidrs(target_dns.ip(), &wg.allowed_ips) {
+                if let Some(err_pkt) = build_dns_error_response(&query, 5) {
+                    self.send_udp_reply_to_tun(dns_dst, client_src, &err_pkt);
+                }
+                return;
+            }
             let Some(wg_src_ip) = wg.local_ip_for(client_src.ip()) else {
                 if let Some(err_pkt) = build_dns_error_response(&query, 5) {
                     self.send_udp_reply_to_tun(dns_dst, client_src, &err_pkt);
@@ -1568,6 +1652,8 @@ impl SessionState {
                 nat.insert(
                     (wg_src_ip, client_src.port()),
                     WgDnsNatEntry {
+                        node_id: eff_node.id.clone(),
+                        target_dns_ip: target_dns.ip(),
                         orig_dns_ip: dns_dst.ip(),
                         orig_dns_port: dns_dst.port(),
                         orig_client_ip: client_src.ip(),
@@ -1606,7 +1692,12 @@ impl SessionState {
         let block_rebinding = self.profile.lan_policy == LanPolicy::Block;
 
         let profile_for_dns = Arc::clone(&self.profile);
+        let pool_caches = Arc::clone(&self.proxy_pool_caches);
         while self.dns_tasks.try_join_next().is_some() {}
+        if self.dns_tasks.len() >= self.max_flows {
+            self.record_block_event("dns", DecisionReason::ResourceLimitExceeded, &[]);
+            return;
+        }
         self.dns_tasks.spawn(async move {
             let mut outcome = resolve_dns_for_plan(
                 &eff_node,
@@ -1620,6 +1711,7 @@ impl SessionState {
                 net_gen,
                 policy_ver,
                 doh_cache.as_ref(),
+                &pool_caches,
                 &live_epoch,
                 expected_epoch,
                 Arc::clone(&protector),
@@ -1627,8 +1719,7 @@ impl SessionState {
             .await;
 
             prioritize_dns_response_with_profile(&profile_for_dns, &eff_node, &qname, &mut outcome);
-            let failed_outcome = outcome.result.is_err();
-            let reply_bytes = finalize_dns_reply(
+            let (reply_bytes, failed_outcome) = finalize_dns_reply(
                 &query,
                 &qname,
                 outcome,
@@ -1642,13 +1733,7 @@ impl SessionState {
                 block_rebinding,
                 now_ms,
             );
-            if live_epoch.load(Ordering::Acquire) == expected_epoch
-                && (failed_outcome
-                    || dns_status
-                        .lock()
-                        .as_ref()
-                        .is_some_and(|s| s.last_error_code.is_some()))
-            {
+            if live_epoch.load(Ordering::Acquire) == expected_epoch && failed_outcome {
                 dns_failed_flows.fetch_add(1, Ordering::Relaxed);
             }
             if reply_bytes.is_empty() {
@@ -1694,10 +1779,12 @@ impl SessionState {
         let policy_ver = self.policy_version;
         let block_rebinding = profile.lan_policy == LanPolicy::Block;
         let netstack_wake = Arc::clone(&self.netstack_wake);
+        let has_ipv4 = self.network.has_ipv4;
+        let pool_caches = Arc::clone(&self.proxy_pool_caches);
 
         tokio::spawn(async move {
             let mut buf = Vec::with_capacity(512);
-            loop {
+            'outer: loop {
                 let Ok(Some(chunk)) = tokio::time::timeout(timeout, to_upstream_rx.recv()).await
                 else {
                     break;
@@ -1713,9 +1800,9 @@ impl SessionState {
                     }
                     let query: Vec<u8> = buf.drain(..2 + msg_len).skip(2).collect();
                     let Some((qid, qname, qtype)) = parse_dns_question(&query) else {
-                        break;
+                        break 'outer;
                     };
-                    let (eff_node, dns_plan) = resolve_dns_plan_for_owner_parts(
+                    let (mut eff_node, dns_plan) = resolve_dns_plan_for_owner_parts(
                         &profile,
                         &owner,
                         &qname,
@@ -1728,6 +1815,11 @@ impl SessionState {
                             (cfg.as_ref().clone(), format!("ovr:{}", eff_node.id))
                         }
                     };
+                    if node_as_wg_config(&eff_node.kind).is_some()
+                        && matches!(eff_dns_cfg, DnsConfig::DoH { .. } | DnsConfig::DoT { .. })
+                    {
+                        eff_node = node.clone();
+                    }
                     let key = DnsCacheKey::for_node_and_dns(
                         net_gen,
                         policy_ver,
@@ -1742,7 +1834,8 @@ impl SessionState {
                         }
                         domain_ip_cache.insert_answers(&qname, &hit, now_ms);
                         hit
-                    } else if qtype == 28
+                    } else if has_ipv4
+                        && qtype == 28
                         && (matches!(&eff_node.kind, NodeKind::LocalCompat(c) if c.prefer_ipv4)
                             || (matches!(eff_node.kind, NodeKind::Direct)
                                 && profile.nodes.iter().any(|n| {
@@ -1765,6 +1858,7 @@ impl SessionState {
                             net_gen,
                             policy_ver,
                             doh_cache.as_ref(),
+                            &pool_caches,
                             &live_epoch,
                             expected_epoch,
                             Arc::clone(&protector),
@@ -1785,6 +1879,7 @@ impl SessionState {
                             block_rebinding,
                             now_ms,
                         )
+                        .0
                     };
                     if !reply.is_empty() && reply.len() <= usize::from(u16::MAX) {
                         let mut framed = Vec::with_capacity(2 + reply.len());
@@ -1884,6 +1979,9 @@ impl SessionState {
         let node_id = node.id.clone();
         let key_for_cleanup = flow_key.clone();
         let roots = self.tls_extra_roots_pem.clone();
+        let has_ipv6 = self.network.has_ipv6;
+        let nat_id = self.next_udp_nat_id;
+        self.next_udp_nat_id = self.next_udp_nat_id.wrapping_add(1);
 
         let task = tokio::spawn(async move {
             let family = IpFamily::from_ip(tun_dst_sa.ip());
@@ -1913,7 +2011,8 @@ impl SessionState {
                             let mut buf = vec![0u8; 65_535];
                             loop {
                                 tokio::select! {
-                                    Some(data) = rx.recv() => {
+                                    data = rx.recv() => {
+                                        let Some(data) = data else { break };
                                         up_bytes = up_bytes.saturating_add(data.len() as u64);
                                         let send_res = if let Some(ref c) = compat_opt {
                                             send_udp_with_compat(&sock, outbound_dst_sa, &data, c).await
@@ -1937,7 +2036,7 @@ impl SessionState {
                                                     _ => None,
                                                 };
                                                 if let Some(p) = pkt {
-                                                    let _ = tun_out.send(p).await;
+                                                    if !matches!(tokio::time::timeout(timeout, tun_out.send(p)).await, Ok(Ok(()))) { break; }
                                                 }
                                             }
                                             Ok(Err(_)) => {
@@ -2164,7 +2263,7 @@ impl SessionState {
                         let ep = resolve_host_port(
                             &w.endpoint_host,
                             w.endpoint_port,
-                            w.allow_ipv6,
+                            w.allow_ipv6 && has_ipv6,
                             false,
                             timeout,
                         )
@@ -2269,7 +2368,7 @@ impl SessionState {
                 NodeKind::HttpsProxy(proxy) if proxy.connect_udp => {
                     let result = async {
                         let address = resolve_host_port(
-                            &proxy.host, proxy.port, proxy.allow_ipv6, false, timeout,
+                            &proxy.host, proxy.port, proxy.allow_ipv6 && has_ipv6, false, timeout,
                         ).await.ok_or_else(|| TransportError::Protocol("MASQUE proxy unavailable".into()))?;
                         let password = match proxy.password_ref.as_deref() {
                             Some(reference) => secrets.get(reference)
@@ -2309,8 +2408,14 @@ impl SessionState {
                     failure = result.err().map(|err| err.failure_class());
                 }
                 NodeKind::Socks5(s5) if s5.udp_associate => {
-                    let Some(proxy_sa) =
-                        resolve_host_port(&s5.host, s5.port, s5.allow_ipv6, false, timeout).await
+                    let Some(proxy_sa) = resolve_host_port(
+                        &s5.host,
+                        s5.port,
+                        s5.allow_ipv6 && has_ipv6,
+                        false,
+                        timeout,
+                    )
+                    .await
                     else {
                         let _ = tel_tx
                             .send(TelemetryMsg::FlowOutcome {
@@ -2323,14 +2428,17 @@ impl SessionState {
                                 quality,
                                 rtt_ms: None,
                                 jitter_ms: None,
-                                up_bytes: init_len,
+                                up_bytes: 0,
                                 down_bytes: 0,
                                 is_one_way: true,
                                 failure: Some(FailureClass::NodeUnavailable),
                             })
                             .await;
                         let _ = tel_tx
-                            .send(TelemetryMsg::UdpNatClosed(key_for_cleanup))
+                            .send(TelemetryMsg::UdpNatClosed {
+                                key: key_for_cleanup,
+                                nat_id,
+                            })
                             .await;
                         return;
                     };
@@ -2352,7 +2460,8 @@ impl SessionState {
                             let mut buf = vec![0u8; 65_535];
                             loop {
                                 tokio::select! {
-                                    Some(data) = rx.recv() => {
+                                    data = rx.recv() => {
+                                        let Some(data) = data else { break };
                                         if !sess.is_control_alive() {
                                             failure = Some(FailureClass::Network);
                                             break;
@@ -2375,7 +2484,7 @@ impl SessionState {
                                                     _ => None,
                                                 };
                                                 if let Some(p) = pkt {
-                                                    let _ = tun_out.send(p).await;
+                                                    if !matches!(tokio::time::timeout(timeout, tun_out.send(p)).await, Ok(Ok(()))) { break; }
                                                 }
                                             }
                                             Ok(Err(e)) => {
@@ -2440,20 +2549,26 @@ impl SessionState {
                 })
                 .await;
             let _ = tel_tx
-                .send(TelemetryMsg::UdpNatClosed(key_for_cleanup))
+                .send(TelemetryMsg::UdpNatClosed {
+                    key: key_for_cleanup,
+                    nat_id,
+                })
                 .await;
         });
 
-        self.udp_nat.insert(
+        if let Some(old) = self.udp_nat.insert(
             flow_key,
             UdpNatEntry {
+                nat_id,
                 node_id: node.id,
                 app_pkg,
                 tx,
                 task,
                 is_bypass,
             },
-        );
+        ) {
+            old.task.abort();
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2471,6 +2586,7 @@ impl SessionState {
         let profile = Arc::clone(&self.profile);
         let secrets = self.secrets.clone();
         let timeout = self.connect_timeout;
+        let has_ipv6 = self.network.has_ipv6;
         let extra_roots = self.tls_extra_roots_pem.clone();
         let tel_tx = self.telemetry_tx.clone();
         let netstack_wake = Arc::clone(&self.netstack_wake);
@@ -2562,7 +2678,7 @@ impl SessionState {
                         match resolve_host_port(
                             &s5.host,
                             s5.port,
-                            eff_family == IpFamily::V6 && s5.allow_ipv6,
+                            s5.allow_ipv6 && has_ipv6,
                             false,
                             attempt_timeout,
                         )
@@ -2596,7 +2712,7 @@ impl SessionState {
                         match resolve_host_port(
                             &hp.host,
                             hp.port,
-                            eff_family == IpFamily::V6 && hp.allow_ipv6,
+                            hp.allow_ipv6 && has_ipv6,
                             false,
                             attempt_timeout,
                         )
@@ -2630,7 +2746,7 @@ impl SessionState {
                         match resolve_host_port(
                             &hsp.host,
                             hsp.port,
-                            eff_family == IpFamily::V6 && hsp.allow_ipv6,
+                            hsp.allow_ipv6 && has_ipv6,
                             false,
                             attempt_timeout,
                         )
@@ -3132,6 +3248,7 @@ impl SessionState {
         let protector = Arc::clone(&self.protector);
         let secrets = self.secrets.clone();
         let timeout = self.connect_timeout;
+        let has_ipv6 = self.network.has_ipv6;
         let extra_roots = self.tls_extra_roots_pem.clone();
         let tel_tx = self.telemetry_tx.clone();
         let wake = Arc::clone(&self.netstack_wake);
@@ -3139,6 +3256,18 @@ impl SessionState {
         let tg_ws_cache = Arc::clone(&self.tg_ws_cache);
         let gfe_cache = Arc::clone(&self.gfe_cache);
         let domain_ip_cache = Arc::clone(&self.domain_ip_cache);
+        let needs_fix_nodes: HashSet<NodeId> = self
+            .profile
+            .nodes
+            .iter()
+            .filter(|n| {
+                matches!(
+                    self.route_engine.node_health(&n.id),
+                    Some(NodeHealthState::NeedsFix { .. })
+                )
+            })
+            .map(|n| n.id.clone())
+            .collect();
         let sid = self.session_id;
         let ngen = self.network.generation;
         let pver = self.policy_version;
@@ -3220,11 +3349,67 @@ impl SessionState {
                     return;
                 }
                 Err(_) => {
+                    // Server-speaks-first protocol: verify domain/safety rules before connecting via default node.
+                    match resolve_precedence_for_flow(
+                        &profile,
+                        &owner,
+                        cached_domain.as_deref(),
+                        dst_sa.ip(),
+                    ) {
+                        PrecedenceWinner::SafetyBlock(_) => {
+                            let _ = from_upstream_tx.send(Vec::new()).await;
+                            wake.notify_one();
+                            let _ = tel_tx
+                                .send(TelemetryMsg::FlowOutcome {
+                                    node_id: default_node.id,
+                                    session_id: sid,
+                                    net_gen: ngen,
+                                    policy_ver: pver,
+                                    proto: TransportProto::Tcp,
+                                    family: default_family,
+                                    quality,
+                                    rtt_ms: None,
+                                    jitter_ms: None,
+                                    up_bytes: 0,
+                                    down_bytes: 0,
+                                    is_one_way: false,
+                                    failure: Some(FailureClass::PolicyDenied),
+                                })
+                                .await;
+                            return;
+                        }
+                        PrecedenceWinner::DomainProfile(dm)
+                            if matches!(dm.rule.action, DomainRouteAction::Block) =>
+                        {
+                            let _ = from_upstream_tx.send(Vec::new()).await;
+                            wake.notify_one();
+                            let _ = tel_tx
+                                .send(TelemetryMsg::FlowOutcome {
+                                    node_id: default_node.id,
+                                    session_id: sid,
+                                    net_gen: ngen,
+                                    policy_ver: pver,
+                                    proto: TransportProto::Tcp,
+                                    family: default_family,
+                                    quality,
+                                    rtt_ms: None,
+                                    jitter_ms: None,
+                                    up_bytes: 0,
+                                    down_bytes: 0,
+                                    is_one_way: false,
+                                    failure: Some(FailureClass::PolicyDenied),
+                                })
+                                .await;
+                            return;
+                        }
+                        _ => {}
+                    }
                     // Server-speaks-first protocol: connect straight via default primary node.
                     match connect_external_or_direct(
                         &default_node,
                         &ProxyTarget::SocketAddr(dst_sa),
                         default_family,
+                        has_ipv6,
                         &secrets,
                         &extra_roots,
                         attempt_timeout,
@@ -3332,15 +3517,18 @@ impl SessionState {
                 }
 
                 // Resolve effective node, desync compat, or Smart DNS execution.
-                let base_compat = profile
-                    .nodes
-                    .iter()
-                    .filter(|n| n.enabled)
-                    .find_map(|n| match &n.kind {
-                        NodeKind::LocalCompat(c) => Some(c.clone()),
-                        _ => None,
-                    })
-                    .unwrap_or_default();
+                let base_compat = match &default_node.kind {
+                    NodeKind::LocalCompat(c) => c.clone(),
+                    _ => profile
+                        .nodes
+                        .iter()
+                        .filter(|n| n.enabled)
+                        .find_map(|n| match &n.kind {
+                            NodeKind::LocalCompat(c) => Some(c.clone()),
+                            _ => None,
+                        })
+                        .unwrap_or_default(),
+                };
 
                 let mut target_node_id: Option<&str> = None;
                 let mut compat_override: Option<LocalCompatProfile> = None;
@@ -3390,6 +3578,7 @@ impl SessionState {
                             &direct_node,
                             &ProxyTarget::SocketAddr(direct_dst),
                             default_family,
+                            has_ipv6,
                             &initial,
                             client_done,
                             pre_up_bytes,
@@ -3556,11 +3745,56 @@ impl SessionState {
 
                 // A) Proxy / WSS Relay selected by domain rule
                 if let Some(nid) = target_node_id {
+                    if needs_fix_nodes.contains(nid) {
+                        let _ = from_upstream_tx.send(Vec::new()).await;
+                        wake.notify_one();
+                        return;
+                    }
                     if let Some(bound_node) =
                         profile.nodes.iter().find(|n| n.id == nid && n.enabled)
                     {
+                        if let NodeKind::LocalCompat(ref c) = bound_node.kind {
+                            continue_local_compat_tcp_with_initial(
+                                bound_node.clone(),
+                                c.clone(),
+                                default_family,
+                                effective_dst_sa,
+                                owner_pkg,
+                                domain_rule_id,
+                                extracted_domain.clone(),
+                                verified_local,
+                                quality,
+                                attempt_timeout,
+                                started,
+                                pre_up_bytes,
+                                client_done,
+                                initial,
+                                &extra_roots,
+                                protector,
+                                desync_cache,
+                                tg_ws_cache,
+                                gfe_cache,
+                                to_upstream_rx,
+                                from_upstream_tx,
+                                wake,
+                                tel_tx,
+                                sid,
+                                ngen,
+                                pver,
+                            )
+                            .await;
+                            return;
+                        }
                         let proxy_target = match extracted_domain.as_deref() {
-                            Some(dom) if node_as_wg_config(&bound_node.kind).is_none() => {
+                            Some(dom)
+                                if !matches!(
+                                    bound_node.kind,
+                                    NodeKind::Direct
+                                        | NodeKind::LocalCompat(_)
+                                        | NodeKind::WireGuard(_)
+                                        | NodeKind::Warp(_)
+                                ) =>
+                            {
                                 ProxyTarget::Domain {
                                     host: dom.to_string(),
                                     port: flow_key.dst_port,
@@ -3572,6 +3806,7 @@ impl SessionState {
                             bound_node,
                             &proxy_target,
                             default_family,
+                            has_ipv6,
                             &initial,
                             client_done,
                             pre_up_bytes,
@@ -3730,6 +3965,7 @@ impl SessionState {
                     cand,
                     &tgt,
                     *eff_fam,
+                    has_ipv6,
                     &initial,
                     client_done,
                     pre_up_bytes,
@@ -3790,6 +4026,7 @@ async fn connect_external_or_direct(
     node: &NodeConfig,
     target: &ProxyTarget,
     eff_family: IpFamily,
+    has_ipv6: bool,
     secrets: &SecretBundle,
     extra_roots: &[Vec<u8>],
     attempt_timeout: Duration,
@@ -3847,7 +4084,7 @@ async fn connect_external_or_direct(
                 _ => resolve_host_port(
                     &s5.host,
                     s5.port,
-                    eff_family == IpFamily::V6 && s5.allow_ipv6,
+                    s5.allow_ipv6 && has_ipv6,
                     false,
                     attempt_timeout,
                 )
@@ -3874,7 +4111,7 @@ async fn connect_external_or_direct(
                 _ => resolve_host_port(
                     &hp.host,
                     hp.port,
-                    eff_family == IpFamily::V6 && hp.allow_ipv6,
+                    hp.allow_ipv6 && has_ipv6,
                     false,
                     attempt_timeout,
                 )
@@ -3918,7 +4155,7 @@ async fn connect_external_or_direct(
                 _ => resolve_host_port(
                     &hsp.host,
                     hsp.port,
-                    eff_family == IpFamily::V6 && hsp.allow_ipv6,
+                    hsp.allow_ipv6 && has_ipv6,
                     false,
                     attempt_timeout,
                 )
@@ -4430,6 +4667,7 @@ async fn send_initial_and_pump_node(
     node: &NodeConfig,
     target: &ProxyTarget,
     eff_family: IpFamily,
+    has_ipv6: bool,
     initial: &[u8],
     client_done: bool,
     pre_up_bytes: u64,
@@ -4454,6 +4692,7 @@ async fn send_initial_and_pump_node(
         node,
         target,
         eff_family,
+        has_ipv6,
         secrets,
         extra_roots,
         attempt_timeout,
@@ -4654,7 +4893,13 @@ fn extract_http_host_header(buf: &[u8]) -> Option<String> {
                     val.split(':').next().unwrap_or(val)
                 };
                 let clean = normalize_domain(host);
-                if !clean.is_empty() {
+                if !clean.is_empty()
+                    && clean.len() <= 253
+                    && (clean.parse::<IpAddr>().is_ok()
+                        || clean
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-'))
+                {
                     return Some(clean);
                 }
             }
@@ -4664,12 +4909,18 @@ fn extract_http_host_header(buf: &[u8]) -> Option<String> {
 }
 
 fn parse_doh_url(url: &str) -> (&str, u16, &str) {
-    let trimmed = url.strip_prefix("https://").unwrap_or(url);
-    let authority = trimmed.split('/').next().unwrap_or("dns.google");
-    let path = trimmed
-        .find('/')
-        .map(|i| &trimmed[i..])
-        .unwrap_or("/dns-query");
+    let trimmed = if url.len() >= 8 && url[..8].eq_ignore_ascii_case("https://") {
+        &url[8..]
+    } else {
+        url
+    };
+    let auth_end = trimmed.find(['/', '?', '#']).unwrap_or(trimmed.len());
+    let authority = &trimmed[..auth_end];
+    let path = if auth_end < trimmed.len() && trimmed.as_bytes()[auth_end] == b'/' {
+        &trimmed[auth_end..]
+    } else {
+        "/dns-query"
+    };
     if let Some(rest) = authority.strip_prefix('[') {
         if let Some(end) = rest.find(']') {
             let host = &rest[..end];
@@ -4967,6 +5218,7 @@ async fn resolve_dns_over_node_checked(
     net_gen: NetworkGeneration,
     policy_ver: PolicyVersion,
     doh_cache: &DohWinnerCache,
+    pool_caches: &Arc<Mutex<HashMap<NodeId, Arc<bootfi_transport::ProxyIpPoolCache>>>>,
     live_epoch: &AtomicU64,
     expected_epoch: u64,
     protector: SharedProtector,
@@ -5648,6 +5900,8 @@ async fn resolve_dns_over_node_checked(
             };
             resolve_dns_plan_via_proxy(
                 ProxyDnsTransport::ProxyPool {
+                    node_id: &node.id,
+                    pool_caches: Arc::clone(pool_caches),
                     cfg: pp,
                     source_token,
                     vless_uuid,
@@ -5781,6 +6035,7 @@ async fn resolve_dns_for_plan(
     net_gen: NetworkGeneration,
     policy_ver: PolicyVersion,
     doh_cache: &DohWinnerCache,
+    pool_caches: &Arc<Mutex<HashMap<NodeId, Arc<bootfi_transport::ProxyIpPoolCache>>>>,
     live_epoch: &AtomicU64,
     expected_epoch: u64,
     protector: SharedProtector,
@@ -5796,6 +6051,7 @@ async fn resolve_dns_for_plan(
         net_gen,
         policy_ver,
         doh_cache,
+        pool_caches,
         live_epoch,
         expected_epoch,
         protector,
@@ -5868,6 +6124,8 @@ enum ProxyDnsTransport<'a> {
         protector: SharedProtector,
     },
     ProxyPool {
+        node_id: &'a str,
+        pool_caches: Arc<Mutex<HashMap<NodeId, Arc<bootfi_transport::ProxyIpPoolCache>>>>,
         cfg: &'a bootfi_model::ProxyPoolConfig,
         source_token: Option<&'a str>,
         vless_uuid: Option<&'a str>,
@@ -6127,6 +6385,8 @@ impl ProxyDnsTransport<'_> {
                 Ok(Box::new(s))
             }
             Self::ProxyPool {
+                node_id,
+                pool_caches,
                 cfg,
                 source_token,
                 vless_uuid,
@@ -6138,9 +6398,15 @@ impl ProxyDnsTransport<'_> {
                     ProxyTarget::Domain { host, port } => (host.clone(), *port),
                     ProxyTarget::SocketAddr(sa) => (sa.ip().to_string(), sa.port()),
                 };
-                let cache = bootfi_transport::ProxyIpPoolCache::default();
+                let cache =
+                    {
+                        let mut map = pool_caches.lock();
+                        Arc::clone(map.entry((*node_id).to_string()).or_insert_with(|| {
+                            Arc::new(bootfi_transport::ProxyIpPoolCache::default())
+                        }))
+                    };
                 let (s, _) = bootfi_transport::connect_proxy_pool_cached_with_secrets(
-                    &cache,
+                    cache.as_ref(),
                     cfg,
                     &t_host,
                     t_port,
@@ -6591,7 +6857,7 @@ fn finalize_dns_reply(
     policy_version: PolicyVersion,
     block_rebinding: bool,
     now_ms: u64,
-) -> Vec<u8> {
+) -> (Vec<u8>, bool) {
     let context_still_valid = live_epoch.load(Ordering::Acquire) == expected_epoch;
     match outcome.result {
         Ok(resp) => {
@@ -6607,7 +6873,7 @@ fn finalize_dns_reply(
                         policy_version,
                     });
                 }
-                return build_dns_error_response(query, 5).unwrap_or_default();
+                return (build_dns_error_response(query, 5).unwrap_or_default(), true);
             }
             if context_still_valid {
                 if dns_response_rcode(&resp) == Some(0) {
@@ -6625,7 +6891,7 @@ fn finalize_dns_reply(
                     policy_version,
                 });
             }
-            resp
+            (resp, false)
         }
         Err(err) => {
             if context_still_valid {
@@ -6647,7 +6913,7 @@ fn finalize_dns_reply(
                     policy_version,
                 });
             }
-            build_dns_error_response(query, 2).unwrap_or_default()
+            (build_dns_error_response(query, 2).unwrap_or_default(), true)
         }
     }
 }
@@ -8923,6 +9189,21 @@ fn bindings_share_transport(
     }
 }
 
+fn effective_proxy_transport(
+    binding: Option<&bootfi_model::ResolvedDomainStrategy>,
+) -> Option<(DomainStrategyMethod, &str)> {
+    binding.and_then(|rb| {
+        if matches!(
+            rb.method,
+            DomainStrategyMethod::UserProxy | DomainStrategyMethod::WssRelay
+        ) {
+            rb.proxy_node_id.as_deref().map(|id| (rb.method, id))
+        } else {
+            None
+        }
+    })
+}
+
 fn only_tuning_changed(previous: &ProfileConfig, next: &ProfileConfig) -> bool {
     if previous.revision != next.revision || previous.profile_id != next.profile_id {
         return false;
@@ -8950,16 +9231,21 @@ fn only_tuning_changed(previous: &ProfileConfig, next: &ProfileConfig) -> bool {
                 ) {
                     return false;
                 }
-                for (host, nb) in &rule.resolved_by_host {
-                    if let Some(ob) = original.resolved_by_host.get(host) {
-                        if !bindings_share_transport(Some(nb), Some(ob)) {
+                let all_hosts: std::collections::BTreeSet<&String> = rule
+                    .resolved_by_host
+                    .keys()
+                    .chain(original.resolved_by_host.keys())
+                    .collect();
+                for host in all_hosts {
+                    let nb = rule.resolved_by_host.get(host);
+                    let ob = original.resolved_by_host.get(host);
+                    if effective_proxy_transport(nb) != effective_proxy_transport(ob) {
+                        return false;
+                    }
+                    if let (Some(n), Some(o)) = (nb, ob) {
+                        if !bindings_share_transport(Some(n), Some(o)) {
                             return false;
                         }
-                    } else if matches!(
-                        nb.method,
-                        DomainStrategyMethod::UserProxy | DomainStrategyMethod::WssRelay
-                    ) {
-                        return false;
                     }
                 }
                 rule.resolved_binding.clone_from(&original.resolved_binding);
@@ -9013,6 +9299,7 @@ async fn run_session_loop(
     let netstack_wake = Arc::new(Notify::new());
 
     let init_allow_ipv6 = cfg.profile.allow_ipv6 && cfg.network.has_ipv6;
+    let shared_pool_caches = Arc::new(Mutex::new(HashMap::new()));
     let mut state = SessionState {
         session_id: cfg.session_id,
         own_package_name: cfg.own_package_name,
@@ -9035,9 +9322,11 @@ async fn run_session_loop(
         netstack_wake: Arc::clone(&netstack_wake),
         tcp_flow_meta: HashMap::new(),
         wg_tunnels: HashMap::new(),
+        next_wg_tunnel_id: 1,
         wg_flows: HashMap::new(),
         wg_dns_nat: Arc::new(Mutex::new(HashMap::new())),
         udp_nat: HashMap::new(),
+        next_udp_nat_id: 1,
         dns_cache: Arc::new(IsolatedDnsCache::default()),
         doh_cache: Arc::new(DohWinnerCache::default()),
         domain_ip_cache: Arc::new(DomainIpCache::default()),
@@ -9046,9 +9335,10 @@ async fn run_session_loop(
         tg_ws_cache: Arc::new(TelegramWsFailCache::default()),
         gfe_cache: Arc::new(RuntimeVipFailover {
             allow_ipv6: AtomicBool::new(init_allow_ipv6),
+            pool_caches: Arc::clone(&shared_pool_caches),
             ..RuntimeVipFailover::default()
         }),
-        proxy_pool_caches: Arc::new(Mutex::new(HashMap::new())),
+        proxy_pool_caches: shared_pool_caches,
         dns_tasks: tokio::task::JoinSet::new(),
         storm_sampler: IngressStormSampler::new(),
         events: EventRingBuffer::new(128),
@@ -9258,6 +9548,7 @@ async fn run_session_loop(
                         );
 
                         let global_tightened = state.profile.kill_switch != prev_profile.kill_switch
+                            || state.profile.captive_portal_policy != prev_profile.captive_portal_policy
                             || state.profile.default_rule != prev_profile.default_rule
                             || state.profile.allow_ipv6 != prev_profile.allow_ipv6
                             || state.profile.lan_policy != prev_profile.lan_policy
@@ -9348,6 +9639,7 @@ async fn run_session_loop(
                         state.tg_ws_cache.clear();
                         state.service_health.clear();
                         state.last_health_event_ms.clear();
+                        state.recovery_events_remaining.clear();
                         state.proxy_pool_caches.lock().clear();
                         // Tear down WireGuard sockets/flows so endpoints re-resolve & rebind to new link.
                         for (_, entry) in state.wg_tunnels.drain() {
@@ -9583,81 +9875,95 @@ async fn run_session_loop(
                             }
                         }
                     }
-                    TelemetryMsg::UdpNatClosed(key) => {
-                        state.udp_nat.remove(&key);
+                    TelemetryMsg::UdpNatClosed { key, nat_id } => {
+                        if state.udp_nat.get(&key).is_some_and(|e| e.nat_id == nat_id) {
+                            state.udp_nat.remove(&key);
+                        }
                     }
                     TelemetryMsg::WgDecapsulatedPacket { node_id, mut packet } => {
-                        if let Some(parsed) = parse_ip_packet(&packet) {
-                            let allowed_src = state
-                                .wg_tunnels
-                                .get(&node_id)
-                                .is_some_and(|wg| is_ip_in_cidrs(parsed.src_ip, &wg.allowed_ips));
-                            if !allowed_src {
-                                continue;
-                            }
+                        let Some(parsed) = parse_ip_packet(&packet) else {
+                            continue;
+                        };
+                        let now = state.clock.now_ms();
+                        let allowed_src_and_dst = state.wg_tunnels.get(&node_id).is_some_and(|wg| {
+                            is_ip_in_cidrs(parsed.src_ip, &wg.allowed_ips)
+                                && wg.local_ip_for(parsed.dst_ip) == Some(parsed.dst_ip)
+                        });
+                        if !allowed_src_and_dst {
+                            continue;
+                        }
 
-                            if parsed.proto == L4Proto::Udp && parsed.src_port == 53 {
-                                let now = state.clock.now_ms();
-                                let dns_payload =
-                                    &packet[parsed.payload_offset..parsed.total_len];
-                                if let Some((_, qname, _)) = parse_dns_question(dns_payload) {
-                                    if state.profile.lan_policy == LanPolicy::Block
-                                        && has_dns_rebinding_answer(dns_payload, &qname)
-                                    {
-                                        continue;
-                                    }
-                                    state.domain_ip_cache.insert_answers(&qname, dns_payload, now);
-                                }
-                                if let Some(rewritten) = rewrite_wg_dns_reply_packet(
-                                    &state.wg_dns_nat,
-                                    now,
-                                    &parsed,
-                                    &packet,
-                                ) {
-                                    packet = rewritten;
-                                } else {
+                        if parsed.proto == L4Proto::Udp && parsed.src_port == 53 {
+                            let Some(rewritten) = rewrite_wg_dns_reply_packet(
+                                &state.wg_dns_nat,
+                                &node_id,
+                                now,
+                                &parsed,
+                                &packet,
+                            ) else {
+                                continue;
+                            };
+                            let dns_payload = &packet[parsed.payload_offset..parsed.total_len];
+                            if let Some((_, qname, _)) = parse_dns_question(dns_payload) {
+                                if state.profile.lan_policy == LanPolicy::Block
+                                    && has_dns_rebinding_answer(dns_payload, &qname)
+                                {
                                     continue;
                                 }
-                            } else if let Some(wg) = state.wg_tunnels.get(&node_id) {
-                                let rev_key = parsed.flow_key().map(|fk| FlowKey {
-                                    proto: fk.proto,
-                                    src_ip: wg.default_tun_ip_for(fk.dst_ip),
-                                    src_port: fk.dst_port,
-                                    dst_ip: fk.src_ip,
-                                    dst_port: fk.src_port,
-                                });
-                                let matched_meta = rev_key.and_then(|rk| {
-                                    state
-                                        .wg_flows
-                                        .iter()
-                                        .find(|(fk, meta)| {
-                                            meta.node_id == node_id
-                                                && fk.proto == rk.proto
-                                                && (fk.dst_ip == rk.dst_ip
-                                                    || meta.orig_dst_ip.is_some_and(|orig| {
-                                                        state.wg_dns_target_for_sink(orig)
-                                                            == Some(rk.dst_ip)
-                                                    }))
-                                                && fk.dst_port == rk.dst_port
-                                                && fk.src_port == rk.src_port
-                                        })
-                                        .map(|(_, m)| (m.tun_client_ip, m.orig_dst_ip))
-                                });
-                                let target_client_ip = matched_meta
-                                    .map(|(cip, _)| cip)
-                                    .unwrap_or_else(|| wg.default_tun_ip_for(parsed.dst_ip));
-                                let orig_src_ip = matched_meta
-                                    .and_then(|(_, orig)| orig)
-                                    .filter(|&orig| orig != parsed.src_ip);
+                                state.domain_ip_cache.insert_answers(&qname, dns_payload, now);
+                            }
+                            packet = rewritten;
+                        } else if let Some(wg) = state.wg_tunnels.get(&node_id) {
+                            if wg.local_ip_for(parsed.dst_ip) != Some(parsed.dst_ip) {
+                                continue;
+                            }
+                            let default_client_ip = wg.default_tun_ip_for(parsed.dst_ip);
+                            let rev_key = parsed.flow_key().map(|fk| FlowKey {
+                                proto: fk.proto,
+                                src_ip: wg.default_tun_ip_for(fk.dst_ip),
+                                src_port: fk.dst_port,
+                                dst_ip: fk.src_ip,
+                                dst_port: fk.src_port,
+                            });
+                            let matched_key = rev_key.and_then(|rk| {
+                                state
+                                    .wg_flows
+                                    .iter()
+                                    .find(|(fk, meta)| {
+                                        meta.node_id == node_id
+                                            && fk.proto == rk.proto
+                                            && (fk.dst_ip == rk.dst_ip
+                                                || meta.orig_dst_ip.is_some_and(|orig| {
+                                                    state.wg_dns_target_for_sink(orig)
+                                                        == Some(rk.dst_ip)
+                                                }))
+                                            && fk.dst_port == rk.dst_port
+                                            && fk.src_port == rk.src_port
+                                    })
+                                    .map(|(fk, _)| fk.clone())
+                            });
+                            let matched_meta = matched_key.and_then(|mk| {
+                                state.wg_flows.get_mut(&mk).map(|m| {
+                                    m.last_active_ms = now;
+                                    (m.tun_client_ip, m.orig_dst_ip)
+                                })
+                            });
+                            let target_client_ip = matched_meta
+                                .map(|(cip, _)| cip)
+                                .unwrap_or(default_client_ip);
+                            let orig_src_ip = matched_meta
+                                .and_then(|(_, orig)| orig)
+                                .filter(|&orig| orig != parsed.src_ip);
 
-                                if target_client_ip != parsed.dst_ip || orig_src_ip.is_some() {
-                                    let _ = rewrite_packet_ip(
-                                        &mut packet,
-                                        orig_src_ip,
-                                        (target_client_ip != parsed.dst_ip)
-                                            .then_some(target_client_ip),
-                                    );
-                                }
+                            if (target_client_ip != parsed.dst_ip || orig_src_ip.is_some())
+                                && !rewrite_packet_ip(
+                                    &mut packet,
+                                    orig_src_ip,
+                                    (target_client_ip != parsed.dst_ip)
+                                        .then_some(target_client_ip),
+                                )
+                            {
+                                continue;
                             }
                         }
                         let pkt_len = packet.len() as u64;
@@ -9670,16 +9976,25 @@ async fn run_session_loop(
                         node_id,
                         session_id,
                         net_gen,
-                        policy_ver,
+                        tunnel_id,
                         failure,
                         fatal,
                     } => {
+                        let is_current = session_id == state.session_id
+                            && net_gen == state.network.generation
+                            && state
+                                .wg_tunnels
+                                .get(&node_id)
+                                .is_some_and(|e| e.tunnel_id == tunnel_id);
+                        if !is_current {
+                            continue;
+                        }
                         let now = state.clock.now_ms();
                         let (_, new_health_opt) = state.route_engine.record_outcome_with_health(&RouteOutcome {
                             node_id: &node_id,
                             session_id,
                             net_gen,
-                            policy_ver,
+                            policy_ver: state.policy_version,
                             proto: TransportProto::Udp,
                             family: IpFamily::V4,
                             quality: QualityProfile::Default,
@@ -9746,9 +10061,9 @@ async fn run_session_loop(
 
                 let sid = state.session_id;
                 let ngen = state.network.generation;
-                let pver = state.policy_version;
                 for (nid, entry) in &state.wg_tunnels {
                     let tun = Arc::clone(&entry.tunnel);
+                    let tunnel_id = entry.tunnel_id;
                     let tel_tx = state.telemetry_tx.clone();
                     let node_id = nid.clone();
                     tokio::spawn(async move {
@@ -9759,7 +10074,7 @@ async fn run_session_loop(
                                     node_id,
                                     session_id: sid,
                                     net_gen: ngen,
-                                    policy_ver: pver,
+                                    tunnel_id,
                                     failure: err.failure_class(),
                                     fatal,
                                 })
@@ -10052,6 +10367,7 @@ mod tests {
             1,
             1,
             &doh_cache,
+            &Arc::new(Mutex::new(HashMap::new())),
             &epoch,
             1,
             Arc::clone(&prot),
@@ -10084,6 +10400,7 @@ mod tests {
             1,
             2,
             &doh_cache,
+            &Arc::new(Mutex::new(HashMap::new())),
             &epoch,
             1,
             Arc::clone(&prot),
@@ -10115,6 +10432,7 @@ mod tests {
             1,
             3,
             &doh_cache,
+            &Arc::new(Mutex::new(HashMap::new())),
             &epoch,
             1,
             Arc::clone(&prot),
@@ -10284,9 +10602,11 @@ mod tests {
             netstack_wake: Arc::new(Notify::new()),
             tcp_flow_meta: HashMap::new(),
             wg_tunnels: HashMap::new(),
+            next_wg_tunnel_id: 1,
             wg_flows: HashMap::new(),
             wg_dns_nat: Arc::new(Mutex::new(HashMap::new())),
             udp_nat: HashMap::new(),
+            next_udp_nat_id: 1,
             dns_cache: Arc::new(IsolatedDnsCache::default()),
             doh_cache: Arc::new(DohWinnerCache::default()),
             domain_ip_cache: Arc::new(DomainIpCache::default()),
@@ -10598,6 +10918,8 @@ mod tests {
         map.lock().insert(
             (wg_client, 51234),
             WgDnsNatEntry {
+                node_id: "wg1".to_string(),
+                target_dns_ip: IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)),
                 orig_dns_ip: orig_dns,
                 orig_dns_port: 53,
                 orig_client_ip: orig_client,
@@ -10616,10 +10938,12 @@ mod tests {
         };
 
         // First and duplicate second reply both preserve orig_dns -> orig_client rewrite.
-        let r1 = rewrite_wg_dns_reply_packet(&map, 1_500, &parsed, &reply_from_wg);
-        let r2 = rewrite_wg_dns_reply_packet(&map, 2_000, &parsed, &reply_from_wg);
+        let r1 = rewrite_wg_dns_reply_packet(&map, "wg1", 1_500, &parsed, &reply_from_wg);
+        let r2 = rewrite_wg_dns_reply_packet(&map, "wg1", 2_000, &parsed, &reply_from_wg);
         assert!(r1.is_some());
         assert_eq!(r1, r2);
+        // Spoofed node_id or source IP must be rejected.
+        assert!(rewrite_wg_dns_reply_packet(&map, "wg2", 1_500, &parsed, &reply_from_wg).is_none());
         let rewritten = match r1 {
             Some(p) => p,
             None => panic!("expected rewritten packet"),
@@ -10634,6 +10958,7 @@ mod tests {
         // After TTL expiration, entry is evicted and unsolicited DNS reply returns None.
         assert!(rewrite_wg_dns_reply_packet(
             &map,
+            "wg1",
             1_000 + WG_DNS_NAT_TTL_MS + 1,
             &parsed,
             &reply_from_wg
@@ -10695,6 +11020,7 @@ mod tests {
             1,
             1,
             &doh_cache,
+            &Arc::new(Mutex::new(HashMap::new())),
             &epoch,
             1,
             Arc::clone(&prot),
@@ -10790,6 +11116,7 @@ mod tests {
             1,
             1,
             &doh_cache,
+            &Arc::new(Mutex::new(HashMap::new())),
             &epoch,
             1,
             Arc::clone(&prot),

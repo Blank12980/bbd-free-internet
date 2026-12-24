@@ -441,7 +441,7 @@
     <string name="settings_cat_app">Приложение</string>
     <string name="settings_hub_net_title">Автоподбор и сеть</string>
     <string name="settings_hub_diag_title">Диагностика и журнал</string>
-    <string name="settings_hub_diag_sub_fmt">Потоков: %1$d актов. · %2$d заблок.</string>
+    <string name="settings_hub_diag_sub_fmt">Потоков: %1$d актив. · %2$d заблок.</string>
     <string name="settings_hub_profiles_title">Профили и пресеты</string>
     <string name="settings_hub_updates_title">Обновления и о приложении</string>
     <string name="settings_hub_updates_sub_fmt">v%1$s · Apache-2.0</string>
@@ -1025,4 +1025,6 @@
     <string name="v2_research_banner_off">Анонимная телеметрия выключена, локальный буфер очищен.</string>
     <string name="v2_research_disable_wipe">Выкл и очистить</string>
     <string name="v2_research_reenable">Включить снова</string>
+    <string name="action_show_secret">Показать секрет</string>
+    <string name="action_hide_secret">Скрыть секрет</string>
 </resources>

@@ -17,6 +17,9 @@ import org.bootfi.android.model.AppRule
 import org.bootfi.android.model.AppRuleKind
 import org.bootfi.android.model.DnsConfig
 import org.bootfi.android.model.DnsFallbackMode
+import org.bootfi.android.model.DomainProfileConfig
+import org.bootfi.android.model.DomainRouteAction
+import org.bootfi.android.model.DomainServiceRule
 import org.bootfi.android.model.KillSwitchMode
 import org.bootfi.android.model.LanPolicy
 import org.bootfi.android.model.NetworkStateDto
@@ -289,6 +292,89 @@ class RoutePreviewAndPolicyTests {
         assertEquals(
             "wss://relay.example.com/tunnel",
             (decoded.nodes.first { it.id == "wss_1" }.kind as? NodeKind.WssRelay)?.url,
+        )
+    }
+
+    @Test
+    fun iter2_policyStrictnessGuardDetectsDeletedDisabledAndNarrowedBlocks() {
+        val blockRule = DomainServiceRule(
+            id = "blk_1",
+            label = "Block Tracker",
+            enabled = true,
+            domains = listOf("a.example", "b.example"),
+            action = DomainRouteAction.Block,
+        )
+        val blockProfile = DomainProfileConfig(
+            id = "custom_block",
+            name = "Blocks",
+            enabled = true,
+            rules = listOf(blockRule),
+        )
+        val baseline = ProfileConfig(domainProfiles = listOf(blockProfile))
+
+        val deletedProfile = ProfileConfig(domainProfiles = emptyList())
+        assertTrue(
+            "Deleting profile with block rule must be flagged",
+            PolicyStrictnessGuard.findRelaxations(deletedProfile, baseline).isNotEmpty(),
+        )
+
+        val disabledProfile = ProfileConfig(domainProfiles = listOf(blockProfile.copy(enabled = false)))
+        assertTrue(
+            "Disabling profile with block rule must be flagged",
+            PolicyStrictnessGuard.findRelaxations(disabledProfile, baseline).isNotEmpty(),
+        )
+
+        val narrowedRule = ProfileConfig(
+            domainProfiles = listOf(
+                blockProfile.copy(rules = listOf(blockRule.copy(domains = listOf("a.example")))),
+            ),
+        )
+        assertTrue(
+            "Narrowing block rule domains must be flagged",
+            PolicyStrictnessGuard.findRelaxations(narrowedRule, baseline).isNotEmpty(),
+        )
+
+        val disabledRule = ProfileConfig(
+            domainProfiles = listOf(
+                blockProfile.copy(rules = listOf(blockRule.copy(enabled = false))),
+            ),
+        )
+        assertTrue(
+            "Disabling block rule must be flagged",
+            PolicyStrictnessGuard.findRelaxations(disabledRule, baseline).isNotEmpty(),
+        )
+    }
+
+    @Test
+    fun iter3_policyStrictnessGuardFlagsDeletedOrDisabledInsecureNodeOnRollback() {
+        val insecureNode = NodeConfig(
+            id = "plain_px",
+            name = "Plain HTTP Proxy",
+            enabled = true,
+            kind = NodeKind.HttpProxy(
+                host = "proxy.example.com",
+                port = 8080,
+                username = "u",
+                passwordRef = "pw",
+                allowInsecurePlaintextAuth = true,
+            ),
+        )
+        val rollbackCandidate = ProfileConfig(nodes = listOf(insecureNode, NodeConfig.directDefault()))
+
+        val deletedBaseline = ProfileConfig(nodes = listOf(NodeConfig.directDefault()))
+        assertTrue(
+            "Rollback re-introducing deleted insecure node must be flagged",
+            PolicyStrictnessGuard.findRelaxations(rollbackCandidate, deletedBaseline)
+                .any { it.fieldKey.contains("plain_px") },
+        )
+
+        val disabledBaseline = ProfileConfig(
+            nodes = listOf(insecureNode.copy(enabled = false), NodeConfig.directDefault()),
+        )
+        assertTrue(
+            "Rollback re-enabling disabled insecure node must be flagged",
+            PolicyStrictnessGuard.findRelaxations(rollbackCandidate, disabledBaseline)
+                .any { it.fieldKey.contains("plain_px") },
         )
     }
 }

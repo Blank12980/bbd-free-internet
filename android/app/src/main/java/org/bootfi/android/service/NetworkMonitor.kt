@@ -263,7 +263,7 @@ class NetworkMonitor(
             .removeCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
             .build()
         runCatching { cm.registerNetworkCallback(request, callback) }
-        refreshNow()
+        scope.launch { refreshNow() }
     }
 
     fun stop() {
@@ -288,71 +288,71 @@ class NetworkMonitor(
     }
 
     fun refreshNow() {
-        val physicalNetwork = findBestPhysicalNetwork()
-        val caps = physicalNetwork?.let { cm.getNetworkCapabilities(it) }
-        val linkProps = physicalNetwork?.let { cm.getLinkProperties(it) }
-
-        val linkAddresses = linkProps?.linkAddresses?.map { it.address }.orEmpty()
-        val hasDefaultIpv4Route = linkProps?.routes?.any {
-            it.isDefaultRoute && it.destination.address is Inet4Address
-        } ?: false
-        val rawHasIpv4 = Ipv4LinkDetector.hasRoutableIpv4(linkAddresses, hasDefaultIpv4Route)
-        val hasDefaultIpv6Route = linkProps?.routes?.any {
-            it.isDefaultRoute && it.destination.address is Inet6Address
-        } ?: false
-        val rawHasIpv6 = Ipv6LinkDetector.hasGlobalRoutableIpv6(linkAddresses, hasDefaultIpv6Route)
-        val hasInternetCap = caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) == true
-        val isNotSuspended = caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_SUSPENDED) == true
-
-        val transport = when {
-            physicalNetwork == null || caps == null -> "none"
-            !hasInternetCap || !isNotSuspended || (!rawHasIpv4 && !rawHasIpv6) -> "none"
-            caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> "wifi"
-            caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> "cellular"
-            caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> "ethernet"
-            else -> "other"
-        }
-
-        val isOffline = transport == "none"
-        val hasIpv4 = if (isOffline) false else rawHasIpv4
-        val hasIpv6 = if (isOffline) false else rawHasIpv6
-        val hasNat64 = if (isOffline) {
-            false
-        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            linkProps?.nat64Prefix != null
-        } else {
-            false
-        }
-        val isMetered = if (isOffline) {
-            false
-        } else {
-            !(caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED) ?: true)
-        }
-        val captivePortal = if (isOffline) {
-            false
-        } else {
-            caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_CAPTIVE_PORTAL) ?: false
-        }
-        val pdnsServer = if (isOffline) null else linkProps?.privateDnsServerName
-        val pdnsMode = if (isOffline) {
-            "off"
-        } else {
-            PrivateDnsDetector.detectMode(
-                linkProps?.isPrivateDnsActive ?: false,
-                pdnsServer,
-            )
-        }
-        val dnsServers = if (isOffline) {
-            emptyList()
-        } else {
-            linkProps?.dnsServers?.mapNotNull { it.hostAddress?.substringBefore('%') }.orEmpty()
-        }
-
-        _hasOtherActiveVpn.value = detectOtherActiveVpn(appContext, isOwnVpnActive())
-
-        val netHandle = if (isOffline) 0L else (physicalNetwork?.networkHandle ?: 0L)
-        val effectiveUnderlying = if (isOffline) null else physicalNetwork
         synchronized(refreshLock) {
+            val physicalNetwork = findBestPhysicalNetwork()
+            val caps = physicalNetwork?.let { cm.getNetworkCapabilities(it) }
+            val linkProps = physicalNetwork?.let { cm.getLinkProperties(it) }
+
+            val linkAddresses = linkProps?.linkAddresses?.map { it.address }.orEmpty()
+            val hasDefaultIpv4Route = linkProps?.routes?.any {
+                it.isDefaultRoute && it.destination.address is Inet4Address
+            } ?: false
+            val rawHasIpv4 = Ipv4LinkDetector.hasRoutableIpv4(linkAddresses, hasDefaultIpv4Route)
+            val hasDefaultIpv6Route = linkProps?.routes?.any {
+                it.isDefaultRoute && it.destination.address is Inet6Address
+            } ?: false
+            val rawHasIpv6 = Ipv6LinkDetector.hasGlobalRoutableIpv6(linkAddresses, hasDefaultIpv6Route)
+            val hasInternetCap = caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) == true
+            val isNotSuspended = caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_SUSPENDED) == true
+
+            val transport = when {
+                physicalNetwork == null || caps == null -> "none"
+                !hasInternetCap || !isNotSuspended || (!rawHasIpv4 && !rawHasIpv6) -> "none"
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> "wifi"
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> "cellular"
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> "ethernet"
+                else -> "other"
+            }
+
+            val isOffline = transport == "none"
+            val hasIpv4 = if (isOffline) false else rawHasIpv4
+            val hasIpv6 = if (isOffline) false else rawHasIpv6
+            val hasNat64 = if (isOffline) {
+                false
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                linkProps?.nat64Prefix != null
+            } else {
+                false
+            }
+            val isMetered = if (isOffline) {
+                false
+            } else {
+                !(caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED) ?: true)
+            }
+            val captivePortal = if (isOffline) {
+                false
+            } else {
+                caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_CAPTIVE_PORTAL) ?: false
+            }
+            val pdnsServer = if (isOffline) null else linkProps?.privateDnsServerName
+            val pdnsMode = if (isOffline) {
+                "off"
+            } else {
+                PrivateDnsDetector.detectMode(
+                    linkProps?.isPrivateDnsActive ?: false,
+                    pdnsServer,
+                )
+            }
+            val dnsServers = if (isOffline) {
+                emptyList()
+            } else {
+                linkProps?.dnsServers?.mapNotNull { it.hostAddress?.substringBefore('%') }.orEmpty()
+            }
+
+            _hasOtherActiveVpn.value = detectOtherActiveVpn(appContext, isOwnVpnActive())
+
+            val netHandle = if (isOffline) 0L else (physicalNetwork?.networkHandle ?: 0L)
+            val effectiveUnderlying = if (isOffline) null else physicalNetwork
             val res = NetworkIdentityClassifier.classify(
                 obs = PhysicalLinkObservation(
                     primaryHandle = netHandle,

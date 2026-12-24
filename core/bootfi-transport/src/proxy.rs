@@ -8,7 +8,7 @@ use crate::socket::{
 };
 use crate::tls::{connect_tls_stream, TlsClientProfile};
 use base64::Engine as _;
-use bootfi_model::LocalCompatProfile;
+use bootfi_model::{is_private_or_lan_ip, LocalCompatProfile};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -96,13 +96,13 @@ impl Socks5UdpSession {
         pkt.extend_from_slice(&[0x00, 0x00, 0x00]); // RSV(2), FRAG=0
         encode_socks5_addr(&mut pkt, target)?;
         pkt.extend_from_slice(payload);
-        self.udp_socket.send_to(&pkt, self.relay_addr).await?;
+        self.udp_socket.send(&pkt).await?;
         Ok(())
     }
 
     pub async fn recv_from(&self, out: &mut [u8]) -> Result<(SocketAddr, usize), TransportError> {
         let mut buf = vec![0u8; 65_535];
-        let (n, _from) = self.udp_socket.recv_from(&mut buf).await?;
+        let n = self.udp_socket.recv(&mut buf).await?;
         let (addr, offset) = decode_socks5_udp_packet(&buf[..n])?;
         let payload = &buf[offset..n];
         if payload.len() > out.len() {
@@ -144,7 +144,6 @@ pub async fn socks5_udp_associate(
     } else {
         IpAddr::V6(Ipv6Addr::UNSPECIFIED)
     };
-    let udp_socket = bind_udp_protected(SocketAddr::new(bind_ip, 0), protector)?;
 
     // Request UDP ASSOCIATE with 0.0.0.0:0 / [::]:0.
     let mut req = Vec::with_capacity(24);
@@ -160,9 +159,26 @@ pub async fn socks5_udp_associate(
         })??;
 
     let mut relay_addr = read_socks5_reply(&mut control_stream, timeout).await?;
+    if relay_addr.port() == 0 {
+        return Err(TransportError::Protocol(
+            "SOCKS5 UDP ASSOCIATE returned port 0".to_string(),
+        ));
+    }
     if relay_addr.ip().is_unspecified() {
         relay_addr.set_ip(proxy_addr.ip());
     }
+    if !is_private_or_lan_ip(proxy_addr.ip()) && is_private_or_lan_ip(relay_addr.ip()) {
+        return Err(TransportError::Protocol(
+            "SOCKS5 UDP ASSOCIATE redirected to private/LAN address".to_string(),
+        ));
+    }
+    let udp_bind_ip = if relay_addr.is_ipv4() {
+        IpAddr::V4(Ipv4Addr::UNSPECIFIED)
+    } else {
+        IpAddr::V6(Ipv6Addr::UNSPECIFIED)
+    };
+    let udp_socket = bind_udp_protected(SocketAddr::new(udp_bind_ip, 0), protector)?;
+    udp_socket.connect(relay_addr).await?;
 
     Ok(Socks5UdpSession {
         _control_stream: control_stream,
@@ -493,7 +509,7 @@ async fn perform_http_connect_with_compat(
     strategy: Option<DesyncStrategy>,
     timeout: Duration,
 ) -> Result<(), TransportError> {
-    let req = format_http_connect_request(target, auth);
+    let req = format_http_connect_request(target, auth)?;
     match strategy {
         Some(strat) => {
             let mut mixed = compat.clone();
@@ -516,16 +532,36 @@ async fn perform_http_connect_with_compat(
     read_http_connect_response(stream, timeout).await
 }
 
-fn format_http_connect_request(target: &ProxyTarget, auth: Option<ProxyAuth<'_>>) -> String {
+fn format_http_connect_request(
+    target: &ProxyTarget,
+    auth: Option<ProxyAuth<'_>>,
+) -> Result<String, TransportError> {
+    if let ProxyTarget::Domain { host, .. } = target {
+        if host
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || b < 0x20 || b == 0x7f)
+        {
+            return Err(TransportError::InvalidConfig(
+                "HTTP CONNECT domain contains whitespace or control characters".to_string(),
+            ));
+        }
+    }
     let host_port = target.host_port_string();
     let mut req = format!("CONNECT {host_port} HTTP/1.1\r\nHost: {host_port}\r\n");
     if let Some(a) = auth {
+        if a.username.bytes().any(|b| b < 0x20 || b == 0x7f)
+            || a.password.bytes().any(|b| b < 0x20 || b == 0x7f)
+        {
+            return Err(TransportError::InvalidConfig(
+                "HTTP CONNECT credentials contain control characters".to_string(),
+            ));
+        }
         let token = base64::engine::general_purpose::STANDARD
             .encode(format!("{}:{}", a.username, a.password));
         req.push_str(&format!("Proxy-Authorization: Basic {token}\r\n"));
     }
     req.push_str("\r\n");
-    req
+    Ok(req)
 }
 
 async fn perform_http_connect<S>(
@@ -537,11 +573,14 @@ async fn perform_http_connect<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let req = format_http_connect_request(target, auth);
+    let req = format_http_connect_request(target, auth)?;
 
-    tokio::time::timeout(timeout, stream.write_all(req.as_bytes()))
-        .await
-        .map_err(|_| TransportError::Timeout("HTTP CONNECT write timed out".to_string()))??;
+    tokio::time::timeout(timeout, async {
+        stream.write_all(req.as_bytes()).await?;
+        stream.flush().await
+    })
+    .await
+    .map_err(|_| TransportError::Timeout("HTTP CONNECT write timed out".to_string()))??;
 
     read_http_connect_response(stream, timeout).await
 }

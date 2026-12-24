@@ -9,6 +9,7 @@ use base64::Engine as _;
 use bootfi_model::{TrustTunnelConfig, TrustTunnelProtocol};
 use bytes::{Buf, Bytes, BytesMut};
 use std::collections::VecDeque;
+use std::future::Future;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
@@ -51,10 +52,16 @@ async fn resolve_tt_addr(
         })
 }
 
+enum TtUplinkMsg {
+    Data(Vec<u8>),
+    Flush(tokio::sync::oneshot::Sender<io::Result<()>>),
+    Close(tokio::sync::oneshot::Sender<io::Result<()>>),
+}
+
 type ReserveFut = Pin<
     Box<
         dyn std::future::Future<
-                Output = Result<mpsc::OwnedPermit<Vec<u8>>, mpsc::error::SendError<()>>,
+                Output = Result<mpsc::OwnedPermit<TtUplinkMsg>, mpsc::error::SendError<()>>,
             > + Send,
     >,
 >;
@@ -63,8 +70,10 @@ type ReserveFut = Pin<
 pub struct TrustTunnelStream {
     rx: mpsc::Receiver<io::Result<Vec<u8>>>,
     read_buf: VecDeque<u8>,
-    tx: Option<mpsc::Sender<Vec<u8>>>,
+    tx: Option<mpsc::Sender<TtUplinkMsg>>,
     pending_reserve: Option<ReserveFut>,
+    pending_flush: Option<tokio::sync::oneshot::Receiver<io::Result<()>>>,
+    pending_close: Option<tokio::sync::oneshot::Receiver<io::Result<()>>>,
     eof: bool,
     reader: JoinHandle<()>,
     writer: JoinHandle<()>,
@@ -139,7 +148,7 @@ impl AsyncWrite for TrustTunnelStream {
                     Poll::Ready(Ok(permit)) => {
                         self.pending_reserve = None;
                         let take = buf.len().min(16_384);
-                        permit.send(buf[..take].to_vec());
+                        permit.send(TtUplinkMsg::Data(buf[..take].to_vec()));
                         return Poll::Ready(Ok(take));
                     }
                     Poll::Ready(Err(_)) => {
@@ -160,7 +169,7 @@ impl AsyncWrite for TrustTunnelStream {
             match sender.clone().try_reserve_owned() {
                 Ok(permit) => {
                     let take = buf.len().min(16_384);
-                    permit.send(buf[..take].to_vec());
+                    permit.send(TtUplinkMsg::Data(buf[..take].to_vec()));
                     return Poll::Ready(Ok(take));
                 }
                 Err(mpsc::error::TrySendError::Closed(_)) => {
@@ -177,14 +186,126 @@ impl AsyncWrite for TrustTunnelStream {
         }
     }
 
-    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Poll::Ready(Ok(()))
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        loop {
+            if let Some(rx) = self.pending_flush.as_mut() {
+                return match Pin::new(rx).poll(cx) {
+                    Poll::Pending => Poll::Pending,
+                    Poll::Ready(Ok(res)) => {
+                        self.pending_flush = None;
+                        Poll::Ready(res)
+                    }
+                    Poll::Ready(Err(_)) => {
+                        self.pending_flush = None;
+                        Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::BrokenPipe,
+                            "TrustTunnel uplink closed",
+                        )))
+                    }
+                };
+            }
+            if let Some(fut) = self.pending_reserve.as_mut() {
+                match fut.as_mut().poll(cx) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(Ok(permit)) => {
+                        self.pending_reserve = None;
+                        let (dtx, drx) = tokio::sync::oneshot::channel();
+                        permit.send(TtUplinkMsg::Flush(dtx));
+                        self.pending_flush = Some(drx);
+                        continue;
+                    }
+                    Poll::Ready(Err(_)) => {
+                        self.pending_reserve = None;
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::BrokenPipe,
+                            "TrustTunnel uplink closed",
+                        )));
+                    }
+                }
+            }
+            let Some(ref sender) = self.tx else {
+                return Poll::Ready(Ok(()));
+            };
+            let (dtx, drx) = tokio::sync::oneshot::channel();
+            match sender.try_send(TtUplinkMsg::Flush(dtx)) {
+                Ok(()) => {
+                    self.pending_flush = Some(drx);
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "TrustTunnel uplink closed",
+                    )));
+                }
+                Err(mpsc::error::TrySendError::Full(_)) => {
+                    let tx = sender.clone();
+                    self.pending_reserve = Some(Box::pin(async move { tx.reserve_owned().await }));
+                }
+            }
+        }
     }
 
-    fn poll_shutdown(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        self.pending_reserve = None;
-        self.tx = None;
-        Poll::Ready(Ok(()))
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        loop {
+            if let Some(rx) = self.pending_close.as_mut() {
+                return match Pin::new(rx).poll(cx) {
+                    Poll::Pending => Poll::Pending,
+                    Poll::Ready(Ok(res)) => {
+                        self.pending_close = None;
+                        self.tx = None;
+                        Poll::Ready(res)
+                    }
+                    Poll::Ready(Err(_)) => {
+                        self.pending_close = None;
+                        self.tx = None;
+                        Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::BrokenPipe,
+                            "TrustTunnel uplink closed",
+                        )))
+                    }
+                };
+            }
+            if let Some(fut) = self.pending_reserve.as_mut() {
+                match fut.as_mut().poll(cx) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(Ok(permit)) => {
+                        self.pending_reserve = None;
+                        let (dtx, drx) = tokio::sync::oneshot::channel();
+                        permit.send(TtUplinkMsg::Close(dtx));
+                        self.pending_close = Some(drx);
+                        continue;
+                    }
+                    Poll::Ready(Err(_)) => {
+                        self.pending_reserve = None;
+                        self.tx = None;
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::BrokenPipe,
+                            "TrustTunnel uplink closed",
+                        )));
+                    }
+                }
+            }
+            let Some(ref sender) = self.tx else {
+                return Poll::Ready(Ok(()));
+            };
+            let (dtx, drx) = tokio::sync::oneshot::channel();
+            match sender.try_send(TtUplinkMsg::Close(dtx)) {
+                Ok(()) => {
+                    self.pending_close = Some(drx);
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => {
+                    self.tx = None;
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "TrustTunnel uplink closed",
+                    )));
+                }
+                Err(mpsc::error::TrySendError::Full(_)) => {
+                    let tx = sender.clone();
+                    self.pending_reserve = Some(Box::pin(async move { tx.reserve_owned().await }));
+                }
+            }
+        }
     }
 }
 
@@ -239,27 +360,52 @@ async fn connect_tt_h2(
     }
 
     let (rx_tx, rx) = mpsc::channel(32);
-    let (tx, mut tx_rx) = mpsc::channel::<Vec<u8>>(32);
+    let (tx, mut tx_rx) = mpsc::channel::<TtUplinkMsg>(32);
     let writer = tokio::spawn(async move {
-        while let Some(chunk) = tx_rx.recv().await {
-            let mut off = 0usize;
-            while off < chunk.len() {
-                let rem = chunk.len() - off;
-                send_stream.reserve_capacity(rem);
-                let cap = match std::future::poll_fn(|cx| send_stream.poll_capacity(cx)).await {
-                    Some(Ok(c)) if c > 0 => c.min(rem),
-                    _ => return,
-                };
-                if send_stream
-                    .send_data(Bytes::copy_from_slice(&chunk[off..off + cap]), false)
-                    .is_err()
-                {
+        let closed = false;
+        while let Some(msg) = tx_rx.recv().await {
+            match msg {
+                TtUplinkMsg::Data(chunk) => {
+                    if closed {
+                        continue;
+                    }
+                    let mut off = 0usize;
+                    while off < chunk.len() {
+                        let rem = chunk.len() - off;
+                        send_stream.reserve_capacity(rem);
+                        let cap =
+                            match std::future::poll_fn(|cx| send_stream.poll_capacity(cx)).await {
+                                Some(Ok(c)) if c > 0 => c.min(rem),
+                                _ => return,
+                            };
+                        if send_stream
+                            .send_data(Bytes::copy_from_slice(&chunk[off..off + cap]), false)
+                            .is_err()
+                        {
+                            return;
+                        }
+                        off += cap;
+                    }
+                }
+                TtUplinkMsg::Flush(reply) => {
+                    let _ = reply.send(Ok(()));
+                }
+                TtUplinkMsg::Close(reply) => {
+                    let res = if !closed {
+                        send_stream
+                            .send_data(Bytes::new(), true)
+                            .map_err(|e| io::Error::new(io::ErrorKind::BrokenPipe, e.to_string()))
+                    } else {
+                        Ok(())
+                    };
+                    let _ = reply.send(res);
                     return;
                 }
-                off += cap;
             }
         }
-        let _ = send_stream.send_data(Bytes::new(), true);
+        if !closed {
+            let _ = send_stream.send_data(Bytes::new(), true);
+        }
     });
     let reader = tokio::spawn(async move {
         let mut body = resp.into_body();
@@ -292,6 +438,8 @@ async fn connect_tt_h2(
         read_buf: VecDeque::new(),
         tx: Some(tx),
         pending_reserve: None,
+        pending_flush: None,
+        pending_close: None,
         eof: false,
         reader,
         writer,
@@ -370,14 +518,39 @@ async fn connect_tt_h3(
 
     let (mut send_s, mut recv_s) = stream.split();
     let (rx_tx, rx) = mpsc::channel(32);
-    let (tx, mut tx_rx) = mpsc::channel::<Vec<u8>>(32);
+    let (tx, mut tx_rx) = mpsc::channel::<TtUplinkMsg>(32);
     let writer = tokio::spawn(async move {
-        while let Some(chunk) = tx_rx.recv().await {
-            if send_s.send_data(Bytes::from(chunk)).await.is_err() {
-                return;
+        let closed = false;
+        while let Some(msg) = tx_rx.recv().await {
+            match msg {
+                TtUplinkMsg::Data(chunk) => {
+                    if closed {
+                        continue;
+                    }
+                    if send_s.send_data(Bytes::from(chunk)).await.is_err() {
+                        return;
+                    }
+                }
+                TtUplinkMsg::Flush(reply) => {
+                    let _ = reply.send(Ok(()));
+                }
+                TtUplinkMsg::Close(reply) => {
+                    let res = if !closed {
+                        send_s
+                            .finish()
+                            .await
+                            .map_err(|e| io::Error::new(io::ErrorKind::BrokenPipe, e.to_string()))
+                    } else {
+                        Ok(())
+                    };
+                    let _ = reply.send(res);
+                    return;
+                }
             }
         }
-        let _ = send_s.finish().await;
+        if !closed {
+            let _ = send_s.finish().await;
+        }
     });
     let reader = tokio::spawn(async move {
         let _keep = (ep, conn, send_req);
@@ -416,6 +589,8 @@ async fn connect_tt_h3(
         read_buf: VecDeque::new(),
         tx: Some(tx),
         pending_reserve: None,
+        pending_flush: None,
+        pending_close: None,
         eof: false,
         reader,
         writer,

@@ -1,7 +1,52 @@
 const MAX_BODY_BYTES_V1 = 65536;
 const MAX_BODY_BYTES_V2 = 98304; // 96 KiB compressed cap for Telemetry v2
 const MAX_EVENTS_PER_BATCH = 100;
-const STRATEGY_IR_REGEX = /^v1:[0-9a-f]{4,56}$/;
+const STRATEGY_IR_REGEX = /^v1:(?:[0-9a-f]{2}){2,28}$/;
+
+const BOOLEAN_FIELDS = new Set([
+  "metered",
+  "dns_hijacked",
+  "tcp_ok",
+  "tls_ok",
+  "http_dpi_redirect",
+  "body_ok",
+  "quic_ok",
+  "ok",
+  "is_exploration",
+  "has_ipv6",
+  "captive_portal",
+  "private_dns_active",
+  "has_pq_keyshare",
+  "has_ech",
+  "is_cdn_edge",
+  "is_direct_baseline",
+]);
+
+const INT_RANGES = {
+  ts_ms: [1577836800000, 4102444800000],
+  ts_bucket_s: [1577836800, 4102444800],
+  probe_seq: [0, 100000],
+  attempt_idx: [0, 1000],
+  port: [1, 65535],
+  http_status: [100, 599],
+  mtu: [576, 9000],
+  net_gen: [0, 1_000_000_000],
+  ch_bytes: [0, 65535],
+  tls_alert_code: [0, 255],
+  body_probe_kb: [0, 1_000_000],
+  tcp_retrans: [0, 100000],
+  snd_mss: [0, 65535],
+  peer_ttl: [1, 255],
+  dpi_hop_est: [0, 64],
+  bytes_sent: [0, 10_000_000_000],
+  bytes_recv: [0, 10_000_000_000],
+  goodput_kbps: [0, 10_000_000_000],
+};
+
+const FLOAT_RANGES = {
+  rst_latency_ratio: [0, 1000],
+  label_confidence: [0, 1],
+};
 
 const ALLOWED_FIELDS_V1 = [
   "ts_ms",
@@ -104,39 +149,8 @@ const ALLOWED_BUILD_CHANNELS = new Set(["release", "beta", "research"]);
 
 function sanitizeScalar(key, val) {
   if (val === null || val === undefined) return undefined;
-  if (typeof val === "boolean") return val;
-  if (typeof val === "number") {
-    if (!Number.isFinite(val)) return undefined;
-    if (key.endsWith("_ms") && (val < 0 || val > 600000)) return undefined;
-    if (key === "port" && (val < 1 || val > 65535)) return undefined;
-    if (key === "http_status" && (val < 100 || val > 599)) return undefined;
-    if (key === "mtu" && (val < 576 || val > 9000)) return undefined;
-    if (key === "peer_ttl" && (val < 1 || val > 255)) return undefined;
-    if (key === "dpi_hop_est" && (val < 0 || val > 64)) return undefined;
-    if (key === "rst_latency_ratio" && (val < 0 || val > 1000)) return undefined;
-    if (key === "label_confidence" && (val < 0 || val > 1)) return undefined;
-    if (key === "ts_bucket_s") {
-      // Enforce 15-minute (900s) quantization on edge as defense-in-depth
-      if (val < 1577836800 || val > 4102444800) return undefined;
-      return Math.floor(val / 900) * 900;
-    }
-    if (
-      (key === "bytes_sent" || key === "bytes_recv" || key === "goodput_kbps") &&
-      (val < 0 || val > 10_000_000_000)
-    ) {
-      return undefined;
-    }
-    return val;
-  }
-  if (typeof val === "string") {
-    const trimmed = val.trim();
-    if (!trimmed) return undefined;
-    if (key === "strategy_ir") {
-      return STRATEGY_IR_REGEX.test(trimmed) ? trimmed : undefined;
-    }
-    return trimmed.slice(0, 64);
-  }
-  if (key === "active_layers" && Array.isArray(val)) {
+  if (key === "active_layers") {
+    if (!Array.isArray(val)) return undefined;
     const cleaned = val
       .filter((x) => typeof x === "string")
       .map((x) => x.trim().slice(0, 32))
@@ -144,11 +158,52 @@ function sanitizeScalar(key, val) {
       .slice(0, 8);
     return cleaned.length > 0 ? cleaned : undefined;
   }
+  if (BOOLEAN_FIELDS.has(key)) {
+    return typeof val === "boolean" ? val : undefined;
+  }
+  if (key === "ts_ms") {
+    if (typeof val !== "number" || !Number.isFinite(val)) return undefined;
+    const [min, max] = INT_RANGES.ts_ms;
+    return val >= min && val <= max ? Math.floor(val) : undefined;
+  }
+  if (Object.prototype.hasOwnProperty.call(INT_RANGES, key)) {
+    if (typeof val !== "number" || !Number.isFinite(val)) return undefined;
+    const [min, max] = INT_RANGES[key];
+    if (val < min || val > max) return undefined;
+    if (key === "ts_bucket_s") {
+      // Enforce 15-minute (900s) quantization on edge as defense-in-depth
+      return Math.floor(val / 900) * 900;
+    }
+    return Math.trunc(val);
+  }
+  if (Object.prototype.hasOwnProperty.call(FLOAT_RANGES, key)) {
+    if (typeof val !== "number" || !Number.isFinite(val)) return undefined;
+    const [min, max] = FLOAT_RANGES[key];
+    return val >= min && val <= max ? val : undefined;
+  }
+  if (key.endsWith("_ms")) {
+    if (typeof val !== "number" || !Number.isFinite(val)) return undefined;
+    return val >= 0 && val <= 600000 ? Math.trunc(val) : undefined;
+  }
+  if (key === "strategy_ir") {
+    if (typeof val !== "string") return undefined;
+    const trimmed = val.trim();
+    return STRATEGY_IR_REGEX.test(trimmed) ? trimmed : undefined;
+  }
+  if (typeof val === "string") {
+    const trimmed = val.trim();
+    if (!trimmed) return undefined;
+    return trimmed.slice(0, 64);
+  }
   return undefined;
 }
 
+function isPlainObject(v) {
+  return Boolean(v) && typeof v === "object" && !Array.isArray(v);
+}
+
 function sanitizeEventV2(ev, edgeMeta) {
-  if (!ev || typeof ev !== "object" || Array.isArray(ev)) return null;
+  if (!isPlainObject(ev)) return null;
   const clean = { ...edgeMeta };
 
   for (const k of ALLOWED_V2_TOP) {
@@ -156,11 +211,19 @@ function sanitizeEventV2(ev, edgeMeta) {
     if (s !== undefined) clean[k] = s;
   }
 
+  const groupNames = Object.keys(ALLOWED_V2_GROUPS);
+  const hasAnyNestedGroup = groupNames.some((g) =>
+    Object.prototype.hasOwnProperty.call(ev, g),
+  );
+
   for (const [group, keys] of Object.entries(ALLOWED_V2_GROUPS)) {
-    const src =
-      ev[group] && typeof ev[group] === "object" && !Array.isArray(ev[group])
-        ? ev[group]
-        : ev;
+    let src = null;
+    if (isPlainObject(ev[group])) {
+      src = ev[group];
+    } else if (!hasAnyNestedGroup) {
+      src = ev;
+    }
+    if (!src) continue;
     const grpObj = {};
     for (const k of keys) {
       const s = sanitizeScalar(k, src[k]);
@@ -175,102 +238,227 @@ function sanitizeEventV2(ev, edgeMeta) {
   return clean;
 }
 
-async function readBodyText(request, maxBytes) {
-  const buf = await request.arrayBuffer();
-  if (buf.byteLength === 0 || buf.byteLength > maxBytes) {
-    return null;
+async function readStreamBounded(stream, maxBytes) {
+  const reader = stream.getReader();
+  const chunks = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      const chunk =
+        value instanceof Uint8Array ? value : new Uint8Array(value);
+      total += chunk.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {});
+        return { ok: false, overflow: true };
+      }
+      chunks.push(chunk);
+    }
+  } finally {
+    reader.releaseLock();
   }
+  const merged = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return { ok: true, bytes: merged };
+}
+
+async function readBodyText(request, maxBytes) {
+  const contentLengthRaw = request.headers.get("content-length");
+  if (contentLengthRaw !== null) {
+    const contentLength = Number(contentLengthRaw);
+    if (Number.isFinite(contentLength) && contentLength > maxBytes) {
+      return { ok: false, status: 413, error: "body_too_large" };
+    }
+  }
+  if (!request.body) {
+    return { ok: false, status: 400, error: "empty_body" };
+  }
+  let compressed;
+  try {
+    compressed = await readStreamBounded(request.body, maxBytes);
+  } catch {
+    return { ok: false, status: 400, error: "body_read_failed" };
+  }
+  if (!compressed.ok) {
+    return { ok: false, status: 413, error: "body_too_large" };
+  }
+  if (compressed.bytes.byteLength === 0) {
+    return { ok: false, status: 400, error: "empty_body" };
+  }
+  const rawBytes = compressed.bytes.byteLength;
   const enc = (request.headers.get("content-encoding") || "").toLowerCase();
   if (enc === "gzip") {
-    const ds = new DecompressionStream("gzip");
-    const stream = new Blob([buf]).stream().pipeThrough(ds);
-    const text = await new Response(stream).text();
-    if (text.length > maxBytes * 10) return null;
-    return text;
+    const maxDecompressed = maxBytes * 10;
+    try {
+      const ds = new DecompressionStream("gzip");
+      const decompressedStream = new Blob([compressed.bytes])
+        .stream()
+        .pipeThrough(ds);
+      const decompressed = await readStreamBounded(
+        decompressedStream,
+        maxDecompressed,
+      );
+      if (!decompressed.ok) {
+        return { ok: false, status: 413, error: "decompressed_too_large" };
+      }
+      return {
+        ok: true,
+        text: new TextDecoder().decode(decompressed.bytes),
+        rawBytes,
+      };
+    } catch {
+      return { ok: false, status: 400, error: "invalid_gzip" };
+    }
   }
-  return new TextDecoder().decode(buf);
+  return {
+    ok: true,
+    text: new TextDecoder().decode(compressed.bytes),
+    rawBytes,
+  };
 }
 
 async function updateCoverageV2(bucket, cleanEvents, edgeMeta, nowIso) {
   const metaKey = "meta/coverage_v2.json";
-  let current = {
-    schema_version: 2,
-    events_v2: 0,
-    episodes_v2: 0,
-    exploration_events: 0,
-    inconclusive_events: 0,
-    inconclusive_ratio: 0,
-    unique_asns: 0,
-    unique_asn_colo_pairs: 0,
-    asns: [],
-    asn_colo_pairs: [],
-    updated_at: nowIso,
-  };
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    let existingObj;
+    try {
+      existingObj = await bucket.get(metaKey);
+    } catch {
+      // Never wipe historical counters on a transient R2 read failure.
+      return false;
+    }
 
-  try {
-    const existingObj = await bucket.get(metaKey);
+    let current = {
+      schema_version: 2,
+      events_v2: 0,
+      episodes_v2: 0,
+      exploration_events: 0,
+      inconclusive_events: 0,
+      inconclusive_ratio: 0,
+      unique_asns: 0,
+      unique_asn_colo_pairs: 0,
+      asns: [],
+      asn_colo_pairs: [],
+      updated_at: nowIso,
+    };
+
+    let etag = null;
     if (existingObj) {
-      const parsed = await existingObj.json();
-      if (parsed && typeof parsed === "object") {
+      etag =
+        typeof existingObj.etag === "string" && existingObj.etag.length > 0
+          ? existingObj.etag
+          : null;
+      let parsed;
+      try {
+        parsed = await existingObj.json();
+      } catch {
+        // Avoid overwriting potentially recoverable metadata on parse error.
+        return false;
+      }
+      if (isPlainObject(parsed)) {
         current = { ...current, ...parsed };
+      } else {
+        // Avoid wiping stored coverage when unexpected non-object JSON is present.
+        return false;
       }
     }
-  } catch {
-    // Start fresh if metadata object does not exist or is unreadable
-  }
 
-  const asnSet = new Set(Array.isArray(current.asns) ? current.asns : []);
-  const pairSet = new Set(
-    Array.isArray(current.asn_colo_pairs) ? current.asn_colo_pairs : [],
-  );
-  const batchEpisodes = new Set();
+    const asnSet = new Set(Array.isArray(current.asns) ? current.asns : []);
+    const pairSet = new Set(
+      Array.isArray(current.asn_colo_pairs) ? current.asn_colo_pairs : [],
+    );
+    let newAsnDelta = 0;
+    let newPairDelta = 0;
+    const batchEpisodes = new Set();
 
-  if (typeof edgeMeta.cf_asn === "number") {
-    asnSet.add(edgeMeta.cf_asn);
-    if (typeof edgeMeta.cf_colo === "string" && edgeMeta.cf_colo) {
-      pairSet.add(`${edgeMeta.cf_asn}:${edgeMeta.cf_colo}`);
+    if (typeof edgeMeta.cf_asn === "number") {
+      if (!asnSet.has(edgeMeta.cf_asn)) {
+        asnSet.add(edgeMeta.cf_asn);
+        newAsnDelta += 1;
+      }
+      if (typeof edgeMeta.cf_colo === "string" && edgeMeta.cf_colo) {
+        const pairKey = `${edgeMeta.cf_asn}:${edgeMeta.cf_colo}`;
+        if (!pairSet.has(pairKey)) {
+          pairSet.add(pairKey);
+          newPairDelta += 1;
+        }
+      }
+    }
+
+    let incDelta = 0;
+    let expDelta = 0;
+    for (const ev of cleanEvents) {
+      if (typeof ev.episode_id === "string" && ev.episode_id) {
+        batchEpisodes.add(ev.episode_id);
+      }
+      if (ev.is_exploration === true) {
+        expDelta += 1;
+      }
+      const rc = ev.diag?.root_cause;
+      if (rc === "inconclusive" || rc === "unknown") {
+        incDelta += 1;
+      }
+    }
+
+    const eventsTotal = (Number(current.events_v2) || 0) + cleanEvents.length;
+    const incTotal = (Number(current.inconclusive_events) || 0) + incDelta;
+    const expTotal = (Number(current.exploration_events) || 0) + expDelta;
+    const epTotal = (Number(current.episodes_v2) || 0) + batchEpisodes.size;
+
+    const nextCoverage = {
+      schema_version: 2,
+      events_v2: eventsTotal,
+      episodes_v2: epTotal,
+      exploration_events: expTotal,
+      inconclusive_events: incTotal,
+      inconclusive_ratio:
+        eventsTotal > 0 ? Number((incTotal / eventsTotal).toFixed(4)) : 0,
+      unique_asns: Math.max(
+        (Number(current.unique_asns) || 0) + newAsnDelta,
+        asnSet.size,
+      ),
+      unique_asn_colo_pairs: Math.max(
+        (Number(current.unique_asn_colo_pairs) || 0) + newPairDelta,
+        pairSet.size,
+      ),
+      asns: Array.from(asnSet).slice(0, 4096),
+      asn_colo_pairs: Array.from(pairSet).slice(0, 8192),
+      updated_at: nowIso,
+    };
+
+    const putOpts = {
+      httpMetadata: { contentType: "application/json; charset=utf-8" },
+    };
+    if (etag) {
+      putOpts.onlyIf = { etagMatches: etag };
+    } else if (existingObj === null) {
+      putOpts.onlyIf = { etagDoesNotMatch: "*" };
+    }
+    const hasPrecondition = Boolean(putOpts.onlyIf);
+
+    try {
+      const putRes = await bucket.put(
+        metaKey,
+        JSON.stringify(nextCoverage),
+        putOpts,
+      );
+      if (hasPrecondition && putRes === null) {
+        continue;
+      }
+      return true;
+    } catch {
+      if (attempt < 2 && hasPrecondition) {
+        continue;
+      }
+      return false;
     }
   }
-
-  let incDelta = 0;
-  let expDelta = 0;
-  for (const ev of cleanEvents) {
-    if (typeof ev.episode_id === "string" && ev.episode_id) {
-      batchEpisodes.add(ev.episode_id);
-    }
-    if (ev.is_exploration === true) {
-      expDelta += 1;
-    }
-    const rc = ev.diag?.root_cause;
-    if (rc === "inconclusive" || rc === "unknown") {
-      incDelta += 1;
-    }
-  }
-
-  const eventsTotal = (Number(current.events_v2) || 0) + cleanEvents.length;
-  const incTotal = (Number(current.inconclusive_events) || 0) + incDelta;
-  const expTotal = (Number(current.exploration_events) || 0) + expDelta;
-  const epTotal =
-    (Number(current.episodes_v2) || 0) + Math.max(batchEpisodes.size, 1);
-
-  const nextCoverage = {
-    schema_version: 2,
-    events_v2: eventsTotal,
-    episodes_v2: epTotal,
-    exploration_events: expTotal,
-    inconclusive_events: incTotal,
-    inconclusive_ratio:
-      eventsTotal > 0 ? Number((incTotal / eventsTotal).toFixed(4)) : 0,
-    unique_asns: asnSet.size,
-    unique_asn_colo_pairs: pairSet.size,
-    asns: Array.from(asnSet).slice(0, 4096),
-    asn_colo_pairs: Array.from(pairSet).slice(0, 8192),
-    updated_at: nowIso,
-  };
-
-  await bucket.put(metaKey, JSON.stringify(nextCoverage), {
-    httpMetadata: { contentType: "application/json; charset=utf-8" },
-  });
+  return false;
 }
 
 export { sanitizeScalar, sanitizeEventV2, STRATEGY_IR_REGEX };
@@ -297,30 +485,37 @@ export default {
           { status: 500 },
         );
       }
-      const obj = await env.TELEMETRY_BUCKET.get("meta/coverage_v2.json");
-      if (!obj) {
+      try {
+        const obj = await env.TELEMETRY_BUCKET.get("meta/coverage_v2.json");
+        if (!obj) {
+          return Response.json({
+            ok: true,
+            schema_version: 2,
+            events_v2: 0,
+            episodes_v2: 0,
+            unique_asns: 0,
+            unique_asn_colo_pairs: 0,
+            inconclusive_ratio: 0,
+          });
+        }
+        const data = await obj.json();
         return Response.json({
           ok: true,
-          schema_version: 2,
-          events_v2: 0,
-          episodes_v2: 0,
-          unique_asns: 0,
-          unique_asn_colo_pairs: 0,
-          inconclusive_ratio: 0,
+          schema_version: data.schema_version ?? 2,
+          events_v2: data.events_v2 ?? 0,
+          episodes_v2: data.episodes_v2 ?? 0,
+          exploration_events: data.exploration_events ?? 0,
+          inconclusive_ratio: data.inconclusive_ratio ?? 0,
+          unique_asns: data.unique_asns ?? 0,
+          unique_asn_colo_pairs: data.unique_asn_colo_pairs ?? 0,
+          updated_at: data.updated_at ?? null,
         });
+      } catch {
+        return Response.json(
+          { ok: false, error: "coverage_unavailable" },
+          { status: 503 },
+        );
       }
-      const data = await obj.json();
-      return Response.json({
-        ok: true,
-        schema_version: data.schema_version ?? 2,
-        events_v2: data.events_v2 ?? 0,
-        episodes_v2: data.episodes_v2 ?? 0,
-        exploration_events: data.exploration_events ?? 0,
-        inconclusive_ratio: data.inconclusive_ratio ?? 0,
-        unique_asns: data.unique_asns ?? 0,
-        unique_asn_colo_pairs: data.unique_asn_colo_pairs ?? 0,
-        updated_at: data.updated_at ?? null,
-      });
     }
 
     const isIngestPath =
@@ -336,15 +531,14 @@ export default {
       );
     }
 
-    const text = await readBodyText(request, MAX_BODY_BYTES_V2).catch(
-      () => null,
-    );
-    if (!text) {
+    const bodyRes = await readBodyText(request, MAX_BODY_BYTES_V2);
+    if (!bodyRes.ok) {
       return Response.json(
-        { ok: false, error: "invalid_or_large_body" },
-        { status: 413 },
+        { ok: false, error: bodyRes.error },
+        { status: bodyRes.status },
       );
     }
+    const { text, rawBytes } = bodyRes;
 
     let payload;
     try {
@@ -357,9 +551,15 @@ export default {
     }
 
     const schemaVersion = payload?.schema_version;
+    const irVersionValid =
+      payload?.ir_version === undefined ||
+      (Number.isInteger(payload.ir_version) &&
+        payload.ir_version >= 1 &&
+        payload.ir_version <= 16);
     if (
-      !payload ||
+      !isPlainObject(payload) ||
       (schemaVersion !== 1 && schemaVersion !== 2) ||
+      !irVersionValid ||
       !Array.isArray(payload.events) ||
       payload.events.length === 0 ||
       payload.events.length > MAX_EVENTS_PER_BATCH
@@ -370,9 +570,9 @@ export default {
       );
     }
 
-    if (schemaVersion === 1 && text.length > MAX_BODY_BYTES_V1 * 8) {
+    if (schemaVersion === 1 && rawBytes > MAX_BODY_BYTES_V1) {
       return Response.json(
-        { ok: false, error: "invalid_or_large_body" },
+        { ok: false, error: "body_too_large" },
         { status: 413 },
       );
     }
@@ -396,7 +596,7 @@ export default {
         ? {
             schema_version: 2,
             ir_version:
-              typeof payload.ir_version === "number" ? payload.ir_version : 1,
+              payload.ir_version !== undefined ? payload.ir_version : 1,
             build_channel: buildChannel,
             app_version:
               typeof payload.app_version === "string"
@@ -437,6 +637,7 @@ export default {
               typeof request.cf?.colo === "string" ? request.cf.colo : null,
           };
 
+    const edgeMetaKeyCount = Object.keys(edgeMeta).length;
     const cleanEvents = [];
     const lines = [];
     for (const ev of payload.events) {
@@ -447,7 +648,7 @@ export default {
           lines.push(JSON.stringify(clean));
         }
       } else {
-        if (!ev || typeof ev !== "object" || Array.isArray(ev)) continue;
+        if (!isPlainObject(ev)) continue;
         const clean = { ...edgeMeta };
         for (const k of ALLOWED_FIELDS_V1) {
           const sanitized = sanitizeScalar(k, ev[k]);
@@ -455,6 +656,7 @@ export default {
             clean[k] = sanitized;
           }
         }
+        if (Object.keys(clean).length <= edgeMetaKeyCount) continue;
         cleanEvents.push(clean);
         lines.push(JSON.stringify(clean));
       }
@@ -475,20 +677,31 @@ export default {
 
     const prefix = schemaVersion === 2 ? "raw/v2" : "raw/v1";
     const key = `${prefix}/dt=${dt}/hr=${hr}/${crypto.randomUUID()}.jsonl.gz`;
-    await env.TELEMETRY_BUCKET.put(key, gzBuf, {
-      httpMetadata: {
-        contentType: "application/x-ndjson",
-        contentEncoding: "gzip",
-      },
-    });
+    try {
+      await env.TELEMETRY_BUCKET.put(key, gzBuf, {
+        httpMetadata: {
+          contentType: "application/x-ndjson",
+          contentEncoding: "gzip",
+        },
+      });
+    } catch {
+      return Response.json(
+        { ok: false, error: "storage_write_failed" },
+        { status: 503 },
+      );
+    }
 
     if (schemaVersion === 2) {
-      await updateCoverageV2(
-        env.TELEMETRY_BUCKET,
-        cleanEvents,
-        edgeMeta,
-        nowIso,
-      );
+      try {
+        await updateCoverageV2(
+          env.TELEMETRY_BUCKET,
+          cleanEvents,
+          edgeMeta,
+          nowIso,
+        );
+      } catch {
+        // Raw batch is already durably stored; avoid returning 500 and triggering duplicates.
+      }
     }
 
     return Response.json(

@@ -63,52 +63,101 @@ pub fn build_awg_cps_packet(expr: &str) -> Result<Vec<u8>, TransportError> {
         let tag = after_lt[..gt].trim();
         rest = after_lt[gt + 1..].trim_start();
 
-        if tag == "t" {
-            let secs = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_secs() as u32)
-                .unwrap_or(0);
-            out.extend_from_slice(&secs.to_be_bytes());
-        } else if let Some(hex_raw) = tag.strip_prefix("b ") {
-            let h = hex_raw.trim();
-            let h = h
-                .strip_prefix("0x")
-                .or_else(|| h.strip_prefix("0X"))
-                .unwrap_or(h);
-            let bytes = hex::decode(h).map_err(|_| {
-                TransportError::InvalidConfig("invalid hex bytes in AWG CPS <b> tag".to_string())
-            })?;
-            out.extend_from_slice(&bytes);
-        } else if let Some(n_raw) = tag.strip_prefix("rc ") {
-            let n = n_raw.trim().parse::<usize>().map_err(|_| {
-                TransportError::InvalidConfig("invalid count in AWG CPS <rc> tag".to_string())
-            })?;
-            for _ in 0..n.min(1000) {
-                let c = if rng.gen_bool(0.5) {
-                    rng.gen_range(b'A'..=b'Z')
-                } else {
-                    rng.gen_range(b'a'..=b'z')
-                };
-                out.push(c);
+        static CPS_COUNTER: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let parts: Vec<&str> = tag.split_whitespace().collect();
+        match parts.as_slice() {
+            ["t"] => {
+                let secs = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_secs() as u32)
+                    .unwrap_or(0);
+                out.extend_from_slice(&secs.to_be_bytes());
             }
-        } else if let Some(n_raw) = tag.strip_prefix("rd ") {
-            let n = n_raw.trim().parse::<usize>().map_err(|_| {
-                TransportError::InvalidConfig("invalid count in AWG CPS <rd> tag".to_string())
-            })?;
-            for _ in 0..n.min(1000) {
-                out.push(rng.gen_range(b'0'..=b'9'));
+            ["c"] => {
+                let ctr = CPS_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                out.extend_from_slice(&ctr.to_be_bytes());
             }
-        } else if let Some(n_raw) = tag.strip_prefix("r ") {
-            let n = n_raw.trim().parse::<usize>().map_err(|_| {
-                TransportError::InvalidConfig("invalid count in AWG CPS <r> tag".to_string())
-            })?;
-            let start = out.len();
-            out.resize(start + n.min(1000), 0);
-            rng.fill(&mut out[start..]);
-        } else {
-            return Err(TransportError::InvalidConfig(format!(
-                "unsupported AWG CPS tag '<{tag}>'"
-            )));
+            ["b", hex_raw] => {
+                let h = hex_raw
+                    .strip_prefix("0x")
+                    .or_else(|| hex_raw.strip_prefix("0X"))
+                    .unwrap_or(hex_raw);
+                if h.is_empty() || h.len() > 2800 || h.len() % 2 != 0 {
+                    return Err(TransportError::InvalidConfig(
+                        "AWG CPS <b> hex literal exceeds maximum allowed length".to_string(),
+                    ));
+                }
+                let bytes = hex::decode(h).map_err(|_| {
+                    TransportError::InvalidConfig(
+                        "invalid hex bytes in AWG CPS <b> tag".to_string(),
+                    )
+                })?;
+                out.extend_from_slice(&bytes);
+            }
+            ["rc", n_raw] => {
+                let n = n_raw.parse::<usize>().map_err(|_| {
+                    TransportError::InvalidConfig("invalid count in AWG CPS <rc> tag".to_string())
+                })?;
+                if n == 0 || n > 1400 {
+                    return Err(TransportError::InvalidConfig(
+                        "AWG CPS <rc> count must be between 1 and 1400".to_string(),
+                    ));
+                }
+                if out.len().saturating_add(n) > 1400 {
+                    return Err(TransportError::InvalidConfig(
+                        "AWG CPS signature packet exceeds 1400 bytes".to_string(),
+                    ));
+                }
+                for _ in 0..n {
+                    let c = if rng.gen_bool(0.5) {
+                        rng.gen_range(b'A'..=b'Z')
+                    } else {
+                        rng.gen_range(b'a'..=b'z')
+                    };
+                    out.push(c);
+                }
+            }
+            ["rd", n_raw] => {
+                let n = n_raw.parse::<usize>().map_err(|_| {
+                    TransportError::InvalidConfig("invalid count in AWG CPS <rd> tag".to_string())
+                })?;
+                if n == 0 || n > 1400 {
+                    return Err(TransportError::InvalidConfig(
+                        "AWG CPS <rd> count must be between 1 and 1400".to_string(),
+                    ));
+                }
+                if out.len().saturating_add(n) > 1400 {
+                    return Err(TransportError::InvalidConfig(
+                        "AWG CPS signature packet exceeds 1400 bytes".to_string(),
+                    ));
+                }
+                for _ in 0..n {
+                    out.push(rng.gen_range(b'0'..=b'9'));
+                }
+            }
+            ["r", n_raw] => {
+                let n = n_raw.parse::<usize>().map_err(|_| {
+                    TransportError::InvalidConfig("invalid count in AWG CPS <r> tag".to_string())
+                })?;
+                if n == 0 || n > 1400 {
+                    return Err(TransportError::InvalidConfig(
+                        "AWG CPS <r> count must be between 1 and 1400".to_string(),
+                    ));
+                }
+                if out.len().saturating_add(n) > 1400 {
+                    return Err(TransportError::InvalidConfig(
+                        "AWG CPS signature packet exceeds 1400 bytes".to_string(),
+                    ));
+                }
+                let start = out.len();
+                out.resize(start + n, 0);
+                rng.fill(&mut out[start..]);
+            }
+            _ => {
+                return Err(TransportError::InvalidConfig(format!(
+                    "unsupported AWG CPS tag '<{tag}>'"
+                )));
+            }
         }
         if out.len() > 1400 {
             return Err(TransportError::InvalidConfig(
@@ -566,8 +615,8 @@ impl WireGuardTunnel {
                     break Action::Ip(slice.to_vec());
                 }
                 TunnResult::WriteToNetwork(slice) => {
-                    self.connected.store(true, Ordering::Release);
                     if read_le_u32(slice, 0) != Some(WG_TYPE_COOKIE) {
+                        self.connected.store(true, Ordering::Release);
                         self.set_peer_addr(from);
                     }
                     break Action::WriteThenDrain(slice.to_vec(), from);

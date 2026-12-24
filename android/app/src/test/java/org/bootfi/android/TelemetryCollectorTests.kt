@@ -272,5 +272,181 @@ class TelemetryCollectorTests {
             "bootfi-v1.6.0-research-release.apk",
             GitHubUpdater.selectReleaseApkAsset(assets, "research")?.name,
         )
+        assertNull(
+            GitHubUpdater.selectReleaseApkAsset(
+                listOf(GitHubAssetDto("bootfi-v1.6.0-universal-release.apk", "u.apk", 10L)),
+                "research",
+            ),
+        )
+        assertNull(
+            GitHubUpdater.selectReleaseApkAsset(
+                listOf(GitHubAssetDto("bootfi-v1.6.0-research-release.apk", "r.apk", 10L)),
+                "release",
+            ),
+        )
+    }
+
+    @Test
+    fun semVerAndReleaseHistoryHandleResearchChannelSuffix() {
+        val researchCur = org.bootfi.android.data.SemVer.parseForUpdateComparison("1.6.0-research")!!
+        val sameTag = org.bootfi.android.data.SemVer.parseForUpdateComparison("v1.6.0")!!
+        val nextTag = org.bootfi.android.data.SemVer.parseForUpdateComparison("v1.6.1")!!
+        val betaCur = org.bootfi.android.data.SemVer.parseForUpdateComparison("1.6.0-beta.1")!!
+        assertFalse(sameTag > researchCur)
+        assertTrue(nextTag > researchCur)
+        assertTrue(sameTag > betaCur)
+
+        val mapped = org.bootfi.android.data.BootfiReleaseHistory.mapRemoteReleases(
+            listOf(org.bootfi.android.data.GitHubReleaseDto(tagName = "v1.6.0", name = "v1.6.0")),
+            currentVersion = "1.6.0-research",
+        )
+        assertTrue(mapped.single().isCurrent)
+    }
+
+    @Test
+    fun telemetryHandlesConcurrentClearAndQuantizesTsMsAndCounterfactualWithoutPlain() {
+        val storage = InMemoryProfileStorage()
+        lateinit var collector: TelemetryCollector
+        val consents = PrivacyConsentState(
+            allowAnonymousTelemetry = true,
+            telemetryEndpointUrl = "https://bootfi-telemetry-ingest.demo.workers.dev",
+        )
+        collector = TelemetryCollector(
+            storage = storage,
+            appVersion = "1.6.0",
+            transport = TelemetryTransport { _, _, _ ->
+                // Simulate user disabling/wiping telemetry mid-flight.
+                collector.clear()
+                true
+            },
+        )
+        collector.observeDiagnosticsReport(
+            report = sampleReport(),
+            consents = consents,
+            networkType = "wifi",
+            metered = true,
+            nowMs = 1_766_400_456_789L,
+        )
+        assertEquals(2, collector.bufferedCount())
+        assertFalse(collector.flushIfDue(consents, metered = false, force = true, nowMs = 1_766_400_456_789L))
+        assertEquals(0, collector.bufferedCount())
+        assertEquals(0, collector.sentBatchesCount())
+
+        val noPlainReport = AvailabilityDiagReportDto(
+            ok = true,
+            mode = AvailabilityDiagMode.FULL,
+            elapsedMs = 500,
+            targets = listOf(
+                ServiceTargetReportDto(
+                    id = "yt_web",
+                    category = "youtube",
+                    label = "YouTube",
+                    host = "hidden.example",
+                    port = 443,
+                    status = ServiceCheckStatus.OK_WITH_DESYNC,
+                    resolvedIp = "1.2.3.4",
+                    tcpOk = true,
+                    tcpRttMs = 40,
+                    tlsOk = true,
+                    tlsRttMs = 80,
+                    rootCause = BlockRootCause.PATH_DPI_TLS,
+                    strategies = listOf(
+                        StrategyProbeResultDto(strategy = "early_two", ok = true, tlsRttMs = 80, bodyOk = true),
+                    ),
+                ),
+            ),
+        )
+        val events = TelemetryCollector.extractEvents(
+            report = noPlainReport,
+            networkType = "wifi",
+            metered = false,
+            nowMs = 1_766_400_456_789L,
+        )
+        assertEquals(1, events.size)
+        assertEquals(0L, events[0].tsMs % 900_000L)
+        assertEquals("desync_counterfactual", events[0].diag?.labelSource)
+        assertEquals("tspu_sni_drop", events[0].diag?.rootCause)
+        assertNull(events[0].metrics?.rstLatencyRatio)
+    }
+
+    @Test
+    fun iter2_healthyTargetLeavesErrorCodeNullAndDuplicateEventsRemoveOneToOne() {
+        val report = AvailabilityDiagReportDto(
+            ok = true,
+            mode = AvailabilityDiagMode.FULL,
+            elapsedMs = 300,
+            targets = listOf(
+                ServiceTargetReportDto(
+                    id = "ok_site",
+                    category = "youtube",
+                    label = "YT",
+                    host = "www.youtube.com",
+                    port = 443,
+                    status = ServiceCheckStatus.OK_DIRECT,
+                    tcpOk = true,
+                    tlsOk = true,
+                    detail = "HTTP 200 OK",
+                ),
+            ),
+        )
+        val events = TelemetryCollector.extractEvents(
+            report = report,
+            networkType = "wifi",
+            metered = false,
+            nowMs = 1_766_400_456_789L,
+        )
+        assertEquals(1, events.size)
+        assertNull(events[0].errorCode)
+
+        // Multiset 1-to-1 removal + in_flight CAS guard.
+        val store = InMemoryProfileStorage()
+        val consents = PrivacyConsentState(
+            allowAnonymousTelemetry = true,
+            telemetryEndpointUrl = "https://bootfi-telemetry-ingest.demo.workers.dev",
+        )
+        var reentrantReason: String? = null
+        var collectorRef: TelemetryCollector? = null
+        var reentered = false
+        val collector = TelemetryCollector(
+            storage = store,
+            appVersion = "1.5.0",
+            transport = TelemetryTransport { _, _, _ ->
+                if (!reentered) {
+                    reentered = true
+                    val c = collectorRef!!
+                    reentrantReason = c.flushNow(consents, metered = false, nowMs = 1_766_400_456_789L).reason
+                    // Enqueue an identical duplicate while the first flush is in-flight.
+                    c.observeDiagnosticsReport(report, consents, "wifi", metered = true, nowMs = 1_766_400_456_789L)
+                }
+                true
+            },
+        )
+        collectorRef = collector
+        // Buffer 1 event without flushing (metered = true suppresses auto-flush).
+        assertFalse(collector.observeDiagnosticsReport(report, consents, "wifi", metered = true, nowMs = 1_766_400_456_789L))
+        assertEquals(1, collector.bufferedCount())
+
+        val flush1 = collector.flushNow(consents, metered = false, nowMs = 1_766_400_456_789L)
+        assertTrue(flush1.accepted)
+        assertEquals("in_flight", reentrantReason)
+        assertEquals("Duplicate event enqueued during flush must survive 1-to-1 removal", 1, collector.bufferedCount())
+
+        val flush2 = collector.flushNow(consents, metered = false, nowMs = 1_766_400_456_789L)
+        assertTrue(flush2.accepted)
+        assertEquals(0, collector.bufferedCount())
+    }
+
+    @Test
+    fun iter3_telemetryEndpointValidatorRejectsLocalhostNumericAndZeroPort() {
+        assertNull(TelemetryEndpointValidator.normalize("https://foo.localhost/v1/telemetry"))
+        assertNull(TelemetryEndpointValidator.normalize("https://127.1/v1/telemetry"))
+        assertNull(TelemetryEndpointValidator.normalize("https://2130706433/v1/telemetry"))
+        assertNull(TelemetryEndpointValidator.normalize("https://collector.example.com:0/v1/telemetry"))
+        assertNull(TelemetryEndpointValidator.normalize("https://collector.internal/v1/telemetry"))
+        assertNull(TelemetryEndpointValidator.normalize("https://intranet/v1/telemetry"))
+        assertEquals(
+            "https://collector.example.com/v1/telemetry",
+            TelemetryEndpointValidator.normalize("https://collector.example.com"),
+        )
     }
 }

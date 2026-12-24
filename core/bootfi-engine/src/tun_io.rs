@@ -148,7 +148,17 @@ pub mod unix_tun {
                                     buf.len(),
                                 )
                             };
-                            if n <= 0 {
+                            if n == 0 {
+                                break;
+                            }
+                            if n < 0 {
+                                let err = io::Error::last_os_error();
+                                if matches!(
+                                    err.kind(),
+                                    io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
+                                ) {
+                                    continue;
+                                }
                                 break;
                             }
                             let pkt = buf[..(n as usize)].to_vec();
@@ -188,22 +198,35 @@ pub mod unix_tun {
                         if closed_tx.load(Ordering::Acquire) {
                             break;
                         }
-                        // SAFETY: writing bounded byte slice to owned_tun_fd while writer_thread is joined before close.
-                        let n = unsafe {
-                            libc::write(
-                                owned_tun_fd,
-                                data.as_ptr().cast::<libc::c_void>(),
-                                data.len(),
-                            )
-                        };
-                        if n < 0 {
+                        let mut fatal_write = false;
+                        loop {
+                            // SAFETY: writing bounded byte slice to owned_tun_fd while writer_thread is joined before close.
+                            let n = unsafe {
+                                libc::write(
+                                    owned_tun_fd,
+                                    data.as_ptr().cast::<libc::c_void>(),
+                                    data.len(),
+                                )
+                            };
+                            if n >= 0 {
+                                break;
+                            }
                             let err = io::Error::last_os_error();
                             if err.kind() == io::ErrorKind::Interrupted {
                                 continue;
                             }
-                            if err.kind() == io::ErrorKind::BrokenPipe {
-                                break;
+                            if err.kind() == io::ErrorKind::BrokenPipe
+                                || matches!(
+                                    err.raw_os_error(),
+                                    Some(libc::EBADF | libc::ENODEV | libc::EIO)
+                                )
+                            {
+                                fatal_write = true;
                             }
+                            break;
+                        }
+                        if fatal_write {
+                            break;
                         }
                     }
                 }) {

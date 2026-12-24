@@ -44,6 +44,7 @@ data class ObservationInput(
     val healthyOrWorkingNodes: Int,
     val criticalFailureCount: Int,
     val policyBlockCount: Long, // Explicit policy blocks do NOT fail observation!
+    val unhealthyNodes: Int = 0, // Current point-in-time gauge of COOLDOWN/NEEDS_FIX nodes
 )
 
 sealed class ObservationDecision {
@@ -267,9 +268,9 @@ class ProfileApplyTracker(
             return ObservationDecision.NoChange
         }
 
-        // Critical failure resets the continuous 60-second window (explicit policy blocks do NOT!).
-        if (input.criticalFailureCount > lastObservedCriticalFailures) {
-            lastObservedCriticalFailures = input.criticalFailureCount
+        // Critical failure or currently unhealthy node resets the continuous 60-second window (explicit policy blocks do NOT!).
+        if (input.unhealthyNodes > 0 || input.criticalFailureCount > lastObservedCriticalFailures) {
+            lastObservedCriticalFailures = maxOf(lastObservedCriticalFailures, input.criticalFailureCount)
             baselineCriticalFailures = input.criticalFailureCount
             baselineUsefulBytes = input.activeOrCompletedUsefulBytes
             state = state.copy(

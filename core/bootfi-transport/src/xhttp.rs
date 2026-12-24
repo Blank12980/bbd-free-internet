@@ -69,7 +69,7 @@ pub fn parse_xhttp_relay_url(raw: &str) -> Result<ParsedHttpRelayUrl, TransportE
         ));
     };
 
-    let (authority, path_raw) = match rest.find('/') {
+    let (authority, path_raw) = match rest.find(['/', '?', '#']) {
         Some(idx) => (&rest[..idx], &rest[idx..]),
         None => (rest, "/xhttp"),
     };
@@ -372,7 +372,13 @@ where
         return Ok(out);
     }
 
-    if head.connection_close {
+    if head.connection_close
+        || (!head.chunked
+            && head.content_length.is_none()
+            && head.status != 204
+            && head.status != 304
+            && !(100..200).contains(&head.status))
+    {
         let mut out = head.leftover.clone();
         if out.len() > max_bytes {
             return Err(TransportError::Protocol(format!(
@@ -786,7 +792,10 @@ impl AsyncWrite for XhttpTunnelStream {
                     }
                     Poll::Ready(Err(_)) => {
                         self.pending_flush = None;
-                        return Poll::Ready(Ok(()));
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::BrokenPipe,
+                            "XHTTP uplink closed",
+                        )));
                     }
                 }
             }
@@ -802,7 +811,10 @@ impl AsyncWrite for XhttpTunnelStream {
                     }
                     Poll::Ready(Err(_)) => {
                         self.pending_reserve = None;
-                        return Poll::Ready(Ok(()));
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::BrokenPipe,
+                            "XHTTP uplink closed",
+                        )));
                     }
                 }
             }
@@ -811,7 +823,12 @@ impl AsyncWrite for XhttpTunnelStream {
                 Ok(()) => {
                     self.pending_flush = Some(done_rx);
                 }
-                Err(mpsc::error::TrySendError::Closed(_)) => return Poll::Ready(Ok(())),
+                Err(mpsc::error::TrySendError::Closed(_)) => {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "XHTTP uplink closed",
+                    )));
+                }
                 Err(mpsc::error::TrySendError::Full(_)) => {
                     let tx = self.tx.clone();
                     self.pending_reserve = Some(Box::pin(async move { tx.reserve_owned().await }));
@@ -831,7 +848,10 @@ impl AsyncWrite for XhttpTunnelStream {
                     }
                     Poll::Ready(Err(_)) => {
                         self.pending_close = None;
-                        return Poll::Ready(Ok(()));
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::BrokenPipe,
+                            "XHTTP uplink closed",
+                        )));
                     }
                 }
             }
@@ -847,7 +867,10 @@ impl AsyncWrite for XhttpTunnelStream {
                     }
                     Poll::Ready(Err(_)) => {
                         self.pending_reserve = None;
-                        return Poll::Ready(Ok(()));
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::BrokenPipe,
+                            "XHTTP uplink closed",
+                        )));
                     }
                 }
             }
@@ -856,7 +879,12 @@ impl AsyncWrite for XhttpTunnelStream {
                 Ok(()) => {
                     self.pending_close = Some(done_rx);
                 }
-                Err(mpsc::error::TrySendError::Closed(_)) => return Poll::Ready(Ok(())),
+                Err(mpsc::error::TrySendError::Closed(_)) => {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "XHTTP uplink closed",
+                    )));
+                }
                 Err(mpsc::error::TrySendError::Full(_)) => {
                     let tx = self.tx.clone();
                     self.pending_reserve = Some(Box::pin(async move { tx.reserve_owned().await }));
@@ -866,12 +894,18 @@ impl AsyncWrite for XhttpTunnelStream {
     }
 }
 
-fn format_auth_header(auth_token: Option<&str>) -> String {
-    auth_token
-        .map(str::trim)
-        .filter(|t| !t.is_empty())
-        .map(|t| format!("Authorization: Bearer {t}\r\n"))
-        .unwrap_or_default()
+fn format_auth_header(auth_token: Option<&str>) -> Result<String, TransportError> {
+    match auth_token.map(str::trim).filter(|t| !t.is_empty()) {
+        Some(t) => {
+            if t.bytes().any(|b| b < 0x20 || b == 0x7f) {
+                return Err(TransportError::InvalidConfig(
+                    "XHTTP auth token contains control characters".to_string(),
+                ));
+            }
+            Ok(format!("Authorization: Bearer {t}\r\n"))
+        }
+        None => Ok(String::new()),
+    }
 }
 
 fn transport_to_io(err: TransportError) -> io::Error {
@@ -980,7 +1014,11 @@ async fn send_xhttp_post(
             return Err(e);
         }
         entry.reqs_used = entry.reqs_used.saturating_add(1);
-        if close || head.connection_close || entry.reqs_used >= xmux_max_requests {
+        if close
+            || head.connection_close
+            || (!head.chunked && head.content_length.is_none() && head.status != 204)
+            || entry.reqs_used >= xmux_max_requests
+        {
             entry.stream = None;
             entry.reqs_used = 0;
         }
@@ -1231,7 +1269,7 @@ async fn connect_xhttp_relay_single(
     };
 
     let sid = random_session_id();
-    let auth_hdr = format_auth_header(auth_token);
+    let auth_hdr = format_auth_header(auth_token)?;
     let enc_dst = encode_query_component(target_host);
 
     let migrated_url = Arc::new(Mutex::new(None::<String>));
@@ -1492,15 +1530,15 @@ async fn connect_xhttp_relay_single(
                     }
                 }
                 UplinkMsg::Flush(reply) => {
-                    let res = match last_err.take() {
-                        Some(e) => Err(e),
+                    let res = match &last_err {
+                        Some(e) => Err(io::Error::new(e.kind(), e.to_string())),
                         None => Ok(()),
                     };
                     let _ = reply.send(res);
                 }
                 UplinkMsg::Close(reply) => {
-                    let res = if let Some(e) = last_err.take() {
-                        Err(e)
+                    let res = if let Some(e) = &last_err {
+                        Err(io::Error::new(e.kind(), e.to_string()))
                     } else {
                         send_xhttp_post(
                             &up_ctx,
@@ -1596,9 +1634,12 @@ pub async fn probe_xhttp_relay(
     let mut tls =
         crate::tls::connect_tls_stream(stream, "example.com", tls_profile, timeout).await?;
     let req = b"HEAD / HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n";
-    tokio::time::timeout(timeout, tls.write_all(req))
-        .await
-        .map_err(|_| TransportError::Timeout("XHTTP probe write timed out".to_string()))??;
+    tokio::time::timeout(timeout, async {
+        tls.write_all(req).await?;
+        tls.flush().await
+    })
+    .await
+    .map_err(|_| TransportError::Timeout("XHTTP probe write timed out".to_string()))??;
     let mut buf = [0u8; 64];
     let n = tokio::time::timeout(timeout, tls.read(&mut buf))
         .await

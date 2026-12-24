@@ -81,7 +81,7 @@ object EffectiveConfigurationResolver {
             diffs = emptyList(),
         )
 
-        val sortedUserNodes = consentMasked.nodes.sortedBy { it.priority }
+        val sortedUserNodes = consentMasked.nodes.filter { it.enabled }.sortedBy { it.priority }
         val firstCompat = sortedUserNodes
             .firstNotNullOfOrNull { it.kind as? NodeKind.LocalCompat }
         val hasDomainWork = validOverlay.resolvedServiceStrategies.isNotEmpty()
@@ -135,44 +135,45 @@ object EffectiveConfigurationResolver {
         } else {
             consentMasked.domainProfiles
         }
-        val firstCompatIdx = if (firstCompat != null) {
-            val firstId = sortedUserNodes.firstOrNull { it.kind is NodeKind.LocalCompat }?.id
-            mergedNodes.indexOfFirst { it.id == firstId }
-        } else {
-            -1
-        }
-        val effectiveFirstCompat = mergedNodes.getOrNull(firstCompatIdx)?.kind as? NodeKind.LocalCompat
         val diffs = mutableListOf<EffectiveFieldDiff>()
-        if (firstCompat != null && effectiveFirstCompat != null) {
-            if (firstCompat.desyncMode != effectiveFirstCompat.desyncMode) {
+        val mergedById = mergedNodes.associateBy { it.id }
+        val emittedKeys = mutableSetOf<String>()
+        for (userNode in sortedUserNodes) {
+            val userCompat = userNode.kind as? NodeKind.LocalCompat ?: continue
+            val effCompat = mergedById[userNode.id]?.kind as? NodeKind.LocalCompat ?: continue
+            if ("desync_mode" !in emittedKeys && userCompat.desyncMode != effCompat.desyncMode) {
+                emittedKeys += "desync_mode"
                 diffs += EffectiveFieldDiff(
                     fieldKey = "desync_mode",
-                    userValue = firstCompat.desyncMode.wireName(),
-                    effectiveValue = effectiveFirstCompat.desyncMode.wireName(),
+                    userValue = userCompat.desyncMode.wireName(),
+                    effectiveValue = effCompat.desyncMode.wireName(),
                     source = validOverlay.source,
                 )
             }
-            if (firstCompat.sniStrategyMap != effectiveFirstCompat.sniStrategyMap) {
+            if ("sni_strategy_map" !in emittedKeys && userCompat.sniStrategyMap != effCompat.sniStrategyMap) {
+                emittedKeys += "sni_strategy_map"
                 diffs += EffectiveFieldDiff(
                     fieldKey = "sni_strategy_map",
-                    userValue = firstCompat.sniStrategyMap.entries.sortedBy { it.key }.joinToString { "${it.key}=${it.value.wireName()}" }.ifEmpty { "default" },
-                    effectiveValue = effectiveFirstCompat.sniStrategyMap.entries.sortedBy { it.key }.joinToString { "${it.key}=${it.value.wireName()}" }.ifEmpty { "default" },
+                    userValue = userCompat.sniStrategyMap.entries.sortedBy { it.key }.joinToString { "${it.key}=${it.value.wireName()}" }.ifEmpty { "default" },
+                    effectiveValue = effCompat.sniStrategyMap.entries.sortedBy { it.key }.joinToString { "${it.key}=${it.value.wireName()}" }.ifEmpty { "default" },
                     source = validOverlay.source,
                 )
             }
-            if (firstCompat.tcpMss != effectiveFirstCompat.tcpMss) {
+            if ("tcp_mss" !in emittedKeys && userCompat.tcpMss != effCompat.tcpMss) {
+                emittedKeys += "tcp_mss"
                 diffs += EffectiveFieldDiff(
                     fieldKey = "tcp_mss",
-                    userValue = firstCompat.tcpMss?.toString() ?: "auto",
-                    effectiveValue = effectiveFirstCompat.tcpMss?.toString() ?: "auto",
+                    userValue = userCompat.tcpMss?.toString() ?: "auto",
+                    effectiveValue = effCompat.tcpMss?.toString() ?: "auto",
                     source = validOverlay.source,
                 )
             }
-            if (firstCompat.telegramDcIps != effectiveFirstCompat.telegramDcIps) {
+            if ("telegram_dc_ips" !in emittedKeys && userCompat.telegramDcIps != effCompat.telegramDcIps) {
+                emittedKeys += "telegram_dc_ips"
                 diffs += EffectiveFieldDiff(
                     fieldKey = "telegram_dc_ips",
-                    userValue = firstCompat.telegramDcIps.size.toString(),
-                    effectiveValue = effectiveFirstCompat.telegramDcIps.size.toString(),
+                    userValue = userCompat.telegramDcIps.size.toString(),
+                    effectiveValue = effCompat.telegramDcIps.size.toString(),
                     source = validOverlay.source,
                 )
             }

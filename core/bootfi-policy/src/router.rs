@@ -41,6 +41,21 @@ struct NodeRuntime {
     voice_samples: [VecDeque<RouteSample>; 2],
 }
 
+fn node_tier(rt: &NodeRuntime) -> u8 {
+    if !rt.is_local_only {
+        2
+    } else if !rt.is_direct {
+        1
+    } else {
+        0
+    }
+}
+
+fn is_l3_wg_kind(kind: &NodeKind) -> bool {
+    matches!(kind, NodeKind::WireGuard(_))
+        || matches!(kind, NodeKind::Warp(w) if w.mode == bootfi_model::WarpMode::WireGuardAwg)
+}
+
 impl NodeRuntime {
     fn from_config(cfg: &NodeConfig) -> Self {
         let declared = match &cfg.kind {
@@ -162,7 +177,10 @@ impl NodeRuntime {
                 tcp: w.mode == bootfi_model::WarpMode::WireGuardAwg,
                 udp: w.udp_enabled,
                 ipv4: w.local_ipv4.is_some() || w.mode == bootfi_model::WarpMode::MasqueH3,
-                ipv6: w.allow_ipv6 || w.local_ipv6.is_some(),
+                ipv6: match w.mode {
+                    bootfi_model::WarpMode::WireGuardAwg => w.local_ipv6.is_some(),
+                    bootfi_model::WarpMode::MasqueH3 => w.allow_ipv6,
+                },
                 encrypted_to_node: true,
                 remote_dns: true,
             },
@@ -387,6 +405,7 @@ impl RouteEngine {
         reset_node_ids: &std::collections::BTreeSet<NodeId>,
     ) {
         self.policy_version = new_policy_version;
+        let mut kind_changed = std::collections::BTreeSet::new();
         let mut next = BTreeMap::new();
         for cfg in configs {
             if !cfg.enabled {
@@ -394,7 +413,9 @@ impl RouteEngine {
             }
             let mut runtime = NodeRuntime::from_config(cfg);
             if let Some(prev) = self.nodes.get(&cfg.id) {
-                if prev.kind == cfg.kind && !reset_node_ids.contains(&cfg.id) {
+                if prev.kind != cfg.kind {
+                    kind_changed.insert(cfg.id.clone());
+                } else if !reset_node_ids.contains(&cfg.id) {
                     runtime.health = prev.health;
                     runtime.capabilities.verified = prev.capabilities.verified.clone();
                     runtime.capabilities.verified_at_ms = prev.capabilities.verified_at_ms;
@@ -414,7 +435,9 @@ impl RouteEngine {
         }
         self.nodes = next;
         self.last_good.retain(|_, node_id| {
-            self.nodes.contains_key(node_id) && !reset_node_ids.contains(node_id)
+            self.nodes.contains_key(node_id)
+                && !reset_node_ids.contains(node_id)
+                && !kind_changed.contains(node_id)
         });
     }
 
@@ -488,6 +511,7 @@ impl RouteEngine {
         let allow_v6_to_v4_fallback = query.allow_v6_to_v4_fallback;
         let now_ms = query.now_ms;
 
+        let mut fallbacks: Vec<(u8, bool, NodeId, IpFamily)> = Vec::new();
         for id in candidates {
             if id == primary_id {
                 continue;
@@ -509,10 +533,23 @@ impl RouteEngine {
             let fam = match requested_family {
                 IpFamily::V4 if caps.ipv4 => IpFamily::V4,
                 IpFamily::V6 if caps.ipv6 => IpFamily::V6,
-                IpFamily::V6 if allow_v6_to_v4_fallback && caps.ipv4 => IpFamily::V4,
+                IpFamily::V6
+                    if allow_v6_to_v4_fallback && caps.ipv4 && !is_l3_wg_kind(&rt.kind) =>
+                {
+                    IpFamily::V4
+                }
                 _ => continue,
             };
-            ordered.push((id.clone(), fam));
+            fallbacks.push((
+                node_tier(rt),
+                rt.health == NodeHealthState::Healthy,
+                id.clone(),
+                fam,
+            ));
+        }
+        fallbacks.sort_by_key(|b| std::cmp::Reverse((b.0, b.1)));
+        for (_, _, id, fam) in fallbacks {
+            ordered.push((id, fam));
         }
         (primary, ordered)
     }
@@ -579,7 +616,11 @@ impl RouteEngine {
             let effective_family = match requested_family {
                 IpFamily::V4 if caps.ipv4 => IpFamily::V4,
                 IpFamily::V6 if caps.ipv6 => IpFamily::V6,
-                IpFamily::V6 if allow_v6_to_v4_fallback && caps.ipv4 => IpFamily::V4,
+                IpFamily::V6
+                    if allow_v6_to_v4_fallback && caps.ipv4 && !is_l3_wg_kind(&rt.kind) =>
+                {
+                    IpFamily::V4
+                }
                 IpFamily::V6 => {
                     saw_ipv6_reject = true;
                     continue;
@@ -643,12 +684,22 @@ impl RouteEngine {
             }
         }
 
+        let has_non_direct = eligible
+            .iter()
+            .any(|(id, _)| !self.nodes.get(id).is_some_and(|rt| rt.is_direct));
+        let has_external_node = eligible
+            .iter()
+            .any(|(id, _)| !self.nodes.get(id).is_some_and(|rt| rt.is_local_only));
+
         // Prefer previously working route unless a challenger achieves >=15% improvement over two windows.
-        // Never allow a Direct node in last_good to hijack traffic when a LocalCompat or external node is eligible.
+        // Never allow a Direct or LocalCompat node in last_good to hijack traffic when a higher-tier node is eligible.
         let key = (quality, proto, requested_family);
         if let Some(prev_id) = self.last_good.get(&key) {
             let prev_is_direct = self.nodes.get(prev_id).is_some_and(|rt| rt.is_direct);
-            if !(has_non_direct && prev_is_direct) {
+            let prev_is_local_only = self.nodes.get(prev_id).is_some_and(|rt| rt.is_local_only);
+            let prev_tier_disallowed =
+                (has_external_node && prev_is_local_only) || (has_non_direct && prev_is_direct);
+            if !prev_tier_disallowed {
                 if let Some((_, prev_fam)) = eligible.iter().find(|(id, _)| id == prev_id) {
                     let prev_score = self.nodes.get(prev_id).and_then(|rt| rt.metric_for(query));
 
@@ -657,7 +708,12 @@ impl RouteEngine {
                             if id == prev_id {
                                 return false;
                             }
-                            if has_non_direct && self.nodes.get(id).is_some_and(|rt| rt.is_direct) {
+                            let c_is_direct = self.nodes.get(id).is_some_and(|rt| rt.is_direct);
+                            let c_is_local_only =
+                                self.nodes.get(id).is_some_and(|rt| rt.is_local_only);
+                            if (has_external_node && c_is_local_only)
+                                || (has_non_direct && c_is_direct)
+                            {
                                 return false;
                             }
                             if let Some((w1, w2)) = self
@@ -702,8 +758,14 @@ impl RouteEngine {
             }
         }
 
-        // Prefer any healthy route before an Unknown route, prioritizing non-direct over Direct.
-        let pool: Vec<(NodeId, IpFamily)> = if has_non_direct {
+        // Prefer any healthy route before an Unknown route, prioritizing external > LocalCompat > Direct.
+        let pool: Vec<(NodeId, IpFamily)> = if has_external_node {
+            eligible
+                .iter()
+                .filter(|(id, _)| !self.nodes.get(id).is_some_and(|rt| rt.is_local_only))
+                .cloned()
+                .collect()
+        } else if has_non_direct {
             eligible
                 .iter()
                 .filter(|(id, _)| !self.nodes.get(id).is_some_and(|rt| rt.is_direct))
@@ -778,6 +840,7 @@ impl RouteEngine {
             return (true, None);
         }
 
+        let mut update_last_good = false;
         match failure {
             None => {
                 if !matches!(rt.health, NodeHealthState::NeedsFix { .. }) {
@@ -801,8 +864,7 @@ impl RouteEngine {
                     samples.push_back(s);
                 }
                 if !matches!(rt.health, NodeHealthState::NeedsFix { .. }) {
-                    self.last_good
-                        .insert((quality, proto, family), node_id.to_string());
+                    update_last_good = true;
                 }
             }
             Some(fc) if fc.is_neutral_to_node() => {
@@ -822,23 +884,39 @@ impl RouteEngine {
                     if !in_same_window {
                         rt.last_failure_window_start_ms = Some(now_ms);
                         rt.consecutive_failures = rt.consecutive_failures.saturating_add(1);
-                    }
-
-                    if rt.consecutive_failures >= 3 {
-                        let duration = if rt.escalated_once {
-                            COOLDOWN_LONG_MS
-                        } else {
-                            rt.escalated_once = true;
-                            COOLDOWN_SHORT_MS
-                        };
-                        rt.health = NodeHealthState::Cooldown {
-                            until_ms: now_ms.saturating_add(duration),
-                        };
+                        let in_active_cooldown = matches!(
+                            rt.health,
+                            NodeHealthState::Cooldown { until_ms } if now_ms < until_ms
+                        );
+                        if !in_active_cooldown && rt.consecutive_failures >= 3 {
+                            let duration = if rt.escalated_once {
+                                COOLDOWN_LONG_MS
+                            } else {
+                                rt.escalated_once = true;
+                                COOLDOWN_SHORT_MS
+                            };
+                            rt.health = NodeHealthState::Cooldown {
+                                until_ms: now_ms.saturating_add(duration),
+                            };
+                        }
                     }
                 }
             }
         }
         let changed = (rt.health != prev_health).then_some(rt.health);
+        if update_last_good {
+            let key = (quality, proto, family);
+            let cur_tier = self.nodes.get(node_id).map_or(0, node_tier);
+            let keep_incumbent = self.last_good.get(&key).is_some_and(|prev_id| {
+                prev_id != node_id
+                    && self.nodes.get(prev_id).is_some_and(|prev| {
+                        prev.health == NodeHealthState::Healthy && node_tier(prev) >= cur_tier
+                    })
+            });
+            if !keep_incumbent {
+                self.last_good.insert(key, node_id.to_string());
+            }
+        }
         (true, changed)
     }
 

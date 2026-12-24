@@ -207,7 +207,15 @@ impl TcpUserspaceStack {
     /// Registers a new TCP stream flow bounded by global flow and memory caps.
     /// Returns `(to_upstream_rx, from_upstream_tx)` for the upstream transport task.
     pub fn open_flow(&mut self, key: FlowKey, node_id: NodeId) -> Option<FlowStreamPair> {
+        if self.flows.contains_key(&key) {
+            return None;
+        }
         let per_flow_alloc = PER_FLOW_TOTAL_ALLOC_BYTES;
+        if self.flows.len() >= self.max_flows
+            || self.allocated_queue_bytes + per_flow_alloc > self.max_total_queue_bytes
+        {
+            self.reclaim_time_wait_flows();
+        }
         if self.flows.len() >= self.max_flows
             || self.allocated_queue_bytes + per_flow_alloc > self.max_total_queue_bytes
         {
@@ -247,6 +255,50 @@ impl TcpUserspaceStack {
             },
         );
         Some((to_up_rx, from_up_tx))
+    }
+
+    /// Immediately aborts and removes a newly opened flow if `smoltcp` dropped its SYN
+    /// and left the socket in `TcpState::Listen` (preventing wildcard hijacking and leaks).
+    pub fn verify_flow_accepted(&mut self, key: &FlowKey) -> bool {
+        let accepted = self.flows.get(key).is_some_and(|entry| {
+            let sock = self.sockets.get::<TcpSocket>(entry.handle);
+            sock.state() != TcpState::Listen
+                && sock.remote_endpoint()
+                    == Some(smoltcp::wire::IpEndpoint::new(
+                        IpAddress::from(key.src_ip),
+                        key.src_port,
+                    ))
+        });
+        if !accepted {
+            if let Some(entry) = self.flows.remove(key) {
+                self.sockets.get_mut::<TcpSocket>(entry.handle).abort();
+                self.sockets.remove(entry.handle);
+                self.allocated_queue_bytes = self
+                    .allocated_queue_bytes
+                    .saturating_sub(PER_FLOW_TOTAL_ALLOC_BYTES);
+            }
+        }
+        accepted
+    }
+
+    fn reclaim_time_wait_flows(&mut self) {
+        let keys: Vec<FlowKey> = self
+            .flows
+            .iter()
+            .filter_map(|(k, v)| {
+                let st = self.sockets.get::<TcpSocket>(v.handle).state();
+                matches!(st, TcpState::Closed | TcpState::TimeWait).then(|| k.clone())
+            })
+            .collect();
+        for key in keys {
+            if let Some(entry) = self.flows.remove(&key) {
+                self.sockets.get_mut::<TcpSocket>(entry.handle).abort();
+                self.sockets.remove(entry.handle);
+                self.allocated_queue_bytes = self
+                    .allocated_queue_bytes
+                    .saturating_sub(PER_FLOW_TOTAL_ALLOC_BYTES);
+            }
+        }
     }
 
     /// Feeds a TUN packet into `smoltcp`, pumps active sockets, and returns packets to write back to TUN.
@@ -556,5 +608,30 @@ mod tests {
             }
         }
         assert!(saw_eof, "client EOF must arrive after queue drains");
+    }
+
+    #[test]
+    fn verify_flow_accepted_cleans_up_zombie_listen_socket() {
+        let src = SocketAddrV4::new(Ipv4Addr::new(10, 88, 0, 1), 42000);
+        let dst = SocketAddrV4::new(Ipv4Addr::new(93, 184, 216, 34), 443);
+        let key = FlowKey {
+            proto: TransportProto::Tcp,
+            src_ip: IpAddr::V4(*src.ip()),
+            src_port: src.port(),
+            dst_ip: IpAddr::V4(*dst.ip()),
+            dst_port: dst.port(),
+        };
+        let mut stack =
+            TcpUserspaceStack::new(1420, 4, TcpUserspaceStack::per_flow_alloc_bytes() * 2, 0);
+        assert!(stack.open_flow(key.clone(), "direct".into()).is_some());
+        assert!(
+            stack.open_flow(key.clone(), "direct".into()).is_none(),
+            "duplicate FlowKey must be rejected"
+        );
+        // Feed no valid SYN -> socket remains in Listen and must be cleaned up.
+        let _ = stack.process_packet(None, 10);
+        assert!(!stack.verify_flow_accepted(&key));
+        assert_eq!(stack.active_flow_count(), 0);
+        assert_eq!(stack.allocated_queue_bytes(), 0);
     }
 }

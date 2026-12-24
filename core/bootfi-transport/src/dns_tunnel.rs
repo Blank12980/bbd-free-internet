@@ -150,7 +150,7 @@ pub fn open_dns_tunnel_frame(
 /// Layout before base32: `client_pub(32, only seq==1) || sid(8) || seq(8) || sealed_frame`.
 /// Enforces `max_label_bytes <= 63` and `max_qname_bytes <= 253`.
 #[allow(clippy::too_many_arguments)]
-pub fn build_dns_tunnel_query(
+pub fn build_dns_tunnel_query_for_type(
     tx_id: u16,
     zone: &str,
     sid: &[u8; 8],
@@ -159,8 +159,14 @@ pub fn build_dns_tunnel_query(
     sealed: &[u8],
     max_label_bytes: u8,
     max_qname_bytes: u8,
+    record_type: bootfi_model::DnsTunnelRecordType,
 ) -> Result<Vec<u8>, TransportError> {
     let clean_zone = zone.trim().trim_end_matches('.').to_ascii_lowercase();
+    if clean_zone.is_empty() {
+        return Err(TransportError::InvalidConfig(
+            "DNS tunnel zone must not be empty".to_string(),
+        ));
+    }
     let mut raw = Vec::with_capacity(32 + 8 + 8 + sealed.len());
     raw.push(if client_pub.is_some() { 1 } else { 0 });
     if let Some(pk) = client_pub {
@@ -180,6 +186,12 @@ pub fn build_dns_tunnel_query(
         .map(|c| String::from_utf8_lossy(c).into_owned())
         .collect();
     for zl in clean_zone.split('.') {
+        if zl.is_empty() || zl.len() > 63 {
+            return Err(TransportError::InvalidConfig(format!(
+                "invalid DNS tunnel zone label length: {}",
+                zl.len()
+            )));
+        }
         labels.push(zl.to_string());
     }
     let qname = labels.join(".");
@@ -200,9 +212,33 @@ pub fn build_dns_tunnel_query(
         pkt.extend_from_slice(lbl.as_bytes());
     }
     pkt.push(0);
-    pkt.extend_from_slice(&16u16.to_be_bytes()); // QTYPE = TXT
+    pkt.extend_from_slice(&dns_tunnel_record_type_code(record_type).to_be_bytes());
     pkt.extend_from_slice(&1u16.to_be_bytes()); // QCLASS = IN
     Ok(pkt)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_dns_tunnel_query(
+    tx_id: u16,
+    zone: &str,
+    sid: &[u8; 8],
+    client_pub: Option<&[u8; 32]>,
+    seq: u64,
+    sealed: &[u8],
+    max_label_bytes: u8,
+    max_qname_bytes: u8,
+) -> Result<Vec<u8>, TransportError> {
+    build_dns_tunnel_query_for_type(
+        tx_id,
+        zone,
+        sid,
+        client_pub,
+        seq,
+        sealed,
+        max_label_bytes,
+        max_qname_bytes,
+        bootfi_model::DnsTunnelRecordType::Txt,
+    )
 }
 
 /// Extracts and concatenates base32 TXT character-strings from the first `IN TXT` answer RR.
@@ -453,6 +489,18 @@ impl DnsArqSession {
         }
     }
 
+    /// Acknowledges a single packet `seq` without cumulatively dropping earlier unacked packets.
+    /// Applies Karn's algorithm: skips RTT samples from retransmitted segments (`retries > 0`).
+    pub fn ack_single(&mut self, seq: u32, now: Instant) {
+        if let Some((_, sent_at, retries)) = self.send_unacked.remove(&seq) {
+            if retries == 0 {
+                let sample = now.saturating_duration_since(sent_at).as_millis() as f64;
+                self.rttvar_ms = 0.75 * self.rttvar_ms + 0.25 * (self.srtt_ms - sample).abs();
+                self.srtt_ms = 0.875 * self.srtt_ms + 0.125 * sample;
+            }
+        }
+    }
+
     pub fn rto(&self) -> Duration {
         let ms = (self.srtt_ms + 4.0 * self.rttvar_ms).clamp(60.0, 2500.0);
         Duration::from_millis(ms as u64)
@@ -655,7 +703,10 @@ impl AsyncWrite for DnsTunnelStream {
                     }
                     Poll::Ready(Err(_)) => {
                         self.pending_flush = None;
-                        return Poll::Ready(Ok(()));
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::BrokenPipe,
+                            "DNS tunnel closed",
+                        )));
                     }
                 }
             }
@@ -671,7 +722,10 @@ impl AsyncWrite for DnsTunnelStream {
                     }
                     Poll::Ready(Err(_)) => {
                         self.pending_reserve = None;
-                        return Poll::Ready(Ok(()));
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::BrokenPipe,
+                            "DNS tunnel closed",
+                        )));
                     }
                 }
             }
@@ -680,7 +734,12 @@ impl AsyncWrite for DnsTunnelStream {
                 Ok(()) => {
                     self.pending_flush = Some(done_rx);
                 }
-                Err(mpsc::error::TrySendError::Closed(_)) => return Poll::Ready(Ok(())),
+                Err(mpsc::error::TrySendError::Closed(_)) => {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "DNS tunnel closed",
+                    )));
+                }
                 Err(mpsc::error::TrySendError::Full(_)) => {
                     let tx = self.tx.clone();
                     self.pending_reserve = Some(Box::pin(async move { tx.reserve_owned().await }));
@@ -700,7 +759,10 @@ impl AsyncWrite for DnsTunnelStream {
                     }
                     Poll::Ready(Err(_)) => {
                         self.pending_close = None;
-                        return Poll::Ready(Ok(()));
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::BrokenPipe,
+                            "DNS tunnel closed",
+                        )));
                     }
                 }
             }
@@ -716,7 +778,10 @@ impl AsyncWrite for DnsTunnelStream {
                     }
                     Poll::Ready(Err(_)) => {
                         self.pending_reserve = None;
-                        return Poll::Ready(Ok(()));
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::BrokenPipe,
+                            "DNS tunnel closed",
+                        )));
                     }
                 }
             }
@@ -725,7 +790,12 @@ impl AsyncWrite for DnsTunnelStream {
                 Ok(()) => {
                     self.pending_close = Some(done_rx);
                 }
-                Err(mpsc::error::TrySendError::Closed(_)) => return Poll::Ready(Ok(())),
+                Err(mpsc::error::TrySendError::Closed(_)) => {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "DNS tunnel closed",
+                    )));
+                }
                 Err(mpsc::error::TrySendError::Full(_)) => {
                     let tx = self.tx.clone();
                     self.pending_reserve = Some(Box::pin(async move { tx.reserve_owned().await }));
@@ -883,7 +953,7 @@ pub async fn connect_dns_tunnel(
     let init_payload = format!("{target_host}:{target_port}");
     let init_sealed = seal_dns_tunnel_frame(&up_key, 1, 1, 0, init_payload.as_bytes())?;
     let init_tx_id = 0x5101u16;
-    let init_q = build_dns_tunnel_query(
+    let init_q = build_dns_tunnel_query_for_type(
         init_tx_id,
         &cfg.domain,
         &sid,
@@ -892,6 +962,7 @@ pub async fn connect_dns_tunnel(
         &init_sealed,
         cfg.max_label_bytes,
         cfg.max_qname_bytes,
+        cfg.record_type,
     )?;
     let init_resp = send_dns_query(
         cfg,
@@ -946,8 +1017,12 @@ pub async fn connect_dns_tunnel(
         let mut dn_seq = 2u64;
         let mut poll_ms = base_poll_ms;
         let mut pending_data = VecDeque::<Vec<u8>>::new();
+        let mut pending_flush_replies: Vec<oneshot::Sender<io::Result<()>>> = Vec::new();
+        let mut pending_close_reply: Option<oneshot::Sender<io::Result<()>>> = None;
+        let mut fatal_err: Option<(io::ErrorKind, String)> = None;
         let mut closed = (init_flags & FRAME_FLAG_FIN) != 0;
         let mut ep_idx = 0usize;
+        let mut poll_errs = 0u8;
         let use_arq = cfg_c.protocol == bootfi_model::DnsTunnelProtocol::BootfiArq;
         let mut arq = DnsArqSession::with_start_seq(16, 2);
 
@@ -955,8 +1030,6 @@ pub async fn connect_dns_tunnel(
             if closed {
                 break;
             }
-            let mut flush_replies: Vec<oneshot::Sender<io::Result<()>>> = Vec::new();
-            let mut close_reply: Option<oneshot::Sender<io::Result<()>>> = None;
             while let Ok(msg) = cmd_rx.try_recv() {
                 match msg {
                     UplinkMsg::Data(bytes) => {
@@ -965,10 +1038,10 @@ pub async fn connect_dns_tunnel(
                         }
                     }
                     UplinkMsg::Flush(reply) => {
-                        flush_replies.push(reply);
+                        pending_flush_replies.push(reply);
                     }
                     UplinkMsg::Close(reply) => {
-                        close_reply = Some(reply);
+                        pending_close_reply = Some(reply);
                         break;
                     }
                 }
@@ -977,11 +1050,10 @@ pub async fn connect_dns_tunnel(
             if use_arq {
                 let retransmits = arq.collect_retransmits(Instant::now());
                 if arq.exceeded_retries {
+                    let msg = "DNS tunnel ARQ max retries exceeded".to_string();
+                    fatal_err = Some((io::ErrorKind::TimedOut, msg.clone()));
                     let _ = rx_tx
-                        .send(Err(io::Error::new(
-                            io::ErrorKind::TimedOut,
-                            "DNS tunnel ARQ max retries exceeded",
-                        )))
+                        .send(Err(io::Error::new(io::ErrorKind::TimedOut, msg)))
                         .await;
                     closed = true;
                 } else {
@@ -990,10 +1062,14 @@ pub async fn connect_dns_tunnel(
                         let Ok(sealed) =
                             seal_dns_tunnel_frame(&up_key, 1, u64::from(rseq), 0, &rchunk)
                         else {
+                            fatal_err = Some((
+                                io::ErrorKind::InvalidData,
+                                "DNS tunnel retransmit seal failed".to_string(),
+                            ));
                             closed = true;
                             break;
                         };
-                        let Ok(q) = build_dns_tunnel_query(
+                        let Ok(q) = build_dns_tunnel_query_for_type(
                             tx_id,
                             &cfg_c.domain,
                             &sid,
@@ -1002,7 +1078,12 @@ pub async fn connect_dns_tunnel(
                             &sealed,
                             cfg_c.max_label_bytes,
                             cfg_c.max_qname_bytes,
+                            cfg_c.record_type,
                         ) else {
+                            fatal_err = Some((
+                                io::ErrorKind::InvalidData,
+                                "DNS tunnel retransmit query build failed".to_string(),
+                            ));
                             closed = true;
                             break;
                         };
@@ -1024,7 +1105,41 @@ pub async fn connect_dns_tunnel(
                                 && u16::from_be_bytes([resp[0], resp[1]]) == tx_id
                                 && (resp[2] & 0x80) != 0
                             {
-                                arq.on_ack(rseq, 0, Instant::now());
+                                arq.ack_single(rseq, Instant::now());
+                                if let Some(raw_dn) =
+                                    extract_dns_tunnel_record_payload(&resp, cfg_c.record_type)
+                                {
+                                    match open_dns_tunnel_frame(&dn_key, 2, dn_seq, &raw_dn) {
+                                        Ok((dn_flags, plain)) => {
+                                            dn_seq = dn_seq.saturating_add(1);
+                                            if !plain.is_empty() {
+                                                poll_ms = base_poll_ms;
+                                                if rx_tx.send(Ok(plain)).await.is_err() {
+                                                    closed = true;
+                                                    break;
+                                                }
+                                            }
+                                            if (dn_flags & FRAME_FLAG_FIN) != 0 {
+                                                let _ = rx_tx.send(Ok(Vec::new())).await;
+                                                closed = true;
+                                                break;
+                                            }
+                                        }
+                                        Err(e) => {
+                                            let emsg = e.to_string();
+                                            fatal_err =
+                                                Some((io::ErrorKind::InvalidData, emsg.clone()));
+                                            let _ = rx_tx
+                                                .send(Err(io::Error::new(
+                                                    io::ErrorKind::InvalidData,
+                                                    emsg,
+                                                )))
+                                                .await;
+                                            closed = true;
+                                            break;
+                                        }
+                                    }
+                                }
                             }
                         } else {
                             ep_idx = ep_idx.wrapping_add(1);
@@ -1049,10 +1164,14 @@ pub async fn connect_dns_tunnel(
                 let frame_seq = arq_seq.map(u64::from).unwrap_or(up_seq);
                 let tx_id = (frame_seq & 0xffff) as u16;
                 let Ok(sealed) = seal_dns_tunnel_frame(&up_key, 1, frame_seq, 0, &chunk) else {
+                    fatal_err = Some((
+                        io::ErrorKind::InvalidData,
+                        "DNS tunnel frame seal failed".to_string(),
+                    ));
                     closed = true;
                     break;
                 };
-                let Ok(q) = build_dns_tunnel_query(
+                let Ok(q) = build_dns_tunnel_query_for_type(
                     tx_id,
                     &cfg_c.domain,
                     &sid,
@@ -1061,7 +1180,12 @@ pub async fn connect_dns_tunnel(
                     &sealed,
                     cfg_c.max_label_bytes,
                     cfg_c.max_qname_bytes,
+                    cfg_c.record_type,
                 ) else {
+                    fatal_err = Some((
+                        io::ErrorKind::InvalidData,
+                        "DNS tunnel query build failed".to_string(),
+                    ));
                     closed = true;
                     break;
                 };
@@ -1089,8 +1213,9 @@ pub async fn connect_dns_tunnel(
                             && u16::from_be_bytes([resp[0], resp[1]]) == tx_id
                             && (resp[2] & 0x80) != 0 =>
                     {
+                        poll_errs = 0;
                         if let Some(s) = arq_seq {
-                            arq.on_ack(s, 0, Instant::now());
+                            arq.ack_single(s, Instant::now());
                         }
                         if let Some(raw_dn) =
                             extract_dns_tunnel_record_payload(&resp, cfg_c.record_type)
@@ -1112,11 +1237,10 @@ pub async fn connect_dns_tunnel(
                                     }
                                 }
                                 Err(e) => {
+                                    let emsg = e.to_string();
+                                    fatal_err = Some((io::ErrorKind::InvalidData, emsg.clone()));
                                     let _ = rx_tx
-                                        .send(Err(io::Error::new(
-                                            io::ErrorKind::InvalidData,
-                                            e.to_string(),
-                                        )))
+                                        .send(Err(io::Error::new(io::ErrorKind::InvalidData, emsg)))
                                         .await;
                                     closed = true;
                                     break;
@@ -1130,11 +1254,10 @@ pub async fn connect_dns_tunnel(
                     Err(e) => {
                         ep_idx = ep_idx.wrapping_add(1);
                         if !use_arq {
+                            let emsg = e.to_string();
+                            fatal_err = Some((io::ErrorKind::ConnectionAborted, emsg.clone()));
                             let _ = rx_tx
-                                .send(Err(io::Error::new(
-                                    io::ErrorKind::ConnectionAborted,
-                                    e.to_string(),
-                                )))
+                                .send(Err(io::Error::new(io::ErrorKind::ConnectionAborted, emsg)))
                                 .await;
                             closed = true;
                             break;
@@ -1142,43 +1265,56 @@ pub async fn connect_dns_tunnel(
                     }
                 }
             }
-            for r in flush_replies {
-                let _ = r.send(Ok(()));
+            let drained = pending_data.is_empty() && (!use_arq || !arq.has_in_flight());
+            if let Some((kind, ref msg)) = fatal_err {
+                for r in pending_flush_replies.drain(..) {
+                    let _ = r.send(Err(io::Error::new(kind, msg.clone())));
+                }
+                if let Some(reply) = pending_close_reply.take() {
+                    let _ = reply.send(Err(io::Error::new(kind, msg.clone())));
+                }
+                break;
             }
-            if let Some(reply) = close_reply {
-                if !closed {
-                    let tx_id = (up_seq & 0xffff) as u16;
-                    if let Ok(sealed) =
-                        seal_dns_tunnel_frame(&up_key, 1, up_seq, FRAME_FLAG_FIN, &[])
-                    {
-                        if let Ok(q) = build_dns_tunnel_query(
-                            tx_id,
-                            &cfg_c.domain,
-                            &sid,
-                            None,
-                            up_seq,
-                            &sealed,
-                            cfg_c.max_label_bytes,
-                            cfg_c.max_qname_bytes,
-                        ) {
-                            let (cur_sa, ref cur_h, ref cur_p) =
-                                resolved_endpoints[ep_idx % resolved_endpoints.len()];
-                            let _ = send_dns_query(
-                                &cfg_c,
-                                cur_sa,
-                                cur_h,
-                                cur_p,
-                                &q,
-                                &tls_c,
-                                timeout,
-                                protector.as_ref(),
-                            )
-                            .await;
+            if drained {
+                for r in pending_flush_replies.drain(..) {
+                    let _ = r.send(Ok(()));
+                }
+                if let Some(reply) = pending_close_reply.take() {
+                    if !closed {
+                        let tx_id = (up_seq & 0xffff) as u16;
+                        if let Ok(sealed) =
+                            seal_dns_tunnel_frame(&up_key, 1, up_seq, FRAME_FLAG_FIN, &[])
+                        {
+                            if let Ok(q) = build_dns_tunnel_query_for_type(
+                                tx_id,
+                                &cfg_c.domain,
+                                &sid,
+                                None,
+                                up_seq,
+                                &sealed,
+                                cfg_c.max_label_bytes,
+                                cfg_c.max_qname_bytes,
+                                cfg_c.record_type,
+                            ) {
+                                let (cur_sa, ref cur_h, ref cur_p) =
+                                    resolved_endpoints[ep_idx % resolved_endpoints.len()];
+                                let _ = send_dns_query(
+                                    &cfg_c,
+                                    cur_sa,
+                                    cur_h,
+                                    cur_p,
+                                    &q,
+                                    &tls_c,
+                                    timeout,
+                                    protector.as_ref(),
+                                )
+                                .await;
+                            }
                         }
                     }
+                    let _ = reply.send(Ok(()));
+                    closed = true;
                 }
-                let _ = reply.send(Ok(()));
-                closed = true;
             }
             if closed {
                 break;
@@ -1188,7 +1324,7 @@ pub async fn connect_dns_tunnel(
             let Ok(sealed) = seal_dns_tunnel_frame(&up_key, 1, up_seq, FRAME_FLAG_POLL, &[]) else {
                 break;
             };
-            let Ok(q) = build_dns_tunnel_query(
+            let Ok(q) = build_dns_tunnel_query_for_type(
                 tx_id,
                 &cfg_c.domain,
                 &sid,
@@ -1197,9 +1333,14 @@ pub async fn connect_dns_tunnel(
                 &sealed,
                 cfg_c.max_label_bytes,
                 cfg_c.max_qname_bytes,
+                cfg_c.record_type,
             ) else {
                 break;
             };
+            if use_arq {
+                // Keep arq.next_send_seq synchronized with POLL frame_seq so DATA never reuses a POLL nonce.
+                arq.next_send_seq = (up_seq as u32).wrapping_add(1);
+            }
             up_seq = up_seq.saturating_add(1);
             let (cur_sa, ref cur_h, ref cur_p) =
                 resolved_endpoints[ep_idx % resolved_endpoints.len()];
@@ -1220,6 +1361,7 @@ pub async fn connect_dns_tunnel(
                         && u16::from_be_bytes([resp[0], resp[1]]) == tx_id
                         && (resp[2] & 0x80) != 0 =>
                 {
+                    poll_errs = 0;
                     if let Some(raw_dn) =
                         extract_dns_tunnel_record_payload(&resp, cfg_c.record_type)
                     {
@@ -1261,15 +1403,31 @@ pub async fn connect_dns_tunnel(
                     poll_ms = (poll_ms.saturating_mul(2)).min(max_poll_ms);
                 }
                 Err(e) => {
+                    poll_errs = poll_errs.saturating_add(1);
+                    if use_arq && poll_errs < 5 {
+                        ep_idx = ep_idx.wrapping_add(1);
+                        tokio::time::sleep(Duration::from_millis(poll_ms)).await;
+                        poll_ms = (poll_ms.saturating_mul(2)).min(max_poll_ms);
+                        continue;
+                    }
                     let _ = rx_tx
                         .send(Err(io::Error::new(
                             io::ErrorKind::ConnectionAborted,
                             e.to_string(),
                         )))
                         .await;
+                    fatal_err.get_or_insert((io::ErrorKind::ConnectionAborted, e.to_string()));
                     break;
                 }
             }
+        }
+        let drain_err = fatal_err
+            .unwrap_or_else(|| (io::ErrorKind::BrokenPipe, "DNS tunnel closed".to_string()));
+        for r in pending_flush_replies.drain(..) {
+            let _ = r.send(Err(io::Error::new(drain_err.0, drain_err.1.clone())));
+        }
+        if let Some(r) = pending_close_reply.take() {
+            let _ = r.send(Err(io::Error::new(drain_err.0, drain_err.1)));
         }
     });
 
@@ -1576,5 +1734,59 @@ mod tests {
         assert_eq!(ack2, 0);
         tx.on_ack(ack2, 0, now);
         assert!(!tx.has_in_flight());
+    }
+
+    #[test]
+    fn iter3_dns_tunnel_query_sets_qtype_and_rejects_empty_labels() {
+        let sid = [1u8, 2, 3, 4, 5, 6, 7, 8];
+        let payload = b"hello";
+        let Ok(q_https) = build_dns_tunnel_query_for_type(
+            0x1234,
+            "t.example.com",
+            &sid,
+            None,
+            1,
+            payload,
+            60,
+            240,
+            bootfi_model::DnsTunnelRecordType::HttpsSvc,
+        ) else {
+            panic!("expected valid HTTPS SVC query");
+        };
+        assert_eq!(
+            &q_https[q_https.len() - 4..q_https.len() - 2],
+            &65u16.to_be_bytes()
+        );
+
+        let Ok(q_aaaa) = build_dns_tunnel_query_for_type(
+            0x1235,
+            "t.example.com",
+            &sid,
+            None,
+            1,
+            payload,
+            60,
+            240,
+            bootfi_model::DnsTunnelRecordType::Aaaa,
+        ) else {
+            panic!("expected valid AAAA query");
+        };
+        assert_eq!(
+            &q_aaaa[q_aaaa.len() - 4..q_aaaa.len() - 2],
+            &28u16.to_be_bytes()
+        );
+
+        let bad_zone = build_dns_tunnel_query_for_type(
+            0x1236,
+            "t..example.com",
+            &sid,
+            None,
+            1,
+            payload,
+            60,
+            240,
+            bootfi_model::DnsTunnelRecordType::Txt,
+        );
+        assert!(matches!(bad_zone, Err(TransportError::InvalidConfig(_))));
     }
 }

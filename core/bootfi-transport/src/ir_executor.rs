@@ -12,9 +12,10 @@ use crate::local_compat::{
 };
 use crate::socket::{read_tcp_info, SocketTcpInfoSnapshot};
 use bootfi_model::{
-    resolve_decoy_ttl, validate_strategy_ir, IrAnchor, IrOp, IrOpcode, IrProtocolContext,
-    IrTrigger, IrValidationError, RuntimeCaps, StrategyIr, MAX_IR_OPS, MAX_TOTAL_DELAY_MS,
-    MAX_TOTAL_FAKE_DECOY_REPEATS,
+    decode_delay_ms, decode_fake_decoy_params, decode_multi_split_chunks,
+    decode_window_clamp_bytes, resolve_decoy_ttl, validate_strategy_ir, IrAnchor, IrOp, IrOpcode,
+    IrProtocolContext, IrTrigger, IrValidationError, RuntimeCaps, StrategyIr, MAX_IR_OPS,
+    MAX_TOTAL_DELAY_MS, MAX_TOTAL_FAKE_DECOY_REPEATS, SAFE_FALLBACK_DECOY_TTL,
 };
 use std::io;
 use std::net::SocketAddr;
@@ -29,6 +30,7 @@ pub struct IrExecutionContext {
     pub protocol: IrProtocolContext,
     pub estimated_hops: Option<u8>,
     pub attempt_seed: u64,
+    pub dst_port: Option<u16>,
 }
 
 impl Default for IrExecutionContext {
@@ -38,6 +40,7 @@ impl Default for IrExecutionContext {
             protocol: IrProtocolContext::Tls,
             estimated_hops: None,
             attempt_seed: 0,
+            dst_port: None,
         }
     }
 }
@@ -59,7 +62,7 @@ pub struct IrPreconnectPlan {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IrWireChunk {
     pub data: Vec<u8>,
-    pub use_oob: bool,
+    pub oob_byte: Option<u8>,
     pub ttl: Option<u32>,
     pub use_fake_sendfile: Option<(u8, u8)>,
     pub pause_after: Duration,
@@ -200,6 +203,20 @@ fn apply_tls_sni_padding(buf: &[u8], pad_blocks: u8) -> Vec<u8> {
         return buf.to_vec();
     }
 
+    // Refuse to inject duplicate padding (0x0015) or append after pre_shared_key (0x0029).
+    let mut ext_pos = pos + 2;
+    while ext_pos + 4 <= buf.len() {
+        let ext_type = u16::from_be_bytes([buf[ext_pos], buf[ext_pos + 1]]);
+        let ext_len = u16::from_be_bytes([buf[ext_pos + 2], buf[ext_pos + 3]]) as usize;
+        if ext_type == 0x0015 || ext_type == 0x0029 {
+            return buf.to_vec();
+        }
+        ext_pos = ext_pos.saturating_add(4 + ext_len);
+    }
+    if ext_pos != buf.len() {
+        return buf.to_vec();
+    }
+
     let added = 4 + pad_len;
     let new_rec_len = (rec_len + added) as u16;
     let new_hs_body = (rec_len - 4 + added) as u32;
@@ -224,7 +241,7 @@ pub fn compile_strategy_ir(
     payload: &[u8],
     ctx: &IrExecutionContext,
 ) -> Result<IrExecutionPlan, IrValidationError> {
-    let effective_proto = if is_whatsapp_noise_handshake(payload) {
+    let effective_proto = if ctx.dst_port == Some(5222) || is_whatsapp_noise_handshake(payload) {
         IrProtocolContext::BinaryNoise
     } else {
         ctx.protocol
@@ -243,7 +260,7 @@ pub fn compile_strategy_ir(
     for op in &ir.ops {
         match op.opcode {
             IrOpcode::WindowClamp => {
-                let clamp_bytes = (u32::from(op.arg0) * 64).clamp(1024, 16_384);
+                let clamp_bytes = decode_window_clamp_bytes(*op).clamp(1024, 16_384);
                 preconnect.tcp_window_clamp = Some(clamp_bytes);
                 if op.arg1 > 0 {
                     preconnect.window_restore_after_kb = Some(u16::from(op.arg1));
@@ -303,7 +320,7 @@ pub fn compile_strategy_ir(
             } else {
                 vec![IrWireChunk {
                     data: payload.to_vec(),
-                    use_oob: false,
+                    oob_byte: None,
                     ttl: None,
                     use_fake_sendfile: None,
                     pause_after: Duration::ZERO,
@@ -324,10 +341,19 @@ pub fn compile_strategy_ir(
     for op in &ir.ops {
         match op.opcode {
             IrOpcode::SniPadding => {
-                working = apply_tls_sni_padding(&working, op.arg0);
+                // Wire-level handshake mutation changes ClientHello transcript hash;
+                // only permitted when caller explicitly opts out of preserving TLS transcript.
+                if !ir.flags.preserve_tls_transcript {
+                    working = apply_tls_sni_padding(&working, op.arg0);
+                }
             }
             IrOpcode::TlsRecVerFuzz => {
                 apply_tls_rec_ver_fuzz(&mut working, op.arg0);
+                if let Some(ref mut segs) = l7_segments {
+                    for seg in segs.iter_mut() {
+                        apply_tls_rec_ver_fuzz(seg, op.arg0);
+                    }
+                }
             }
             IrOpcode::TlsRecSplit => {
                 let anchor = IrAnchor::from_byte(op.arg0).unwrap_or(IrAnchor::SniMid);
@@ -361,13 +387,26 @@ pub fn compile_strategy_ir(
     }
 
     // Phase 3: L4 TCP segmentation, OOB, Disorder, FakeDecoy, and DelayMs.
+    let mut ordered_ops: Vec<IrOp> = Vec::with_capacity(ir.ops.len());
+    ordered_ops.extend(
+        ir.ops
+            .iter()
+            .copied()
+            .filter(|op| matches!(op.opcode, IrOpcode::Split | IrOpcode::MultiSplit)),
+    );
+    ordered_ops.extend(
+        ir.ops
+            .iter()
+            .copied()
+            .filter(|op| !matches!(op.opcode, IrOpcode::Split | IrOpcode::MultiSplit)),
+    );
     let mut chunks: Vec<IrWireChunk> = match l7_segments {
         Some(segs) => segs
             .into_iter()
             .filter(|s| !s.is_empty())
             .map(|data| IrWireChunk {
                 data,
-                use_oob: false,
+                oob_byte: None,
                 ttl: None,
                 use_fake_sendfile: None,
                 pause_after: Duration::ZERO,
@@ -375,7 +414,7 @@ pub fn compile_strategy_ir(
             .collect(),
         None => vec![IrWireChunk {
             data: working.clone(),
-            use_oob: false,
+            oob_byte: None,
             ttl: None,
             use_fake_sendfile: None,
             pause_after: Duration::ZERO,
@@ -384,7 +423,7 @@ pub fn compile_strategy_ir(
 
     let mut total_delay_used_ms: u16 = 0;
 
-    for op in &ir.ops {
+    for op in ordered_ops {
         match op.opcode {
             IrOpcode::Split => {
                 let anchor = IrAnchor::from_byte(op.arg0).unwrap_or(IrAnchor::SniMid);
@@ -399,14 +438,14 @@ pub fn compile_strategy_ir(
                         let tail = chunks[0].data.split_off(cut);
                         chunks.push(IrWireChunk {
                             data: tail,
-                            use_oob: false,
+                            oob_byte: None,
                             ttl: None,
                             use_fake_sendfile: None,
                             pause_after: Duration::ZERO,
                         });
                     }
                 } else if let Some(first) = chunks.first_mut() {
-                    if first.data.len() > 2 {
+                    if first.data.len() > 2 && first.oob_byte.is_none() {
                         let cut = if anchor == IrAnchor::Abs {
                             usize::from(op.arg1.max(1)).min(first.data.len() - 1)
                         } else {
@@ -417,7 +456,7 @@ pub fn compile_strategy_ir(
                             1,
                             IrWireChunk {
                                 data: tail,
-                                use_oob: false,
+                                oob_byte: None,
                                 ttl: None,
                                 use_fake_sendfile: None,
                                 pause_after: Duration::ZERO,
@@ -428,7 +467,7 @@ pub fn compile_strategy_ir(
             }
             IrOpcode::MultiSplit => {
                 let mode = op.arg0 & 0x03;
-                let max_chunks = usize::from(op.arg1.clamp(2, 16));
+                let max_chunks = usize::from(decode_multi_split_chunks(op));
                 let raw_pieces: Vec<Vec<u8>> = if mode == 3 {
                     build_sni_micro_ladder_chunks(&working)
                         .unwrap_or_else(|| split_uniform(&working, max_chunks))
@@ -455,7 +494,7 @@ pub fn compile_strategy_ir(
                     .filter(|p| !p.is_empty())
                     .map(|data| IrWireChunk {
                         data,
-                        use_oob: false,
+                        oob_byte: None,
                         ttl: None,
                         use_fake_sendfile: None,
                         pause_after: Duration::ZERO,
@@ -465,27 +504,37 @@ pub fn compile_strategy_ir(
             IrOpcode::Oob => {
                 let anchor = IrAnchor::from_byte(op.arg0).unwrap_or(IrAnchor::SniStart);
                 let oob_byte = op.arg1;
-                if chunks.len() == 1 {
-                    let cut =
-                        resolve_ir_anchor_offset(&chunks[0].data, anchor, 0, ctx.attempt_seed);
-                    if cut > 0 && cut < chunks[0].data.len() {
-                        let tail = chunks[0].data.split_off(cut);
-                        chunks[0].data.push(oob_byte);
-                        chunks[0].use_oob = true;
-                        chunks.push(IrWireChunk {
-                            data: tail,
-                            use_oob: false,
-                            ttl: None,
-                            use_fake_sendfile: None,
-                            pause_after: Duration::ZERO,
-                        });
-                    } else {
-                        chunks[0].data.push(oob_byte);
-                        chunks[0].use_oob = true;
+                let abs_cut = resolve_ir_anchor_offset(&working, anchor, 0, ctx.attempt_seed);
+                // Locate the chunk spanning `abs_cut` so prior `Split` ops never cause OOB to miss SNI.
+                let mut acc = 0usize;
+                let mut target_idx = 0usize;
+                let mut local_cut = 0usize;
+                for (idx, c) in chunks.iter().enumerate() {
+                    let next_acc = acc.saturating_add(c.data.len());
+                    if abs_cut <= next_acc || idx + 1 == chunks.len() {
+                        target_idx = idx;
+                        local_cut = abs_cut.saturating_sub(acc);
+                        break;
                     }
-                } else if let Some(first) = chunks.first_mut() {
-                    first.data.push(oob_byte);
-                    first.use_oob = true;
+                    acc = next_acc;
+                }
+                if let Some(chunk) = chunks.get_mut(target_idx) {
+                    if local_cut > 0 && local_cut < chunk.data.len() && chunk.oob_byte.is_none() {
+                        let tail = chunk.data.split_off(local_cut);
+                        chunk.oob_byte = Some(oob_byte);
+                        chunks.insert(
+                            target_idx + 1,
+                            IrWireChunk {
+                                data: tail,
+                                oob_byte: None,
+                                ttl: None,
+                                use_fake_sendfile: None,
+                                pause_after: Duration::ZERO,
+                            },
+                        );
+                    } else if chunk.oob_byte.is_none() {
+                        chunk.oob_byte = Some(oob_byte);
+                    }
                 }
             }
             IrOpcode::Disorder => {
@@ -494,10 +543,7 @@ pub fn compile_strategy_ir(
                 if let Some(first) = chunks.first_mut() {
                     match mode {
                         1 => {
-                            if !first.use_oob {
-                                first.data.push(0x00);
-                                first.use_oob = true;
-                            }
+                            first.oob_byte.get_or_insert(0x00);
                         }
                         2 => {
                             first.use_fake_sendfile = Some((ttl as u8, 0));
@@ -509,42 +555,69 @@ pub fn compile_strategy_ir(
                 }
             }
             IrOpcode::FakeDecoy => {
-                let template = (op.arg0 >> 4) & 0x0F;
-                let ttl_mode = op.arg0 & 0x0F;
-                let ttl_param = (op.arg1 >> 3) & 0x1F;
-                let repeats = (op.arg1 & 0x07).clamp(1, MAX_TOTAL_FAKE_DECOY_REPEATS);
+                let (template, ttl_mode, ttl_param, repeats) = decode_fake_decoy_params(op);
                 let resolved_ttl = match ttl_mode {
                     0 => resolve_decoy_ttl(None, ctx.estimated_hops, Some(ttl_param.max(1))),
                     1 => resolve_decoy_ttl(Some(ttl_param.clamp(1, 8)), ctx.estimated_hops, None),
-                    _ => resolve_decoy_ttl(None, ctx.estimated_hops, Some(2)),
+                    _ => resolve_decoy_ttl(None, ctx.estimated_hops, Some(SAFE_FALLBACK_DECOY_TTL)),
                 };
                 for _ in 0..repeats {
                     if fake_decoys.len() < usize::from(MAX_TOTAL_FAKE_DECOY_REPEATS) {
                         fake_decoys.push((template, resolved_ttl));
                     }
                 }
-                if let Some(first) = chunks.first_mut() {
+                let saved_oob = if let Some(first) = chunks.first_mut() {
                     first.use_fake_sendfile = Some((resolved_ttl, template));
+                    first.oob_byte.take()
+                } else {
+                    None
+                };
+                if let Some(oob) = saved_oob {
+                    if let Some(next_chunk) = chunks.get_mut(1) {
+                        next_chunk.oob_byte.get_or_insert(oob);
+                    } else if chunks.first().is_some_and(|c| c.data.len() > 1) {
+                        let tail = chunks[0].data.split_off(1);
+                        chunks.insert(
+                            1,
+                            IrWireChunk {
+                                data: tail,
+                                oob_byte: Some(oob),
+                                ttl: None,
+                                use_fake_sendfile: None,
+                                pause_after: Duration::ZERO,
+                            },
+                        );
+                    } else if let Some(first) = chunks.first_mut() {
+                        // Single-byte chunk: keep fake-TTL decoy and restore oob_byte so both execute if fallback occurs.
+                        first.oob_byte = Some(oob);
+                    }
                 }
             }
             IrOpcode::DelayMs => {
-                let req_ms = u16::from(op.arg0).saturating_mul(2);
+                let req_ms = decode_delay_ms(op);
                 let avail = MAX_TOTAL_DELAY_MS.saturating_sub(total_delay_used_ms);
                 let applied = req_ms.min(avail);
-                total_delay_used_ms = total_delay_used_ms.saturating_add(applied);
-                let d = Duration::from_millis(u64::from(applied));
                 match op.arg1 & 0x03 {
                     1 => {
+                        let count = chunks.len().max(1) as u16;
+                        let per_chunk = applied / count;
+                        total_delay_used_ms =
+                            total_delay_used_ms.saturating_add(per_chunk.saturating_mul(count));
+                        let d = Duration::from_millis(u64::from(per_chunk));
                         for c in &mut chunks {
                             c.pause_after = c.pause_after.saturating_add(d);
                         }
                     }
                     2 => {
+                        total_delay_used_ms = total_delay_used_ms.saturating_add(applied);
+                        let d = Duration::from_millis(u64::from(applied));
                         if let Some(c) = chunks.get_mut(1) {
                             c.pause_after = c.pause_after.saturating_add(d);
                         }
                     }
                     _ => {
+                        total_delay_used_ms = total_delay_used_ms.saturating_add(applied);
+                        let d = Duration::from_millis(u64::from(applied));
                         if let Some(c) = chunks.first_mut() {
                             c.pause_after = c.pause_after.saturating_add(d);
                         }
@@ -583,6 +656,29 @@ fn split_uniform(data: &[u8], max_chunks: usize) -> Vec<Vec<u8>> {
     out
 }
 
+struct TcpTtlRestoreGuard<'a> {
+    stream: &'a mut TcpStream,
+    orig_ttl: Option<u32>,
+}
+
+impl Drop for TcpTtlRestoreGuard<'_> {
+    fn drop(&mut self) {
+        restore_tcp_ttl(self.stream, self.orig_ttl.take());
+    }
+}
+
+struct UdpTtlRestoreGuard<'a> {
+    sock: &'a UdpSocket,
+    target: SocketAddr,
+    orig_ttl: Option<u32>,
+}
+
+impl Drop for UdpTtlRestoreGuard<'_> {
+    fn drop(&mut self) {
+        restore_udp_ttl(self.sock, self.target, self.orig_ttl.take());
+    }
+}
+
 /// Executes a validated `StrategyIr` over an already-connected non-root `TcpStream`.
 pub async fn execute_strategy_ir_tcp(
     stream: &mut TcpStream,
@@ -590,7 +686,11 @@ pub async fn execute_strategy_ir_tcp(
     payload: &[u8],
     ctx: &IrExecutionContext,
 ) -> io::Result<IrExecutionMetrics> {
-    let plan = compile_strategy_ir(ir, payload, ctx).map_err(|e| {
+    let mut effective_ctx = ctx.clone();
+    if effective_ctx.dst_port.is_none() {
+        effective_ctx.dst_port = stream.peer_addr().ok().map(|sa| sa.port());
+    }
+    let plan = compile_strategy_ir(ir, payload, &effective_ctx).map_err(|e| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
             format!("invalid strategy_ir: {e}"),
@@ -629,20 +729,25 @@ pub async fn execute_strategy_ir_tcp(
             chunk.ttl.and_then(|t| set_tcp_ttl(stream, t))
         };
 
-        let send_res = if chunk.use_oob {
-            send_tcp_oob(stream, &chunk.data).await
-        } else {
-            async {
-                stream.write_all(&chunk.data).await?;
-                stream.flush().await
+        let send_res = {
+            let ttl_guard = TcpTtlRestoreGuard { stream, orig_ttl };
+            let res = if let Some(oob_byte) = chunk.oob_byte {
+                let mut oob_buf = Vec::with_capacity(chunk.data.len() + 1);
+                oob_buf.extend_from_slice(&chunk.data);
+                oob_buf.push(oob_byte);
+                send_tcp_oob(ttl_guard.stream, &oob_buf).await
+            } else {
+                async {
+                    ttl_guard.stream.write_all(&chunk.data).await?;
+                    ttl_guard.stream.flush().await
+                }
+                .await
+            };
+            if orig_ttl.is_some() && !chunk.pause_after.is_zero() {
+                tokio::time::sleep(chunk.pause_after).await;
             }
-            .await
+            res
         };
-
-        if orig_ttl.is_some() && !chunk.pause_after.is_zero() {
-            tokio::time::sleep(chunk.pause_after).await;
-        }
-        restore_tcp_ttl(stream, orig_ttl);
         send_res?;
         wire_bytes_written = wire_bytes_written.saturating_add(chunk.data.len());
 
@@ -694,49 +799,39 @@ pub async fn execute_strategy_ir_udp(
                 decoy.resize(usize::from(pad_bytes).min(1450), 0x00);
             }
             if let Some(orig_ttl) = set_udp_ttl(sock, target, u32::from(decoy_ttl)) {
+                let _ttl_guard = UdpTtlRestoreGuard {
+                    sock,
+                    target,
+                    orig_ttl: Some(orig_ttl),
+                };
                 for _ in 0..repeats {
                     if let Ok(n) = sock.send_to(&decoy, target).await {
                         wire_bytes_written = wire_bytes_written.saturating_add(n);
                         chunk_count += 1;
                     }
                 }
-                restore_udp_ttl(sock, target, Some(orig_ttl));
             }
         }
     }
 
     let mut out_payload = payload.to_vec();
-    if let Some((target_len, _v2_hint)) = plan.quic_pad_target {
-        let tgt = usize::from(target_len).clamp(1200, 1472);
-        if out_payload.len() < tgt {
-            out_payload.resize(tgt, 0x00);
+    let is_quic_v1_initial = out_payload.len() >= 5
+        && (out_payload[0] & 0xf0) == 0xc0
+        && out_payload[1..5] == [0x00, 0x00, 0x00, 0x01];
+    if is_quic_v1_initial {
+        if let Some((target_len, _v2_hint)) = plan.quic_pad_target {
+            let tgt = usize::from(target_len).clamp(1200, 1472);
+            if out_payload.len() < tgt {
+                out_payload.resize(tgt, 0x00);
+            }
         }
     }
 
-    if let Some((split_bytes, out_of_order)) = plan.quic_crypto_frag {
-        let cut = usize::from(split_bytes).clamp(64, out_payload.len().saturating_sub(1).max(64));
-        if cut < out_payload.len() {
-            let (first, second) = out_payload.split_at(cut);
-            let order: [&[u8]; 2] = if out_of_order {
-                [second, first]
-            } else {
-                [first, second]
-            };
-            for seg in order {
-                let n = sock.send_to(seg, target).await?;
-                wire_bytes_written = wire_bytes_written.saturating_add(n);
-                chunk_count += 1;
-            }
-        } else {
-            let n = sock.send_to(&out_payload, target).await?;
-            wire_bytes_written = wire_bytes_written.saturating_add(n);
-            chunk_count += 1;
-        }
-    } else {
-        let n = sock.send_to(&out_payload, target).await?;
-        wire_bytes_written = wire_bytes_written.saturating_add(n);
-        chunk_count += 1;
-    }
+    // Never slice an already-AEAD-encrypted QUIC Initial datagram into raw UDP fragments;
+    // genuine QUIC CRYPTO fragmentation must seal independent >=1200B packets at the QUIC framing layer.
+    let n = sock.send_to(&out_payload, target).await?;
+    wire_bytes_written = wire_bytes_written.saturating_add(n);
+    chunk_count += 1;
 
     Ok(IrExecutionMetrics {
         canonical_ir: plan.canonical_ir,
@@ -765,7 +860,7 @@ pub fn mutate_strategy_ir_for_exploration(
     let mut candidates: Vec<StrategyIr> = Vec::new();
 
     match protocol {
-        IrProtocolContext::Tls | IrProtocolContext::Any => {
+        IrProtocolContext::Tls => {
             let mut m0 = base.clone();
             if !m0.ops.iter().any(|o| o.opcode == IrOpcode::TlsRecSplit)
                 && m0.ops.len() < MAX_IR_OPS
@@ -789,8 +884,19 @@ pub fn mutate_strategy_ir_for_exploration(
                 m2.ops.insert(0, IrOp::new(IrOpcode::WindowClamp, 22, 6));
                 candidates.push(m2);
             }
-            if let Ok(m3) = StrategyIr::from_canonical_str("v1:1122236000100200") {
-                candidates.push(m3);
+        }
+        IrProtocolContext::Any => {
+            let mut m1 = base.clone();
+            if m1.ops.len() < MAX_IR_OPS {
+                m1.ops.push(IrOp::new(IrOpcode::DelayMs, 5, 0));
+                candidates.push(m1);
+            }
+            let mut m2 = base.clone();
+            if !m2.ops.iter().any(|o| o.opcode == IrOpcode::WindowClamp)
+                && m2.ops.len() < MAX_IR_OPS
+            {
+                m2.ops.insert(0, IrOp::new(IrOpcode::WindowClamp, 22, 6));
+                candidates.push(m2);
             }
         }
         IrProtocolContext::Http => {
@@ -981,5 +1087,110 @@ mod tests {
             .filter(|&s| should_trigger_exploration(s, 8))
             .count();
         assert_eq!(triggers, 8);
+    }
+
+    #[test]
+    fn ir_chunks_preserve_exact_client_hello_bytes_and_delay_budget() {
+        let ch = sample_tls_client_hello("exact-transcript.example");
+        let ctx = IrExecutionContext::default();
+        for name in [
+            "plain",
+            "raw_split_sni",
+            "split1_oob_sni",
+            "raw_oob",
+            "raw_disorder",
+            "fake_ttl_oob",
+            "sni_padding_split",
+        ] {
+            let ir =
+                StrategyIr::from_canonical_str(strategy_ir_for_legacy_name(name).unwrap()).unwrap();
+            let plan = compile_strategy_ir(&ir, &ch, &ctx).unwrap();
+            let reassembled: Vec<u8> = plan
+                .chunks
+                .iter()
+                .flat_map(|c| c.data.iter().copied())
+                .collect();
+            assert_eq!(
+                reassembled, ch,
+                "strategy {name} corrupted ClientHello bytes"
+            );
+        }
+
+        let oob_ir = StrategyIr::from_canonical_str("v1:1301140100").unwrap();
+        let port_5222_ctx = IrExecutionContext {
+            protocol: IrProtocolContext::Any,
+            dst_port: Some(5222),
+            ..IrExecutionContext::default()
+        };
+        assert!(compile_strategy_ir(&oob_ir, b"continuation", &port_5222_ctx).is_err());
+
+        let delay_ir = StrategyIr {
+            version: 1,
+            trigger: IrTrigger::TlsClientHello,
+            flags: IrFlags::default(),
+            trigger_arg: None,
+            ops: vec![
+                IrOp::new(IrOpcode::MultiSplit, 0, 8),
+                IrOp::new(IrOpcode::DelayMs, 125, 1),
+            ],
+        };
+        let delay_plan = compile_strategy_ir(&delay_ir, &ch, &ctx).unwrap();
+        let total_pause_ms: u128 = delay_plan
+            .chunks
+            .iter()
+            .map(|c| c.pause_after.as_millis())
+            .sum();
+        assert!(total_pause_ms <= u128::from(MAX_TOTAL_DELAY_MS));
+    }
+
+    #[test]
+    fn iter2_fake_decoy_on_oob_preserves_oob_byte_and_boundary_split() {
+        let ch = sample_tls_client_hello("oob-decoy.example");
+        let ctx = IrExecutionContext::default();
+        let ir = StrategyIr {
+            version: 1,
+            trigger: IrTrigger::TlsClientHello,
+            flags: IrFlags::default(),
+            trigger_arg: None,
+            ops: vec![
+                IrOp::new(IrOpcode::Oob, 1, 0x42),
+                IrOp::new(IrOpcode::FakeDecoy, 0, 2),
+            ],
+        };
+        let Ok(plan) = compile_strategy_ir(&ir, &ch, &ctx) else {
+            panic!("compile_strategy_ir failed");
+        };
+        assert!(
+            plan.chunks.iter().any(|c| c.oob_byte == Some(0x42)),
+            "FakeDecoy colliding with Oob must preserve oob_byte"
+        );
+        let reassembled: Vec<u8> = plan
+            .chunks
+            .iter()
+            .flat_map(|c| c.data.iter().copied())
+            .collect();
+        assert_eq!(reassembled, ch);
+
+        // Oob cut at exact boundary of prior Split chunk (pos=5) must keep bytes intact.
+        let boundary_ir = StrategyIr {
+            version: 1,
+            trigger: IrTrigger::TlsClientHello,
+            flags: IrFlags::default(),
+            trigger_arg: None,
+            ops: vec![
+                IrOp::new(IrOpcode::Split, 5, 0),
+                IrOp::new(IrOpcode::Oob, 5, 0x55),
+            ],
+        };
+        let Ok(b_plan) = compile_strategy_ir(&boundary_ir, &ch, &ctx) else {
+            panic!("boundary compile_strategy_ir failed");
+        };
+        assert!(b_plan.chunks.iter().any(|c| c.oob_byte == Some(0x55)));
+        let b_reassembled: Vec<u8> = b_plan
+            .chunks
+            .iter()
+            .flat_map(|c| c.data.iter().copied())
+            .collect();
+        assert_eq!(b_reassembled, ch);
     }
 }

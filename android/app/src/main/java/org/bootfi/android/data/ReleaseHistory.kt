@@ -49,8 +49,8 @@ object BootfiReleaseHistory {
         ReleaseHistoryEntry(
             tag = "v1.5.0",
             date = "2026-12-22",
-            badgeRu = "Текущая",
-            badgeEn = "Current",
+            badgeRu = "UI v2.5",
+            badgeEn = "UI v2.5",
             isCurrent = false,
             notesRu = listOf(
                 "Новый интерфейс Material 3 Expressive и 25 оптимизированных Canvas-диаграмм на едином корневом таймере.",
@@ -242,7 +242,7 @@ object BootfiReleaseHistory {
         releases: List<GitHubReleaseDto>,
         currentVersion: String,
     ): List<ReleaseHistoryEntry> {
-        val currentTag = "v${currentVersion.removePrefix("v")}"
+        val currentTag = "v${SemVer.stripChannelSuffix(currentVersion.removePrefix("v"))}"
         return releases.filter { !it.draft }.map { rel ->
             val date = rel.publishedAt.take(10).ifBlank { "" }
             val lines = ReleaseNotesFormatter.formatForDisplay(rel.body, maxLines = 10)

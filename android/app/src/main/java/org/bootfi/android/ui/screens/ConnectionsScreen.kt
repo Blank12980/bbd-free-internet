@@ -6,6 +6,7 @@ import android.content.Context
 import android.net.Uri
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.key
 import androidx.compose.runtime.rememberCoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -172,7 +173,8 @@ fun ConnectionsScreen(
         desyncMode: TcpDesyncMode,
         allowIpv6: Boolean,
         backupUrls: List<String>?,
-    ) -> Unit = { _, _, _, _, _, _, _, _, _ -> },
+        priority: Int?,
+    ) -> Unit = { _, _, _, _, _, _, _, _, _, _ -> },
     onGetSecret: (String?) -> String,
     onGetSecretStatus: (String?) -> SecretReadResult = { SecretReadResult.Missing },
     onImportNodeText: (String) -> Boolean,
@@ -910,22 +912,24 @@ fun ConnectionsScreen(
             containerColor = colors.surfaceLow,
             contentColor = colors.fg,
         ) {
-            NodeEditorSheetContent(
-                initial = editingNode,
-                onGetSecret = onGetSecret,
-                onGetSecretStatus = onGetSecretStatus,
-                onLoadSecretStates = onLoadSecretStates,
-                onSaveWssRelay = { existingId, name, url, authToken, clearToken, sniOverride, desyncMode, allowIpv6, backupUrls ->
-                    onSaveWssRelay(existingId, name, url, authToken, clearToken, sniOverride, desyncMode, allowIpv6, backupUrls)
-                    showEditorSheet = false
-                    editingNode = null
-                },
-                onSave = { node, secretsMap ->
-                    onSaveNode(node, secretsMap)
-                    showEditorSheet = false
-                    editingNode = null
-                },
-            )
+            key(editingNode?.id) {
+                NodeEditorSheetContent(
+                    initial = editingNode,
+                    onGetSecret = onGetSecret,
+                    onGetSecretStatus = onGetSecretStatus,
+                    onLoadSecretStates = onLoadSecretStates,
+                    onSaveWssRelay = { existingId, name, url, authToken, clearToken, sniOverride, desyncMode, allowIpv6, backupUrls, priority ->
+                        onSaveWssRelay(existingId, name, url, authToken, clearToken, sniOverride, desyncMode, allowIpv6, backupUrls, priority)
+                        showEditorSheet = false
+                        editingNode = null
+                    },
+                    onSave = { node, secretsMap ->
+                        onSaveNode(node, secretsMap)
+                        showEditorSheet = false
+                        editingNode = null
+                    },
+                )
+            }
         }
     }
 }
@@ -955,7 +959,8 @@ private fun NodeEditorSheetContent(
         desyncMode: TcpDesyncMode,
         allowIpv6: Boolean,
         backupUrls: List<String>?,
-    ) -> Unit = { _, _, _, _, _, _, _, _, _ -> },
+        priority: Int?,
+    ) -> Unit = { _, _, _, _, _, _, _, _, _, _ -> },
     onSave: (NodeConfig, Map<String, String>) -> Unit,
 ) {
     val colors = LocalBootfiColors.current
@@ -1207,12 +1212,14 @@ private fun NodeEditorSheetContent(
     var username by remember { mutableStateOf(initUser) }
     var password by remember { mutableStateOf("") }
     var showSecret by remember { mutableStateOf(false) }
+    var showSalamander by remember { mutableStateOf(false) }
 
     val lifecycleOwner = LocalLifecycleOwner.current
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_STOP) {
                 showSecret = false
+                showSalamander = false
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -1223,13 +1230,27 @@ private fun NodeEditorSheetContent(
     var wssUrl by remember { mutableStateOf(initWss?.url.orEmpty()) }
     var wssBackupUrls by remember { mutableStateOf(initWss?.backupUrls?.joinToString(", ").orEmpty()) }
     var clearWssToken by remember { mutableStateOf(false) }
-    var wssDesyncMode by remember { mutableStateOf(initWss?.desyncMode ?: TcpDesyncMode.AUTO) }
+    var wssDesyncMode by remember {
+        mutableStateOf(
+            when (val k = initial?.kind) {
+                is NodeKind.WssRelay -> k.desyncMode
+                is NodeKind.Vless -> k.desyncMode
+                is NodeKind.XhttpRelay -> k.desyncMode
+                is NodeKind.XdriveRelay -> k.desyncMode
+                is NodeKind.WasmTransport -> k.desyncMode
+                is NodeKind.ProxyPool -> k.desyncMode
+                is NodeKind.DnsTunnel -> k.desyncMode
+                else -> TcpDesyncMode.AUTO
+            },
+        )
+    }
 
     var sniOverride by remember {
         mutableStateOf(
             when (val k = initial?.kind) {
                 is NodeKind.HttpsProxy -> k.sniOverride.orEmpty()
                 is NodeKind.WssRelay -> k.sniOverride.orEmpty()
+                is NodeKind.WebRtcSfu -> k.sniOverride.orEmpty()
                 is NodeKind.XhttpRelay -> k.sniOverride.orEmpty()
                 is NodeKind.XdriveRelay -> k.sniOverride.orEmpty()
                 is NodeKind.WasmTransport -> k.sniOverride.orEmpty()
@@ -1441,7 +1462,7 @@ private fun NodeEditorSheetContent(
                     }) {
                         Icon(
                             imageVector = if (showSecret) Icons.Outlined.VisibilityOff else Icons.Outlined.Visibility,
-                            contentDescription = null,
+                            contentDescription = stringResource(if (showSecret) R.string.action_hide_secret else R.string.action_show_secret),
                         )
                     }
                 },
@@ -1769,7 +1790,7 @@ private fun NodeEditorSheetContent(
                     }) {
                         Icon(
                             imageVector = if (showSecret) Icons.Outlined.VisibilityOff else Icons.Outlined.Visibility,
-                            contentDescription = null,
+                            contentDescription = stringResource(if (showSecret) R.string.action_hide_secret else R.string.action_show_secret),
                         )
                     }
                 },
@@ -1851,7 +1872,7 @@ private fun NodeEditorSheetContent(
                     }) {
                         Icon(
                             imageVector = if (showSecret) Icons.Outlined.VisibilityOff else Icons.Outlined.Visibility,
-                            contentDescription = null,
+                            contentDescription = stringResource(if (showSecret) R.string.action_hide_secret else R.string.action_show_secret),
                         )
                     }
                 },
@@ -1951,7 +1972,7 @@ private fun NodeEditorSheetContent(
                     }) {
                         Icon(
                             imageVector = if (showSecret) Icons.Outlined.VisibilityOff else Icons.Outlined.Visibility,
-                            contentDescription = null,
+                            contentDescription = stringResource(if (showSecret) R.string.action_hide_secret else R.string.action_show_secret),
                         )
                     }
                 },
@@ -1962,18 +1983,18 @@ private fun NodeEditorSheetContent(
                 value = hy2Salamander,
                 onValueChange = { hy2Salamander = it },
                 label = { Text("Salamander password (optional)") },
-                visualTransformation = if (showSecret) VisualTransformation.None else PasswordVisualTransformation(),
+                visualTransformation = if (showSalamander) VisualTransformation.None else PasswordVisualTransformation(),
                 trailingIcon = {
                     IconButton(onClick = {
                         val salRef = initHy2?.salamanderPasswordRef
-                        if (!showSecret && hy2Salamander.isEmpty() && salRef != null) {
+                        if (!showSalamander && hy2Salamander.isEmpty() && salRef != null) {
                             hy2Salamander = onGetSecret(salRef)
                         }
-                        showSecret = !showSecret
+                        showSalamander = !showSalamander
                     }) {
                         Icon(
-                            imageVector = if (showSecret) Icons.Outlined.VisibilityOff else Icons.Outlined.Visibility,
-                            contentDescription = null,
+                            imageVector = if (showSalamander) Icons.Outlined.VisibilityOff else Icons.Outlined.Visibility,
+                            contentDescription = stringResource(if (showSalamander) R.string.action_hide_secret else R.string.action_show_secret),
                         )
                     }
                 },
@@ -2055,7 +2076,7 @@ private fun NodeEditorSheetContent(
                     }) {
                         Icon(
                             imageVector = if (showSecret) Icons.Outlined.VisibilityOff else Icons.Outlined.Visibility,
-                            contentDescription = null,
+                            contentDescription = stringResource(if (showSecret) R.string.action_hide_secret else R.string.action_show_secret),
                         )
                     }
                 },
@@ -2085,7 +2106,7 @@ private fun NodeEditorSheetContent(
                     }) {
                         Icon(
                             imageVector = if (showSecret) Icons.Outlined.VisibilityOff else Icons.Outlined.Visibility,
-                            contentDescription = null,
+                            contentDescription = stringResource(if (showSecret) R.string.action_hide_secret else R.string.action_show_secret),
                         )
                     }
                 },
@@ -2116,7 +2137,7 @@ private fun NodeEditorSheetContent(
                     }) {
                         Icon(
                             imageVector = if (showSecret) Icons.Outlined.VisibilityOff else Icons.Outlined.Visibility,
-                            contentDescription = null,
+                            contentDescription = stringResource(if (showSecret) R.string.action_hide_secret else R.string.action_show_secret),
                         )
                     }
                 },
@@ -2143,7 +2164,7 @@ private fun NodeEditorSheetContent(
                     }) {
                         Icon(
                             imageVector = if (showSecret) Icons.Outlined.VisibilityOff else Icons.Outlined.Visibility,
-                            contentDescription = null,
+                            contentDescription = stringResource(if (showSecret) R.string.action_hide_secret else R.string.action_show_secret),
                         )
                     }
                 },
@@ -2173,7 +2194,7 @@ private fun NodeEditorSheetContent(
                     }) {
                         Icon(
                             imageVector = if (showSecret) Icons.Outlined.VisibilityOff else Icons.Outlined.Visibility,
-                            contentDescription = null,
+                            contentDescription = stringResource(if (showSecret) R.string.action_hide_secret else R.string.action_show_secret),
                         )
                     }
                 },
@@ -2253,7 +2274,7 @@ private fun NodeEditorSheetContent(
                     }) {
                         Icon(
                             imageVector = if (showSecret) Icons.Outlined.VisibilityOff else Icons.Outlined.Visibility,
-                            contentDescription = null,
+                            contentDescription = stringResource(if (showSecret) R.string.action_hide_secret else R.string.action_show_secret),
                         )
                     }
                 },
@@ -2324,7 +2345,7 @@ private fun NodeEditorSheetContent(
                     }) {
                         Icon(
                             imageVector = if (showSecret) Icons.Outlined.VisibilityOff else Icons.Outlined.Visibility,
-                            contentDescription = null,
+                            contentDescription = stringResource(if (showSecret) R.string.action_hide_secret else R.string.action_show_secret),
                         )
                     }
                 },
@@ -2410,7 +2431,7 @@ private fun NodeEditorSheetContent(
                     }) {
                         Icon(
                             imageVector = if (showSecret) Icons.Outlined.VisibilityOff else Icons.Outlined.Visibility,
-                            contentDescription = null,
+                            contentDescription = stringResource(if (showSecret) R.string.action_hide_secret else R.string.action_show_secret),
                         )
                     }
                 },
@@ -2575,6 +2596,7 @@ private fun NodeEditorSheetContent(
                         wssDesyncMode,
                         allowIpv6,
                         parsedBackups,
+                        priority.toIntOrNull()?.coerceIn(1, 10_000),
                     )
                     return@Button
                 }
@@ -2589,6 +2611,7 @@ private fun NodeEditorSheetContent(
                     val prioNum = priority.toIntOrNull()?.coerceIn(1, 10_000) ?: 20
                     val secrets = linkedMapOf<String, String>()
                     val tokRef = when {
+                        type == NewNodeType.WARP -> null
                         password.isNotBlank() ->
                             (initPwRef ?: "${id}_tok").also { secrets[it] = password.trim() }
                         initPwRef != null -> initPwRef
@@ -2616,7 +2639,7 @@ private fun NodeEditorSheetContent(
                         }
                         NewNodeType.WEBRTC_SFU -> {
                             val u = sfuUrl.trim()
-                            if (!(u.startsWith("wss://") || u.startsWith("https://"))) {
+                            if (!(u.startsWith("wss://", ignoreCase = true) || u.startsWith("https://", ignoreCase = true))) {
                                 validationError = "WebRTC SFU requires wss:// or https:// signaling URL"
                                 return@Button
                             }
@@ -2638,7 +2661,7 @@ private fun NodeEditorSheetContent(
                                 validationError = "Hysteria2 requires host, valid port, and password"
                                 return@Button
                             }
-                            val salRef = if (hy2Salamander.isNotBlank()) "${id}_sal" else initHy2?.salamanderPasswordRef
+                            val salRef = if (hy2Salamander.isNotBlank()) (initHy2?.salamanderPasswordRef ?: "${id}_sal") else initHy2?.salamanderPasswordRef
                             if (hy2Salamander.isNotBlank() && salRef != null) secrets[salRef] = hy2Salamander.trim()
                             (initHy2 ?: NodeKind.Hysteria2(host = h, port = p, passwordRef = pwRef)).copy(
                                 host = h,
@@ -2659,7 +2682,7 @@ private fun NodeEditorSheetContent(
                                 validationError = "WARP requires endpoint host and valid port"
                                 return@Button
                             }
-                            val privRef = if (password.isNotBlank()) "${id}_priv" else initWarp?.privateKeyRef
+                            val privRef = if (password.isNotBlank()) (initWarp?.privateKeyRef ?: "${id}_priv") else initWarp?.privateKeyRef
                             if (password.isNotBlank() && privRef != null) secrets[privRef] = password.trim()
                             (initWarp ?: NodeKind.Warp(endpointHost = h, endpointPort = p)).copy(
                                 mode = warpMode,
@@ -2854,6 +2877,10 @@ private fun NodeEditorSheetContent(
                 }
                 if (type == NewNodeType.WIREGUARD && wgPeerPub.trim().isEmpty()) {
                     validationError = errWgPub
+                    return@Button
+                }
+                if (type == NewNodeType.WIREGUARD && initial == null && wgPriv.trim().isEmpty()) {
+                    validationError = context.getString(R.string.field_wg_priv) + " required"
                     return@Button
                 }
                 val parsedAwg = if (type == NewNodeType.WIREGUARD && awgEnabled) {

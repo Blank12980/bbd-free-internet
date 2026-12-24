@@ -318,22 +318,38 @@ where
         return crate::gateway::probe(tls, timeout).await;
     }
     let req = build_l7_http_get_request(host, &spec.http_path);
-    if tokio::time::timeout(timeout, tls.write_all(req.as_bytes()))
-        .await
-        .is_err()
+    match tokio::time::timeout(timeout, async {
+        tls.write_all(req.as_bytes()).await?;
+        tls.flush().await
+    })
+    .await
     {
-        return L7ProbeOutcome {
-            retry_after: None,
-            ok: false,
-            http_status: None,
-            body_kb: 0,
-            stalled_16k: false,
-            http_dpi_redirect: false,
-            root_cause: BlockRootCause::Inconclusive,
-            detail: "HTTP request write timed out".to_string(),
-        };
+        Ok(Ok(())) => {}
+        Err(_) => {
+            return L7ProbeOutcome {
+                retry_after: None,
+                ok: false,
+                http_status: None,
+                body_kb: 0,
+                stalled_16k: false,
+                http_dpi_redirect: false,
+                root_cause: BlockRootCause::Inconclusive,
+                detail: "HTTP request write timed out".to_string(),
+            };
+        }
+        Ok(Err(e)) => {
+            return L7ProbeOutcome {
+                retry_after: None,
+                ok: false,
+                http_status: None,
+                body_kb: 0,
+                stalled_16k: false,
+                http_dpi_redirect: false,
+                root_cause: BlockRootCause::Inconclusive,
+                detail: format!("HTTP request write failed: {e}"),
+            };
+        }
     }
-    let _ = tls.flush().await;
 
     let mut raw = Vec::with_capacity(L7_PROBE_CAP_BYTES.min(24_576));
     let mut buf = [0u8; 4096];

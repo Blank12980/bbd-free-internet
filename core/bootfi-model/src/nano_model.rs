@@ -96,8 +96,18 @@ impl NanoSessionFeatures {
         } else {
             f32::from(self.mtu)
         };
+        let syn = if self.syn_rtt_ms.is_finite() {
+            self.syn_rtt_ms.clamp(0.0, 600_000.0)
+        } else {
+            0.0
+        };
+        let fail = if self.fail_or_ttfb_ms.is_finite() {
+            self.fail_or_ttfb_ms.clamp(0.0, 600_000.0)
+        } else {
+            0.0
+        };
         let ratio = if self.syn_ok {
-            (self.fail_or_ttfb_ms / self.syn_rtt_ms.max(1.0)).clamp(0.0, 3.0) / 3.0
+            (fail / syn.max(1.0)).clamp(0.0, 3.0) / 3.0
         } else {
             1.0
         };
@@ -128,8 +138,8 @@ impl NanoSessionFeatures {
             f32::from(self.ch_bytes) / 1500.0,
             if self.has_pq_or_ech { 1.0 } else { 0.0 },
             if self.syn_ok { 1.0 } else { 0.0 },
-            self.syn_rtt_ms.max(0.0).ln_1p() / 6.0,
-            self.fail_or_ttfb_ms.max(0.0).ln_1p() / 8.0,
+            syn.ln_1p() / 6.0,
+            fail.ln_1p() / 8.0,
             ratio,
             if self.fail_is_rst { 1.0 } else { 0.0 },
             if self.fail_is_timeout { 1.0 } else { 0.0 },
@@ -364,22 +374,36 @@ fn dense_relu_i8<const IN: usize, const OUT: usize>(
 fn softmax_argmax(logits: &[f32]) -> (usize, f32) {
     let mut max_v = f32::NEG_INFINITY;
     let mut best_idx = 0usize;
+    let mut found_finite = false;
     for (idx, &v) in logits.iter().enumerate() {
-        if v > max_v {
+        if v.is_finite() && (!found_finite || v > max_v) {
             max_v = v;
             best_idx = idx;
+            found_finite = true;
         }
+    }
+    if !found_finite {
+        return (0, 0.0);
     }
     let mut sum = 0.0_f32;
     for &v in logits {
-        sum += (v - max_v).exp();
+        if v.is_finite() {
+            sum += (v - max_v).exp();
+        }
     }
-    let prob = if sum > 0.0 { 1.0 / sum } else { 0.0 };
+    let prob = if sum.is_finite() && sum > 0.0 {
+        (1.0 / sum).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
     (best_idx, prob)
 }
 
 fn sigmoid(x: f32) -> f32 {
-    1.0 / (1.0 + (-x).exp())
+    if !x.is_finite() {
+        return 0.0;
+    }
+    (1.0 / (1.0 + (-x).exp())).clamp(0.0, 1.0)
 }
 
 fn root_cause_from_index(idx: usize) -> TelemetryRootCauseV2 {
@@ -427,7 +451,16 @@ pub fn infer_bootfi_nano(
         let Ok(ir) = StrategyIr::from_canonical_str(ir_str) else {
             continue;
         };
-        if validate_strategy_ir(&ir, caps, features.protocol).is_err() {
+        let eff_proto = if slot_id == 14
+            && (features.dns_hijacked || root_cause == TelemetryRootCauseV2::DnsPoisoned)
+        {
+            IrProtocolContext::Dns
+        } else if slot_id == 15 && features.protocol == IrProtocolContext::Quic {
+            IrProtocolContext::Any
+        } else {
+            features.protocol
+        };
+        if validate_strategy_ir(&ir, caps, eff_proto).is_err() {
             continue;
         }
         let prob = st_logits.get(slot_id).copied().map(sigmoid).unwrap_or(0.0);
@@ -531,5 +564,35 @@ mod tests {
         let pred = infer_bootfi_nano(&feat, RuntimeCaps::ANDROID_NON_ROOT, 3);
         assert_eq!(pred.root_cause, TelemetryRootCauseV2::TspuQuicDrop);
         assert!(pred.top_strategies[0].legacy_name.starts_with("quic_"));
+    }
+
+    #[test]
+    fn nano_sanitizes_non_finite_inputs_and_allows_dns_desync_when_hijacked() {
+        let non_finite = NanoSessionFeatures {
+            protocol: IrProtocolContext::Tls,
+            syn_ok: true,
+            syn_rtt_ms: f32::INFINITY,
+            fail_or_ttfb_ms: f32::NAN,
+            ..NanoSessionFeatures::default()
+        };
+        let pred = infer_bootfi_nano(&non_finite, RuntimeCaps::ANDROID_NON_ROOT, 5);
+        assert!(pred.root_cause_confidence.is_finite());
+        assert!(pred.next_probe_confidence.is_finite());
+        for cand in &pred.top_strategies {
+            assert!(cand.probability.is_finite());
+        }
+
+        let dns_feat = NanoSessionFeatures {
+            protocol: IrProtocolContext::Tls,
+            dns_hijacked: true,
+            syn_ok: false,
+            fail_is_rst: true,
+            ..NanoSessionFeatures::default()
+        };
+        let dns_pred = infer_bootfi_nano(&dns_feat, RuntimeCaps::ANDROID_NON_ROOT, 16);
+        assert!(dns_pred
+            .top_strategies
+            .iter()
+            .any(|c| c.legacy_name == "dns_doh_desync"));
     }
 }

@@ -23,6 +23,7 @@ use base64::Engine as _;
 use bootfi_model::{LocalCompatProfile, VlessConfig, VlessTransport, XhttpMode};
 use rand::RngCore;
 use std::collections::VecDeque;
+use std::future::Future;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
@@ -279,7 +280,7 @@ struct SimpleWsStream<S> {
     read_plain: VecDeque<u8>,
     write_wire: Vec<u8>,
     write_pos: usize,
-    pending_app_bytes: usize,
+    write_waker: Option<std::task::Waker>,
     eof: bool,
 }
 
@@ -291,7 +292,7 @@ impl<S> SimpleWsStream<S> {
             read_plain: VecDeque::new(),
             write_wire: Vec::new(),
             write_pos: 0,
-            pending_app_bytes: 0,
+            write_waker: None,
             eof: false,
         }
     }
@@ -303,7 +304,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for SimpleWsStream<S> {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        if self.write_pos < self.write_wire.len() {
+        if self.write_pos < self.write_wire.len() && self.write_waker.is_none() {
             let _ = self.flush_ws(cx);
         }
         if !self.read_plain.is_empty() {
@@ -365,6 +366,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for SimpleWsStream<S> {
                 let ready_hdr = (b1 & 0x7f) < 126 || pos > 2;
                 let mask_len = if masked { 4 } else { 0 };
                 let total = pos + mask_len + plen;
+                if ready_hdr && opcode >= 0x8 && ((b0 & 0x80) == 0 || plen > 125) {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "invalid WebSocket control frame",
+                    )));
+                }
                 if ready_hdr && self.read_wire.len() >= total {
                     let mut payload = self.read_wire[pos + mask_len..total].to_vec();
                     if masked {
@@ -387,7 +394,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for SimpleWsStream<S> {
                         let pong = encode_ws_masked_frame(0xA, &payload);
                         if self.write_wire.len().saturating_add(pong.len()) <= 256 * 1024 {
                             self.write_wire.extend_from_slice(&pong);
-                            let _ = self.flush_ws(cx);
+                            if let Some(w) = self.write_waker.take() {
+                                w.wake();
+                            } else {
+                                let _ = self.flush_ws(cx);
+                            }
                         }
                         continue;
                     }
@@ -449,20 +460,18 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for SimpleWsStream<S> {
     ) -> Poll<io::Result<usize>> {
         if self.write_pos < self.write_wire.len() {
             match self.flush_ws(cx) {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Pending => {
+                    self.write_waker = Some(cx.waker().clone());
+                    return Poll::Pending;
+                }
+                Poll::Ready(Err(e)) => {
+                    self.write_waker = None;
+                    return Poll::Ready(Err(e));
+                }
                 Poll::Ready(Ok(())) => {
-                    if self.pending_app_bytes > 0 {
-                        let done = self.pending_app_bytes;
-                        self.pending_app_bytes = 0;
-                        return Poll::Ready(Ok(done));
-                    }
+                    self.write_waker = None;
                 }
             }
-        } else if self.pending_app_bytes > 0 {
-            let done = self.pending_app_bytes;
-            self.pending_app_bytes = 0;
-            return Poll::Ready(Ok(done));
         }
         if buf.is_empty() {
             return Poll::Ready(Ok(0));
@@ -472,37 +481,84 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for SimpleWsStream<S> {
         self.write_pos = 0;
         match self.flush_ws(cx) {
             Poll::Pending => {
-                self.pending_app_bytes = take;
-                Poll::Pending
+                // Do not register a stale waker since Ready is returned.
+                self.write_waker = None;
+                Poll::Ready(Ok(take))
             }
-            Poll::Ready(Ok(())) => Poll::Ready(Ok(take)),
-            Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
+            Poll::Ready(Ok(())) => {
+                self.write_waker = None;
+                Poll::Ready(Ok(take))
+            }
+            Poll::Ready(Err(e)) => {
+                self.write_waker = None;
+                Poll::Ready(Err(e))
+            }
         }
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         match self.flush_ws(cx) {
-            Poll::Pending => return Poll::Pending,
-            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-            Poll::Ready(Ok(())) => {}
+            Poll::Pending => {
+                self.write_waker = Some(cx.waker().clone());
+                return Poll::Pending;
+            }
+            Poll::Ready(Err(e)) => {
+                self.write_waker = None;
+                return Poll::Ready(Err(e));
+            }
+            Poll::Ready(Ok(())) => {
+                self.write_waker = None;
+            }
         }
-        Pin::new(&mut self.io).poll_flush(cx)
+        match Pin::new(&mut self.io).poll_flush(cx) {
+            Poll::Pending => {
+                self.write_waker = Some(cx.waker().clone());
+                Poll::Pending
+            }
+            other => {
+                self.write_waker = None;
+                other
+            }
+        }
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         match self.flush_ws(cx) {
-            Poll::Pending => return Poll::Pending,
-            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-            Poll::Ready(Ok(())) => {}
+            Poll::Pending => {
+                self.write_waker = Some(cx.waker().clone());
+                return Poll::Pending;
+            }
+            Poll::Ready(Err(e)) => {
+                self.write_waker = None;
+                return Poll::Ready(Err(e));
+            }
+            Poll::Ready(Ok(())) => {
+                self.write_waker = None;
+            }
         }
-        Pin::new(&mut self.io).poll_shutdown(cx)
+        match Pin::new(&mut self.io).poll_shutdown(cx) {
+            Poll::Pending => {
+                self.write_waker = Some(cx.waker().clone());
+                Poll::Pending
+            }
+            other => {
+                self.write_waker = None;
+                other
+            }
+        }
     }
+}
+
+enum H2UplinkMsg {
+    Data(Vec<u8>),
+    Flush(tokio::sync::oneshot::Sender<io::Result<()>>),
+    Close(tokio::sync::oneshot::Sender<io::Result<()>>),
 }
 
 type ReservePermitFut = Pin<
     Box<
         dyn std::future::Future<
-                Output = Result<mpsc::OwnedPermit<Vec<u8>>, mpsc::error::SendError<()>>,
+                Output = Result<mpsc::OwnedPermit<H2UplinkMsg>, mpsc::error::SendError<()>>,
             > + Send,
     >,
 >;
@@ -510,8 +566,10 @@ type ReservePermitFut = Pin<
 struct H2DuplexStream {
     rx: mpsc::Receiver<io::Result<Vec<u8>>>,
     read_buf: VecDeque<u8>,
-    tx: Option<mpsc::Sender<Vec<u8>>>,
+    tx: Option<mpsc::Sender<H2UplinkMsg>>,
     pending_reserve: Option<ReservePermitFut>,
+    pending_flush: Option<tokio::sync::oneshot::Receiver<io::Result<()>>>,
+    pending_close: Option<tokio::sync::oneshot::Receiver<io::Result<()>>>,
     eof: bool,
     reader: JoinHandle<()>,
     writer: JoinHandle<()>,
@@ -586,7 +644,7 @@ impl AsyncWrite for H2DuplexStream {
                     Poll::Ready(Ok(permit)) => {
                         self.pending_reserve = None;
                         let take = buf.len().min(16_384);
-                        permit.send(buf[..take].to_vec());
+                        permit.send(H2UplinkMsg::Data(buf[..take].to_vec()));
                         return Poll::Ready(Ok(take));
                     }
                     Poll::Ready(Err(_)) => {
@@ -607,7 +665,7 @@ impl AsyncWrite for H2DuplexStream {
             match sender.clone().try_reserve_owned() {
                 Ok(permit) => {
                     let take = buf.len().min(16_384);
-                    permit.send(buf[..take].to_vec());
+                    permit.send(H2UplinkMsg::Data(buf[..take].to_vec()));
                     return Poll::Ready(Ok(take));
                 }
                 Err(mpsc::error::TrySendError::Closed(_)) => {
@@ -624,14 +682,126 @@ impl AsyncWrite for H2DuplexStream {
         }
     }
 
-    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Poll::Ready(Ok(()))
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        loop {
+            if let Some(rx) = self.pending_flush.as_mut() {
+                return match Pin::new(rx).poll(cx) {
+                    Poll::Pending => Poll::Pending,
+                    Poll::Ready(Ok(res)) => {
+                        self.pending_flush = None;
+                        Poll::Ready(res)
+                    }
+                    Poll::Ready(Err(_)) => {
+                        self.pending_flush = None;
+                        Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::BrokenPipe,
+                            "VLESS XHTTP H2 uplink closed",
+                        )))
+                    }
+                };
+            }
+            if let Some(fut) = self.pending_reserve.as_mut() {
+                match fut.as_mut().poll(cx) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(Ok(permit)) => {
+                        self.pending_reserve = None;
+                        let (dtx, drx) = tokio::sync::oneshot::channel();
+                        permit.send(H2UplinkMsg::Flush(dtx));
+                        self.pending_flush = Some(drx);
+                        continue;
+                    }
+                    Poll::Ready(Err(_)) => {
+                        self.pending_reserve = None;
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::BrokenPipe,
+                            "VLESS XHTTP H2 uplink closed",
+                        )));
+                    }
+                }
+            }
+            let Some(ref sender) = self.tx else {
+                return Poll::Ready(Ok(()));
+            };
+            let (dtx, drx) = tokio::sync::oneshot::channel();
+            match sender.try_send(H2UplinkMsg::Flush(dtx)) {
+                Ok(()) => {
+                    self.pending_flush = Some(drx);
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "VLESS XHTTP H2 uplink closed",
+                    )));
+                }
+                Err(mpsc::error::TrySendError::Full(_)) => {
+                    let tx = sender.clone();
+                    self.pending_reserve = Some(Box::pin(async move { tx.reserve_owned().await }));
+                }
+            }
+        }
     }
 
-    fn poll_shutdown(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        self.pending_reserve = None;
-        self.tx = None;
-        Poll::Ready(Ok(()))
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        loop {
+            if let Some(rx) = self.pending_close.as_mut() {
+                return match Pin::new(rx).poll(cx) {
+                    Poll::Pending => Poll::Pending,
+                    Poll::Ready(Ok(res)) => {
+                        self.pending_close = None;
+                        self.tx = None;
+                        Poll::Ready(res)
+                    }
+                    Poll::Ready(Err(_)) => {
+                        self.pending_close = None;
+                        self.tx = None;
+                        Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::BrokenPipe,
+                            "VLESS XHTTP H2 uplink closed",
+                        )))
+                    }
+                };
+            }
+            if let Some(fut) = self.pending_reserve.as_mut() {
+                match fut.as_mut().poll(cx) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(Ok(permit)) => {
+                        self.pending_reserve = None;
+                        let (dtx, drx) = tokio::sync::oneshot::channel();
+                        permit.send(H2UplinkMsg::Close(dtx));
+                        self.pending_close = Some(drx);
+                        continue;
+                    }
+                    Poll::Ready(Err(_)) => {
+                        self.pending_reserve = None;
+                        self.tx = None;
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::BrokenPipe,
+                            "VLESS XHTTP H2 uplink closed",
+                        )));
+                    }
+                }
+            }
+            let Some(ref sender) = self.tx else {
+                return Poll::Ready(Ok(()));
+            };
+            let (dtx, drx) = tokio::sync::oneshot::channel();
+            match sender.try_send(H2UplinkMsg::Close(dtx)) {
+                Ok(()) => {
+                    self.pending_close = Some(drx);
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => {
+                    self.tx = None;
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "VLESS XHTTP H2 uplink closed",
+                    )));
+                }
+                Err(mpsc::error::TrySendError::Full(_)) => {
+                    let tx = sender.clone();
+                    self.pending_reserve = Some(Box::pin(async move { tx.reserve_owned().await }));
+                }
+            }
+        }
     }
 }
 
@@ -830,18 +1000,28 @@ async fn open_vless_xhttp_h2_stream(
         let _ = conn.await;
     });
 
-    let authority = cfg
+    let raw_authority = cfg
         .host_header
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or(&cfg.host);
-    let base_path = cfg
+    let authority = if raw_authority.contains(':') && !raw_authority.starts_with('[') {
+        format!("[{raw_authority}]")
+    } else {
+        raw_authority.to_string()
+    };
+    let base_path_raw = cfg
         .path
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or("/xhttp");
+    let base_path = if base_path_raw.starts_with('/') {
+        base_path_raw.to_string()
+    } else {
+        format!("/{base_path_raw}")
+    };
     let sid = random_session_id();
     let uri = format!(
         "https://{authority}{}/{}",
@@ -861,28 +1041,53 @@ async fn open_vless_xhttp_h2_stream(
         .map_err(|e| TransportError::Protocol(format!("VLESS XHTTP H2 send failed: {e}")))?;
 
     let (rx_tx, rx) = mpsc::channel::<io::Result<Vec<u8>>>(32);
-    let (tx, mut tx_rx) = mpsc::channel::<Vec<u8>>(32);
+    let (tx, mut tx_rx) = mpsc::channel::<H2UplinkMsg>(32);
 
     let writer = tokio::spawn(async move {
-        while let Some(chunk) = tx_rx.recv().await {
-            let mut off = 0usize;
-            while off < chunk.len() {
-                let rem = chunk.len() - off;
-                send_stream.reserve_capacity(rem);
-                let cap = match std::future::poll_fn(|cx| send_stream.poll_capacity(cx)).await {
-                    Some(Ok(c)) if c > 0 => c.min(rem),
-                    _ => return,
-                };
-                if send_stream
-                    .send_data(bytes::Bytes::copy_from_slice(&chunk[off..off + cap]), false)
-                    .is_err()
-                {
+        let closed = false;
+        while let Some(msg) = tx_rx.recv().await {
+            match msg {
+                H2UplinkMsg::Data(chunk) => {
+                    if closed {
+                        continue;
+                    }
+                    let mut off = 0usize;
+                    while off < chunk.len() {
+                        let rem = chunk.len() - off;
+                        send_stream.reserve_capacity(rem);
+                        let cap =
+                            match std::future::poll_fn(|cx| send_stream.poll_capacity(cx)).await {
+                                Some(Ok(c)) if c > 0 => c.min(rem),
+                                _ => return,
+                            };
+                        if send_stream
+                            .send_data(bytes::Bytes::copy_from_slice(&chunk[off..off + cap]), false)
+                            .is_err()
+                        {
+                            return;
+                        }
+                        off += cap;
+                    }
+                }
+                H2UplinkMsg::Flush(reply) => {
+                    let _ = reply.send(Ok(()));
+                }
+                H2UplinkMsg::Close(reply) => {
+                    let res = if !closed {
+                        send_stream
+                            .send_data(bytes::Bytes::new(), true)
+                            .map_err(|e| io::Error::new(io::ErrorKind::BrokenPipe, e.to_string()))
+                    } else {
+                        Ok(())
+                    };
+                    let _ = reply.send(res);
                     return;
                 }
-                off += cap;
             }
         }
-        let _ = send_stream.send_data(bytes::Bytes::new(), true);
+        if !closed {
+            let _ = send_stream.send_data(bytes::Bytes::new(), true);
+        }
     });
 
     let reader = tokio::spawn(async move {
@@ -947,6 +1152,8 @@ async fn open_vless_xhttp_h2_stream(
         read_buf: VecDeque::new(),
         tx: Some(tx),
         pending_reserve: None,
+        pending_flush: None,
+        pending_close: None,
         eof: false,
         reader,
         writer,
@@ -1180,10 +1387,12 @@ pub async fn probe_vless(
     )
     .await?;
     let mut inner_tls = connect_tls_stream(stream, "example.com", tls_profile, timeout).await?;
-    tokio::time::timeout(
-        timeout,
-        inner_tls.write_all(b"HEAD / HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n"),
-    )
+    tokio::time::timeout(timeout, async {
+        inner_tls
+            .write_all(b"HEAD / HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n")
+            .await?;
+        inner_tls.flush().await
+    })
     .await
     .map_err(|_| TransportError::Timeout("VLESS probe write timed out".to_string()))??;
     let mut buf = [0u8; 32];

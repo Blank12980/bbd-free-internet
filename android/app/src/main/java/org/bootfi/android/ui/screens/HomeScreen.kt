@@ -589,7 +589,7 @@ fun HomeScreen(
                     slowMotion = state.dev.slowMotion,
                     density = state.dev.motionDensity,
                     holdProgress = holdProgress,
-                    onClick = onToggleVpn,
+                    onClick = { if (!isBusyTransition) onToggleVpn() },
                     modifier = Modifier.size(width = 256.dp, height = 248.dp),
                 )
                 Column(
@@ -646,7 +646,7 @@ fun HomeScreen(
                         }
                         if (isBusyTransition) {
                             OutlinedButton(
-                                onClick = onToggleVpn,
+                                onClick = { if (!isBusyTransition) onToggleVpn() },
                                 enabled = false,
                                 shape = RoundedCornerShape(999.dp),
                                 border = BorderStroke(colors.borderWidth, colors.errFg.copy(alpha = 0.65f)),
@@ -665,7 +665,7 @@ fun HomeScreen(
                             BootfiDangerOutlineButton(
                                 text = stopText,
                                 icon = Icons.Outlined.PowerSettingsNew,
-                                onClick = onToggleVpn,
+                                onClick = { if (!isBusyTransition) onToggleVpn() },
                                 modifier = Modifier
                                     .widthIn(max = 280.dp)
                                     .fillMaxWidth()
@@ -677,7 +677,7 @@ fun HomeScreen(
                     }
                     else -> {
                         Button(
-                            onClick = onToggleVpn,
+                            onClick = { if (!isBusyTransition) onToggleVpn() },
                             shape = RoundedCornerShape(999.dp),
                             colors = ButtonDefaults.buttonColors(containerColor = colors.accent, contentColor = colors.onAccent),
                             modifier = Modifier
@@ -951,9 +951,14 @@ fun HomeScreen(
         } else {
             directSharePct = ((trafficShare.directFlows * 100L) / rawTotalFlows).toInt().coerceIn(0, 100)
             blockedSharePct = ((trafficShare.blockedFlows * 100L) / rawTotalFlows).toInt().coerceIn(0, 100)
-            val tunnelAllPct = (100 - directSharePct - blockedSharePct).coerceIn(0, 100)
-            bypassSplitPct = if (trafficShare.tunnelFlows > 0) (tunnelAllPct / 2) else 0
-            proxySplitPct = (tunnelAllPct - bypassSplitPct).coerceAtLeast(0)
+            if (trafficShare.tunnelFlows <= 0L) {
+                bypassSplitPct = 0
+                proxySplitPct = 0
+            } else {
+                val tunnelAllPct = (100 - directSharePct - blockedSharePct).coerceIn(0, 100)
+                bypassSplitPct = tunnelAllPct / 2
+                proxySplitPct = (tunnelAllPct - bypassSplitPct).coerceAtLeast(0)
+            }
         }
         val precedenceShort = when (state.profile.rulePrecedence) {
             RulePrecedenceMode.APP_RULES_FIRST -> "Apps > Dom"

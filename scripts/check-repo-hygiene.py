@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Verifies Git index contains no /dev/ files or banned local AI agent configuration files."""
 
+from pathlib import Path
 import subprocess
 import sys
 
@@ -42,24 +43,30 @@ BANNED_SEGMENTS = {
 }
 
 
+BANNED_EXACT_LOWER = {p.lower() for p in BANNED_EXACT}
+BANNED_SEGMENTS_LOWER = {s.lower() for s in BANNED_SEGMENTS}
+
+
 def main() -> int:
-    res = subprocess.run(["git", "ls-files"], capture_output=True, text=True, check=True)
+    repo_root = Path(__file__).resolve().parent.parent
+    res = subprocess.run(["git", "ls-files", "-z"], cwd=repo_root, capture_output=True, check=True)
     violations: list[str] = []
-    for raw in res.stdout.splitlines():
+    for raw in res.stdout.decode("utf-8", errors="surrogateescape").split("\0"):
         path = raw.strip().replace("\\", "/")
         if not path:
             continue
-        if path == "dev" or path.startswith("dev/"):
+        lower_path = path.lower()
+        if lower_path == "dev" or lower_path.startswith("dev/"):
             violations.append(f"Tracked /dev/ path: {path}")
             continue
-        parts = path.split("/")
-        if parts[-1] in BANNED_EXACT or path in BANNED_EXACT:
+        parts = lower_path.split("/")
+        if parts[-1] in BANNED_EXACT_LOWER or lower_path in BANNED_EXACT_LOWER:
             violations.append(f"Banned local agent file: {path}")
             continue
-        if any(seg in BANNED_SEGMENTS for seg in parts):
+        if any(seg in BANNED_SEGMENTS_LOWER for seg in parts):
             violations.append(f"Banned local agent dir/file: {path}")
             continue
-        if path.startswith((".github/instructions/", ".github/prompts/", ".github/agents/")):
+        if lower_path.startswith((".github/instructions/", ".github/prompts/", ".github/agents/")):
             violations.append(f"Banned local agent workflow path: {path}")
 
     if violations:

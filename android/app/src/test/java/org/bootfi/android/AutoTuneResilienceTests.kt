@@ -1448,4 +1448,137 @@ class AutoTuneResilienceTests {
         assertTrue("mmg.whatsapp.net" in waRule.resolvedByHost)
         assertFalse(waRule.probes.first { it.host == "g.whatsapp.net" }.isTls)
     }
+
+    @Test
+    fun iter2_autoTuneProbe_preservesPriorNonDirectBindingWhenSiblingProbeSkipped() {
+        val rule = org.bootfi.android.model.DomainServiceRule(
+            id = "youtube",
+            label = "YouTube",
+            enabled = true,
+            domains = listOf("hosta.example", "hostb.example"),
+            probes = listOf(
+                org.bootfi.android.model.DomainProbeSpec(host = "hosta.example", port = 443, isTls = true),
+                org.bootfi.android.model.DomainProbeSpec(host = "hostb.example", port = 443, isTls = true),
+            ),
+        )
+        val profile = org.bootfi.android.model.ProfileConfig(
+            domainProfiles = listOf(
+                org.bootfi.android.model.DomainProfileConfig(
+                    id = "pack_base",
+                    name = "Base",
+                    enabled = true,
+                    rules = listOf(rule),
+                ),
+            ),
+        )
+        val priorServiceBinding = ResolvedDomainStrategy(
+            method = DomainStrategyMethod.DPI_DESYNC,
+            desyncMode = TcpDesyncMode.SPLIT,
+        )
+        val priorHostBBinding = ResolvedDomainStrategy(
+            method = DomainStrategyMethod.DPI_DESYNC,
+            desyncMode = TcpDesyncMode.DISORDER,
+        )
+        val previous = LearnedNetworkStrategy(
+            desyncMode = TcpDesyncMode.SPLIT,
+            updatedAtMs = 1_000L,
+            categoryModes = mapOf("youtube" to TcpDesyncMode.SPLIT, "hostb.example" to TcpDesyncMode.DISORDER),
+            resolvedServiceStrategies = mapOf(
+                "pack_base:youtube" to priorServiceBinding,
+                "pack_base:youtube@hostb.example" to priorHostBBinding,
+            ),
+        )
+        val partialReport = AvailabilityDiagReportDto(
+            ok = true,
+            mode = AvailabilityDiagMode.FULL,
+            elapsedMs = 400,
+            summary = AvailabilityDiagSummaryDto(baseInternetOk = true, directOkCount = 1),
+            targets = listOf(
+                ServiceTargetReportDto(
+                    id = "yt_a",
+                    category = "youtube",
+                    serviceId = "youtube",
+                    profileId = "pack_base",
+                    label = "YT A",
+                    host = "hosta.example",
+                    port = 443,
+                    status = ServiceCheckStatus.OK_DIRECT,
+                    tcpOk = true,
+                    tlsOk = true,
+                ),
+            ),
+        )
+        val learned = AutoTuneResult.from(partialReport, AvailabilityDiagMode.FULL)
+            .learn(profile, previous, nowMs = 5_000L)
+        assertNotNull(learned)
+        assertEquals(priorServiceBinding, learned!!.resolvedServiceStrategies["pack_base:youtube"])
+        assertEquals(priorHostBBinding, learned.resolvedServiceStrategies["pack_base:youtube@hostb.example"])
+        assertEquals(TcpDesyncMode.DISORDER, learned.categoryModes["hostb.example"])
+    }
+
+    @Test
+    fun iter3_autoTuneProbe_verifiedBranchPreservesPriorBindingWhenSiblingSkipped() {
+        val rule = org.bootfi.android.model.DomainServiceRule(
+            id = "youtube",
+            label = "YouTube",
+            enabled = true,
+            domains = listOf("hosta.example", "hostb.example"),
+            probes = listOf(
+                org.bootfi.android.model.DomainProbeSpec(host = "hosta.example", port = 443, isTls = true),
+                org.bootfi.android.model.DomainProbeSpec(host = "hostb.example", port = 443, isTls = true),
+            ),
+        )
+        val profile = org.bootfi.android.model.ProfileConfig(
+            domainProfiles = listOf(
+                org.bootfi.android.model.DomainProfileConfig(
+                    id = "pack_base",
+                    name = "Base",
+                    enabled = true,
+                    rules = listOf(rule),
+                ),
+            ),
+        )
+        val priorServiceBinding = ResolvedDomainStrategy(
+            method = DomainStrategyMethod.DPI_DESYNC,
+            desyncMode = TcpDesyncMode.SPLIT,
+        )
+        val previous = LearnedNetworkStrategy(
+            desyncMode = TcpDesyncMode.SPLIT,
+            updatedAtMs = 1_000L,
+            categoryModes = mapOf("youtube" to TcpDesyncMode.SPLIT),
+            resolvedServiceStrategies = mapOf("pack_base:youtube" to priorServiceBinding),
+        )
+        val verifiedPartialReport = AvailabilityDiagReportDto(
+            ok = true,
+            mode = AvailabilityDiagMode.VERIFY_ONLY,
+            elapsedMs = 200,
+            summary = AvailabilityDiagSummaryDto(
+                baseInternetOk = true,
+                directOkCount = 1,
+                resolvedServiceStrategies = mapOf(
+                    "pack_base:youtube" to ResolvedDomainStrategy(DomainStrategyMethod.DIRECT),
+                    "pack_base:youtube@hosta.example" to ResolvedDomainStrategy(DomainStrategyMethod.DIRECT),
+                ),
+            ),
+            targets = listOf(
+                ServiceTargetReportDto(
+                    id = "yt_a",
+                    category = "youtube",
+                    serviceId = "youtube",
+                    profileId = "pack_base",
+                    label = "YT A",
+                    host = "hosta.example",
+                    port = 443,
+                    status = ServiceCheckStatus.OK_DIRECT,
+                    tcpOk = true,
+                    tlsOk = true,
+                ),
+            ),
+        )
+        val result = AutoTuneResult.from(verifiedPartialReport, AvailabilityDiagMode.VERIFY_ONLY)
+        assertEquals(ProbeOutcome.VERIFIED, result.outcome)
+        val learned = result.learn(profile, previous, nowMs = 5_000L)
+        assertNotNull(learned)
+        assertEquals(priorServiceBinding, learned!!.resolvedServiceStrategies["pack_base:youtube"])
+    }
 }

@@ -4,7 +4,6 @@ import org.bootfi.android.model.NodeConfig
 import org.bootfi.android.model.NodeKind
 import org.bootfi.android.model.TcpDesyncMode
 import java.net.URI
-import java.net.URLDecoder
 import java.util.UUID
 
 data class ParsedNodeImport(
@@ -194,7 +193,7 @@ object ConfigParsers {
         val username = userInfo?.first?.takeIf { it.isNotEmpty() }
         val password = userInfo?.second?.takeIf { it.isNotEmpty() }
         val queryParams = parseQueryParams(uri.rawQuery)
-        val label = uri.fragment?.let(::urlDecode)?.takeIf { it.isNotBlank() }
+        val label = uri.rawFragment?.let(::urlDecode)?.takeIf { it.isNotBlank() }
 
         val id = "${scheme}_${UUID.randomUUID().toString().take(8)}"
         val pwRef = if (password != null) "${id}_pw" else null
@@ -415,7 +414,7 @@ object ConfigParsers {
             "wss" -> {
                 val cleanUrl = buildString {
                     append("wss://")
-                    append(host)
+                    append(if (':' in host) "[$host]" else host)
                     if (uri.port > 0) append(":${uri.port}")
                     append(uri.rawPath?.takeIf { it.isNotBlank() } ?: "/")
                 }
@@ -490,7 +489,30 @@ object ConfigParsers {
         return out
     }
 
-    private fun urlDecode(s: String): String = URLDecoder.decode(s, "UTF-8")
+    private fun urlDecode(s: String): String {
+        val out = java.io.ByteArrayOutputStream(s.length)
+        var i = 0
+        while (i < s.length) {
+            val c = s[i]
+            if (c == '%' && i + 2 < s.length) {
+                val hi = s[i + 1].digitToIntOrNull(16)
+                val lo = s[i + 2].digitToIntOrNull(16)
+                if (hi != null && lo != null) {
+                    out.write((hi shl 4) or lo)
+                    i += 3
+                    continue
+                }
+            }
+            if (Character.isHighSurrogate(c) && i + 1 < s.length && Character.isLowSurrogate(s[i + 1])) {
+                out.write(s.substring(i, i + 2).toByteArray(Charsets.UTF_8))
+                i += 2
+            } else {
+                out.write(c.toString().toByteArray(Charsets.UTF_8))
+                i += 1
+            }
+        }
+        return out.toString("UTF-8")
+    }
 
     fun requiresPlaintextAuthConsent(parsed: ParsedNodeImport): Boolean = when (val k = parsed.node.kind) {
         is NodeKind.Socks5 -> k.passwordRef != null && !k.allowInsecurePlaintextAuth

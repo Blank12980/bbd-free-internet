@@ -120,7 +120,7 @@ fun PrivacyCenterScreen(
                         showClearDialog = false
                         onClearLearnedNetworks()
                     },
-                    colors = ButtonDefaults.buttonColors(containerColor = colors.errFg, contentColor = colors.onAccent),
+                    colors = ButtonDefaults.buttonColors(containerColor = colors.errFg, contentColor = MaterialTheme.colorScheme.onError),
                 ) { Text(stringResource(R.string.privacy_clear_confirm)) }
             },
             dismissButton = {
@@ -149,7 +149,7 @@ fun PrivacyCenterScreen(
                         showClearHistoryDialog = false
                         onClearQualityHistory()
                     },
-                    colors = ButtonDefaults.buttonColors(containerColor = colors.errFg, contentColor = colors.onAccent),
+                    colors = ButtonDefaults.buttonColors(containerColor = colors.errFg, contentColor = MaterialTheme.colorScheme.onError),
                 ) { Text(stringResource(R.string.privacy_clear_confirm)) }
             },
             dismissButton = {

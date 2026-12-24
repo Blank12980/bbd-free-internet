@@ -103,6 +103,7 @@ import org.bootfi.android.model.NetworkKnowledgeEntryV2
 import org.bootfi.android.model.NodeConfig
 import org.bootfi.android.model.NodeKind
 import org.bootfi.android.model.PresetUpgradeProposal
+import org.bootfi.android.model.QualityProfile
 import org.bootfi.android.model.PreviewDestinationKindDto
 import org.bootfi.android.model.PreviewOwnerKindDto
 import org.bootfi.android.model.PreviewSourceDto
@@ -384,7 +385,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val qualityHistoryStore = BootfiSharedStores.qualityHistoryStore(application)
     private val telemetryManifestResolver = BootfiSharedStores.telemetryManifestResolver(application)
     private val telemetryCollector = BootfiSharedStores.telemetryCollector(application)
-    private val secretStore = SecretStore(EncryptedSecretBackend(application))
+    private val secretStore = BootfiSharedStores.secretStore(application)
     private val appsRepo = InstalledAppsRepository(application)
     private val controller = ServiceController(application)
     private val ownPackage = application.packageName
@@ -1028,15 +1029,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
         viewModelScope.launch(Dispatchers.IO) {
-            val consents = _privacyConsents.value
-            if (consents.autoCheckUpdates) {
-                syncNetworkCalendarDate(quiet = true)
-            }
-            val mUrl = consents.telemetryManifestUrl
-            if (consents.allowAnonymousTelemetry &&
-                (mUrl.isNotBlank() || BuildConfig.TELEMETRY_MANIFEST_URL.isNotBlank())
-            ) {
-                _telemetryManifest.value = telemetryManifestResolver.refresh(mUrl)
+            if (_onboardingDone.value) {
+                val consents = _privacyConsents.value
+                if (consents.autoCheckUpdates) {
+                    syncNetworkCalendarDate(quiet = true)
+                }
+                val mUrl = consents.telemetryManifestUrl
+                if (consents.allowAnonymousTelemetry &&
+                    (mUrl.isNotBlank() || BuildConfig.TELEMETRY_MANIFEST_URL.isNotBlank())
+                ) {
+                    _telemetryManifest.value = telemetryManifestResolver.refresh(mUrl)
+                }
             }
             refreshTelemetryUiStats()
         }
@@ -1267,12 +1270,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (!applyProfileUpdate(toSave)) {
             return
         }
-        profileRepo.savePrivacyConsents(draftConsents)
-        _privacyConsents.value = draftConsents
-        _autoCheckUpdates.value = draftConsents.autoCheckUpdates
-        if (!draftConsents.rememberNetworkStrategies) {
+        val savedConsents = profileRepo.updatePrivacyConsents { prev ->
+            draftConsents.copy(consentRevision = prev.consentRevision)
+        }
+        _privacyConsents.value = savedConsents
+        _autoCheckUpdates.value = savedConsents.autoCheckUpdates
+        knowledgeStore.setPersistenceEnabled(savedConsents.rememberNetworkStrategies)
+        if (!savedConsents.rememberNetworkStrategies) {
             profileRepo.clearLearnedNetworkStrategies()
-            knowledgeStore.setPersistenceEnabled(false)
             knowledgeStore.clearAll()
             _learnedNetworksCount.value = 0
         }
@@ -1827,14 +1832,24 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             is NodeKind.XhttpRelay -> k.authTokenRef?.let { ref ->
                 secretsMap[ref]?.takeIf { it.isNotEmpty() }?.let { slots[SecretSlot.WSS_AUTH_TOKEN] = it }
             }
-            is NodeKind.XdriveRelay -> k.authTokenRef?.let { ref ->
-                secretsMap[ref]?.takeIf { it.isNotEmpty() }?.let { slots[SecretSlot.WSS_AUTH_TOKEN] = it }
+            is NodeKind.XdriveRelay -> {
+                k.authTokenRef?.let { ref ->
+                    secretsMap[ref]?.takeIf { it.isNotEmpty() }?.let { slots[SecretSlot.WSS_AUTH_TOKEN] = it }
+                }
+                k.s3SecretKeyRef?.let { ref ->
+                    secretsMap[ref]?.takeIf { it.isNotEmpty() }?.let { slots[SecretSlot.XDRIVE_S3_SECRET_KEY] = it }
+                }
             }
             is NodeKind.WasmTransport -> k.authTokenRef?.let { ref ->
                 secretsMap[ref]?.takeIf { it.isNotEmpty() }?.let { slots[SecretSlot.WSS_AUTH_TOKEN] = it }
             }
-            is NodeKind.ProxyPool -> k.authTokenRef?.let { ref ->
-                secretsMap[ref]?.takeIf { it.isNotEmpty() }?.let { slots[SecretSlot.WSS_AUTH_TOKEN] = it }
+            is NodeKind.ProxyPool -> {
+                k.authTokenRef?.let { ref ->
+                    secretsMap[ref]?.takeIf { it.isNotEmpty() }?.let { slots[SecretSlot.WSS_AUTH_TOKEN] = it }
+                }
+                k.vlessUuidRef?.let { ref ->
+                    secretsMap[ref]?.takeIf { it.isNotEmpty() }?.let { slots[SecretSlot.PROXY_POOL_VLESS_UUID] = it }
+                }
             }
             is NodeKind.DnsTunnel -> {}
             NodeKind.Direct, is NodeKind.LocalCompat -> {}
@@ -2584,6 +2599,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
                 _privacyConsents.value = updated
             }
+            refreshTelemetryUiStats()
         }
     }
 
@@ -3808,8 +3824,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun restoreCachedUpdateState(ctx: Context) {
         val cached = profileRepo.getCachedUpdateInfo() ?: return
-        val curVer = SemVer.parse(BuildConfig.VERSION_NAME)
-        val cachedVer = SemVer.parse(cached.latestTag)
+        val curVer = SemVer.parseForUpdateComparison(BuildConfig.VERSION_NAME)
+        val cachedVer = SemVer.parseForUpdateComparison(cached.latestTag)
         if (curVer == null || cachedVer == null || cachedVer <= curVer) {
             profileRepo.saveCachedUpdateInfo(null)
             GitHubUpdater.clearObsoleteCachedApks(ctx, keepFileName = null)
@@ -4421,7 +4437,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         )
         val updated = existing.copy(dnsOverride = dnsOverride)
         val nextRules = cur.appRules.toMutableMap()
-        nextRules[packageName] = updated
+        val isDefaultRule = updated.dnsOverride == null &&
+            updated.kind == AppRuleKind.AUTO &&
+            updated.allowDirect == cur.defaultRule.allowDirect &&
+            updated.allowedNodes.isEmpty() &&
+            updated.quality == QualityProfile.DEFAULT
+        if (isDefaultRule) {
+            nextRules.remove(packageName)
+        } else {
+            nextRules[packageName] = updated
+        }
         applyProfileUpdate(cur.copy(appRules = nextRules))
     }
 
@@ -4435,6 +4460,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         desyncMode: TcpDesyncMode = TcpDesyncMode.AUTO,
         allowIpv6: Boolean = false,
         backupUrls: List<String>? = null,
+        priority: Int? = null,
     ) {
         val id = existingId ?: ("wss_" + UUID.randomUUID().toString().take(8))
         val existing = _profile.value.nodes.firstOrNull { it.id == id }
@@ -4443,7 +4469,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             id = id,
             name = name.ifBlank { "WSS Relay" },
             enabled = existing?.enabled ?: true,
-            priority = existing?.priority ?: 15,
+            priority = priority ?: existing?.priority ?: 15,
             kind = NodeKind.WssRelay(
                 url = url.trim(),
                 backupUrls = (backupUrls ?: existingRelay?.backupUrls.orEmpty()).map { it.trim() }.filter { it.isNotEmpty() },

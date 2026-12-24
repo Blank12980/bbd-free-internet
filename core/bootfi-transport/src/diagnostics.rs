@@ -592,10 +592,14 @@ async fn probe_http80(
         return (None, false);
     };
     let req = format!("HEAD / HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
-    if tokio::time::timeout(timeout, tcp.write_all(req.as_bytes()))
-        .await
-        .is_err()
-    {
+    if !matches!(
+        tokio::time::timeout(timeout, async {
+            tcp.write_all(req.as_bytes()).await?;
+            tcp.flush().await
+        })
+        .await,
+        Ok(Ok(()))
+    ) {
         return (None, false);
     }
     let mut buf = [0u8; 1024];
@@ -665,13 +669,16 @@ where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
     let req = crate::diag_l7::build_l7_http_get_request(host, "/");
-    if tokio::time::timeout(timeout, tls.write_all(req.as_bytes()))
-        .await
-        .is_err()
-    {
+    if !matches!(
+        tokio::time::timeout(timeout, async {
+            tls.write_all(req.as_bytes()).await?;
+            tls.flush().await
+        })
+        .await,
+        Ok(Ok(()))
+    ) {
         return (false, 0);
     }
-    let _ = tls.flush().await;
 
     let mut raw = Vec::with_capacity(BODY_PROBE_CAP_BYTES.min(24_576));
     let mut buf = [0u8; 4096];
@@ -1057,19 +1064,25 @@ async fn probe_base_host_with_path(
         return false;
     };
     let req = format!("HEAD {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
-    if tokio::time::timeout(timeout, tls.write_all(req.as_bytes()))
-        .await
-        .is_err()
-    {
+    if !matches!(
+        tokio::time::timeout(timeout, async {
+            tls.write_all(req.as_bytes()).await?;
+            tls.flush().await
+        })
+        .await,
+        Ok(Ok(()))
+    ) {
         return false;
     }
-    if tokio::time::timeout(timeout, tls.flush()).await.is_err() {
-        return false;
-    }
+    let deadline = tokio::time::Instant::now() + timeout;
     let mut raw = Vec::with_capacity(512);
     let mut buf = [0u8; 512];
     while raw.len() < 2048 {
-        match tokio::time::timeout(timeout, tls.read(&mut buf)).await {
+        let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if rem.is_zero() {
+            return false;
+        }
+        match tokio::time::timeout(rem, tls.read(&mut buf)).await {
             Ok(Ok(0)) => break,
             Ok(Ok(n)) => {
                 raw.extend_from_slice(&buf[..n]);
@@ -1774,7 +1787,9 @@ async fn probe_telegram_ws_relay_direct(
     let mut relay_ips: Vec<IpAddr> = Vec::with_capacity(8);
     let mut dns_ms = None;
     if let Ok(ip) = relay.host.parse::<IpAddr>() {
-        relay_ips.push(ip);
+        if !bootfi_model::is_private_or_lan_ip(ip) || crate::wss_relay::allow_test_loopback(ip) {
+            relay_ips.push(ip);
+        }
     } else {
         if !doh_list.is_empty() {
             let (doh_ips, ms) =
@@ -7050,7 +7065,7 @@ pub fn report_to_telemetry_v2_events(
             is_quic,
         );
 
-        let episode_seed = ts_bucket_s
+        let _episode_seed = ts_bucket_s
             .wrapping_add((t_idx as u64).wrapping_mul(17))
             .wrapping_add(u64::from(target.port));
         let proto_ctx = if target.port == 5222 {
@@ -7060,23 +7075,13 @@ pub fn report_to_telemetry_v2_events(
         } else {
             bootfi_model::IrProtocolContext::Tls
         };
-        let explored_ir = select_exploration_ir_candidate(
-            target.best_desync.as_deref(),
-            proto_ctx,
-            episode_seed,
-            exploration_rate_pct,
-        );
-        let is_exploration = explored_ir.is_some();
-        let strategy_ir = explored_ir
-            .as_ref()
-            .and_then(|ir| ir.to_canonical_str().ok())
-            .or_else(|| {
-                target
-                    .best_desync
-                    .as_deref()
-                    .and_then(bootfi_model::strategy_ir_for_legacy_name)
-                    .map(str::to_owned)
-            });
+        let _ = (ts_bucket_s, t_idx, proto_ctx, exploration_rate_pct);
+        let is_exploration = false;
+        let strategy_ir = target
+            .best_desync
+            .as_deref()
+            .and_then(bootfi_model::strategy_ir_for_legacy_name)
+            .map(str::to_owned);
 
         seq = seq.saturating_add(1);
         events.push(bootfi_model::TelemetryEventV2 {

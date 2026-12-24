@@ -4,9 +4,27 @@ import worker, { STRATEGY_IR_REGEX } from "../src/index.js";
 
 function createMockBucket() {
   const store = new Map();
+  const etags = new Map();
+  let seq = 0;
   return {
     store,
-    async put(key, value) {
+    etags,
+    async put(key, value, opts) {
+      const onlyIf = opts?.onlyIf;
+      const curEtag = etags.get(key) ?? null;
+      if (onlyIf?.etagMatches !== undefined && curEtag !== onlyIf.etagMatches) {
+        return null;
+      }
+      if (onlyIf?.etagDoesNotMatch === "*" && curEtag !== null) {
+        return null;
+      }
+      if (
+        onlyIf?.etagDoesNotMatch !== undefined &&
+        onlyIf.etagDoesNotMatch !== "*" &&
+        curEtag === onlyIf.etagDoesNotMatch
+      ) {
+        return null;
+      }
       if (typeof value === "string") {
         store.set(key, value);
       } else if (value instanceof ArrayBuffer) {
@@ -14,11 +32,17 @@ function createMockBucket() {
       } else {
         store.set(key, value);
       }
+      seq += 1;
+      const nextEtag = `etag-${seq}`;
+      etags.set(key, nextEtag);
+      return { key, etag: nextEtag };
     },
     async get(key) {
       if (!store.has(key)) return null;
       const raw = store.get(key);
+      const etag = etags.get(key) ?? null;
       return {
+        etag,
         async json() {
           return JSON.parse(
             typeof raw === "string" ? raw : new TextDecoder().decode(raw),
@@ -87,6 +111,8 @@ test("schema v1 remains backward compatible and writes to raw/v1/", async () => 
   assert.ok(keys[0].startsWith("raw/v1/"));
   const text = await gunzipText(bucket.store.get(keys[0]));
   assert.ok(!text.includes("MUST_BE_STRIPPED"));
+  const v1Row = JSON.parse(text.trim());
+  assert.equal(v1Row.ts_ms, 1766400000000);
 });
 
 test("schema v2 validates strategy_ir, quantizes ts_bucket_s, strips PII, and updates coverage_v2.json", async () => {
@@ -222,4 +248,161 @@ test("STRATEGY_IR_REGEX accepts valid v1 hex and rejects malformed strings", () 
   assert.equal(STRATEGY_IR_REGEX.test("v2:1000"), false);
   assert.equal(STRATEGY_IR_REGEX.test("v1:zz00"), false);
   assert.equal(STRATEGY_IR_REGEX.test("v1:10"), false);
+  assert.equal(STRATEGY_IR_REGEX.test("v1:10001"), false);
+});
+
+test("rejects type-confused fields, empty/corrupt bodies, oversized gzip, and preserves coverage on R2 read error", async () => {
+  const bucket = createMockBucket();
+  const badTypesReq = new Request("https://worker.example/v2/telemetry", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      schema_version: 2,
+      events: [
+        {
+          ts_bucket_s: "2026-01-01T12:34:56Z",
+          target: { port: "1.2.3.4", service_class: "media" },
+          action: { method: "local_ir", strategy_ir: 12345 },
+          outcome: { ok: false, status: "blocked" },
+        },
+      ],
+    }),
+  });
+  const badRes = await worker.fetch(badTypesReq, { TELEMETRY_BUCKET: bucket });
+  assert.equal(badRes.status, 202);
+  const rawKey = Array.from(bucket.store.keys()).find((k) =>
+    k.startsWith("raw/v2/"),
+  );
+  const row = JSON.parse((await gunzipText(bucket.store.get(rawKey))).trim());
+  assert.equal(row.ts_bucket_s, undefined);
+  assert.equal(row.target.port, undefined);
+  assert.equal(row.action.strategy_ir, undefined);
+
+  const emptyRes = await worker.fetch(
+    new Request("https://worker.example/v2/telemetry", { method: "POST" }),
+    { TELEMETRY_BUCKET: bucket },
+  );
+  assert.equal(emptyRes.status, 400);
+
+  const corruptGzRes = await worker.fetch(
+    new Request("https://worker.example/v2/telemetry", {
+      method: "POST",
+      headers: { "content-encoding": "gzip" },
+      body: new Uint8Array([0x01, 0x02, 0x03]),
+    }),
+    { TELEMETRY_BUCKET: bucket },
+  );
+  assert.equal(corruptGzRes.status, 400);
+
+  const bombSrc = " ".repeat(1_050_000);
+  const bombGz = await new Response(
+    new Blob([bombSrc]).stream().pipeThrough(new CompressionStream("gzip")),
+  ).arrayBuffer();
+  const bombRes = await worker.fetch(
+    new Request("https://worker.example/v2/telemetry", {
+      method: "POST",
+      headers: { "content-encoding": "gzip" },
+      body: bombGz,
+    }),
+    { TELEMETRY_BUCKET: bucket },
+  );
+  assert.equal(bombRes.status, 413);
+
+  let coveragePutAttempted = false;
+  const failingBucket = {
+    ...bucket,
+    async put(key, value, opts) {
+      if (key === "meta/coverage_v2.json") {
+        coveragePutAttempted = true;
+        throw new Error("should not overwrite on transient read error");
+      }
+      return bucket.put(key, value, opts);
+    },
+    async get(key) {
+      if (key === "meta/coverage_v2.json") {
+        throw new Error("transient R2 error");
+      }
+      return bucket.get(key);
+    },
+  };
+  const resilientRes = await worker.fetch(
+    new Request("https://worker.example/v2/telemetry", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        schema_version: 2,
+        events: [{ outcome: { ok: true, status: "ok_direct" } }],
+      }),
+    }),
+    { TELEMETRY_BUCKET: failingBucket },
+  );
+  assert.equal(resilientRes.status, 202);
+  assert.equal(coveragePutAttempted, false);
+
+  // Verify updateCoverageV2 retries cleanly when R2 onlyIf ETag conflicts once.
+  const casBucket = createMockBucket();
+  await casBucket.put(
+    "meta/coverage_v2.json",
+    JSON.stringify({
+      schema_version: 2,
+      events_v2: 5,
+      episodes_v2: 2,
+      exploration_events: 0,
+      inconclusive_events: 0,
+      inconclusive_ratio: 0,
+      unique_asns: 1,
+      unique_asn_colo_pairs: 1,
+      asns: [12345],
+      asn_colo_pairs: ["12345:FRA"],
+      updated_at: "2026-01-01T00:00:00.000Z",
+    }),
+  );
+  let conflictInjected = false;
+  let covPutAttempts = 0;
+  const racyBucket = {
+    async get(key) {
+      return casBucket.get(key);
+    },
+    async put(key, value, opts) {
+      if (key === "meta/coverage_v2.json") {
+        covPutAttempts += 1;
+        if (!conflictInjected) {
+          conflictInjected = true;
+          // Simulate concurrent writer updating ETag before our CAS put.
+          await casBucket.put(
+            key,
+            JSON.stringify({
+              schema_version: 2,
+              events_v2: 7,
+              episodes_v2: 3,
+              exploration_events: 0,
+              inconclusive_events: 0,
+              inconclusive_ratio: 0,
+              unique_asns: 2,
+              unique_asn_colo_pairs: 2,
+              asns: [12345, 64512],
+              asn_colo_pairs: ["12345:FRA", "64512:AMS"],
+              updated_at: "2026-01-01T00:01:00.000Z",
+            }),
+          );
+        }
+      }
+      return casBucket.put(key, value, opts);
+    },
+  };
+  const casReq = new Request("https://worker.example/v2/telemetry", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      schema_version: 2,
+      events: [{ episode_id: "ep-cas", outcome: { ok: true, status: "ok_direct" } }],
+    }),
+  });
+  casReq.cf = { asn: 25513, country: "RU", colo: "LED" };
+  const casRes = await worker.fetch(casReq, { TELEMETRY_BUCKET: racyBucket });
+  assert.equal(casRes.status, 202);
+  assert.equal(covPutAttempts, 2);
+  const updatedCov = await (await casBucket.get("meta/coverage_v2.json")).json();
+  assert.equal(updatedCov.events_v2, 8);
+  assert.equal(updatedCov.unique_asns, 3);
 });

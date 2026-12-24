@@ -230,7 +230,7 @@ fun DpiPacketCanvas(
         val hop3X = lerp(dpiX + 24.dp.toPx(), serverX - endW * 0.5f - 8.dp.toPx(), 0.55f)
         val zoneW = min(98.dp.toPx(), max(68.dp.toPx(), w * 0.27f))
         val zoneTop = 38.dp.toPx()
-        val zoneH = max(48.dp.toPx(), h - zoneTop - 36.dp.toPx())
+        val zoneH = max(0f, h - zoneTop - 36.dp.toPx())
         val gateCol = if (blocked) colors.errFg else colors.warnFg
         val zoneTitle = when {
             isWhitelist -> "WHITELIST L1"
@@ -1087,7 +1087,15 @@ fun DnsShieldCanvas(
         val pOut = (t * 0.38f) % 1f
         val px = lerp(l1Start + 20.dp.toPx(), l1End - 20.dp.toPx(), pOut)
         drawRoundRect(priCol, Offset(px - 22.dp.toPx(), y1 - 9.dp.toPx()), Size(44.dp.toPx(), 18.dp.toPx()), CornerRadius(9.dp.toPx(), 9.dp.toPx()))
-        val pLbl = measurer.measure(pillTxt, TextStyle(color = Color(0xFF0B0D12), fontSize = 7.sp, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace))
+        val pLbl = measurer.measure(
+            pillTxt,
+            TextStyle(
+                color = if (colors.isDark) Color(0xFF0B0D12) else Color.White,
+                fontSize = 7.sp,
+                fontWeight = FontWeight.Bold,
+                fontFamily = FontFamily.Monospace,
+            ),
+        )
         drawText(pLbl, topLeft = Offset(px - pLbl.size.width * 0.5f, y1 - pLbl.size.height * 0.5f))
 
         val antiMsg = if (isPlain) {
@@ -1492,7 +1500,9 @@ fun WorkerFlowCanvas(
         val dstW = if (narrow) 48.dp.toPx() else 58.dp.toPx()
         val dstX = w - dstW - 10.dp.toPx()
         val midW = if (narrow) 80.dp.toPx() else 96.dp.toPx()
-        val midX = (w * 0.56f - midW * 0.5f).coerceIn(phoneX + phoneW + 18.dp.toPx(), dstX - midW - 14.dp.toPx())
+        val minMidX = phoneX + phoneW + 18.dp.toPx()
+        val maxMidX = max(minMidX, dstX - midW - 14.dp.toPx())
+        val midX = (w * 0.56f - midW * 0.5f).coerceIn(minMidX, maxMidX)
 
         val ispX = phoneX + phoneW + 8.dp.toPx()
         val ispW = midX - ispX - 8.dp.toPx()

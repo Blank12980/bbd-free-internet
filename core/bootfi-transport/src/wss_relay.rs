@@ -56,7 +56,7 @@ pub fn parse_wss_relay_url(raw: &str) -> Result<ParsedWssRelayUrl, TransportErro
         ));
     };
 
-    let (authority, path_raw) = match rest.find('/') {
+    let (authority, path_raw) = match rest.find(['/', '?', '#']) {
         Some(idx) => (&rest[..idx], &rest[idx..]),
         None => (rest, "/tunnel"),
     };
@@ -73,7 +73,8 @@ pub fn parse_wss_relay_url(raw: &str) -> Result<ParsedWssRelayUrl, TransportErro
     let (path_clean, base_query) = match no_frag.split_once('?') {
         Some((p, q)) => {
             let qt = q.trim();
-            (p, (!qt.is_empty()).then(|| qt.to_string()))
+            let norm_p = if p.is_empty() { "/tunnel" } else { p };
+            (norm_p, (!qt.is_empty()).then(|| qt.to_string()))
         }
         None => (no_frag, None),
     };
@@ -221,6 +222,7 @@ fn try_decode_ws_server_frame(buf: &[u8]) -> DecodeFrameResult {
     }
     let b0 = buf[0];
     let b1 = buf[1];
+    let fin = (b0 & 0x80) != 0;
     let opcode = b0 & 0x0f;
     let masked = (b1 & 0x80) != 0;
     let mut pos = 2usize;
@@ -248,7 +250,7 @@ fn try_decode_ws_server_frame(buf: &[u8]) -> DecodeFrameResult {
         small => small as usize,
     };
 
-    if payload_len > MAX_WS_INCOMING_FRAME {
+    if payload_len > MAX_WS_INCOMING_FRAME || (opcode >= 0x8 && (!fin || payload_len > 125)) {
         return DecodeFrameResult::ProtocolError;
     }
 
@@ -283,8 +285,10 @@ pub struct WssTcpTunnelStream<S> {
     read_raw: Vec<u8>,
     read_decoded: VecDeque<u8>,
     read_eof: bool,
+    read_err: Option<io::Error>,
     write_buf: Vec<u8>,
     write_pos: usize,
+    write_waker: Option<std::task::Waker>,
     pending_app_bytes: usize,
     close_sent: bool,
 }
@@ -296,8 +300,10 @@ impl<S> WssTcpTunnelStream<S> {
             read_raw: leftover_rx,
             read_decoded: VecDeque::new(),
             read_eof: false,
+            read_err: None,
             write_buf: Vec::new(),
             write_pos: 0,
+            write_waker: None,
             pending_app_bytes: 0,
             close_sent: false,
         };
@@ -305,7 +311,8 @@ impl<S> WssTcpTunnelStream<S> {
         s
     }
 
-    fn decode_available_frames(&mut self) {
+    fn decode_available_frames(&mut self) -> bool {
+        let mut queued_pong = false;
         loop {
             match try_decode_ws_server_frame(&self.read_raw) {
                 DecodeFrameResult::NeedMore => break,
@@ -316,6 +323,10 @@ impl<S> WssTcpTunnelStream<S> {
                 }
                 DecodeFrameResult::ProtocolError => {
                     self.read_raw.clear();
+                    self.read_err = Some(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "invalid WebSocket frame from relay",
+                    ));
                     self.read_eof = true;
                     break;
                 }
@@ -330,13 +341,19 @@ impl<S> WssTcpTunnelStream<S> {
                             self.read_decoded.extend(data);
                         }
                         0x9 => {
-                            // Queue Pong (0xA) onto write_buf if idle, or append safely.
+                            // Queue Pong (0xA) onto write_buf bounded to 256 KiB.
                             let pong = encode_ws_client_frame(0xA, &data);
                             if self.write_pos >= self.write_buf.len() {
                                 self.write_buf.clear();
                                 self.write_pos = 0;
                             }
-                            self.write_buf.extend_from_slice(&pong);
+                            if self.write_buf.len().saturating_add(pong.len()) <= 256 * 1024 {
+                                self.write_buf.extend_from_slice(&pong);
+                                queued_pong = true;
+                                if let Some(w) = self.write_waker.take() {
+                                    w.wake();
+                                }
+                            }
                         }
                         0xA => {}
                         _ => {}
@@ -344,6 +361,7 @@ impl<S> WssTcpTunnelStream<S> {
                 }
             }
         }
+        queued_pong
     }
 
     fn flush_write_buf(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>>
@@ -387,6 +405,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for WssTcpTunnelStream<S> {
             return Poll::Ready(Ok(()));
         }
 
+        if self.write_pos < self.write_buf.len() && self.write_waker.is_none() {
+            let _ = self.flush_write_buf(cx);
+        }
+
+        if let Some(err) = self.read_err.take() {
+            return Poll::Ready(Err(err));
+        }
+
         if self.read_eof {
             return Poll::Ready(Ok(()));
         }
@@ -396,10 +422,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for WssTcpTunnelStream<S> {
             let mut read_buf = ReadBuf::new(&mut tmp);
             match Pin::new(&mut self.inner).poll_read(cx, &mut read_buf) {
                 Poll::Pending => {
-                    // Also flush any queued Pong frame if pending.
-                    if self.write_pos < self.write_buf.len() {
-                        let _ = self.flush_write_buf(cx);
-                    }
                     return Poll::Pending;
                 }
                 Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
@@ -410,9 +432,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for WssTcpTunnelStream<S> {
                         return Poll::Ready(Ok(()));
                     }
                     self.read_raw.extend_from_slice(filled);
-                    self.decode_available_frames();
-                    if self.write_pos < self.write_buf.len() {
+                    let queued_pong = self.decode_available_frames();
+                    if queued_pong && self.write_waker.is_none() {
                         let _ = self.flush_write_buf(cx);
+                    }
+                    if let Some(err) = self.read_err.take() {
+                        return Poll::Ready(Err(err));
                     }
                     if !self.read_decoded.is_empty() {
                         let max_take = buf.remaining().min(self.read_decoded.len());
@@ -440,9 +465,17 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for WssTcpTunnelStream<S> {
     ) -> Poll<io::Result<usize>> {
         if self.write_pos < self.write_buf.len() {
             match self.flush_write_buf(cx) {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                Poll::Ready(Ok(())) => {}
+                Poll::Pending => {
+                    self.write_waker = Some(cx.waker().clone());
+                    return Poll::Pending;
+                }
+                Poll::Ready(Err(e)) => {
+                    self.write_waker = None;
+                    return Poll::Ready(Err(e));
+                }
+                Poll::Ready(Ok(())) => {
+                    self.write_waker = None;
+                }
             }
         }
         if buf.is_empty() {
@@ -455,26 +488,47 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for WssTcpTunnelStream<S> {
         self.pending_app_bytes = take;
         match self.flush_write_buf(cx) {
             Poll::Pending => {
-                // Report bytes accepted into frame buffer so tokio write_all advances cleanly;
-                // flush_write_buf will drain write_buf on subsequent writes/flush.
+                // Report bytes accepted into frame buffer; do not leave a stale waker since we return Ready.
+                self.write_waker = None;
                 self.pending_app_bytes = 0;
                 Poll::Ready(Ok(take))
             }
             Poll::Ready(Ok(())) => {
+                self.write_waker = None;
                 self.pending_app_bytes = 0;
                 Poll::Ready(Ok(take))
             }
-            Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
+            Poll::Ready(Err(e)) => {
+                self.write_waker = None;
+                Poll::Ready(Err(e))
+            }
         }
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         match self.flush_write_buf(cx) {
-            Poll::Pending => return Poll::Pending,
-            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-            Poll::Ready(Ok(())) => {}
+            Poll::Pending => {
+                self.write_waker = Some(cx.waker().clone());
+                return Poll::Pending;
+            }
+            Poll::Ready(Err(e)) => {
+                self.write_waker = None;
+                return Poll::Ready(Err(e));
+            }
+            Poll::Ready(Ok(())) => {
+                self.write_waker = None;
+            }
         }
-        Pin::new(&mut self.inner).poll_flush(cx)
+        match Pin::new(&mut self.inner).poll_flush(cx) {
+            Poll::Pending => {
+                self.write_waker = Some(cx.waker().clone());
+                Poll::Pending
+            }
+            other => {
+                self.write_waker = None;
+                other
+            }
+        }
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -488,11 +542,28 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for WssTcpTunnelStream<S> {
             self.write_buf.extend_from_slice(&close_frame);
         }
         match self.flush_write_buf(cx) {
-            Poll::Pending => return Poll::Pending,
-            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-            Poll::Ready(Ok(())) => {}
+            Poll::Pending => {
+                self.write_waker = Some(cx.waker().clone());
+                return Poll::Pending;
+            }
+            Poll::Ready(Err(e)) => {
+                self.write_waker = None;
+                return Poll::Ready(Err(e));
+            }
+            Poll::Ready(Ok(())) => {
+                self.write_waker = None;
+            }
         }
-        Pin::new(&mut self.inner).poll_shutdown(cx)
+        match Pin::new(&mut self.inner).poll_shutdown(cx) {
+            Poll::Pending => {
+                self.write_waker = Some(cx.waker().clone());
+                Poll::Pending
+            }
+            other => {
+                self.write_waker = None;
+                other
+            }
+        }
     }
 }
 
@@ -516,20 +587,28 @@ where
     let ws_key = base64::engine::general_purpose::STANDARD.encode(key_bytes);
     let expected_accept = crate::telegram_ws::compute_ws_accept_key(&ws_key);
 
-    let auth_hdr = auth_token
-        .map(str::trim)
-        .filter(|t| !t.is_empty())
-        .map(|t| format!("Authorization: Bearer {t}\r\n"))
-        .unwrap_or_default();
+    let auth_hdr = match auth_token.map(str::trim).filter(|t| !t.is_empty()) {
+        Some(t) => {
+            if t.bytes().any(|b| b < 0x20 || b == 0x7f) {
+                return Err(TransportError::InvalidConfig(
+                    "WSS relay auth token contains control characters".to_string(),
+                ));
+            }
+            format!("Authorization: Bearer {t}\r\n")
+        }
+        None => String::new(),
+    };
 
     let req = format!(
         "GET {request_path} HTTP/1.1\r\nHost: {host_header}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {ws_key}\r\nSec-WebSocket-Version: 13\r\n{auth_hdr}\r\n"
     );
 
-    tokio::time::timeout(timeout, stream.write_all(req.as_bytes()))
-        .await
-        .map_err(|_| TransportError::Timeout("WSS relay upgrade write timed out".to_string()))??;
-    let _ = stream.flush().await;
+    tokio::time::timeout(timeout, async {
+        stream.write_all(req.as_bytes()).await?;
+        stream.flush().await
+    })
+    .await
+    .map_err(|_| TransportError::Timeout("WSS relay upgrade write timed out".to_string()))??;
 
     let mut raw = Vec::with_capacity(2048);
     let mut buf = [0u8; 2048];
@@ -715,7 +794,7 @@ pub(crate) async fn resolve_relay_candidates(
 ) -> Result<(Vec<(SocketAddr, bool, bool)>, bool, Option<IpAddr>), TransportError> {
     let mut addrs: Vec<(SocketAddr, bool, bool)> = Vec::with_capacity(6);
     if let Some(ov) = edge_override {
-        if !is_private_or_lan_ip(ov.ip()) {
+        if !is_private_or_lan_ip(ov.ip()) && (allow_ipv6 || ov.ip().is_ipv4()) {
             addrs.push((ov, true, is_cloudflare_ip(ov.ip())));
         }
     }
@@ -891,7 +970,7 @@ async fn connect_wss_tcp_relay_single(
     let parsed = parse_wss_relay_url(&cfg.url)?;
     let mut addrs: Vec<(SocketAddr, bool, bool)> = Vec::with_capacity(6);
     if let Some(ov) = edge_override {
-        if !is_private_or_lan_ip(ov.ip()) {
+        if !is_private_or_lan_ip(ov.ip()) && (cfg.allow_ipv6 || ov.ip().is_ipv4()) {
             addrs.push((ov, true, is_cloudflare_ip(ov.ip())));
         }
     }
@@ -1373,5 +1452,23 @@ mod tests {
         )
         .await;
         assert!(matches!(res, Err(TransportError::InvalidConfig(_))));
+    }
+
+    #[test]
+    fn iter3_parse_wss_relay_url_preserves_query_without_slash() {
+        let Ok(parsed) = parse_wss_relay_url("wss://relay.example.com?token=1") else {
+            panic!("expected valid wss URL with query and no slash");
+        };
+        assert_eq!(parsed.host, "relay.example.com");
+        assert_eq!(parsed.port, 443);
+        assert_eq!(parsed.base_path, "/tunnel");
+        assert_eq!(parsed.base_query.as_deref(), Some("token=1"));
+        let path = build_wss_tunnel_request_path_with_query(
+            &parsed.base_path,
+            parsed.base_query.as_deref(),
+            "example.org",
+            443,
+        );
+        assert!(path.starts_with("/tunnel?token=1&"));
     }
 }

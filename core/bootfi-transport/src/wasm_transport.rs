@@ -111,8 +111,13 @@ fn parse_water_upstream_inner(
             "WaterV1 upstream_url must use wss://, https://, or tcp://".to_string(),
         ));
     };
-    let authority = rest.split('/').next().unwrap_or("").trim();
-    if authority.is_empty() || authority.contains('@') {
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("").trim();
+    if authority.is_empty()
+        || authority.contains('@')
+        || authority
+            .bytes()
+            .any(|b| b < 0x20 || b == 0x7f || b.is_ascii_whitespace())
+    {
         return Err(TransportError::InvalidConfig(
             "WaterV1 upstream_url has empty or invalid authority".to_string(),
         ));
@@ -356,6 +361,9 @@ fn register_water_v1_imports(linker: &mut Linker<WaterV1HostState>) -> Result<()
                 }
                 let n = len as usize;
                 if n > WATER_MAX_RANDOM_BYTES {
+                    return -1;
+                }
+                if !check_deadline_and_consume_fuel(&mut caller, 1_000 + (n as u64)) {
                     return -1;
                 }
                 let Some(Extern::Memory(mem)) = caller.get_export("memory") else {
@@ -746,7 +754,6 @@ pub struct WasmTransportStream<S> {
     read_plain_buf: VecDeque<u8>,
     write_wire_buf: Vec<u8>,
     write_wire_pos: usize,
-    pending_app_bytes: usize,
 }
 
 impl<S> WasmTransportStream<S> {
@@ -757,7 +764,6 @@ impl<S> WasmTransportStream<S> {
             read_plain_buf: VecDeque::new(),
             write_wire_buf: Vec::new(),
             write_wire_pos: 0,
-            pending_app_bytes: 0,
         }
     }
 
@@ -768,7 +774,6 @@ impl<S> WasmTransportStream<S> {
             read_plain_buf: VecDeque::new(),
             write_wire_buf: Vec::new(),
             write_wire_pos: 0,
-            pending_app_bytes: 0,
         }
     }
 
@@ -869,18 +874,8 @@ where
             match self.flush_wire_buf(cx) {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                Poll::Ready(Ok(())) => {
-                    if self.pending_app_bytes > 0 {
-                        let done = self.pending_app_bytes;
-                        self.pending_app_bytes = 0;
-                        return Poll::Ready(Ok(done));
-                    }
-                }
+                Poll::Ready(Ok(())) => {}
             }
-        } else if self.pending_app_bytes > 0 {
-            let done = self.pending_app_bytes;
-            self.pending_app_bytes = 0;
-            return Poll::Ready(Ok(done));
         }
         if buf.is_empty() {
             return Poll::Ready(Ok(0));
@@ -897,11 +892,7 @@ where
         self.write_wire_buf = encoded;
         self.write_wire_pos = 0;
         match self.flush_wire_buf(cx) {
-            Poll::Pending => {
-                self.pending_app_bytes = take;
-                Poll::Pending
-            }
-            Poll::Ready(Ok(())) => Poll::Ready(Ok(take)),
+            Poll::Pending | Poll::Ready(Ok(())) => Poll::Ready(Ok(take)),
             Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
         }
     }
@@ -950,6 +941,11 @@ pub async fn connect_wasm_transport_with_arc(
                 return Err(TransportError::InvalidConfig(format!(
                     "WaterV1 upstream IP {ip} is private/LAN and blocked"
                 )));
+            }
+            if !cfg.allow_ipv6 && ip.is_ipv6() {
+                return Err(TransportError::InvalidConfig(
+                    "WaterV1 IPv6 upstream disallowed by allow_ipv6=false".to_string(),
+                ));
             }
             vec![SocketAddr::new(ip, port)]
         } else {
@@ -1113,13 +1109,18 @@ pub async fn probe_wasm_transport(
             protector,
         )
         .await?;
-        let mut wasm_cfg = WasmConfig::default();
-        wasm_cfg.consume_fuel(true);
-        wasm_cfg.wasm_multi_memory(false);
-        let engine = Engine::new(&wasm_cfg);
-        let module = Module::new(&engine, &verified.wasm_bytes)
-            .map_err(|e| TransportError::InvalidConfig(format!("WASM compile failed: {e}")))?;
-        validate_water_v1_imports(&module)?;
+        let wasm_bytes = verified.wasm_bytes;
+        tokio::task::spawn_blocking(move || -> Result<(), TransportError> {
+            let mut wasm_cfg = WasmConfig::default();
+            wasm_cfg.consume_fuel(true);
+            wasm_cfg.wasm_multi_memory(false);
+            let engine = Engine::new(&wasm_cfg);
+            let module = Module::new(&engine, &wasm_bytes)
+                .map_err(|e| TransportError::InvalidConfig(format!("WASM compile failed: {e}")))?;
+            validate_water_v1_imports(&module)
+        })
+        .await
+        .map_err(|e| TransportError::Protocol(format!("WASM compile join failed: {e}")))??;
         if let Some(&addr) = addrs.first() {
             let _ = crate::socket::connect_tcp_protected(addr, timeout, protector, true).await?;
         }
@@ -1143,10 +1144,12 @@ pub async fn probe_wasm_transport(
     .map(|(s, _)| s)?;
     let mut inner_tls =
         crate::tls::connect_tls_stream(stream, "example.com", tls_profile, timeout).await?;
-    tokio::time::timeout(
-        timeout,
-        inner_tls.write_all(b"HEAD / HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n"),
-    )
+    tokio::time::timeout(timeout, async {
+        inner_tls
+            .write_all(b"HEAD / HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n")
+            .await?;
+        inner_tls.flush().await
+    })
     .await
     .map_err(|_| TransportError::Timeout("WASM probe write timed out".to_string()))??;
     let mut buf = [0u8; 32];

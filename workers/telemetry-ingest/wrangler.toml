@@ -6,3 +6,9 @@ workers_dev = true
 [[r2_buckets]]
 binding = "TELEMETRY_BUCKET"
 bucket_name = "bootfi-telemetry"
+
+[observability]
+enabled = true
+
+[observability.traces]
+enabled = true

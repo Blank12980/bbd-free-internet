@@ -13,6 +13,9 @@ object BootfiSharedStores {
     private var repoInstance: ProfileRepository? = null
 
     @Volatile
+    private var secretStoreInstance: SecretStore? = null
+
+    @Volatile
     private var knowledgeInstance: NetworkKnowledgeStore? = null
 
     @Volatile
@@ -28,6 +31,13 @@ object BootfiSharedStores {
         repoInstance ?: synchronized(this) {
             repoInstance ?: ProfileRepository(context.applicationContext).also {
                 repoInstance = it
+            }
+        }
+
+    fun secretStore(context: Context): SecretStore =
+        secretStoreInstance ?: synchronized(this) {
+            secretStoreInstance ?: SecretStore(EncryptedSecretBackend(context.applicationContext)).also {
+                secretStoreInstance = it
             }
         }
 

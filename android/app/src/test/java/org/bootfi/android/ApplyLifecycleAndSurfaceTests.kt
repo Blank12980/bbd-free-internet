@@ -247,4 +247,63 @@ class ApplyLifecycleAndSurfaceTests {
         assertEquals(1, dupCloses.get())
         assertFalse(fd.hasOpenOriginal())
     }
+
+    @Test
+    fun iter3_profileApplyTrackerDoesNotPromoteWhileUnhealthyNodesPresent() {
+        var clock = 0L
+        val tracker = ProfileApplyTracker(monoClockMs = { clock }, confirmWindowMs = 60_000L)
+        val profile = ProfileConfig(profileId = "p1", name = "Test", revision = 2)
+        val attempt = tracker.beginApply(sessionId = 1L, profile = profile, networkGeneration = 1L)
+        assertTrue(tracker.onApplySucceeded(attempt, policyVersion = 1L, initialUsefulBytes = 0L, initialCriticalFailures = 5))
+
+        clock = 59_000L
+        assertEquals(
+            ObservationDecision.NoChange,
+            tracker.onObservationTick(
+                ObservationInput(
+                    networkGeneration = 1L,
+                    baseNetworkAvailable = true,
+                    activeOrCompletedUsefulBytes = 1024L,
+                    healthyOrWorkingNodes = 1,
+                    criticalFailureCount = 5,
+                    policyBlockCount = 0L,
+                    unhealthyNodes = 0,
+                ),
+            ),
+        )
+
+        // An unhealthy node resets the confirmation window so it must NOT promote at 61s.
+        clock = 61_000L
+        assertEquals(
+            ObservationDecision.NoChange,
+            tracker.onObservationTick(
+                ObservationInput(
+                    networkGeneration = 1L,
+                    baseNetworkAvailable = true,
+                    activeOrCompletedUsefulBytes = 2048L,
+                    healthyOrWorkingNodes = 1,
+                    criticalFailureCount = 5,
+                    policyBlockCount = 0L,
+                    unhealthyNodes = 1,
+                ),
+            ),
+        )
+        assertEquals(ApplyPhase.APPLIED_UNVERIFIED, tracker.snapshot().phase)
+
+        // Only after a full clean 60s window with unhealthyNodes == 0 does it promote.
+        clock = 122_000L
+        val promoted = tracker.onObservationTick(
+            ObservationInput(
+                networkGeneration = 1L,
+                baseNetworkAvailable = true,
+                activeOrCompletedUsefulBytes = 4096L,
+                healthyOrWorkingNodes = 1,
+                criticalFailureCount = 5,
+                policyBlockCount = 0L,
+                unhealthyNodes = 0,
+            ),
+        )
+        assertTrue(promoted is ObservationDecision.PromoteToConfirmed)
+        assertEquals(ApplyPhase.CONFIRMED, tracker.snapshot().phase)
+    }
 }

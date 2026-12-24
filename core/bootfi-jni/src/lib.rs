@@ -47,7 +47,6 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::runtime::Runtime;
 use tokio::sync::oneshot;
-use zeroize::Zeroize;
 
 static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
 static REGISTRY: OnceLock<Mutex<HashMap<SessionId, Arc<RunningSession>>>> = OnceLock::new();
@@ -61,7 +60,11 @@ fn diag_cancel_slot() -> &'static Mutex<Option<Arc<AtomicBool>>> {
     ACTIVE_DIAG_CANCEL.get_or_init(|| Mutex::new(None))
 }
 
-static PENDING_DIAG_CANCEL_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+fn pending_diag_cancel() -> &'static Mutex<Option<std::time::Instant>> {
+    static SLOT: std::sync::OnceLock<Mutex<Option<std::time::Instant>>> =
+        std::sync::OnceLock::new();
+    SLOT.get_or_init(|| Mutex::new(None))
+}
 
 fn clear_diag_cancel_if_same(flag: &Arc<AtomicBool>) {
     let mut slot = diag_cancel_slot().lock();
@@ -70,15 +73,47 @@ fn clear_diag_cancel_if_same(flag: &Arc<AtomicBool>) {
     }
 }
 
-fn current_unix_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
+struct DiagCancelGuard(Arc<AtomicBool>);
+
+impl Drop for DiagCancelGuard {
+    fn drop(&mut self) {
+        clear_diag_cancel_if_same(&self.0);
+    }
+}
+
+struct BoundedRuntime(Option<Runtime>);
+
+impl BoundedRuntime {
+    fn new(rt: Runtime) -> Self {
+        Self(Some(rt))
+    }
+
+    fn block_on<F: std::future::Future>(&self, fut: F) -> F::Output {
+        match &self.0 {
+            Some(rt) => rt.block_on(fut),
+            None => unreachable!("BoundedRuntime already shut down"),
+        }
+    }
+
+    fn shutdown_timeout(&mut self, timeout: Duration) {
+        if let Some(rt) = self.0.take() {
+            if tokio::runtime::Handle::try_current().is_ok() {
+                rt.shutdown_background();
+            } else {
+                rt.shutdown_timeout(timeout);
+            }
+        }
+    }
+}
+
+impl Drop for BoundedRuntime {
+    fn drop(&mut self) {
+        self.shutdown_timeout(Duration::from_secs(1));
+    }
 }
 
 struct RunningSession {
-    runtime: Runtime,
+    runtime: BoundedRuntime,
     handle: BootfiSessionHandle,
     last_snapshot: Mutex<Option<DiagnosticSnapshot>>,
 }
@@ -325,8 +360,25 @@ fn read_jstring(env: &mut JNIEnv<'_>, s: &JString<'_>) -> Result<String, String>
     Ok(java_str.into())
 }
 
+fn read_secret_jstring(
+    env: &mut JNIEnv<'_>,
+    s: &JString<'_>,
+) -> Result<zeroize::Zeroizing<String>, String> {
+    read_jstring(env, s).map(zeroize::Zeroizing::new)
+}
+
 fn new_jstring<'local>(env: &mut JNIEnv<'local>, text: &str) -> JString<'local> {
-    env.new_string(text).unwrap_or_default()
+    clear_jni_exception(env);
+    match env.new_string(text) {
+        Ok(s) => s,
+        Err(_) => {
+            clear_jni_exception(env);
+            env.new_string("{}").unwrap_or_else(|_| {
+                clear_jni_exception(env);
+                JString::default()
+            })
+        }
+    }
 }
 
 fn lookup_session(sid: SessionId) -> Result<Arc<RunningSession>, String> {
@@ -352,7 +404,11 @@ pub extern "system" fn Java_org_bootfi_android_nativebridge_NativeEngine_nativeP
             serde_json::from_str(&req_str).map_err(|e| format!("invalid preview request: {e}"))?;
         let resp = if session_id > 0 && req.source == PreviewSource::ActiveSession {
             let sess = lookup_session(session_id as u64)?;
-            sess.runtime.block_on(sess.handle.preview_route(req))?
+            sess.runtime.block_on(async {
+                tokio::time::timeout(Duration::from_secs(5), sess.handle.preview_route(req))
+                    .await
+                    .map_err(|_| "preview_route timed out".to_string())?
+            })?
         } else {
             let prof = req
                 .profile
@@ -439,20 +495,14 @@ pub extern "system" fn Java_org_bootfi_android_nativebridge_NativeEngine_nativeS
 
     let outcome = catch_unwind(AssertUnwindSafe(|| -> Result<SessionId, String> {
         let cfg_str = read_jstring(&mut env, &config_json)?;
-        let mut sec_str = read_jstring(&mut env, &secrets_json)?;
+        let sec_str = read_secret_jstring(&mut env, &secrets_json)?;
         let pkg_str = read_jstring(&mut env, &own_package)?;
 
-        let raw_profile: ProfileConfig = match serde_json::from_str(&cfg_str) {
-            Ok(p) => p,
-            Err(e) => {
-                sec_str.zeroize();
-                return Err(format!("Invalid profile JSON: {e}"));
-            }
-        };
+        let raw_profile: ProfileConfig =
+            serde_json::from_str(&cfg_str).map_err(|e| format!("Invalid profile JSON: {e}"))?;
         let profile = strip_own_package_from_allow_list(&raw_profile, &pkg_str);
         let report = validate_profile(&profile, &pkg_str);
         if !report.valid {
-            sec_str.zeroize();
             let msg = report
                 .errors
                 .first()
@@ -460,17 +510,17 @@ pub extern "system" fn Java_org_bootfi_android_nativebridge_NativeEngine_nativeS
                 .unwrap_or_else(|| "Profile validation failed".to_string());
             return Err(msg);
         }
-        let secrets_res = serde_json::from_str::<SecretBundle>(&sec_str);
-        sec_str.zeroize();
         let secrets: SecretBundle =
-            secrets_res.map_err(|e| format!("Invalid secrets JSON: {e}"))?;
+            serde_json::from_str(&sec_str).map_err(|e| format!("Invalid secrets JSON: {e}"))?;
 
-        let jvm = env
-            .get_java_vm()
-            .map_err(|e| format!("Failed to get JavaVM: {e}"))?;
-        let callback_ref = env
-            .new_global_ref(callbacks)
-            .map_err(|e| format!("Failed to retain JNI callback ref: {e}"))?;
+        let jvm = env.get_java_vm().map_err(|e| {
+            clear_jni_exception(&mut env);
+            format!("Failed to get JavaVM: {e}")
+        })?;
+        let callback_ref = env.new_global_ref(callbacks).map_err(|e| {
+            clear_jni_exception(&mut env);
+            format!("Failed to retain JNI callback ref: {e}")
+        })?;
         let bridge = Arc::new(JniCallbacksBridge { jvm, callback_ref });
 
         let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -540,7 +590,7 @@ pub extern "system" fn Java_org_bootfi_android_nativebridge_NativeEngine_nativeS
         registry().lock().insert(
             session_id,
             Arc::new(RunningSession {
-                runtime,
+                runtime: BoundedRuntime::new(runtime),
                 handle,
                 last_snapshot: Mutex::new(None),
             }),
@@ -582,25 +632,24 @@ pub extern "system" fn Java_org_bootfi_android_nativebridge_NativeEngine_nativeU
 ) -> JString<'local> {
     let outcome = catch_unwind(AssertUnwindSafe(|| -> Result<u64, String> {
         let cfg_str = read_jstring(&mut env, &config_json)?;
-        let mut sec_str = read_jstring(&mut env, &secrets_json)?;
+        let sec_str = read_secret_jstring(&mut env, &secrets_json)?;
         let pkg_str = read_jstring(&mut env, &own_package)?;
 
-        let raw_profile: ProfileConfig = match serde_json::from_str(&cfg_str) {
-            Ok(p) => p,
-            Err(e) => {
-                sec_str.zeroize();
-                return Err(format!("Invalid profile JSON: {e}"));
-            }
-        };
+        let raw_profile: ProfileConfig =
+            serde_json::from_str(&cfg_str).map_err(|e| format!("Invalid profile JSON: {e}"))?;
         let profile = strip_own_package_from_allow_list(&raw_profile, &pkg_str);
-        let secrets_res = serde_json::from_str::<SecretBundle>(&sec_str);
-        sec_str.zeroize();
         let secrets: SecretBundle =
-            secrets_res.map_err(|e| format!("Invalid secrets JSON: {e}"))?;
+            serde_json::from_str(&sec_str).map_err(|e| format!("Invalid secrets JSON: {e}"))?;
 
         let sess = lookup_session(session_id as u64)?;
-        sess.runtime
-            .block_on(sess.handle.update_policy(profile, secrets))
+        sess.runtime.block_on(async {
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                sess.handle.update_policy(profile, secrets),
+            )
+            .await
+            .map_err(|_| "update_policy timed out".to_string())?
+        })
     }));
 
     let resp = match outcome {
@@ -644,8 +693,14 @@ pub extern "system" fn Java_org_bootfi_android_nativebridge_NativeEngine_nativeN
             return false;
         };
         sess.runtime
-            .block_on(sess.handle.notify_network_change(net_state))
-            .is_ok()
+            .block_on(async {
+                tokio::time::timeout(
+                    Duration::from_secs(5),
+                    sess.handle.notify_network_change(net_state),
+                )
+                .await
+            })
+            .is_ok_and(|r| r.is_ok())
     }));
     if res.unwrap_or(false) {
         JNI_TRUE
@@ -672,14 +727,14 @@ pub extern "system" fn Java_org_bootfi_android_nativebridge_NativeEngine_nativeS
             .runtime
             .block_on(sess_arc.handle.stop(Duration::from_secs(2)));
         match Arc::try_unwrap(sess_arc) {
-            Ok(sess) => sess.runtime.shutdown_timeout(Duration::from_secs(1)),
+            Ok(mut sess) => sess.runtime.shutdown_timeout(Duration::from_secs(1)),
             Err(shared_arc) => {
                 let _ = std::thread::spawn(move || {
                     let deadline = std::time::Instant::now() + Duration::from_secs(1);
                     let mut cur = shared_arc;
                     while std::time::Instant::now() < deadline {
                         match Arc::try_unwrap(cur) {
-                            Ok(sess) => {
+                            Ok(mut sess) => {
                                 sess.runtime.shutdown_timeout(Duration::from_secs(1));
                                 return;
                             }
@@ -710,7 +765,11 @@ pub extern "system" fn Java_org_bootfi_android_nativebridge_NativeEngine_nativeG
 ) -> JString<'local> {
     let res = catch_unwind(AssertUnwindSafe(|| -> Result<String, String> {
         let sess = lookup_session(session_id as u64)?;
-        let snap = sess.runtime.block_on(sess.handle.status())?;
+        let snap = sess.runtime.block_on(async {
+            tokio::time::timeout(Duration::from_secs(5), sess.handle.status())
+                .await
+                .map_err(|_| "status timed out".to_string())?
+        })?;
         *sess.last_snapshot.lock() = Some(snap.clone());
         serde_json::to_string(&snap).map_err(|e| e.to_string())
     }));
@@ -732,7 +791,11 @@ pub extern "system" fn Java_org_bootfi_android_nativebridge_NativeEngine_nativeE
 ) -> JString<'local> {
     let res = catch_unwind(AssertUnwindSafe(|| -> Result<String, String> {
         let sess = lookup_session(session_id as u64)?;
-        let snap = sess.runtime.block_on(sess.handle.status())?;
+        let snap = sess.runtime.block_on(async {
+            tokio::time::timeout(Duration::from_secs(5), sess.handle.status())
+                .await
+                .map_err(|_| "status timed out".to_string())?
+        })?;
         serde_json::to_string_pretty(&snap).map_err(|e| e.to_string())
     }));
 
@@ -755,22 +818,21 @@ pub extern "system" fn Java_org_bootfi_android_nativebridge_NativeEngine_nativeP
         let Ok(node_str) = read_jstring(&mut env, &node_json) else {
             return ProbeNodeResponse::err(false, None, "Invalid node JSON string");
         };
-        let Ok(mut sec_str) = read_jstring(&mut env, &secrets_json) else {
+        let Ok(sec_str) = read_secret_jstring(&mut env, &secrets_json) else {
             return ProbeNodeResponse::err(false, None, "Invalid secrets JSON string");
         };
         let Ok(node) = serde_json::from_str::<NodeConfig>(&node_str) else {
-            sec_str.zeroize();
             return ProbeNodeResponse::err(false, None, "Malformed node configuration");
         };
-        let secrets_res = serde_json::from_str::<SecretBundle>(&sec_str);
-        sec_str.zeroize();
-        let Ok(secrets) = secrets_res else {
+        let Ok(secrets) = serde_json::from_str::<SecretBundle>(&sec_str) else {
             return ProbeNodeResponse::err(false, None, "Malformed secrets bundle");
         };
         let Ok(jvm) = env.get_java_vm() else {
+            clear_jni_exception(&mut env);
             return ProbeNodeResponse::err(false, None, "Missing JavaVM");
         };
         let Ok(callback_ref) = env.new_global_ref(callbacks) else {
+            clear_jni_exception(&mut env);
             return ProbeNodeResponse::err(false, None, "Failed to retain callback ref");
         };
         let protector: SharedProtector = Arc::new(JniCallbacksBridge { jvm, callback_ref });
@@ -820,7 +882,7 @@ pub extern "system" fn Java_org_bootfi_android_nativebridge_NativeEngine_nativeC
             flag.store(true, Ordering::Relaxed);
         } else {
             // Cancel arrived while JNI was still parsing request/secrets JSON before installing the flag.
-            PENDING_DIAG_CANCEL_MS.store(current_unix_ms(), Ordering::Relaxed);
+            *pending_diag_cancel().lock() = Some(std::time::Instant::now());
         }
     }));
 }
@@ -831,7 +893,19 @@ fn execute_diagnostics_jni<'local>(
     secrets_json: Option<JString<'local>>,
     callbacks: JObject<'local>,
 ) -> JString<'local> {
-    let mut created_cancel_flag: Option<Arc<AtomicBool>> = None;
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    {
+        let mut slot = diag_cancel_slot().lock();
+        if let Some(ts) = pending_diag_cancel().lock().take() {
+            if ts.elapsed() <= Duration::from_secs(1) {
+                cancel_flag.store(true, Ordering::Relaxed);
+            }
+        }
+        if let Some(prev) = slot.replace(Arc::clone(&cancel_flag)) {
+            prev.store(true, Ordering::Relaxed);
+        }
+    }
+    let _cancel_guard = DiagCancelGuard(Arc::clone(&cancel_flag));
     let res = catch_unwind(AssertUnwindSafe(|| -> AvailabilityDiagReport {
         let Ok(req_str) = read_jstring(&mut env, &request_json) else {
             return diag_error_report(AvailabilityDiagMode::Quick, "Invalid request JSON string");
@@ -844,12 +918,10 @@ fn execute_diagnostics_jni<'local>(
         };
         let secrets = match secrets_json {
             Some(sj) => {
-                let Ok(mut sec_str) = read_jstring(&mut env, &sj) else {
+                let Ok(sec_str) = read_secret_jstring(&mut env, &sj) else {
                     return diag_error_report(req.mode, "Invalid secrets JSON string");
                 };
-                let parsed = serde_json::from_str::<SecretBundle>(&sec_str);
-                sec_str.zeroize();
-                match parsed {
+                match serde_json::from_str::<SecretBundle>(&sec_str) {
                     Ok(bundle) => bundle,
                     Err(_) => return diag_error_report(req.mode, "Malformed secrets bundle"),
                 }
@@ -858,9 +930,11 @@ fn execute_diagnostics_jni<'local>(
         };
         let mode = req.mode;
         let Ok(jvm) = env.get_java_vm() else {
+            clear_jni_exception(&mut env);
             return diag_error_report(mode, "Missing JavaVM");
         };
         let Ok(callback_ref) = env.new_global_ref(callbacks) else {
+            clear_jni_exception(&mut env);
             return diag_error_report(mode, "Failed to retain callback ref");
         };
         let bridge = Arc::new(JniCallbacksBridge { jvm, callback_ref });
@@ -871,52 +945,40 @@ fn execute_diagnostics_jni<'local>(
                 progress_bridge.emit_raw_event_json(&json);
             }
         });
-        let cancel_flag = Arc::new(AtomicBool::new(false));
-        created_cancel_flag = Some(Arc::clone(&cancel_flag));
-        {
-            let mut slot = diag_cancel_slot().lock();
-            let pending = PENDING_DIAG_CANCEL_MS.swap(0, Ordering::Relaxed);
-            if pending > 0 && current_unix_ms().saturating_sub(pending) <= 1_000 {
-                cancel_flag.store(true, Ordering::Relaxed);
-            }
-            if let Some(prev) = slot.replace(Arc::clone(&cancel_flag)) {
-                prev.store(true, Ordering::Relaxed);
-            }
-        }
         let Ok(rt) = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
             .build()
         else {
-            clear_diag_cancel_if_same(&cancel_flag);
             return diag_error_report(mode, "Diagnostics runtime init failed");
         };
 
-        let flag_for_clear = Arc::clone(&cancel_flag);
+        let flag_for_run = Arc::clone(&cancel_flag);
         let report = rt.block_on(async move {
             if secrets.secrets.is_empty() {
-                run_availability_diagnostics_with_progress(&req, protector, Some(sink), cancel_flag)
-                    .await
+                run_availability_diagnostics_with_progress(
+                    &req,
+                    protector,
+                    Some(sink),
+                    flag_for_run,
+                )
+                .await
             } else {
                 run_availability_diagnostics_with_secrets(
                     &req,
                     &secrets,
                     protector,
                     Some(sink),
-                    cancel_flag,
+                    flag_for_run,
                 )
                 .await
             }
         });
-        clear_diag_cancel_if_same(&flag_for_clear);
         rt.shutdown_timeout(Duration::from_millis(250));
         report
     }));
 
     let report = res.unwrap_or_else(|_| {
-        if let Some(ref flag) = created_cancel_flag {
-            clear_diag_cancel_if_same(flag);
-        }
         diag_error_report(
             AvailabilityDiagMode::Quick,
             "native panic prevented during availability diagnostics",
@@ -955,6 +1017,9 @@ pub extern "system" fn Java_org_bootfi_android_nativebridge_NativeEngine_nativeR
 
 async fn resolve_probe_addr(host: &str, port: u16, allow_ipv6: bool) -> Result<SocketAddr, String> {
     if let Ok(ip) = host.parse::<IpAddr>() {
+        if ip.is_ipv6() && !allow_ipv6 {
+            return Err(format!("IPv6 disabled for {host}"));
+        }
         return Ok(SocketAddr::new(ip, port));
     }
     let addrs = tokio::time::timeout(
@@ -2009,12 +2074,7 @@ async fn probe_node_async(
             }
         }
         NodeKind::WireGuard(wg) => {
-            let peer_sa = match resolve_probe_addr(
-                &wg.endpoint_host,
-                wg.endpoint_port,
-                wg.local_ipv6.is_some(),
-            )
-            .await
+            let peer_sa = match resolve_probe_addr(&wg.endpoint_host, wg.endpoint_port, true).await
             {
                 Ok(sa) => sa,
                 Err(msg) => {
@@ -2070,14 +2130,22 @@ async fn probe_node_async(
                     return ProbeNodeResponse::err(false, Some(FailureClass::NodeUnavailable), msg)
                 }
             };
+            let pw = match s5.password_ref.as_deref() {
+                Some(r) => match secrets.get(r) {
+                    Some(v) => v.expose(),
+                    None => {
+                        return ProbeNodeResponse::err(
+                            false,
+                            Some(FailureClass::Auth),
+                            "Missing SOCKS5 password secret".to_string(),
+                        );
+                    }
+                },
+                None => "",
+            };
             let auth = s5.username.as_deref().map(|u| ProxyAuth {
                 username: u,
-                password: s5
-                    .password_ref
-                    .as_deref()
-                    .and_then(|r| secrets.get(r))
-                    .map(|v| v.expose())
-                    .unwrap_or(""),
+                password: pw,
                 allow_plaintext_auth: s5.allow_insecure_plaintext_auth,
             });
             let target = if s5.remote_dns {
@@ -2129,14 +2197,22 @@ async fn probe_node_async(
                     return ProbeNodeResponse::err(false, Some(FailureClass::NodeUnavailable), msg)
                 }
             };
+            let pw = match hp.password_ref.as_deref() {
+                Some(r) => match secrets.get(r) {
+                    Some(v) => v.expose(),
+                    None => {
+                        return ProbeNodeResponse::err(
+                            false,
+                            Some(FailureClass::Auth),
+                            "Missing HTTP proxy password secret".to_string(),
+                        );
+                    }
+                },
+                None => "",
+            };
             let auth = hp.username.as_deref().map(|u| ProxyAuth {
                 username: u,
-                password: hp
-                    .password_ref
-                    .as_deref()
-                    .and_then(|r| secrets.get(r))
-                    .map(|v| v.expose())
-                    .unwrap_or(""),
+                password: pw,
                 allow_plaintext_auth: hp.allow_insecure_plaintext_auth,
             });
             match http_connect(
@@ -2172,15 +2248,20 @@ async fn probe_node_async(
                 }
             };
             let sni = hsp.sni_override.as_deref().unwrap_or(&hsp.host);
-            let auth = hsp.username.as_deref().map(|u| {
-                let pw = hsp
-                    .password_ref
-                    .as_deref()
-                    .and_then(|r| secrets.get(r))
-                    .map(|v| v.expose())
-                    .unwrap_or("");
-                (u, pw)
-            });
+            let pw = match hsp.password_ref.as_deref() {
+                Some(r) => match secrets.get(r) {
+                    Some(v) => v.expose(),
+                    None => {
+                        return ProbeNodeResponse::err(
+                            true,
+                            Some(FailureClass::Auth),
+                            "Missing HTTPS proxy password secret".to_string(),
+                        );
+                    }
+                },
+                None => "",
+            };
+            let auth = hsp.username.as_deref().map(|u| (u, pw));
             let target = ProxyTarget::SocketAddr(probe_target_v4);
             let tls = TlsClientProfile::default();
             let first =
@@ -2397,20 +2478,23 @@ async fn probe_node_async(
             }
         }
         NodeKind::Hysteria2(h2) => {
-            let pw = secrets
-                .get(&h2.password_ref)
-                .map(|s| s.expose())
-                .unwrap_or_default();
-            let sal = h2
-                .salamander_password_ref
-                .as_deref()
-                .and_then(|r| secrets.get(r))
-                .map(|s| s.expose());
             let encrypted = !h2.insecure
                 || h2
                     .pin_sha256_hex
                     .as_deref()
                     .is_some_and(|p| !p.trim().is_empty());
+            let Some(pw) = secrets.get(&h2.password_ref).map(|s| s.expose()) else {
+                return ProbeNodeResponse::err(
+                    encrypted,
+                    Some(FailureClass::Auth),
+                    "Missing Hysteria2 password secret".to_string(),
+                );
+            };
+            let sal = h2
+                .salamander_password_ref
+                .as_deref()
+                .and_then(|r| secrets.get(r))
+                .map(|s| s.expose());
             let tls = TlsClientProfile::default();
             match bootfi_transport::probe_hysteria2(h2, pw, sal, &tls, timeout, protector.as_ref())
                 .await
@@ -2453,7 +2537,10 @@ async fn probe_node_async(
                     tcp: w.mode == bootfi_model::WarpMode::WireGuardAwg,
                     udp: w.udp_enabled,
                     ipv4: w.local_ipv4.is_some() || w.mode == bootfi_model::WarpMode::MasqueH3,
-                    ipv6: w.allow_ipv6 || w.local_ipv6.is_some(),
+                    ipv6: match w.mode {
+                        bootfi_model::WarpMode::WireGuardAwg => w.local_ipv6.is_some(),
+                        bootfi_model::WarpMode::MasqueH3 => w.allow_ipv6,
+                    },
                     encrypted: true,
                     remote_dns: true,
                     failure_class: None,
@@ -2490,10 +2577,13 @@ async fn probe_node_async(
             }
         }
         NodeKind::AnyTls(at) => {
-            let pw = secrets
-                .get(&at.password_ref)
-                .map(|s| s.expose())
-                .unwrap_or_default();
+            let Some(pw) = secrets.get(&at.password_ref).map(|s| s.expose()) else {
+                return ProbeNodeResponse::err(
+                    true,
+                    Some(FailureClass::Auth),
+                    "Missing AnyTLS password secret".to_string(),
+                );
+            };
             let tls = TlsClientProfile::default();
             match bootfi_transport::probe_anytls(at, pw, &tls, timeout, protector.as_ref()).await {
                 Ok(rtt_ms) => ProbeNodeResponse {
@@ -2513,12 +2603,15 @@ async fn probe_node_async(
             }
         }
         NodeKind::TurnRelay(tr) => {
-            let pw = secrets
-                .get(&tr.password_ref)
-                .map(|s| s.expose())
-                .unwrap_or_default();
-            let tls = TlsClientProfile::default();
             let enc = matches!(tr.transport, bootfi_model::TurnTransport::Tls);
+            let Some(pw) = secrets.get(&tr.password_ref).map(|s| s.expose()) else {
+                return ProbeNodeResponse::err(
+                    enc,
+                    Some(FailureClass::Auth),
+                    "Missing TURN password secret".to_string(),
+                );
+            };
+            let tls = TlsClientProfile::default();
             match bootfi_transport::probe_turn_relay(tr, pw, &tls, timeout, protector.as_ref())
                 .await
             {
@@ -2570,15 +2663,18 @@ async fn probe_node_async(
             }
         }
         NodeKind::Vless(v) => {
-            let uuid_str = secrets
-                .get(&v.uuid_ref)
-                .map(|s| s.expose())
-                .unwrap_or_default();
-            let tls = TlsClientProfile::default();
             let encrypted = v.tls
                 || v.reality_public_key_b64
                     .as_deref()
                     .is_some_and(|k| !k.trim().is_empty());
+            let Some(uuid_str) = secrets.get(&v.uuid_ref).map(|s| s.expose()) else {
+                return ProbeNodeResponse::err(
+                    encrypted,
+                    Some(FailureClass::Auth),
+                    "Missing VLESS UUID secret".to_string(),
+                );
+            };
+            let tls = TlsClientProfile::default();
             match bootfi_transport::probe_vless(v, uuid_str, &tls, timeout, Arc::clone(&protector))
                 .await
             {
@@ -2610,12 +2706,14 @@ pub extern "system" fn Java_org_bootfi_android_nativebridge_NativeEngine_nativeR
     callbacks: JObject<'local>,
 ) -> JString<'local> {
     let result = catch_unwind(AssertUnwindSafe(|| -> Result<String, String> {
-        let jvm = env
-            .get_java_vm()
-            .map_err(|e| format!("failed to get JavaVM: {e}"))?;
-        let callback_ref = env
-            .new_global_ref(callbacks)
-            .map_err(|e| format!("failed to pin callbacks: {e}"))?;
+        let jvm = env.get_java_vm().map_err(|e| {
+            clear_jni_exception(&mut env);
+            format!("failed to get JavaVM: {e}")
+        })?;
+        let callback_ref = env.new_global_ref(callbacks).map_err(|e| {
+            clear_jni_exception(&mut env);
+            format!("failed to pin callbacks: {e}")
+        })?;
         let protector: Arc<dyn SocketProtector> =
             Arc::new(JniCallbacksBridge { jvm, callback_ref });
         let rt = tokio::runtime::Builder::new_current_thread()
@@ -2633,12 +2731,12 @@ pub extern "system" fn Java_org_bootfi_android_nativebridge_NativeEngine_nativeR
         rt.shutdown_timeout(Duration::from_millis(250));
         out
     }));
-    let json = match result {
+    let json = zeroize::Zeroizing::new(match result {
         Ok(Ok(s)) => s,
         Ok(Err(e)) => serde_json::json!({ "ok": false, "error": e }).to_string(),
         Err(_) => serde_json::json!({ "ok": false, "error": "panic in nativeRegisterWarpAccount" })
             .to_string(),
-    };
+    });
     new_jstring(&mut env, &json)
 }
 

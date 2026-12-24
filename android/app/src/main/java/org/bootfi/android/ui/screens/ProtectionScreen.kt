@@ -328,13 +328,14 @@ fun ProtectionScreen(
                     Button(
                         onClick = {
                             val trimmed = dohUrl.trim()
-                            if (!trimmed.startsWith("https://")) {
+                            if (!trimmed.startsWith("https://", ignoreCase = true)) {
                                 dnsValidationErr = "https://"
                             } else {
                                 dnsValidationErr = null
+                                val normalizedDoh = "https://" + trimmed.substring(8)
                                 onSetDns(
                                     DnsConfig.DoH(
-                                        url = trimmed,
+                                        url = normalizedDoh,
                                         bootstrapIps = dnsBootstrap.split(',').map { it.trim() }.filter { it.isNotEmpty() },
                                         fallbackMode = fallbackMode,
                                         backupDoh = backupDoh,

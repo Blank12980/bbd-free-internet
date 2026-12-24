@@ -158,9 +158,16 @@ pub async fn connect_tcp_protected_with_opts(
     match sock.connect(&addr.into()) {
         Ok(()) => {}
         Err(err)
-            if err.kind() == io::ErrorKind::WouldBlock
-                || err.raw_os_error() == Some(115) // Linux EINPROGRESS
-                || err.raw_os_error() == Some(10035) => {} // Windows WSAEWOULDBLOCK
+            if err.kind() == io::ErrorKind::WouldBlock || {
+                #[cfg(unix)]
+                {
+                    err.raw_os_error() == Some(libc::EINPROGRESS)
+                }
+                #[cfg(not(unix))]
+                {
+                    err.raw_os_error() == Some(10035) // Windows WSAEWOULDBLOCK
+                }
+            } => {}
         Err(err) => return Err(TransportError::Io(err)),
     }
 
@@ -313,7 +320,8 @@ pub fn read_tcp_info(stream: &TcpStream) -> Option<SocketTcpInfoSnapshot> {
                 &raw mut len,
             )
         };
-        if rc != 0 || (len as usize) < 32 {
+        let valid_len = usize::try_from(len).ok();
+        if rc != 0 || valid_len.is_none_or(|n| n < std::mem::size_of::<LinuxTcpInfoPrefix>()) {
             return None;
         }
         Some(SocketTcpInfoSnapshot {
@@ -354,6 +362,19 @@ pub fn enable_udp_recv_ttl(sock: &UdpSocket, is_v4: bool) -> io::Result<()> {
         if rc != 0 {
             return Err(io::Error::last_os_error());
         }
+        if !is_v4 {
+            // Best-effort for dual-stack IPv6 sockets receiving IPv4-mapped datagrams.
+            // SAFETY: `fd` is an open UDP socket owned by `sock`, and `enable` is a valid c_int.
+            let _ = unsafe {
+                libc::setsockopt(
+                    fd,
+                    libc::IPPROTO_IP,
+                    libc::IP_RECVTTL,
+                    (&raw const enable).cast::<libc::c_void>(),
+                    std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                )
+            };
+        }
         Ok(())
     }
     #[cfg(not(any(target_os = "linux", target_os = "android")))]
@@ -382,14 +403,22 @@ pub async fn recv_udp_with_peer_ttl(
                     iov_base: buf.as_mut_ptr().cast::<libc::c_void>(),
                     iov_len: buf.len(),
                 };
-                let mut cmsg_buf = [0u8; 128];
+                #[repr(C)]
+                struct AlignedCmsgBuf {
+                    _align: [libc::cmsghdr; 0],
+                    buf: [u8; 128],
+                }
+                let mut cmsg_buf = AlignedCmsgBuf {
+                    _align: [],
+                    buf: [0u8; 128],
+                };
                 let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
                 msg.msg_name = (&raw mut storage).cast::<libc::c_void>();
                 msg.msg_namelen = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
                 msg.msg_iov = &raw mut iov;
                 msg.msg_iovlen = 1 as _;
-                msg.msg_control = cmsg_buf.as_mut_ptr().cast::<libc::c_void>();
-                msg.msg_controllen = cmsg_buf.len() as _;
+                msg.msg_control = cmsg_buf.buf.as_mut_ptr().cast::<libc::c_void>();
+                msg.msg_controllen = cmsg_buf.buf.len() as _;
 
                 // SAFETY: `fd` is a valid non-blocking UDP socket and all buffers inside `msg` live for this call.
                 let rc = unsafe { libc::recvmsg(fd, &raw mut msg, 0) };
@@ -400,29 +429,58 @@ pub async fn recv_udp_with_peer_ttl(
                 let peer = sockaddr_storage_to_std(&storage, msg.msg_namelen)?;
                 let mut peer_ttl: Option<u8> = None;
 
-                // SAFETY: Iterates kernel-populated control messages strictly within `cmsg_buf`.
-                unsafe {
-                    let mut cmsg = libc::CMSG_FIRSTHDR(&raw const msg);
-                    while !cmsg.is_null() {
-                        let level = (*cmsg).cmsg_level;
-                        let ctype = (*cmsg).cmsg_type;
-                        if (level == libc::IPPROTO_IP
-                            && (ctype == libc::IP_TTL || ctype == libc::IP_RECVTTL))
-                            || (level == libc::IPPROTO_IPV6 && ctype == libc::IPV6_HOPLIMIT)
-                        {
-                            let data_ptr = libc::CMSG_DATA(cmsg);
-                            let mut ttl_val: libc::c_int = 0;
-                            std::ptr::copy_nonoverlapping(
-                                data_ptr,
-                                (&raw mut ttl_val).cast::<u8>(),
-                                std::mem::size_of::<libc::c_int>(),
-                            );
-                            if (1..=255).contains(&ttl_val) {
-                                peer_ttl = Some(ttl_val as u8);
+                // SAFETY: Iterates kernel-populated control messages strictly within aligned `cmsg_buf`.
+                if (msg.msg_flags & libc::MSG_CTRUNC) == 0 && !msg.msg_control.is_null() {
+                    let ctrl_end =
+                        (msg.msg_control as usize).saturating_add(msg.msg_controllen as usize);
+                    let hdr_sz = std::mem::size_of::<libc::cmsghdr>();
+                    let int_sz = std::mem::size_of::<libc::c_int>();
+                    unsafe {
+                        let min_int_cmsg = libc::CMSG_LEN(int_sz as _) as usize;
+                        let min_byte_cmsg = libc::CMSG_LEN(1) as usize;
+                        let mut cmsg = libc::CMSG_FIRSTHDR(&raw const msg);
+                        while !cmsg.is_null() {
+                            let cmsg_addr = cmsg as usize;
+                            if cmsg_addr.saturating_add(hdr_sz) > ctrl_end {
                                 break;
                             }
+                            let clen = (*cmsg).cmsg_len as usize;
+                            if clen < hdr_sz || cmsg_addr.saturating_add(clen) > ctrl_end {
+                                break;
+                            }
+                            let level = (*cmsg).cmsg_level;
+                            let ctype = (*cmsg).cmsg_type;
+                            if (level == libc::IPPROTO_IP
+                                && (ctype == libc::IP_TTL || ctype == libc::IP_RECVTTL))
+                                || (level == libc::IPPROTO_IPV6 && ctype == libc::IPV6_HOPLIMIT)
+                            {
+                                let data_ptr = libc::CMSG_DATA(cmsg);
+                                let data_addr = data_ptr as usize;
+                                let ttl_opt = if clen >= min_int_cmsg
+                                    && data_addr.saturating_add(int_sz) <= ctrl_end
+                                {
+                                    let mut ttl_val: libc::c_int = 0;
+                                    std::ptr::copy_nonoverlapping(
+                                        data_ptr,
+                                        (&raw mut ttl_val).cast::<u8>(),
+                                        int_sz,
+                                    );
+                                    (1..=255).contains(&ttl_val).then_some(ttl_val as u8)
+                                } else if clen >= min_byte_cmsg
+                                    && data_addr.saturating_add(1) <= ctrl_end
+                                {
+                                    let ttl_byte = *data_ptr;
+                                    (ttl_byte >= 1).then_some(ttl_byte)
+                                } else {
+                                    None
+                                };
+                                if let Some(ttl) = ttl_opt {
+                                    peer_ttl = Some(ttl);
+                                    break;
+                                }
+                            }
+                            cmsg = libc::CMSG_NXTHDR(&raw const msg, cmsg);
                         }
-                        cmsg = libc::CMSG_NXTHDR(&raw const msg, cmsg);
                     }
                 }
 
@@ -458,8 +516,14 @@ fn sockaddr_storage_to_std(
     len: libc::socklen_t,
 ) -> io::Result<SocketAddr> {
     use std::net::{Ipv4Addr, Ipv6Addr, SocketAddrV4, SocketAddrV6};
+    let len_usize = usize::try_from(len).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "negative sockaddr len in recvmsg",
+        )
+    })?;
     match i32::from(storage.ss_family) {
-        libc::AF_INET if (len as usize) >= std::mem::size_of::<libc::sockaddr_in>() => {
+        libc::AF_INET if len_usize >= std::mem::size_of::<libc::sockaddr_in>() => {
             // SAFETY: `ss_family == AF_INET` and `len` covers `sockaddr_in`.
             let sin: libc::sockaddr_in = unsafe {
                 std::ptr::read_unaligned((storage as *const libc::sockaddr_storage).cast())
@@ -468,7 +532,7 @@ fn sockaddr_storage_to_std(
             let port = u16::from_be(sin.sin_port);
             Ok(SocketAddr::V4(SocketAddrV4::new(ip, port)))
         }
-        libc::AF_INET6 if (len as usize) >= std::mem::size_of::<libc::sockaddr_in6>() => {
+        libc::AF_INET6 if len_usize >= std::mem::size_of::<libc::sockaddr_in6>() => {
             // SAFETY: `ss_family == AF_INET6` and `len` covers `sockaddr_in6`.
             let sin6: libc::sockaddr_in6 = unsafe {
                 std::ptr::read_unaligned((storage as *const libc::sockaddr_storage).cast())
@@ -503,6 +567,7 @@ mod tests {
             let _ = listener.accept().await;
         });
         let client = TcpStream::connect(addr).await.unwrap();
+        let _ = &client;
         #[cfg(any(target_os = "linux", target_os = "android"))]
         {
             let info = read_tcp_info(&client).expect("TCP_INFO must succeed on Linux/Android");
@@ -518,6 +583,7 @@ mod tests {
 
         let mut buf = [0u8; 64];
         let (n, _peer, obs) = recv_udp_with_peer_ttl(&rx, &mut buf).await.unwrap();
+        let _ = &obs;
         assert_eq!(&buf[..n], b"ttl-probe");
         #[cfg(any(target_os = "linux", target_os = "android"))]
         {

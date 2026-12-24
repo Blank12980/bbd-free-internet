@@ -62,11 +62,10 @@ class EncryptedSecretBackend(context: Context) : SecretBackend {
     private val prefs: SharedPreferences =
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
-    @Synchronized
-    private fun getOrCreateKey(): SecretKey {
+    private fun getOrCreateKey(): SecretKey = synchronized(keyLock) {
         val ks = KeyStore.getInstance(KEYSTORE_PROVIDER).apply { load(null) }
         val existing = ks.getKey(KEY_ALIAS, null) as? SecretKey
-        if (existing != null) return existing
+        if (existing != null) return@synchronized existing
 
         val keyGen = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, KEYSTORE_PROVIDER)
         val spec = KeyGenParameterSpec.Builder(
@@ -78,7 +77,7 @@ class EncryptedSecretBackend(context: Context) : SecretBackend {
             .setKeySize(256)
             .build()
         keyGen.init(spec)
-        return keyGen.generateKey()
+        keyGen.generateKey()
     }
 
     override fun readSecret(ref: String): SecretReadResult {
@@ -119,11 +118,14 @@ class EncryptedSecretBackend(context: Context) : SecretBackend {
 
     override fun putSecretChecked(ref: String, value: String): Boolean {
         return try {
-            val iv = ByteArray(IV_SIZE_BYTES)
-            SecureRandom().nextBytes(iv)
             val cipher = Cipher.getInstance(CIPHER_TRANSFORMATION)
-            cipher.init(Cipher.ENCRYPT_MODE, getOrCreateKey(), GCMParameterSpec(TAG_BITS, iv))
+            // Let AndroidKeyStore generate the randomized 12-byte GCM IV (caller-provided IV is rejected on device).
+            cipher.init(Cipher.ENCRYPT_MODE, getOrCreateKey())
             val encrypted = cipher.doFinal(value.toByteArray(Charsets.UTF_8))
+            val iv = cipher.iv
+            if (iv == null || iv.size != IV_SIZE_BYTES) {
+                return false
+            }
             val combined = ByteArray(iv.size + encrypted.size)
             System.arraycopy(iv, 0, combined, 0, iv.size)
             System.arraycopy(encrypted, 0, combined, iv.size, encrypted.size)
@@ -147,6 +149,7 @@ class EncryptedSecretBackend(context: Context) : SecretBackend {
     override fun listRefsChecked(): Result<Set<String>> = runCatching { prefs.all.keys.toSet() }
 
     private companion object {
+        val keyLock = Any()
         const val KEYSTORE_PROVIDER = "AndroidKeyStore"
         const val KEY_ALIAS = "bootfi_secrets_aes256_v1"
         const val PREFS_NAME = "bootfi_keystore_secrets_v2"

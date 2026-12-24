@@ -1006,17 +1006,16 @@ pub async fn run_signature_dpi_ir_trial(
     ts_unix_s: u64,
     is_exploration: bool,
 ) -> (TransportScorecard, bootfi_model::TelemetryEventV2) {
-    let canonical_ir = ir
-        .to_canonical_str()
-        .unwrap_or_else(|_| "v1:1000".to_string());
+    let canonical_ir = ir.to_canonical_str().ok();
     let is_direct = ir.trigger == bootfi_model::IrTrigger::DirectNoop && ir.ops.is_empty();
     let ts_bucket_s = bootfi_model::quantize_ts_bucket_s(ts_unix_s);
+    let card_label = canonical_ir.as_deref().unwrap_or("invalid_ir");
 
     let listener = match TcpListener::bind("127.0.0.1:0").await {
         Ok(l) => l,
         Err(e) => {
             let card = compute_scorecard(
-                &canonical_ir,
+                card_label,
                 DpiProfile::SignatureDpi,
                 false,
                 false,
@@ -1037,7 +1036,7 @@ pub async fn run_signature_dpi_ir_trial(
     };
     let Ok(addr) = listener.local_addr() else {
         let card = compute_scorecard(
-            &canonical_ir,
+            card_label,
             DpiProfile::SignatureDpi,
             false,
             false,
@@ -1060,11 +1059,15 @@ pub async fn run_signature_dpi_ir_trial(
     let wire_rx = Arc::new(AtomicUsize::new(0));
     let wire_rx_srv = Arc::clone(&wire_rx);
     let srv = tokio::spawn(async move {
-        let Ok((mut sock, _)) = listener.accept().await else {
+        let Ok(Ok((mut sock, _))) =
+            tokio::time::timeout(Duration::from_millis(600), listener.accept()).await
+        else {
             return;
         };
         let mut first = [0u8; 4096];
-        let Ok(n1) = sock.read(&mut first).await else {
+        let Ok(Ok(n1)) =
+            tokio::time::timeout(Duration::from_millis(600), sock.read(&mut first)).await
+        else {
             return;
         };
         if n1 == 0 {
@@ -1095,7 +1098,7 @@ pub async fn run_signature_dpi_ir_trial(
         Err(e) => {
             srv.abort();
             let card = compute_scorecard(
-                &canonical_ir,
+                card_label,
                 DpiProfile::SignatureDpi,
                 false,
                 false,
@@ -1125,6 +1128,7 @@ pub async fn run_signature_dpi_ir_trial(
         .map(|m| m.wire_bytes_written as u64)
         .unwrap_or(0);
 
+    let ir_failed = exec_res.is_err();
     let (unlocked, fail_kind) = if exec_res.is_ok() {
         let _ = client.shutdown().await;
         let mut resp = [0u8; 16];
@@ -1137,6 +1141,9 @@ pub async fn run_signature_dpi_ir_trial(
             Err(_) => (false, Some("timeout")),
         }
     } else {
+        // Close client and abort server before awaiting so invalid IR never deadlocks.
+        drop(client);
+        srv.abort();
         (false, Some("ir_invalid"))
     };
     let fail_or_ttfb_ms = send_started.elapsed().as_millis() as u32;
@@ -1151,6 +1158,18 @@ pub async fn run_signature_dpi_ir_trial(
             bootfi_model::TelemetryLabelSource::SimulatorGroundTruth,
             1.0,
         )
+    } else if ir_failed {
+        (
+            bootfi_model::TelemetryRootCauseV2::Inconclusive,
+            bootfi_model::TelemetryLabelSource::Heuristic,
+            0.0,
+        )
+    } else if fail_kind == Some("timeout") {
+        (
+            bootfi_model::TelemetryRootCauseV2::TspuSniDrop,
+            bootfi_model::TelemetryLabelSource::SimulatorGroundTruth,
+            1.0,
+        )
     } else {
         (
             bootfi_model::TelemetryRootCauseV2::TspuSniRst,
@@ -1160,7 +1179,7 @@ pub async fn run_signature_dpi_ir_trial(
     };
 
     let card = compute_scorecard(
-        &canonical_ir,
+        card_label,
         DpiProfile::SignatureDpi,
         unlocked,
         unlocked,
@@ -1168,6 +1187,8 @@ pub async fn run_signature_dpi_ir_trial(
         (started.elapsed(), ttfb),
         if unlocked {
             "signature_dpi_ir_bypassed"
+        } else if ir_failed {
+            "ir_invalid"
         } else {
             "blocked_unsplit_sni"
         },
@@ -1198,7 +1219,7 @@ pub async fn run_signature_dpi_ir_trial(
             } else {
                 "local_ir".to_owned()
             },
-            strategy_ir: Some(canonical_ir),
+            strategy_ir: canonical_ir,
             legacy_name: None,
             attempt_idx: u16::try_from(probe_seq).unwrap_or(u16::MAX),
             is_direct_baseline: is_direct,
@@ -1207,12 +1228,16 @@ pub async fn run_signature_dpi_ir_trial(
             ok: unlocked,
             status: if unlocked {
                 "ok_with_desync".to_owned()
+            } else if ir_failed {
+                "ir_invalid".to_owned()
             } else {
                 "dpi_tls_block".to_owned()
             },
             fail_kind: fail_kind.map(str::to_owned),
             fail_stage: if unlocked {
                 None
+            } else if ir_failed {
+                Some("ir_compile".to_owned())
             } else {
                 Some("after_client_hello".to_owned())
             },
@@ -1235,7 +1260,7 @@ pub async fn run_signature_dpi_ir_trial(
             root_cause,
             label_source,
             label_confidence,
-            active_layers: if unlocked {
+            active_layers: if unlocked || ir_failed {
                 Vec::new()
             } else {
                 vec!["tspu".to_owned()]
@@ -1282,27 +1307,35 @@ pub async fn run_ir_lab_episode(
             false,
         )
         .await;
-        if ev.outcome.ok {
+        if ev.outcome.ok && !ev.action.is_direct_baseline {
             any_desync_succeeded = true;
         }
         events.push(ev);
     }
 
     if direct_failed && any_desync_succeeded {
-        if let Some(first) = events.first_mut() {
-            let (rc, src, conf) = bootfi_model::classify_root_cause_v2(
-                false,
-                true,
-                true,
-                bootfi_model::TelemetryDiffOutcome::None,
-                first.metrics.rst_latency_ratio,
-                first.outcome.fail_kind.as_deref(),
-                first.metrics.bytes_recv,
-                false,
-            );
-            first.diag.root_cause = rc;
-            first.diag.label_source = src;
-            first.diag.label_confidence = conf;
+        let base_ratio = events.first().and_then(|e| e.metrics.rst_latency_ratio);
+        let base_fail_kind = events
+            .first()
+            .and_then(|e| e.outcome.fail_kind.as_deref())
+            .map(str::to_owned);
+        let base_bytes = events.first().and_then(|e| e.metrics.bytes_recv);
+        let (rc, src, conf) = bootfi_model::classify_root_cause_v2(
+            false,
+            true,
+            true,
+            bootfi_model::TelemetryDiffOutcome::None,
+            base_ratio,
+            base_fail_kind.as_deref(),
+            base_bytes,
+            false,
+        );
+        for ev in &mut events {
+            if ev.action.is_direct_baseline || ev.outcome.ok {
+                ev.diag.root_cause = rc;
+                ev.diag.label_source = src;
+                ev.diag.label_confidence = conf;
+            }
         }
     }
 
@@ -1358,8 +1391,42 @@ mod ir_lab_tests {
         assert_eq!(events[0].ts_bucket_s % 900, 0);
 
         let jsonl = export_telemetry_v2_jsonl(&events);
+        assert!(jsonl.contains("ep_lab_001"));
         assert_eq!(jsonl.lines().count(), 3);
         assert!(jsonl.contains("v1:1123110200100100130001"));
         assert!(!jsonl.contains("blocked-cdn.example"));
+    }
+
+    #[tokio::test]
+    async fn invalid_tier_b_ir_returns_inconclusive_without_deadlock() {
+        let bad_ir = StrategyIr {
+            version: 1,
+            trigger: bootfi_model::IrTrigger::TlsClientHello,
+            flags: bootfi_model::IrFlags::default(),
+            trigger_arg: None,
+            ops: vec![bootfi_model::IrOp::new(
+                bootfi_model::IrOpcode::RawBadSum,
+                1,
+                0,
+            )],
+        };
+        let (_card, ev) = tokio::time::timeout(
+            Duration::from_secs(2),
+            run_signature_dpi_ir_trial(
+                "blocked-cdn.example",
+                &bad_ir,
+                &bootfi_transport::IrExecutionContext::default(),
+                "ep_bad_ir",
+                0,
+                1_766_400_456,
+                false,
+            ),
+        )
+        .await
+        .expect("run_signature_dpi_ir_trial must not deadlock on invalid IR");
+        assert!(!ev.outcome.ok);
+        assert_eq!(ev.outcome.fail_kind.as_deref(), Some("ir_invalid"));
+        assert_eq!(ev.outcome.fail_stage.as_deref(), Some("ir_compile"));
+        assert_eq!(ev.diag.root_cause, TelemetryRootCauseV2::Inconclusive);
     }
 }

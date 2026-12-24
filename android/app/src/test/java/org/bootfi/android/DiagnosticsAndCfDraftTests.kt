@@ -7,6 +7,8 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 import org.bootfi.android.data.BootfiJson
 import org.bootfi.android.data.CfProxyDomainUpdater
 import org.bootfi.android.data.DiagnosticExportCoordinator
@@ -331,5 +333,56 @@ class DiagnosticsAndCfDraftTests {
         assertTrue(CfProxyDomainUpdater.isAllowedUpstreamUrl(CfProxyDomainUpdater.UPSTREAM_URL))
         assertFalse(CfProxyDomainUpdater.isAllowedUpstreamUrl("http://raw.githubusercontent.com/x"))
         assertFalse(CfProxyDomainUpdater.isAllowedUpstreamUrl("https://evil.example.com/list.txt"))
+    }
+
+    @Test
+    fun iter2_diagnosticReport_doesNotDoubleReverseServiceRecentEvents() {
+        val svc = ServiceSnapshot(
+            runState = VpnRunState.RUNNING,
+            sessionId = 7L,
+            recentEvents = listOf(
+                EngineEventDto(
+                    timestampMs = 1_700_000_008_000L,
+                    kind = buildJsonObject {
+                        put("event", "route_selected")
+                        put("reason", "newest_event")
+                    },
+                ),
+                EngineEventDto(
+                    timestampMs = 1_700_000_002_000L,
+                    kind = buildJsonObject {
+                        put("event", "state_change")
+                        put("reason", "older_event")
+                    },
+                ),
+            ),
+        )
+        val nativeJson = BootfiJson.encodeToString(
+            DiagnosticSnapshotDto(
+                sessionId = 7L,
+                active = true,
+                recentEvents = emptyList(),
+            ),
+        )
+        val art = DiagnosticReportBuilder.build(
+            requestId = 99L,
+            level = DiagnosticReportLevel.STANDARD,
+            appVersion = "1.6.0",
+            serviceSnapshot = svc,
+            rawNativeJson = nativeJson,
+            profile = ProfileConfig(),
+            strategyControlMode = StrategyControlMode.AUTONOMOUS,
+            applyPhase = ApplyPhase.OBSERVING.name,
+            desiredRevision = 1L,
+            appliedRevision = 1L,
+            confirmedRevision = 1L,
+            contextFingerprint = "fp_order",
+            generatedAtMs = 1_700_000_010_000L,
+        ).getOrThrow()
+
+        val newestIdx = art.contentJson.indexOf("newest_event")
+        val olderIdx = art.contentJson.indexOf("older_event")
+        assertTrue("Expected both events in report", newestIdx >= 0 && olderIdx >= 0)
+        assertTrue("Service recentEvents must stay newest-first without double-reversal", newestIdx < olderIdx)
     }
 }

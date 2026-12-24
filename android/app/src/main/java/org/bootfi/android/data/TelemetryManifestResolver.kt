@@ -101,9 +101,18 @@ object TelemetryManifestUrlValidator {
         val uri = runCatching { URI(trimmed) }.getOrNull() ?: return null
         if (!uri.scheme.equals("https", ignoreCase = true)) return null
         if (uri.userInfo != null) return null
+        if (uri.port == 0) return null
         val host = uri.host?.lowercase()?.trimEnd('.') ?: return null
-        if (host.isEmpty() || host == "localhost" || host.endsWith(".local") || ':' in host) return null
+        if (host.isEmpty() ||
+            '.' !in host ||
+            host == "localhost" ||
+            host.endsWith(".localhost") ||
+            host.endsWith(".local") ||
+            host.endsWith(".internal") ||
+            ':' in host
+        ) return null
         if (ipv4Regex.matches(host)) return null
+        if (host.split('.').all { lbl -> lbl.startsWith("0x") || lbl.all(Char::isDigit) }) return null
         return trimmed
     }
 }

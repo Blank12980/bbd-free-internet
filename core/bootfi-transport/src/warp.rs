@@ -180,7 +180,17 @@ pub async fn register_warp_account(
         )
     };
     let addr = match api_addr_override {
-        Some(a) => a,
+        Some(a) => {
+            if bootfi_model::is_private_or_lan_ip(a.ip())
+                && !crate::wss_relay::allow_test_loopback(a.ip())
+            {
+                return Err(TransportError::InvalidConfig(format!(
+                    "WARP api_addr_override IP {} is private/LAN and blocked",
+                    a.ip()
+                )));
+            }
+            a
+        }
         None => crate::wss_relay::resolve_public_host_protected(
             WARP_API_HOST,
             443,

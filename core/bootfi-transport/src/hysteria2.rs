@@ -134,11 +134,10 @@ impl fmt::Debug for SalamanderUdpSocket {
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
-fn disable_udp_gro(sock: &std::net::UdpSocket) {
-    use std::os::unix::io::AsRawFd;
+fn disable_udp_gro_fd(fd: std::os::unix::io::RawFd) {
     const UDP_GRO: libc::c_int = 104;
     let zero: libc::c_int = 0;
-    let fd = sock.as_raw_fd();
+    // SAFETY: `fd` is an active UDP socket descriptor kept open by `inner`.
     unsafe {
         let _ = libc::setsockopt(
             fd,
@@ -158,9 +157,16 @@ impl SalamanderUdpSocket {
         salamander_key: Option<Vec<u8>>,
     ) -> io::Result<Arc<Self>> {
         #[cfg(any(target_os = "linux", target_os = "android"))]
-        disable_udp_gro(&std_udp);
+        let raw_fd = {
+            use std::os::unix::io::AsRawFd;
+            std_udp.as_raw_fd()
+        };
         let rt = quinn::TokioRuntime;
         let inner = rt.wrap_udp_socket(std_udp)?;
+        // Disable UDP_GRO *after* quinn-udp initializes the socket, because
+        // `UdpSocketState::new` unconditionally re-enables UDP_GRO = 1 on Linux/Android.
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        disable_udp_gro_fd(raw_fd);
         Ok(Arc::new(Self {
             inner,
             canonical_peer,
@@ -559,12 +565,12 @@ impl FragReassembler {
             self.inflight.remove(&pkt_id);
             return None;
         }
-        if entry.1.saturating_add(payload.len()) > 65_536 {
-            self.inflight.remove(&pkt_id);
-            return None;
-        }
         let idx = usize::from(frag_id);
         if entry.3[idx].is_none() {
+            if entry.1.saturating_add(payload.len()) > 65_536 {
+                self.inflight.remove(&pkt_id);
+                return None;
+            }
             entry.1 = entry.1.saturating_add(payload.len());
             entry.3[idx] = Some(payload.to_vec());
         }
@@ -846,6 +852,7 @@ pub async fn connect_hysteria2_tcp(
         .map_err(|e| TransportError::Protocol(format!("Hysteria2 TCP req write failed: {e}")))?;
 
     // Read response: status(1B) || varint(msg_len) || msg || varint(pad_len) || pad.
+    let deadline = Instant::now() + timeout;
     let mut raw = BytesMut::with_capacity(64);
     let pending_read = loop {
         if raw.len() >= 2 {
@@ -886,8 +893,14 @@ pub async fn connect_hysteria2_tcp(
                 "Hysteria2 TCP response header too large".to_string(),
             ));
         }
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            return Err(TransportError::Timeout(
+                "Hysteria2 TCP resp timed out".to_string(),
+            ));
+        }
         let mut tmp = [0u8; 256];
-        let n = tokio::time::timeout(timeout, recv.read(&mut tmp))
+        let n = tokio::time::timeout(rem, recv.read(&mut tmp))
             .await
             .map_err(|_| TransportError::Timeout("Hysteria2 TCP resp timed out".to_string()))?
             .map_err(|e| TransportError::Protocol(format!("Hysteria2 TCP resp failed: {e}")))?

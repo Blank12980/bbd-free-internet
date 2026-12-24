@@ -147,7 +147,7 @@ fun OnboardingScreen(
                 TextButton(
                     onClick = {
                         if (state.calibration.inProgress) onCancelAutoTune()
-                        if (step == 2) {
+                        if (step >= 1) {
                             onCompleteDraft(buildDraftProfile(), buildDraftConsents(), false)
                         } else {
                             onSkip()
@@ -233,7 +233,10 @@ fun OnboardingScreen(
                         Checkbox(
                             checked = basePackEnabled,
                             onCheckedChange = { basePackEnabled = it },
-                            colors = CheckboxDefaults.colors(checkedColor = colors.accentFg),
+                            colors = CheckboxDefaults.colors(
+                                checkedColor = colors.accent,
+                                checkmarkColor = colors.onAccent,
+                            ),
                         )
                         Spacer(Modifier.width(8.dp))
                         Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
@@ -335,12 +338,12 @@ fun OnboardingScreen(
                             )
                             Spacer(Modifier.width(8.dp))
                             InlineStatusTag(
-                                text = if (BuildConfig.BUILD_CHANNEL == "research") {
-                                    stringResource(R.string.v2_research_badge)
-                                } else if (allowTelemetry) {
-                                    stringResource(R.string.onb_telemetry_badge_on)
-                                } else {
+                                text = if (!allowTelemetry) {
                                     stringResource(R.string.onb_telemetry_badge_off)
+                                } else if (BuildConfig.BUILD_CHANNEL == "research") {
+                                    stringResource(R.string.v2_research_badge)
+                                } else {
+                                    stringResource(R.string.onb_telemetry_badge_on)
                                 },
                                 tone = if (allowTelemetry) SemanticTone.PROTECTED else SemanticTone.NEUTRAL,
                                 showDot = true,

@@ -655,8 +655,30 @@ impl AsyncWrite for XdriveTunnelStream {
                         continue;
                     }
                     Poll::Ready(Err(_)) => {
+                        self.pending_flush = None;
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::BrokenPipe,
+                            "XDRIVE uplink closed",
+                        )));
+                    }
+                }
+            }
+            if let Some(fut) = self.pending_reserve.as_mut() {
+                match fut.as_mut().poll(cx) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(Ok(permit)) => {
                         self.pending_reserve = None;
-                        return Poll::Ready(Ok(()));
+                        let (dtx, drx) = oneshot::channel();
+                        permit.send(UplinkMsg::Flush(dtx));
+                        self.pending_flush = Some(drx);
+                        continue;
+                    }
+                    Poll::Ready(Err(_)) => {
+                        self.pending_reserve = None;
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::BrokenPipe,
+                            "XDRIVE uplink closed",
+                        )));
                     }
                 }
             }
@@ -665,7 +687,12 @@ impl AsyncWrite for XdriveTunnelStream {
                 Ok(()) => {
                     self.pending_flush = Some(done_rx);
                 }
-                Err(mpsc::error::TrySendError::Closed(_)) => return Poll::Ready(Ok(())),
+                Err(mpsc::error::TrySendError::Closed(_)) => {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "XDRIVE uplink closed",
+                    )));
+                }
                 Err(mpsc::error::TrySendError::Full(_)) => {
                     let tx = self.tx.clone();
                     self.pending_reserve = Some(Box::pin(async move { tx.reserve_owned().await }));
@@ -685,7 +712,10 @@ impl AsyncWrite for XdriveTunnelStream {
                     }
                     Poll::Ready(Err(_)) => {
                         self.pending_close = None;
-                        return Poll::Ready(Ok(()));
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::BrokenPipe,
+                            "XDRIVE uplink closed",
+                        )));
                     }
                 }
             }
@@ -701,7 +731,10 @@ impl AsyncWrite for XdriveTunnelStream {
                     }
                     Poll::Ready(Err(_)) => {
                         self.pending_reserve = None;
-                        return Poll::Ready(Ok(()));
+                        return Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::BrokenPipe,
+                            "XDRIVE uplink closed",
+                        )));
                     }
                 }
             }
@@ -710,7 +743,12 @@ impl AsyncWrite for XdriveTunnelStream {
                 Ok(()) => {
                     self.pending_close = Some(done_rx);
                 }
-                Err(mpsc::error::TrySendError::Closed(_)) => return Poll::Ready(Ok(())),
+                Err(mpsc::error::TrySendError::Closed(_)) => {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "XDRIVE uplink closed",
+                    )));
+                }
                 Err(mpsc::error::TrySendError::Full(_)) => {
                     let tx = self.tx.clone();
                     self.pending_reserve = Some(Box::pin(async move { tx.reserve_owned().await }));
@@ -730,12 +768,18 @@ fn transport_to_io(err: TransportError) -> io::Error {
     io::Error::new(kind, err.to_string())
 }
 
-fn format_auth_header(auth_token: Option<&str>) -> String {
-    auth_token
-        .map(str::trim)
-        .filter(|t| !t.is_empty())
-        .map(|t| format!("Authorization: Bearer {t}\r\n"))
-        .unwrap_or_default()
+fn format_auth_header(auth_token: Option<&str>) -> Result<String, TransportError> {
+    match auth_token.map(str::trim).filter(|t| !t.is_empty()) {
+        Some(t) => {
+            if t.bytes().any(|b| b < 0x20 || b == 0x7f) {
+                return Err(TransportError::InvalidConfig(
+                    "XDRIVE auth token contains control characters".to_string(),
+                ));
+            }
+            Ok(format!("Authorization: Bearer {t}\r\n"))
+        }
+        None => Ok(String::new()),
+    }
 }
 
 fn unix_secs_to_amz_date(secs: u64) -> String {
@@ -883,7 +927,9 @@ async fn xdrive_http_request(
                 return Err(e);
             }
         };
-        if resp_head.connection_close {
+        if resp_head.connection_close
+            || (!resp_head.chunked && resp_head.content_length.is_none() && resp_head.status != 204)
+        {
             *conn_cache = None;
         }
         return Ok((resp_head.status, resp_body));
@@ -921,6 +967,14 @@ pub async fn connect_xdrive_relay_with_secrets(
             .filter(|s| !s.is_empty())
             .ok_or_else(|| TransportError::InvalidConfig("XDRIVE S3 missing region".into()))?
             .to_string();
+        if region
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || b < 0x20 || b == 0x7f)
+        {
+            return Err(TransportError::InvalidConfig(
+                "XDRIVE S3 region contains whitespace or control characters".into(),
+            ));
+        }
         let access_key_id = cfg
             .s3_access_key_id
             .as_deref()
@@ -928,6 +982,14 @@ pub async fn connect_xdrive_relay_with_secrets(
             .filter(|s| !s.is_empty())
             .ok_or_else(|| TransportError::InvalidConfig("XDRIVE S3 missing access_key_id".into()))?
             .to_string();
+        if access_key_id
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || b < 0x20 || b == 0x7f)
+        {
+            return Err(TransportError::InvalidConfig(
+                "XDRIVE S3 access_key_id contains whitespace or control characters".into(),
+            ));
+        }
         let secret_key = s3_secret_key
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -999,7 +1061,7 @@ pub async fn connect_xdrive_relay_with_secrets(
     // Perform initial TLS/TCP dial up front so Layer 1/2 metadata and reachability errors surface immediately.
     let (initial_stream, meta) = dial.dial(&probe_get_parsed).await?;
     let target_hdr = format!("{}:{target_port}", encode_query_component(target_host));
-    let auth_hdr = format_auth_header(auth_token);
+    let auth_hdr = format_auth_header(auth_token)?;
 
     let (rx_tx, rx) = mpsc::channel(STREAM_CHANNEL_CAPACITY);
     let dl_dial = dial.clone();
@@ -1201,15 +1263,15 @@ pub async fn connect_xdrive_relay_with_secrets(
                     }
                 }
                 UplinkMsg::Flush(reply) => {
-                    let res = match last_err.take() {
-                        Some(e) => Err(e),
+                    let res = match &last_err {
+                        Some(e) => Err(io::Error::new(e.kind(), e.to_string())),
                         None => Ok(()),
                     };
                     let _ = reply.send(res);
                 }
                 UplinkMsg::Close(reply) => {
-                    let res = if let Some(e) = last_err.take() {
-                        Err(e)
+                    let res = if let Some(e) = &last_err {
+                        Err(io::Error::new(e.kind(), e.to_string()))
                     } else {
                         let slot = (seq - 1) % slot_count;
                         match expand_xdrive_url_template_with_sid(&put_tmpl, "up", slot, seq, &sid)
@@ -1378,6 +1440,14 @@ pub async fn probe_xdrive_relay_with_secrets(
             .filter(|s| !s.is_empty())
             .ok_or_else(|| TransportError::InvalidConfig("XDRIVE S3 missing region".into()))?
             .to_string();
+        if region
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || b < 0x20 || b == 0x7f)
+        {
+            return Err(TransportError::InvalidConfig(
+                "XDRIVE S3 region contains whitespace or control characters".into(),
+            ));
+        }
         let access_key_id = cfg
             .s3_access_key_id
             .as_deref()
@@ -1385,6 +1455,14 @@ pub async fn probe_xdrive_relay_with_secrets(
             .filter(|s| !s.is_empty())
             .ok_or_else(|| TransportError::InvalidConfig("XDRIVE S3 missing access_key_id".into()))?
             .to_string();
+        if access_key_id
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || b < 0x20 || b == 0x7f)
+        {
+            return Err(TransportError::InvalidConfig(
+                "XDRIVE S3 access_key_id contains whitespace or control characters".into(),
+            ));
+        }
         let secret_key = s3_secret_key
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -1426,7 +1504,7 @@ pub async fn probe_xdrive_relay_with_secrets(
         &req_target,
         &sid,
         "example.com:443",
-        &format_auth_header(auth_token),
+        &format_auth_header(auth_token)?,
         s3_ctx.as_ref(),
         &[],
         4096,

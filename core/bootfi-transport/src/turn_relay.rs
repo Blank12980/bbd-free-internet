@@ -186,7 +186,7 @@ pub fn build_stun_message(
     msg.extend_from_slice(&body);
 
     if let Some(key_bytes) = integrity_key {
-        let len_with_mi = (body.len() + 24) as u16;
+        let len_with_mi = u16::try_from(body.len() + 24).unwrap_or(u16::MAX);
         msg[2..4].copy_from_slice(&len_with_mi.to_be_bytes());
         let key = hmac::Key::new(hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY, key_bytes);
         let tag = hmac::sign(&key, &msg);
@@ -237,14 +237,22 @@ pub fn parse_stun_message(raw: &[u8]) -> Option<StunMessage> {
         let pad = (4 - (alen % 4)) % 4;
         pos += alen + pad;
         match atype {
+            ATTR_MESSAGE_INTEGRITY => {
+                // RFC 5389/8489: ignore attributes appearing after MESSAGE-INTEGRITY.
+                break;
+            }
             ATTR_ERROR_CODE if val.len() >= 4 => {
                 error_code = Some(u16::from(val[2] & 0x07) * 100 + u16::from(val[3]));
             }
             ATTR_REALM => {
-                realm = Some(String::from_utf8_lossy(val).into_owned());
+                if val.len() <= 763 {
+                    realm = Some(String::from_utf8_lossy(val).into_owned());
+                }
             }
             ATTR_NONCE => {
-                nonce = Some(String::from_utf8_lossy(val).into_owned());
+                if val.len() <= 763 {
+                    nonce = Some(String::from_utf8_lossy(val).into_owned());
+                }
             }
             ATTR_XOR_RELAYED_ADDRESS => {
                 relayed_addr = decode_xor_addr(val, &tx_id);
@@ -292,11 +300,24 @@ fn random_tx_id() -> [u8; 12] {
 
 enum TurnTransportIo {
     Udp(UdpSocket),
-    Stream(tokio::sync::Mutex<crate::wss_relay::BoxedAsyncStream>),
+    Stream {
+        reader: tokio::sync::Mutex<tokio::io::ReadHalf<crate::wss_relay::BoxedAsyncStream>>,
+        writer: tokio::sync::Mutex<tokio::io::WriteHalf<crate::wss_relay::BoxedAsyncStream>>,
+    },
+}
+
+impl TurnTransportIo {
+    fn from_stream(stream: crate::wss_relay::BoxedAsyncStream) -> Self {
+        let (r, w) = tokio::io::split(stream);
+        Self::Stream {
+            reader: tokio::sync::Mutex::new(r),
+            writer: tokio::sync::Mutex::new(w),
+        }
+    }
 }
 
 async fn write_turn_stream_frame(
-    stream: &mut crate::wss_relay::BoxedAsyncStream,
+    stream: &mut tokio::io::WriteHalf<crate::wss_relay::BoxedAsyncStream>,
     raw: &[u8],
     timeout: Duration,
 ) -> Result<(), TransportError> {
@@ -319,7 +340,7 @@ async fn write_turn_stream_frame(
 }
 
 async fn read_turn_stream_frame(
-    stream: &mut crate::wss_relay::BoxedAsyncStream,
+    stream: &mut tokio::io::ReadHalf<crate::wss_relay::BoxedAsyncStream>,
     timeout: Duration,
 ) -> Result<Vec<u8>, TransportError> {
     tokio::time::timeout(timeout, async {
@@ -363,8 +384,8 @@ impl TurnTransportIo {
                 sock.send(raw).await?;
                 Ok(())
             }
-            Self::Stream(stream) => {
-                let mut guard = stream.lock().await;
+            Self::Stream { writer, .. } => {
+                let mut guard = writer.lock().await;
                 write_turn_stream_frame(&mut guard, raw, timeout).await
             }
         }
@@ -380,8 +401,8 @@ impl TurnTransportIo {
                 buf.truncate(n);
                 Ok(buf)
             }
-            Self::Stream(stream) => {
-                let mut guard = stream.lock().await;
+            Self::Stream { reader, .. } => {
+                let mut guard = reader.lock().await;
                 read_turn_stream_frame(&mut guard, timeout).await
             }
         }
@@ -401,20 +422,42 @@ pub struct TurnUdpAllocation {
 
 impl TurnUdpAllocation {
     pub async fn send_channel(&self, payload: &[u8]) -> Result<(), TransportError> {
+        let max_len = match &self.io {
+            TurnTransportIo::Udp(_) => 65_503,
+            TurnTransportIo::Stream { .. } => 65_535,
+        };
+        if payload.len() > max_len {
+            return Err(TransportError::MtuExceeded {
+                size: payload.len(),
+                mtu: max_len as u16,
+            });
+        }
         let frame = encode_channel_data(self.channel, payload);
         self.io.send_frame(&frame, Duration::from_secs(10)).await
     }
 
     pub async fn recv_channel(&self, timeout: Duration) -> Result<Vec<u8>, TransportError> {
-        let buf = self.io.recv_frame(timeout).await?;
-        let (ch, payload) = decode_channel_data(&buf)
-            .ok_or_else(|| TransportError::Protocol("TURN unexpected non-ChannelData".into()))?;
-        if ch != self.channel {
-            return Err(TransportError::Protocol(format!(
-                "TURN unexpected channel 0x{ch:04x}"
-            )));
+        let deadline = Instant::now() + timeout;
+        loop {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return Err(TransportError::Timeout(
+                    "TURN recv_channel timed out".into(),
+                ));
+            }
+            let buf = self.io.recv_frame(rem).await?;
+            // Skip interleaved STUN indications/responses (top 2 bits == 00).
+            if buf.first().is_some_and(|b| (b & 0xc0) == 0) {
+                continue;
+            }
+            let (ch, payload) = decode_channel_data(&buf).ok_or_else(|| {
+                TransportError::Protocol("TURN unexpected non-ChannelData".into())
+            })?;
+            if ch != self.channel {
+                continue;
+            }
+            return Ok(payload.to_vec());
         }
-        Ok(payload.to_vec())
     }
 
     pub async fn refresh(
@@ -423,18 +466,31 @@ impl TurnUdpAllocation {
         timeout: Duration,
     ) -> Result<(), TransportError> {
         let tx = random_tx_id();
-        let attrs = vec![
-            (ATTR_LIFETIME, lifetime_secs.to_be_bytes().to_vec()),
-            (ATTR_USERNAME, self.username.as_bytes().to_vec()),
-            (ATTR_REALM, self.realm.as_bytes().to_vec()),
-            (ATTR_NONCE, self.nonce.as_bytes().to_vec()),
-        ];
-        let msg = build_stun_message(MSG_REFRESH_REQ, &tx, &attrs, Some(&self.key));
+        let mut attrs = vec![(ATTR_LIFETIME, lifetime_secs.to_be_bytes().to_vec())];
+        let check_key = if !self.realm.is_empty() {
+            attrs.push((ATTR_USERNAME, self.username.as_bytes().to_vec()));
+            attrs.push((ATTR_REALM, self.realm.as_bytes().to_vec()));
+            attrs.push((ATTR_NONCE, self.nonce.as_bytes().to_vec()));
+            Some(&self.key)
+        } else {
+            None
+        };
+        let msg = build_stun_message(MSG_REFRESH_REQ, &tx, &attrs, check_key);
+        let deadline = Instant::now() + timeout;
         self.io.send_frame(&msg, timeout).await?;
-        let buf = self.io.recv_frame(timeout).await?;
-        let check_key = (!self.realm.is_empty()).then_some(&self.key);
-        let _ = verify_stun_reply(&buf, &tx, 0x0104, check_key)?;
-        Ok(())
+        loop {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return Err(TransportError::Timeout("TURN refresh timed out".into()));
+            }
+            let buf = self.io.recv_frame(rem).await?;
+            // Skip interleaved ChannelData frames (top 2 bits == 01) while awaiting Refresh reply.
+            if buf.first().is_some_and(|b| (b & 0xc0) == 0x40) {
+                continue;
+            }
+            let _ = verify_stun_reply(&buf, &tx, 0x0104, check_key)?;
+            return Ok(());
+        }
     }
 }
 
@@ -556,7 +612,7 @@ pub async fn allocate_turn_with_tls(
         }
         TurnTransport::Tcp => {
             let tcp = connect_tcp_protected(server, timeout, protector, true).await?;
-            TurnTransportIo::Stream(tokio::sync::Mutex::new(Box::new(tcp)))
+            TurnTransportIo::from_stream(Box::new(tcp))
         }
         TurnTransport::Tls => {
             let tcp = connect_tcp_protected(server, timeout, protector, true).await?;
@@ -566,7 +622,7 @@ pub async fn allocate_turn_with_tls(
                 cfg.sni.trim()
             };
             let tls = connect_tls_stream(tcp, sni, tls_profile, timeout).await?;
-            TurnTransportIo::Stream(tokio::sync::Mutex::new(Box::new(tls)))
+            TurnTransportIo::from_stream(Box::new(tls))
         }
     };
 
@@ -626,12 +682,12 @@ pub async fn allocate_turn_with_tls(
 
     // Step 2: CreatePermission.
     let tx_p = random_tx_id();
-    let perm_attrs = vec![
-        (ATTR_XOR_PEER_ADDRESS, encode_xor_addr(peer_addr, &tx_p)),
-        (ATTR_USERNAME, cfg.username.as_bytes().to_vec()),
-        (ATTR_REALM, realm.as_bytes().to_vec()),
-        (ATTR_NONCE, nonce.as_bytes().to_vec()),
-    ];
+    let mut perm_attrs = vec![(ATTR_XOR_PEER_ADDRESS, encode_xor_addr(peer_addr, &tx_p))];
+    if check_key.is_some() {
+        perm_attrs.push((ATTR_USERNAME, cfg.username.as_bytes().to_vec()));
+        perm_attrs.push((ATTR_REALM, realm.as_bytes().to_vec()));
+        perm_attrs.push((ATTR_NONCE, nonce.as_bytes().to_vec()));
+    }
     let perm_msg = build_stun_message(MSG_CREATE_PERM_REQ, &tx_p, &perm_attrs, check_key);
     io.send_frame(&perm_msg, timeout).await?;
     let bp = io.recv_frame(timeout).await?;
@@ -645,13 +701,15 @@ pub async fn allocate_turn_with_tls(
         0,
         0,
     ];
-    let cb_attrs = vec![
+    let mut cb_attrs = vec![
         (ATTR_CHANNEL_NUMBER, ch_val.to_vec()),
         (ATTR_XOR_PEER_ADDRESS, encode_xor_addr(peer_addr, &tx_c)),
-        (ATTR_USERNAME, cfg.username.as_bytes().to_vec()),
-        (ATTR_REALM, realm.as_bytes().to_vec()),
-        (ATTR_NONCE, nonce.as_bytes().to_vec()),
     ];
+    if check_key.is_some() {
+        cb_attrs.push((ATTR_USERNAME, cfg.username.as_bytes().to_vec()));
+        cb_attrs.push((ATTR_REALM, realm.as_bytes().to_vec()));
+        cb_attrs.push((ATTR_NONCE, nonce.as_bytes().to_vec()));
+    }
     let cb_msg = build_stun_message(MSG_CHANNEL_BIND_REQ, &tx_c, &cb_attrs, check_key);
     io.send_frame(&cb_msg, timeout).await?;
     let bc = io.recv_frame(timeout).await?;
@@ -692,7 +750,7 @@ pub async fn probe_turn_relay(
         }
         TurnTransport::Tcp => {
             let tcp = connect_tcp_protected(server, timeout, protector, true).await?;
-            TurnTransportIo::Stream(tokio::sync::Mutex::new(Box::new(tcp)))
+            TurnTransportIo::from_stream(Box::new(tcp))
         }
         TurnTransport::Tls => {
             let tcp = connect_tcp_protected(server, timeout, protector, true).await?;
@@ -702,7 +760,7 @@ pub async fn probe_turn_relay(
                 cfg.sni.trim()
             };
             let tls = connect_tls_stream(tcp, sni, tls_profile, timeout).await?;
-            TurnTransportIo::Stream(tokio::sync::Mutex::new(Box::new(tls)))
+            TurnTransportIo::from_stream(Box::new(tls))
         }
     };
     let tx = random_tx_id();
@@ -887,5 +945,27 @@ mod tests {
             verify_stun_reply(&msg, &tx, MSG_ALLOCATE_OK, Some(&key)),
             Err(TransportError::Auth(_))
         ));
+    }
+
+    #[test]
+    fn iter2_parse_stun_message_stops_at_message_integrity() {
+        let key = md5_turn_long_term_key("u", "r", "p");
+        let tx = [9u8; 12];
+        let mut msg = build_stun_message(MSG_ALLOCATE_OK, &tx, &[], Some(&key));
+        // Append a spoofed XOR-RELAYED-ADDRESS attribute AFTER MESSAGE-INTEGRITY.
+        let mut spoof = [0u8; 8];
+        spoof[1] = 0x01; // IPv4
+        let port = 12345u16 ^ (STUN_MAGIC_COOKIE >> 16) as u16;
+        spoof[2..4].copy_from_slice(&port.to_be_bytes());
+        let ip = u32::from_be_bytes([203, 0, 113, 99]) ^ STUN_MAGIC_COOKIE;
+        spoof[4..8].copy_from_slice(&ip.to_be_bytes());
+        push_attr(&mut msg, ATTR_XOR_RELAYED_ADDRESS, &spoof);
+        let body_len = (msg.len() - 20) as u16;
+        msg[2..4].copy_from_slice(&body_len.to_be_bytes());
+
+        let Some(parsed) = parse_stun_message(&msg) else {
+            panic!("parse_stun_message returned None");
+        };
+        assert!(parsed.relayed_addr.is_none());
     }
 }

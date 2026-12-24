@@ -127,32 +127,57 @@ object PolicyStrictnessGuard {
         val candProfilesById = candidate.domainProfiles.associateBy { it.id }
         for (baseProf in baseline.domainProfiles) {
             if (!baseProf.enabled) continue
-            val candProf = candProfilesById[baseProf.id] ?: continue
-            if (!candProf.enabled) continue
+            val baseBlockRules = baseProf.rules.filter { it.enabled && it.action is DomainRouteAction.Block }
+            val candProf = candProfilesById[baseProf.id]
+            if (candProf == null || !candProf.enabled) {
+                if (baseBlockRules.isNotEmpty()) {
+                    out += ProfileDifferenceItem(
+                        section = "domain_profiles",
+                        fieldKey = "domain_profile.${baseProf.id}",
+                        currentValue = "Enabled (${baseBlockRules.size} block rules)",
+                        candidateValue = if (candProf == null) "Deleted" else "Disabled",
+                        affectsPrivacy = true,
+                    )
+                }
+                continue
+            }
             val candRulesById = candProf.rules.associateBy { it.id }
-            for (baseDr in baseProf.rules) {
-                if (baseDr.enabled && baseDr.action is DomainRouteAction.Block) {
-                    val candDr = candRulesById[baseDr.id]
-                    if (candDr != null && (!candDr.enabled || candDr.action !is DomainRouteAction.Block)) {
-                        out += ProfileDifferenceItem(
-                            section = "domain_profiles",
-                            fieldKey = "domain.${baseDr.id}",
-                            currentValue = "Block",
-                            candidateValue = if (!candDr.enabled) "Disabled" else describeDomainAction(candDr.action),
-                            affectsPrivacy = true,
-                        )
-                    }
+            for (baseDr in baseBlockRules) {
+                val candDr = candRulesById[baseDr.id]
+                val narrowed = candDr != null && (
+                    !baseDr.domains.all { d -> candDr.domains.contains(d) } ||
+                        !baseDr.cidrs.all { c -> candDr.cidrs.contains(c) }
+                    )
+                if (candDr == null || !candDr.enabled || candDr.action !is DomainRouteAction.Block || narrowed) {
+                    out += ProfileDifferenceItem(
+                        section = "domain_profiles",
+                        fieldKey = "domain.${baseDr.id}",
+                        currentValue = "Block",
+                        candidateValue = when {
+                            candDr == null -> "Deleted"
+                            !candDr.enabled -> "Disabled"
+                            candDr.action !is DomainRouteAction.Block -> describeDomainAction(candDr.action)
+                            else -> "Narrowed"
+                        },
+                        affectsPrivacy = true,
+                    )
                 }
             }
         }
 
         val baseNodesById = baseline.nodes.associateBy { it.id }
         for (candNode in candidate.nodes) {
-            val baseNode = baseNodesById[candNode.id] ?: continue
-            val basePlain = when (val k = baseNode.kind) {
-                is NodeKind.Socks5 -> k.allowInsecurePlaintextAuth
-                is NodeKind.HttpProxy -> k.allowInsecurePlaintextAuth
-                else -> false
+            if (!candNode.enabled) continue
+            val baseNode = baseNodesById[candNode.id]
+            val baseEnabled = baseNode?.enabled == true
+            val basePlain = if (!baseEnabled) {
+                false
+            } else {
+                when (val k = baseNode?.kind) {
+                    is NodeKind.Socks5 -> k.allowInsecurePlaintextAuth
+                    is NodeKind.HttpProxy -> k.allowInsecurePlaintextAuth
+                    else -> false
+                }
             }
             val candPlain = when (val k = candNode.kind) {
                 is NodeKind.Socks5 -> k.allowInsecurePlaintextAuth
@@ -168,9 +193,13 @@ object PolicyStrictnessGuard {
                     affectsPrivacy = true,
                 )
             }
-            val baseHy2Insecure = (baseNode.kind as? NodeKind.Hysteria2)?.let {
-                it.insecure && it.pinSha256Hex.isNullOrBlank()
-            } ?: false
+            val baseHy2Insecure = if (!baseEnabled) {
+                false
+            } else {
+                (baseNode?.kind as? NodeKind.Hysteria2)?.let {
+                    it.insecure && it.pinSha256Hex.isNullOrBlank()
+                } ?: false
+            }
             val candHy2Insecure = (candNode.kind as? NodeKind.Hysteria2)?.let {
                 it.insecure && it.pinSha256Hex.isNullOrBlank()
             } ?: false

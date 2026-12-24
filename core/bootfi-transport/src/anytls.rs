@@ -115,7 +115,7 @@ pub struct AnyTlsStream<S> {
     read_wire: Vec<u8>,
     write_wire: Vec<u8>,
     write_pos: usize,
-    pending_app_bytes: usize,
+    write_waker: Option<std::task::Waker>,
     shutdown_sent: bool,
     eof: bool,
 }
@@ -129,7 +129,7 @@ impl<S> AnyTlsStream<S> {
             read_wire: Vec::new(),
             write_wire: Vec::new(),
             write_pos: 0,
-            pending_app_bytes: 0,
+            write_waker: None,
             shutdown_sent: false,
             eof: false,
         }
@@ -142,7 +142,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for AnyTlsStream<S> {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        if self.write_pos < self.write_wire.len() {
+        if self.write_pos < self.write_wire.len() && self.write_waker.is_none() {
             let _ = self.flush_pending(cx);
         }
         if !self.read_plain.is_empty() {
@@ -204,7 +204,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for AnyTlsStream<S> {
                             if self.write_wire.len().saturating_add(7) <= 256 * 1024 {
                                 let pong = encode_frame(CMD_HEART_RESPONSE, sid, &[]);
                                 self.write_wire.extend_from_slice(&pong);
-                                let _ = self.flush_pending(cx);
+                                if let Some(w) = self.write_waker.take() {
+                                    w.wake();
+                                } else {
+                                    let _ = self.flush_pending(cx);
+                                }
                             }
                         }
                         CMD_WASTE
@@ -265,20 +269,18 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for AnyTlsStream<S> {
     ) -> Poll<io::Result<usize>> {
         if self.write_pos < self.write_wire.len() {
             match self.flush_pending(cx) {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Pending => {
+                    self.write_waker = Some(cx.waker().clone());
+                    return Poll::Pending;
+                }
+                Poll::Ready(Err(e)) => {
+                    self.write_waker = None;
+                    return Poll::Ready(Err(e));
+                }
                 Poll::Ready(Ok(())) => {
-                    if self.pending_app_bytes > 0 {
-                        let done = self.pending_app_bytes;
-                        self.pending_app_bytes = 0;
-                        return Poll::Ready(Ok(done));
-                    }
+                    self.write_waker = None;
                 }
             }
-        } else if self.pending_app_bytes > 0 {
-            let done = self.pending_app_bytes;
-            self.pending_app_bytes = 0;
-            return Poll::Ready(Ok(done));
         }
         if buf.is_empty() {
             return Poll::Ready(Ok(0));
@@ -288,28 +290,61 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for AnyTlsStream<S> {
         self.write_pos = 0;
         match self.flush_pending(cx) {
             Poll::Pending => {
-                self.pending_app_bytes = take;
-                Poll::Pending
+                // Frame is already accepted into write_wire; do not register a stale waker
+                // because we are returning Ready(Ok(take)) rather than parking this task.
+                self.write_waker = None;
+                Poll::Ready(Ok(take))
             }
-            Poll::Ready(Ok(())) => Poll::Ready(Ok(take)),
-            Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
+            Poll::Ready(Ok(())) => {
+                self.write_waker = None;
+                Poll::Ready(Ok(take))
+            }
+            Poll::Ready(Err(e)) => {
+                self.write_waker = None;
+                Poll::Ready(Err(e))
+            }
         }
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         match self.flush_pending(cx) {
-            Poll::Pending => return Poll::Pending,
-            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-            Poll::Ready(Ok(())) => {}
+            Poll::Pending => {
+                self.write_waker = Some(cx.waker().clone());
+                return Poll::Pending;
+            }
+            Poll::Ready(Err(e)) => {
+                self.write_waker = None;
+                return Poll::Ready(Err(e));
+            }
+            Poll::Ready(Ok(())) => {
+                self.write_waker = None;
+            }
         }
-        Pin::new(&mut self.io).poll_flush(cx)
+        match Pin::new(&mut self.io).poll_flush(cx) {
+            Poll::Pending => {
+                self.write_waker = Some(cx.waker().clone());
+                Poll::Pending
+            }
+            other => {
+                self.write_waker = None;
+                other
+            }
+        }
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         match self.flush_pending(cx) {
-            Poll::Pending => return Poll::Pending,
-            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-            Poll::Ready(Ok(())) => {}
+            Poll::Pending => {
+                self.write_waker = Some(cx.waker().clone());
+                return Poll::Pending;
+            }
+            Poll::Ready(Err(e)) => {
+                self.write_waker = None;
+                return Poll::Ready(Err(e));
+            }
+            Poll::Ready(Ok(())) => {
+                self.write_waker = None;
+            }
         }
         if !self.shutdown_sent {
             self.shutdown_sent = true;

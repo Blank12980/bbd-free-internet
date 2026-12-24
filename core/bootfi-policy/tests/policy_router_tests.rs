@@ -1925,3 +1925,244 @@ fn regression_preview_skips_domain_profiles_during_captive_temp_bypass() {
     let resp = preview_route_static(&req, &profile);
     assert_ne!(resp.policy_decision, "block");
 }
+
+#[test]
+fn regression_local_compat_never_hijacks_external_tunnel_and_cooldown_does_not_double_escalate() {
+    let wg = wg_node("wg1", 10, false);
+    let compat = NodeConfig {
+        id: "compat_main".to_string(),
+        name: "LocalCompat".to_string(),
+        priority: 50,
+        enabled: true,
+        kind: NodeKind::LocalCompat(LocalCompatProfile::default()),
+    };
+    let direct = NodeConfig {
+        id: "direct".to_string(),
+        name: "Direct".to_string(),
+        priority: 100,
+        enabled: true,
+        kind: NodeKind::Direct,
+    };
+    let nodes = vec![wg, compat, direct];
+    let mut engine = RouteEngine::new(1, 1, 1, &nodes);
+
+    // Warm LocalCompat into Healthy + last_good for (Default, Tcp, V4).
+    engine.record_outcome(&RouteOutcome {
+        node_id: "compat_main",
+        session_id: 1,
+        net_gen: 1,
+        policy_ver: 1,
+        proto: TransportProto::Tcp,
+        family: IpFamily::V4,
+        quality: QualityProfile::Default,
+        sample: Some(RouteSample {
+            success: true,
+            latency_ms: 15,
+            jitter_ms: 1,
+            throughput_kbps: 4000,
+        }),
+        failure: None,
+        now_ms: 100,
+    });
+
+    let candidates = vec![
+        "wg1".to_string(),
+        "compat_main".to_string(),
+        "direct".to_string(),
+    ];
+    let sel = engine.select_route(&RouteQuery {
+        candidates: &candidates,
+        proto: TransportProto::Tcp,
+        requested_family: IpFamily::V4,
+        quality: QualityProfile::Default,
+        auto_routing: true,
+        allow_v6_to_v4_fallback: false,
+        now_ms: 200,
+    });
+    assert_eq!(
+        sel.action,
+        DecisionAction::Allow {
+            node_id: "wg1".to_string()
+        }
+    );
+
+    // 3rd failure window: two failures 50ms apart must stay at 30s cooldown, NOT jump to 300s.
+    for t in [1_000u64, 4_000, 7_000, 7_050] {
+        engine.record_outcome(&RouteOutcome {
+            node_id: "wg1",
+            session_id: 1,
+            net_gen: 1,
+            policy_ver: 1,
+            proto: TransportProto::Tcp,
+            family: IpFamily::V4,
+            quality: QualityProfile::Default,
+            sample: None,
+            failure: Some(FailureClass::Network),
+            now_ms: t,
+        });
+    }
+    match engine.node_health("wg1") {
+        Some(NodeHealthState::Cooldown { until_ms }) => {
+            assert_eq!(until_ms, 7_000 + 30_000);
+        }
+        other => panic!("expected 30s cooldown, got {other:?}"),
+    }
+}
+
+#[test]
+fn iter2_keep_incumbent_tier_and_l3_wg_v6_fallback_guard() {
+    let wg_v4 = NodeConfig {
+        id: "wg_v4".into(),
+        name: "WG IPv4".into(),
+        enabled: true,
+        priority: 10,
+        kind: NodeKind::WireGuard(WireGuardConfig {
+            endpoint_host: "198.51.100.1".into(),
+            endpoint_port: 51820,
+            local_ipv4: Some("10.0.0.2/32".into()),
+            local_ipv6: None,
+            peer_public_key_b64: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".into(),
+            private_key_ref: "k".into(),
+            preshared_key_ref: None,
+            allowed_ips: vec!["0.0.0.0/0".into()],
+            keepalive_secs: Some(25),
+            mtu: 1280,
+            obfuscation: None,
+        }),
+    };
+    let compat = NodeConfig {
+        id: "compat".into(),
+        name: "Compat".into(),
+        enabled: true,
+        priority: 50,
+        kind: NodeKind::LocalCompat(LocalCompatProfile::default()),
+    };
+    let direct = NodeConfig {
+        id: "direct".into(),
+        name: "Direct".into(),
+        enabled: true,
+        priority: 100,
+        kind: NodeKind::Direct,
+    };
+    let mut engine = RouteEngine::new(1, 1, 1, &[wg_v4, compat, direct]);
+
+    // Warm LocalCompat so it becomes healthy incumbent before WG is warmed.
+    engine.record_outcome(&RouteOutcome {
+        node_id: "compat",
+        session_id: 1,
+        net_gen: 1,
+        policy_ver: 1,
+        proto: TransportProto::Tcp,
+        family: IpFamily::V4,
+        quality: QualityProfile::Default,
+        sample: Some(RouteSample {
+            success: true,
+            latency_ms: 12,
+            jitter_ms: 1,
+            throughput_kbps: 5000,
+        }),
+        failure: None,
+        now_ms: 100,
+    });
+    engine.record_outcome(&RouteOutcome {
+        node_id: "wg_v4",
+        session_id: 1,
+        net_gen: 1,
+        policy_ver: 1,
+        proto: TransportProto::Tcp,
+        family: IpFamily::V4,
+        quality: QualityProfile::Default,
+        sample: Some(RouteSample {
+            success: true,
+            latency_ms: 35,
+            jitter_ms: 2,
+            throughput_kbps: 3000,
+        }),
+        failure: None,
+        now_ms: 110,
+    });
+
+    // External tier (wg_v4) must still outrank LocalCompat even when compat was faster.
+    let sel = engine.select_route(&RouteQuery {
+        candidates: &["wg_v4".into(), "compat".into(), "direct".into()],
+        proto: TransportProto::Tcp,
+        requested_family: IpFamily::V4,
+        quality: QualityProfile::Default,
+        auto_routing: true,
+        allow_v6_to_v4_fallback: false,
+        now_ms: 200,
+    });
+    assert_eq!(
+        sel.action,
+        DecisionAction::Allow {
+            node_id: "wg_v4".into()
+        }
+    );
+
+    // IPv6 query with allow_v6_to_v4_fallback=true must NOT fall back to IPv4-only L3 WireGuard.
+    let sel_v6 = engine.select_route(&RouteQuery {
+        candidates: &["wg_v4".into()],
+        proto: TransportProto::Tcp,
+        requested_family: IpFamily::V6,
+        quality: QualityProfile::Default,
+        auto_routing: true,
+        allow_v6_to_v4_fallback: true,
+        now_ms: 250,
+    });
+    assert!(matches!(sel_v6.action, DecisionAction::Block));
+}
+
+#[test]
+fn iter3_select_route_with_fallbacks_prefers_external_over_local_compat_and_direct() {
+    let wg1 = wg_node("wg1", 10, false);
+    let wg2 = wg_node("wg2", 20, false);
+    let compat = NodeConfig {
+        id: "compat".into(),
+        name: "Local Compat".into(),
+        enabled: true,
+        priority: 5,
+        kind: NodeKind::LocalCompat(LocalCompatProfile::default()),
+    };
+    let direct = NodeConfig::direct_default();
+    let mut engine = RouteEngine::new(1, 1, 1, &[wg1, wg2, compat, direct]);
+
+    // Put direct and compat into Healthy, while wg2 is Unknown/Healthy external tunnel.
+    for nid in ["direct", "compat", "wg2"] {
+        engine.record_outcome(&RouteOutcome {
+            node_id: nid,
+            session_id: 1,
+            net_gen: 1,
+            policy_ver: 1,
+            proto: TransportProto::Tcp,
+            family: IpFamily::V4,
+            quality: QualityProfile::Default,
+            sample: Some(RouteSample {
+                success: true,
+                latency_ms: if nid == "wg2" { 40 } else { 10 },
+                jitter_ms: 1,
+                throughput_kbps: 5000,
+            }),
+            failure: None,
+            now_ms: 100,
+        });
+    }
+    let (sel, fallbacks) = engine.select_route_with_fallbacks(&RouteQuery {
+        candidates: &["wg1".into(), "direct".into(), "compat".into(), "wg2".into()],
+        proto: TransportProto::Tcp,
+        requested_family: IpFamily::V4,
+        quality: QualityProfile::Default,
+        auto_routing: true,
+        allow_v6_to_v4_fallback: false,
+        now_ms: 200,
+    });
+    assert_eq!(
+        sel.action,
+        DecisionAction::Allow {
+            node_id: "wg2".into()
+        }
+    );
+    let wg2_pos = fallbacks.iter().position(|(id, _)| id == "wg2");
+    let compat_pos = fallbacks.iter().position(|(id, _)| id == "compat");
+    let direct_pos = fallbacks.iter().position(|(id, _)| id == "direct");
+    assert!(wg2_pos < compat_pos && compat_pos < direct_pos);
+}

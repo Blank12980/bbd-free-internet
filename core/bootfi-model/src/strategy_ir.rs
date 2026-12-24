@@ -313,6 +313,8 @@ pub enum IrValidationError {
     },
     UnknownOpcode(u8),
     InvalidAnchor(u8),
+    TriggerArgMismatch,
+    TierANotAllowed(IrOpcode),
     TierBNotAllowed(IrOpcode),
     DisallowedForProtocol {
         opcode: IrOpcode,
@@ -449,11 +451,18 @@ impl StrategyIr {
     }
 
     pub fn from_canonical_str(s: &str) -> Result<Self, IrValidationError> {
-        let trimmed = s.trim();
-        let hex_part = trimmed
+        if s != s.trim() {
+            return Err(IrValidationError::InvalidHex);
+        }
+        let hex_part = s
             .strip_prefix("v1:")
             .ok_or(IrValidationError::InvalidCanonicalPrefix)?;
-        if !(4..=56).contains(&hex_part.len()) || hex_part.len() % 2 != 0 {
+        if !(4..=56).contains(&hex_part.len())
+            || hex_part.len() % 2 != 0
+            || !hex_part
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
             return Err(IrValidationError::InvalidHex);
         }
         let raw = hex::decode(hex_part).map_err(|_| IrValidationError::InvalidHex)?;
@@ -570,7 +579,35 @@ fn trigger_allowed_for_protocol(trigger: IrTrigger, protocol: IrProtocolContext)
     }
 }
 
-/// Safely resolves decoy IP_TTL. Never leaks decoy packets with OS default TTL=64 when hop count is unknown.
+pub const DELAY_MS_UNIT: u16 = 2;
+pub const WINDOW_CLAMP_UNIT: u32 = 64;
+
+/// Decodes `MultiSplit` target chunk count (`arg1`) shared by validator and executor.
+pub fn decode_multi_split_chunks(op: IrOp) -> u8 {
+    op.arg1.clamp(2, 16)
+}
+
+/// Decodes `FakeDecoy` packed fields `(template, ttl_mode, ttl_param, repeats)` shared by validator and executor.
+pub fn decode_fake_decoy_params(op: IrOp) -> (u8, u8, u8, u8) {
+    let template = (op.arg0 >> 4) & 0x0F;
+    let ttl_mode = op.arg0 & 0x0F;
+    let ttl_param = (op.arg1 >> 3) & 0x1F;
+    let repeats = (op.arg1 & 0x07).max(1);
+    (template, ttl_mode, ttl_param, repeats)
+}
+
+/// Decodes `DelayMs` pause duration in milliseconds (`arg0 * 2 ms`).
+pub fn decode_delay_ms(op: IrOp) -> u16 {
+    u16::from(op.arg0).saturating_mul(DELAY_MS_UNIT)
+}
+
+/// Decodes `WindowClamp` receive window target in bytes (`arg0 * 64 B`).
+pub fn decode_window_clamp_bytes(op: IrOp) -> u32 {
+    u32::from(op.arg0).saturating_mul(WINDOW_CLAMP_UNIT)
+}
+
+/// Safely resolves decoy IP_TTL. Never leaks decoy packets with OS default TTL=64 when hop count is unknown,
+/// and never exceeds `estimated_hops` when hop count is known.
 pub fn resolve_decoy_ttl(
     auto_ttl_delta: Option<u8>,
     estimated_hops: Option<u8>,
@@ -580,7 +617,7 @@ pub fn resolve_decoy_ttl(
         return ttl.clamp(1, 16);
     }
     match (auto_ttl_delta, estimated_hops) {
-        (Some(delta), Some(hops)) if hops > delta => (hops - delta).clamp(1, 16),
+        (Some(delta), Some(hops)) => hops.saturating_sub(delta).clamp(1, 16),
         _ => SAFE_FALLBACK_DECOY_TTL,
     }
 }
@@ -593,6 +630,11 @@ pub fn validate_strategy_ir(
 ) -> Result<(), IrValidationError> {
     if ir.version != STRATEGY_IR_VERSION {
         return Err(IrValidationError::UnsupportedVersion(ir.version));
+    }
+    if ir.flags.has_trigger_arg != ir.trigger_arg.is_some()
+        || (ir.trigger == IrTrigger::TcpAfterBytes && ir.trigger_arg.is_none())
+    {
+        return Err(IrValidationError::TriggerArgMismatch);
     }
     if ir.ops.len() > MAX_IR_OPS {
         return Err(IrValidationError::TooManyOps(ir.ops.len()));
@@ -620,8 +662,12 @@ pub fn validate_strategy_ir(
     };
 
     for op in &ir.ops {
-        if op.opcode.is_tier_b_raw() && !caps.allow_tier_b_raw {
-            return Err(IrValidationError::TierBNotAllowed(op.opcode));
+        if op.opcode.is_tier_b_raw() {
+            if !caps.allow_tier_b_raw {
+                return Err(IrValidationError::TierBNotAllowed(op.opcode));
+            }
+        } else if !caps.allow_tier_a {
+            return Err(IrValidationError::TierANotAllowed(op.opcode));
         }
         if !opcode_allowed_for_protocol(op.opcode, protocol) {
             return Err(IrValidationError::DisallowedForProtocol {
@@ -662,7 +708,7 @@ pub fn validate_strategy_ir(
                 if op.opcode == IrOpcode::TlsRecSplit && seen_tcp_seg {
                     return Err(IrValidationError::TlsRecSplitAfterTcpSplit);
                 }
-                if op.opcode == IrOpcode::Split {
+                if op.opcode == IrOpcode::Split || op.opcode == IrOpcode::Oob {
                     seen_tcp_seg = true;
                 }
                 if op.opcode == IrOpcode::Oob {
@@ -671,20 +717,37 @@ pub fn validate_strategy_ir(
             }
             IrOpcode::MultiSplit => {
                 seen_tcp_seg = true;
-                let chunks = op.arg0.max(2);
+                let chunks = decode_multi_split_chunks(*op);
                 max_multi_split_chunks = max_multi_split_chunks.max(chunks);
             }
             IrOpcode::Disorder => {
+                let mode = op.arg0 & 0x03;
+                if protocol == IrProtocolContext::BinaryNoise && (mode == 1 || mode == 2) {
+                    return Err(IrValidationError::DisallowedForProtocol {
+                        opcode: op.opcode,
+                        protocol,
+                    });
+                }
+                if mode == 1 {
+                    has_oob = true;
+                } else if mode == 2 {
+                    total_decoy_repeats = total_decoy_repeats.saturating_add(1);
+                    if total_decoy_repeats > MAX_TOTAL_FAKE_DECOY_REPEATS {
+                        return Err(IrValidationError::FakeDecoyBudgetExceeded(
+                            total_decoy_repeats,
+                        ));
+                    }
+                }
                 seen_tcp_seg = true;
             }
             IrOpcode::DelayMs => {
-                total_delay_ms = total_delay_ms.saturating_add(u16::from(op.arg0));
+                total_delay_ms = total_delay_ms.saturating_add(decode_delay_ms(*op));
                 if total_delay_ms > MAX_TOTAL_DELAY_MS {
                     return Err(IrValidationError::DelayBudgetExceeded(total_delay_ms));
                 }
             }
             IrOpcode::FakeDecoy => {
-                let repeats = (op.arg1 & 0x0F).max(1);
+                let (_tpl, _ttl_mode, _ttl_param, repeats) = decode_fake_decoy_params(*op);
                 total_decoy_repeats = total_decoy_repeats.saturating_add(repeats);
                 if total_decoy_repeats > MAX_TOTAL_FAKE_DECOY_REPEATS {
                     return Err(IrValidationError::FakeDecoyBudgetExceeded(
@@ -702,10 +765,10 @@ pub fn validate_strategy_ir(
                 }
             }
             IrOpcode::WindowClamp => {
-                let win_bytes = u16::from(op.arg0) * 16;
-                if win_bytes < MIN_WINDOW_CLAMP_BYTES {
+                let win_bytes = decode_window_clamp_bytes(*op);
+                if win_bytes < u32::from(MIN_WINDOW_CLAMP_BYTES) {
                     return Err(IrValidationError::WindowClampBelowMinimum {
-                        actual: win_bytes,
+                        actual: u16::try_from(win_bytes).unwrap_or(u16::MAX),
                         min: MIN_WINDOW_CLAMP_BYTES,
                     });
                 }
@@ -860,7 +923,7 @@ mod tests {
             flags: IrFlags::default(),
             trigger_arg: None,
             ops: vec![
-                IrOp::new(IrOpcode::MultiSplit, 6, 0),
+                IrOp::new(IrOpcode::MultiSplit, 0, 6),
                 IrOp::new(IrOpcode::Oob, IrAnchor::SniStart as u8, 0),
             ],
         };
@@ -872,6 +935,25 @@ mod tests {
             ),
             Err(IrValidationError::OobIncompatibleWithMultiSplit(6))
         );
+
+        let oob_before_tlsrec = StrategyIr {
+            version: STRATEGY_IR_VERSION,
+            trigger: IrTrigger::TlsClientHello,
+            flags: IrFlags::default(),
+            trigger_arg: None,
+            ops: vec![
+                IrOp::new(IrOpcode::Oob, IrAnchor::SniStart as u8, 0),
+                IrOp::new(IrOpcode::TlsRecSplit, IrAnchor::SniMid as u8, 0),
+            ],
+        };
+        assert_eq!(
+            validate_strategy_ir(
+                &oob_before_tlsrec,
+                RuntimeCaps::ANDROID_NON_ROOT,
+                IrProtocolContext::Tls
+            ),
+            Err(IrValidationError::TlsRecSplitAfterTcpSplit)
+        );
     }
 
     #[test]
@@ -881,6 +963,63 @@ mod tests {
             SAFE_FALLBACK_DECOY_TTL
         );
         assert_eq!(resolve_decoy_ttl(Some(2), Some(8), None), 6);
+        assert_eq!(resolve_decoy_ttl(Some(2), Some(2), None), 1);
+        assert_eq!(resolve_decoy_ttl(Some(4), Some(2), None), 1);
         assert_eq!(resolve_decoy_ttl(None, None, Some(64)), 16);
+    }
+
+    #[test]
+    fn validates_fake_decoy_odd_ttl_param_binary_noise_disorder_tier_a_and_hex_case() {
+        let odd_ttl_decoy = StrategyIr {
+            version: STRATEGY_IR_VERSION,
+            trigger: IrTrigger::TlsClientHello,
+            flags: IrFlags::default(),
+            trigger_arg: None,
+            ops: vec![IrOp::new(IrOpcode::FakeDecoy, 0x00, (3 << 3) | 1)],
+        };
+        assert!(validate_strategy_ir(
+            &odd_ttl_decoy,
+            RuntimeCaps::ANDROID_NON_ROOT,
+            IrProtocolContext::Tls
+        )
+        .is_ok());
+
+        for bad_mode in [1u8, 2u8] {
+            let noise_disorder = StrategyIr {
+                version: STRATEGY_IR_VERSION,
+                trigger: IrTrigger::TcpFirstPayload,
+                flags: IrFlags::default(),
+                trigger_arg: None,
+                ops: vec![IrOp::new(IrOpcode::Disorder, bad_mode, 1)],
+            };
+            assert!(validate_strategy_ir(
+                &noise_disorder,
+                RuntimeCaps::ANDROID_NON_ROOT,
+                IrProtocolContext::BinaryNoise
+            )
+            .is_err());
+        }
+
+        let tier_a_ir = StrategyIr::from_canonical_str("v1:1121100200").unwrap();
+        assert_eq!(
+            validate_strategy_ir(
+                &tier_a_ir,
+                RuntimeCaps {
+                    allow_tier_a: false,
+                    allow_tier_b_raw: false,
+                },
+                IrProtocolContext::Tls
+            ),
+            Err(IrValidationError::TierANotAllowed(IrOpcode::Split))
+        );
+
+        assert_eq!(
+            StrategyIr::from_canonical_str("v1:1412000833080A301600"),
+            Err(IrValidationError::InvalidHex)
+        );
+        assert_eq!(
+            StrategyIr::from_canonical_str(" v1:1000"),
+            Err(IrValidationError::InvalidHex)
+        );
     }
 }

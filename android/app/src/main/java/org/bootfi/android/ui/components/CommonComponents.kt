@@ -1310,6 +1310,7 @@ fun QuietChip(
     selected: Boolean,
     modifier: Modifier = Modifier,
     leadingIcon: ImageVector? = null,
+    enabled: Boolean = true,
     onClick: () -> Unit,
 ) {
     val colors = LocalBootfiColors.current
@@ -1319,6 +1320,7 @@ fun QuietChip(
         else -> Color.Transparent
     }
     val fg = when {
+        !enabled -> colors.fgMuted.copy(alpha = 0.45f)
         selected -> colors.onSecondaryContainer
         else -> colors.fgMuted
     }
@@ -1334,7 +1336,7 @@ fun QuietChip(
         modifier = modifier
             .heightIn(min = 44.dp)
             .clip(shape)
-            .clickable(role = Role.Checkbox, onClick = onClick),
+            .clickable(enabled = enabled, role = Role.Checkbox, onClick = onClick),
     ) {
         Row(
             modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),

@@ -517,13 +517,19 @@ class PrivacyConsentAndUpdaterTests {
             GitHubAssetDto(name = "bootfi-v1.0.2-debug.apk", downloadUrl = "https://github.com/a/b/debug.apk"),
             GitHubAssetDto(name = "bootfi-v1.0.2-release.apk", downloadUrl = "https://github.com/a/b/release.apk"),
         )
-        assertEquals("bootfi-v1.0.2-release.apk", GitHubUpdater.selectReleaseApkAsset(debugFirst)?.name)
+        assertEquals(
+            "bootfi-v1.0.2-release.apk",
+            GitHubUpdater.selectReleaseApkAsset(debugFirst, buildChannel = "release")?.name,
+        )
 
         val fallbackSingle = listOf(
             GitHubAssetDto(name = "SHA256SUMS.txt", downloadUrl = "https://github.com/a/b/SHA256SUMS.txt"),
             GitHubAssetDto(name = "BootFI.apk", downloadUrl = "https://github.com/a/b/BootFI.apk"),
         )
-        assertEquals("BootFI.apk", GitHubUpdater.selectReleaseApkAsset(fallbackSingle)?.name)
+        assertEquals(
+            "BootFI.apk",
+            GitHubUpdater.selectReleaseApkAsset(fallbackSingle, buildChannel = "release")?.name,
+        )
     }
 
     @Test

@@ -56,7 +56,6 @@ pub struct WebRtcSfuStream<S> {
     read_wire: Vec<u8>,
     write_wire: Vec<u8>,
     write_pos: usize,
-    pending_app_bytes: usize,
     frame_pacing: Duration,
     last_write_at: Option<Instant>,
     pacing_sleep: Option<Pin<Box<Sleep>>>,
@@ -75,7 +74,6 @@ impl<S> WebRtcSfuStream<S> {
             read_wire: Vec::new(),
             write_wire: Vec::new(),
             write_pos: 0,
-            pending_app_bytes: 0,
             frame_pacing: Duration::ZERO,
             last_write_at: None,
             pacing_sleep: None,
@@ -102,7 +100,6 @@ impl<S> WebRtcSfuStream<S> {
             read_wire: Vec::new(),
             write_wire: Vec::new(),
             write_pos: 0,
-            pending_app_bytes: 0,
             frame_pacing: Duration::ZERO,
             last_write_at: None,
             pacing_sleep: None,
@@ -234,18 +231,8 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for WebRtcSfuStream<S> {
             match self.flush_pending(cx) {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                Poll::Ready(Ok(())) => {
-                    if self.pending_app_bytes > 0 {
-                        let done = self.pending_app_bytes;
-                        self.pending_app_bytes = 0;
-                        return Poll::Ready(Ok(done));
-                    }
-                }
+                Poll::Ready(Ok(())) => {}
             }
-        } else if self.pending_app_bytes > 0 {
-            let done = self.pending_app_bytes;
-            self.pending_app_bytes = 0;
-            return Poll::Ready(Ok(done));
         }
         if buf.is_empty() {
             return Poll::Ready(Ok(0));
@@ -273,11 +260,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for WebRtcSfuStream<S> {
         self.write_pos = 0;
         self.last_write_at = Some(Instant::now());
         match self.flush_pending(cx) {
-            Poll::Pending => {
-                self.pending_app_bytes = take;
-                Poll::Pending
-            }
-            Poll::Ready(Ok(())) => Poll::Ready(Ok(take)),
+            Poll::Pending | Poll::Ready(Ok(())) => Poll::Ready(Ok(take)),
             Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
         }
     }
