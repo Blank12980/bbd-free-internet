@@ -1088,7 +1088,6 @@ pub async fn send_tcp_oob(stream: &mut TcpStream, data_with_oob: &[u8]) -> io::R
                 Err(e) => return Err(e),
             }
         }
-        Ok(())
     }
     #[cfg(not(unix))]
     {
@@ -3371,7 +3370,7 @@ pub(crate) async fn send_fake_chunk_async(
             FakePayloadKind::MidSniDecoy => build_fake_sni_slice(real_data.len()),
         };
         if let Some(orig_ttl) = set_tcp_ttl(stream, fake_ttl) {
-            let mut ttl_guard = TcpTtlRestoreGuard {
+            let ttl_guard = TcpTtlRestoreGuard {
                 stream,
                 orig_ttl: Some(orig_ttl),
             };
@@ -3425,12 +3424,11 @@ pub(crate) async fn send_fake_chunk_async(
                     return Ok(());
                 }
                 let action = classify_fake_sendfile_failure(state.sent_offset);
-                let saved_stream = ttl_guard.stream;
-                restore_tcp_ttl(saved_stream, ttl_guard.orig_ttl.take());
+                drop(ttl_guard);
                 match action {
                     FakeSendFailureAction::FallbackFullWrite => {
-                        saved_stream.write_all(real_data).await?;
-                        return saved_stream.flush().await;
+                        stream.write_all(real_data).await?;
+                        return stream.flush().await;
                     }
                     FakeSendFailureAction::AbortConnection => {
                         state.swap_to_real();

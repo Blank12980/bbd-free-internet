@@ -587,6 +587,8 @@ pub async fn start_bench_session(
         connect_timeout: Duration::from_secs(3),
         tls_extra_roots_pem: Vec::new(),
         connect_addr_map,
+        pcap_capture_enabled: true,
+        pcap_redact_payload: false,
     };
 
     let handle = BootfiSession::start(

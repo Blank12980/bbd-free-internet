@@ -1,0 +1,378 @@
+//! In-band per-host failure detector and `BootFI-Nano` top-K circular failover orchestrator.
+//!
+//! Inspired by `zapret2`'s `zapret-auto.lua` (`circular` + `standard_failure_detector` +
+//! `automate_host_record`), adapted for BootFI's non-root userspace engine and embedded
+//! `BootFI-Nano` int8 inference model.
+//!
+//! On the first in-band failure for a host (`RST`, retransmission burst, HTTP DPI redirect,
+//! 16 KiB TCP stall, connect timeout, or handshake EOF), the orchestrator runs
+//! `infer_bootfi_nano` to obtain a ranked top-K list of valid `StrategyIr` candidates and
+//! advances `nstrategy` circularly on subsequent failures so the very next connection tries
+//! the next strategy without waiting for a full background AutoTune cycle.
+
+use bootfi_model::{
+    infer_bootfi_nano, IrProtocolContext, NanoSessionFeatures, RuntimeCaps, StrategyIr,
+};
+use parking_lot::Mutex;
+use std::collections::HashMap;
+
+const MAX_HOST_ENTRIES: usize = 512;
+const HOST_ENTRY_TTL_MS: u64 = 15 * 60 * 1_000;
+const TOP_K_CANDIDATES: usize = 6;
+
+/// Live in-band failure signal observed on a user flow.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InBandFailureSignal {
+    IncomingRst,
+    TcpRetransmitBurst,
+    HttpDpiRedirect,
+    TcpStall16k,
+    ConnectTimeout,
+    HandshakeEof,
+}
+
+/// Lightweight network/flow context supplied when recording a failure.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct InBandContext {
+    pub is_cellular: bool,
+    pub is_ipv6: bool,
+    pub mtu: u16,
+    pub protocol: IrProtocolContext,
+    pub syn_rtt_ms: f32,
+    pub fail_or_ttfb_ms: f32,
+    pub tcp_retrans: u32,
+    pub bytes_recv: u64,
+}
+
+impl Default for InBandContext {
+    fn default() -> Self {
+        Self {
+            is_cellular: false,
+            is_ipv6: false,
+            mtu: 1500,
+            protocol: IrProtocolContext::Tls,
+            syn_rtt_ms: 25.0,
+            fail_or_ttfb_ms: 120.0,
+            tcp_retrans: 0,
+            bytes_recv: 0,
+        }
+    }
+}
+
+/// Active per-host strategy selection returned to the session data path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActiveHostStrategy {
+    pub strategy_ir: StrategyIr,
+    pub canonical_ir: String,
+    pub legacy_name: String,
+    pub strategy_index: usize,
+    pub attempt_index: u8,
+}
+
+#[derive(Debug, Clone)]
+struct HostOrchestratorEntry {
+    candidates: Vec<(String, String, StrategyIr)>,
+    nstrategy: usize,
+    fail_streak: u8,
+    success_streak: u8,
+    last_updated_ms: u64,
+}
+
+/// Thread-safe bounded per-host in-band strategy orchestrator backed by `BootFI-Nano`.
+#[derive(Debug, Default)]
+pub struct InBandOrchestrator {
+    hosts: Mutex<HashMap<String, HostOrchestratorEntry>>,
+}
+
+impl InBandOrchestrator {
+    pub fn new() -> Self {
+        Self {
+            hosts: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Returns the currently pinned `StrategyIr` for `host` (if any failover has occurred).
+    pub fn active_strategy(&self, host: &str, now_ms: u64) -> Option<ActiveHostStrategy> {
+        let key = normalize_host_key(host)?;
+        let mut map = self.hosts.lock();
+        let entry = map.get(&key)?;
+        if now_ms.saturating_sub(entry.last_updated_ms) > HOST_ENTRY_TTL_MS {
+            map.remove(&key);
+            return None;
+        }
+        let (legacy_name, canonical_ir, ir) = entry.candidates.get(entry.nstrategy)?;
+        Some(ActiveHostStrategy {
+            strategy_ir: ir.clone(),
+            canonical_ir: canonical_ir.clone(),
+            legacy_name: legacy_name.clone(),
+            strategy_index: entry.nstrategy,
+            attempt_index: entry.fail_streak,
+        })
+    }
+
+    /// Records an in-band failure for `host` and immediately advances to the next `BootFI-Nano`
+    /// top-K candidate (circularly). Returns the newly selected strategy.
+    pub fn record_failure(
+        &self,
+        host: &str,
+        signal: InBandFailureSignal,
+        ctx: InBandContext,
+        now_ms: u64,
+    ) -> Option<ActiveHostStrategy> {
+        let key = normalize_host_key(host)?;
+        let mut map = self.hosts.lock();
+
+        if let Some(entry) = map.get_mut(&key) {
+            if now_ms.saturating_sub(entry.last_updated_ms) <= HOST_ENTRY_TTL_MS
+                && !entry.candidates.is_empty()
+            {
+                entry.fail_streak = entry.fail_streak.saturating_add(1);
+                entry.success_streak = 0;
+                entry.nstrategy = (entry.nstrategy + 1) % entry.candidates.len();
+                entry.last_updated_ms = now_ms;
+                let (legacy_name, canonical_ir, ir) = &entry.candidates[entry.nstrategy];
+                return Some(ActiveHostStrategy {
+                    strategy_ir: ir.clone(),
+                    canonical_ir: canonical_ir.clone(),
+                    legacy_name: legacy_name.clone(),
+                    strategy_index: entry.nstrategy,
+                    attempt_index: entry.fail_streak,
+                });
+            }
+        }
+
+        // Evict expired or oldest entry if at capacity.
+        if map.len() >= MAX_HOST_ENTRIES {
+            map.retain(|_, v| now_ms.saturating_sub(v.last_updated_ms) <= HOST_ENTRY_TTL_MS);
+            if map.len() >= MAX_HOST_ENTRIES {
+                if let Some(oldest_key) = map
+                    .iter()
+                    .min_by_key(|(_, v)| v.last_updated_ms)
+                    .map(|(k, _)| k.clone())
+                {
+                    map.remove(&oldest_key);
+                }
+            }
+        }
+
+        let features = build_nano_features(signal, ctx);
+        let pred = infer_bootfi_nano(
+            &features,
+            RuntimeCaps::ANDROID_NON_ROOT,
+            TOP_K_CANDIDATES + 1,
+        );
+        let mut candidates: Vec<(String, String, StrategyIr)> = pred
+            .top_strategies
+            .into_iter()
+            .filter(|c| c.strategy_ir != "v1:1000") // skip direct_noop on failure
+            .filter_map(|c| {
+                StrategyIr::from_canonical_str(&c.strategy_ir)
+                    .ok()
+                    .map(|ir| (c.legacy_name, c.strategy_ir, ir))
+            })
+            .take(TOP_K_CANDIDATES)
+            .collect();
+
+        if candidates.is_empty() {
+            // Safe deterministic fallback if all top-K slots were noop.
+            if let Ok(ir) = StrategyIr::from_canonical_str("v1:1121100200") {
+                candidates.push(("raw_split_sni".to_string(), "v1:1121100200".to_string(), ir));
+            }
+        }
+        let first = candidates.first()?.clone();
+        map.insert(
+            key,
+            HostOrchestratorEntry {
+                candidates,
+                nstrategy: 0,
+                fail_streak: 1,
+                success_streak: 0,
+                last_updated_ms: now_ms,
+            },
+        );
+        Some(ActiveHostStrategy {
+            strategy_ir: first.2,
+            canonical_ir: first.1,
+            legacy_name: first.0,
+            strategy_index: 0,
+            attempt_index: 1,
+        })
+    }
+
+    /// Pins the currently active strategy on live connection success and resets `fail_streak`.
+    pub fn record_success(&self, host: &str, now_ms: u64) {
+        let Some(key) = normalize_host_key(host) else {
+            return;
+        };
+        let mut map = self.hosts.lock();
+        if let Some(entry) = map.get_mut(&key) {
+            entry.fail_streak = 0;
+            entry.success_streak = entry.success_streak.saturating_add(1);
+            entry.last_updated_ms = now_ms;
+        }
+    }
+
+    /// Clears all per-host failover state (called on network generation or policy change).
+    pub fn clear(&self) {
+        self.hosts.lock().clear();
+    }
+
+    /// Number of tracked hosts (diagnostics/metrics).
+    pub fn tracked_host_count(&self) -> usize {
+        self.hosts.lock().len()
+    }
+}
+
+/// Detects common ISP/DPI HTTP 302/307 block-page redirects (`zapret-auto.lua` `is_dpi_redirect`).
+pub fn is_dpi_http_redirect(response: &[u8], expected_host: Option<&str>) -> bool {
+    let Ok(text) = std::str::from_utf8(&response[..response.len().min(1024)]) else {
+        return false;
+    };
+    let mut lines = text.lines();
+    let Some(status) = lines.next() else {
+        return false;
+    };
+    let is_3xx = status.starts_with("HTTP/1.")
+        && (status.contains(" 302") || status.contains(" 307") || status.contains(" 301"));
+    if !is_3xx {
+        return false;
+    }
+    let Some(loc_line) =
+        lines.find(|l| l.len() >= 9 && l.as_bytes()[..9].eq_ignore_ascii_case(b"location:"))
+    else {
+        return false;
+    };
+    let loc = loc_line[9..].trim().to_ascii_lowercase();
+    if loc.is_empty() || loc.starts_with('/') {
+        return false;
+    }
+    // Check well-known ISP block-page URL markers.
+    const BLOCK_MARKERS: [&str; 6] = [
+        "warning.rt.ru",
+        "block.",
+        "blocked",
+        "forbidden",
+        "zapret",
+        "eais",
+    ];
+    if BLOCK_MARKERS.iter().any(|m| loc.contains(m)) {
+        return true;
+    }
+    // If redirected to an unrelated plain HTTP host different from expected_host.
+    if let (Some(rest), Some(exp)) = (loc.strip_prefix("http://"), expected_host) {
+        let redir_host = rest
+            .split(['/', ':', '?'])
+            .next()
+            .unwrap_or("")
+            .trim_end_matches('.');
+        let exp_norm = exp.trim().trim_end_matches('.').to_ascii_lowercase();
+        if !redir_host.is_empty()
+            && !exp_norm.is_empty()
+            && redir_host != exp_norm
+            && !redir_host.ends_with(&format!(".{exp_norm}"))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn normalize_host_key(host: &str) -> Option<String> {
+    let trimmed = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed)
+    }
+}
+
+fn build_nano_features(signal: InBandFailureSignal, ctx: InBandContext) -> NanoSessionFeatures {
+    NanoSessionFeatures {
+        is_cellular: ctx.is_cellular,
+        is_ipv6: ctx.is_ipv6,
+        mtu: ctx.mtu,
+        protocol: ctx.protocol,
+        ch_bytes: 517,
+        has_pq_or_ech: false,
+        syn_ok: !matches!(signal, InBandFailureSignal::ConnectTimeout),
+        syn_rtt_ms: ctx.syn_rtt_ms,
+        fail_or_ttfb_ms: ctx.fail_or_ttfb_ms,
+        fail_is_rst: matches!(signal, InBandFailureSignal::IncomingRst),
+        fail_is_timeout: matches!(signal, InBandFailureSignal::ConnectTimeout),
+        fail_is_eof: matches!(signal, InBandFailureSignal::HandshakeEof),
+        fail_is_stall_16k: matches!(signal, InBandFailureSignal::TcpStall16k),
+        fail_is_geo_403: matches!(signal, InBandFailureSignal::HttpDpiRedirect),
+        fail_is_429_5xx: false,
+        dns_hijacked: false,
+        bytes_recv: ctx.bytes_recv,
+        tcp_retrans: if matches!(signal, InBandFailureSignal::TcpRetransmitBurst) {
+            ctx.tcp_retrans.max(3)
+        } else {
+            ctx.tcp_retrans
+        },
+        diff_neutral_ok_target_fail: true,
+        diff_domestic_ok_foreign_fail: false,
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn circular_failover_advances_through_nano_top_k_and_pins_on_success() {
+        let orch = InBandOrchestrator::new();
+        assert!(orch.active_strategy("youtube.com", 1000).is_none());
+
+        let first = orch
+            .record_failure(
+                "YouTube.com",
+                InBandFailureSignal::IncomingRst,
+                InBandContext::default(),
+                1000,
+            )
+            .expect("first strategy");
+        assert_eq!(first.strategy_index, 0);
+        assert_eq!(first.attempt_index, 1);
+        assert_ne!(first.canonical_ir, "v1:1000");
+
+        let second = orch
+            .record_failure(
+                "youtube.com",
+                InBandFailureSignal::IncomingRst,
+                InBandContext::default(),
+                2000,
+            )
+            .expect("second strategy");
+        assert_eq!(second.strategy_index, 1);
+        assert_eq!(second.attempt_index, 2);
+        assert_ne!(second.canonical_ir, first.canonical_ir);
+
+        // Pin on success -> fail streak resets, active strategy remains `second`.
+        orch.record_success("youtube.com", 3000);
+        let pinned = orch
+            .active_strategy("youtube.com", 4000)
+            .expect("pinned strategy");
+        assert_eq!(pinned.canonical_ir, second.canonical_ir);
+        assert_eq!(pinned.attempt_index, 0);
+
+        // Clear on network change.
+        orch.clear();
+        assert_eq!(orch.tracked_host_count(), 0);
+        assert!(orch.active_strategy("youtube.com", 5000).is_none());
+    }
+
+    #[test]
+    fn detects_dpi_http_redirects_without_false_positives() {
+        let dpi_resp = b"HTTP/1.1 302 Found\r\nLocation: http://warning.rt.ru/?id=123\r\n\r\n";
+        assert!(is_dpi_http_redirect(dpi_resp, Some("example.com")));
+
+        let legit_https =
+            b"HTTP/1.1 301 Moved Permanently\r\nLocation: https://example.com/\r\n\r\n";
+        assert!(!is_dpi_http_redirect(legit_https, Some("example.com")));
+
+        let legit_rel = b"HTTP/1.1 302 Found\r\nLocation: /login\r\n\r\n";
+        assert!(!is_dpi_http_redirect(legit_rel, Some("example.com")));
+    }
+}

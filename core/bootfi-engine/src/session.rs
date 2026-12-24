@@ -54,6 +54,7 @@ struct RuntimeVipFailover {
     cf: CloudflareEdgeFallbackCache,
     allow_ipv6: AtomicBool,
     pool_caches: Arc<Mutex<HashMap<NodeId, Arc<bootfi_transport::ProxyIpPoolCache>>>>,
+    inband: Arc<crate::inband_orchestrator::InBandOrchestrator>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -212,6 +213,10 @@ pub struct BootfiSessionConfig {
     pub tls_extra_roots_pem: Vec<Vec<u8>>,
     /// Optional test/bench IP mapping (e.g. RFC 5737 TEST-NET IP -> loopback) for isolated bench runs.
     pub connect_addr_map: HashMap<IpAddr, IpAddr>,
+    /// Enables bounded in-memory L3 `.pcap` ring-buffer capture (research flavor / DPI Lab only).
+    pub pcap_capture_enabled: bool,
+    /// When `pcap_capture_enabled` is true, strips L4+ payloads so only L3/L4 headers are kept.
+    pub pcap_redact_payload: bool,
 }
 
 impl Default for BootfiSessionConfig {
@@ -232,6 +237,8 @@ impl Default for BootfiSessionConfig {
             connect_timeout: Duration::from_secs(5),
             tls_extra_roots_pem: Vec::new(),
             connect_addr_map: HashMap::new(),
+            pcap_capture_enabled: false,
+            pcap_redact_payload: true,
         }
     }
 }
@@ -247,6 +254,7 @@ enum SessionCmd {
         reply: oneshot::Sender<()>,
     },
     GetStatus(oneshot::Sender<DiagnosticSnapshot>),
+    ExportPcap(oneshot::Sender<Option<Vec<u8>>>),
     PreviewRoute {
         request: Box<PreviewRouteRequest>,
         reply: oneshot::Sender<PreviewRouteResponse>,
@@ -369,6 +377,17 @@ impl BootfiSessionHandle {
             .map_err(|_| "session command channel closed".to_string())?;
         rx.await
             .map_err(|_| "session dropped before status reply".to_string())
+    }
+
+    /// Exports the bounded L3 `.pcap` ring buffer if capture was enabled for this session.
+    pub async fn export_pcap(&self) -> Result<Option<Vec<u8>>, String> {
+        let (tx, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(SessionCmd::ExportPcap(tx))
+            .await
+            .map_err(|_| "session command channel closed".to_string())?;
+        rx.await
+            .map_err(|_| "session dropped before pcap reply".to_string())
     }
 
     pub async fn preview_route(
@@ -575,6 +594,19 @@ impl DomainIpCache {
         }
     }
 
+    fn insert_single(&self, ip: IpAddr, domain: &str, ttl_secs: u32, now_ms: u64) {
+        let norm = normalize_domain(domain);
+        if norm.is_empty() {
+            return;
+        }
+        let exp_ms = now_ms.saturating_add(u64::from(ttl_secs.min(600)).saturating_mul(1000));
+        let mut map = self.entries.lock();
+        if map.len() >= DOMAIN_IP_CACHE_CAP {
+            map.retain(|_, (_, exp)| *exp > now_ms);
+        }
+        map.insert(ip, (norm, exp_ms));
+    }
+
     fn lookup(&self, ip: IpAddr, now_ms: u64) -> Option<String> {
         let map = self.entries.lock();
         map.get(&ip)
@@ -624,6 +656,8 @@ struct SessionState {
     domain_ip_cache: Arc<DomainIpCache>,
     dns_status: Arc<Mutex<Option<DnsRuntimeStatus>>>,
     desync_cache: Arc<DesyncStrategyCache>,
+    inband_orchestrator: Arc<crate::inband_orchestrator::InBandOrchestrator>,
+    pcap_ring: Arc<crate::pcap_ring::PcapRingBuffer>,
     tg_ws_cache: Arc<TelegramWsFailCache>,
     gfe_cache: Arc<RuntimeVipFailover>,
     proxy_pool_caches: Arc<Mutex<HashMap<NodeId, Arc<bootfi_transport::ProxyIpPoolCache>>>>,
@@ -1118,7 +1152,20 @@ impl SessionState {
         let has_enabled_domain_profiles =
             !is_bypass && self.profile.domain_profiles.iter().any(|p| p.enabled);
         let cached_domain = if has_enabled_domain_profiles {
-            self.domain_ip_cache.lookup(parsed.dst_ip, now_ms)
+            self.domain_ip_cache
+                .lookup(parsed.dst_ip, now_ms)
+                .or_else(|| {
+                    if flow_key.proto == TransportProto::Udp {
+                        let sni = bootfi_transport::extract_quic_initial_sni(
+                            &pkt[parsed.payload_offset..parsed.total_len],
+                        )?;
+                        self.domain_ip_cache
+                            .insert_single(parsed.dst_ip, &sni, 300, now_ms);
+                        Some(sni)
+                    } else {
+                        None
+                    }
+                })
         } else {
             None
         };
@@ -8111,7 +8158,40 @@ async fn continue_local_compat_tcp_with_initial(
                         None
                     };
                     let is_tls_fatal = n >= 7 && first_rx[0] == 0x15 && first_rx[5] == 0x02;
-                    if is_tls_fatal && attempt + 1 < total_planned {
+                    let is_http_dpi_redir = !is_tls_hello
+                        && crate::inband_orchestrator::is_dpi_http_redirect(
+                            &first_rx[..n],
+                            effective_host.as_deref(),
+                        );
+                    let inband_host_buf = dst_sa.ip().to_string();
+                    let inband_host = effective_host
+                        .as_deref()
+                        .or(cache_key)
+                        .unwrap_or(inband_host_buf.as_str());
+                    let inband_now_ms = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_millis() as u64)
+                        .unwrap_or(0);
+                    if (is_tls_fatal || is_http_dpi_redir) && attempt + 1 < total_planned {
+                        let sig = if is_http_dpi_redir {
+                            crate::inband_orchestrator::InBandFailureSignal::HttpDpiRedirect
+                        } else {
+                            crate::inband_orchestrator::InBandFailureSignal::IncomingRst
+                        };
+                        let _ = gfe_cache.inband.record_failure(
+                            inband_host,
+                            sig,
+                            crate::inband_orchestrator::InBandContext {
+                                is_ipv6: eff_family == IpFamily::V6,
+                                protocol: if is_tls_hello {
+                                    bootfi_model::IrProtocolContext::Tls
+                                } else {
+                                    bootfi_model::IrProtocolContext::Http
+                                },
+                                ..Default::default()
+                            },
+                            inband_now_ms,
+                        );
                         if let Some(strat_idx) = strat_idx_opt {
                             desync_cache.advance_for_flow_filtered(
                                 ngen,
@@ -8180,10 +8260,31 @@ async fn continue_local_compat_tcp_with_initial(
                         if let Some(strat) = strat_opt {
                             desync_cache.record_family_success(ngen, strat);
                         }
+                        gfe_cache.inband.record_success(inband_host, inband_now_ms);
                     }
                     if midstream_stall
                         || matches!(failure, Some(FailureClass::BlackholeZeroDownstream))
                     {
+                        let sig = if midstream_stall {
+                            crate::inband_orchestrator::InBandFailureSignal::TcpStall16k
+                        } else {
+                            crate::inband_orchestrator::InBandFailureSignal::HandshakeEof
+                        };
+                        let _ = gfe_cache.inband.record_failure(
+                            inband_host,
+                            sig,
+                            crate::inband_orchestrator::InBandContext {
+                                is_ipv6: eff_family == IpFamily::V6,
+                                protocol: if is_tls_hello {
+                                    bootfi_model::IrProtocolContext::Tls
+                                } else {
+                                    bootfi_model::IrProtocolContext::Http
+                                },
+                                bytes_recv: total_down,
+                                ..Default::default()
+                            },
+                            inband_now_ms,
+                        );
                         if let Some(strat_idx) = strat_idx_opt {
                             desync_cache.advance_for_flow_filtered(
                                 ngen,
@@ -9269,9 +9370,17 @@ async fn run_session_loop(
     let (tun_out_tx, mut tun_out_rx) = mpsc::channel::<Vec<u8>>(1024);
     let (telemetry_tx, mut telemetry_rx) = mpsc::channel::<TelemetryMsg>(512);
 
+    let pcap_ring = Arc::new(crate::pcap_ring::PcapRingBuffer::new(
+        cfg.pcap_capture_enabled,
+        cfg.pcap_redact_payload,
+        256,
+        512 * 1024,
+    ));
+    let pcap_ring_writer = Arc::clone(&pcap_ring);
     let tun_writer = Arc::clone(&tun);
     let writer_task = tokio::spawn(async move {
         while let Some(pkt) = tun_out_rx.recv().await {
+            pcap_ring_writer.record_l3_packet(&pkt);
             if tun_writer.send_packet(pkt).await.is_err() {
                 break;
             }
@@ -9300,6 +9409,8 @@ async fn run_session_loop(
 
     let init_allow_ipv6 = cfg.profile.allow_ipv6 && cfg.network.has_ipv6;
     let shared_pool_caches = Arc::new(Mutex::new(HashMap::new()));
+    let shared_inband_orchestrator =
+        Arc::new(crate::inband_orchestrator::InBandOrchestrator::new());
     let mut state = SessionState {
         session_id: cfg.session_id,
         own_package_name: cfg.own_package_name,
@@ -9332,10 +9443,13 @@ async fn run_session_loop(
         domain_ip_cache: Arc::new(DomainIpCache::default()),
         dns_status: Arc::new(Mutex::new(None)),
         desync_cache: Arc::new(DesyncStrategyCache::default()),
+        inband_orchestrator: Arc::clone(&shared_inband_orchestrator),
+        pcap_ring,
         tg_ws_cache: Arc::new(TelegramWsFailCache::default()),
         gfe_cache: Arc::new(RuntimeVipFailover {
             allow_ipv6: AtomicBool::new(init_allow_ipv6),
             pool_caches: Arc::clone(&shared_pool_caches),
+            inband: Arc::clone(&shared_inband_orchestrator),
             ..RuntimeVipFailover::default()
         }),
         proxy_pool_caches: shared_pool_caches,
@@ -9379,7 +9493,10 @@ async fn run_session_loop(
         tokio::select! {
             maybe_pkt = tun.recv_packet() => {
                 match maybe_pkt {
-                    Some(pkt) => state.handle_tun_packet(pkt).await,
+                    Some(pkt) => {
+                        state.pcap_ring.record_l3_packet(&pkt);
+                        state.handle_tun_packet(pkt).await;
+                    }
                     None => break,
                 }
             }
@@ -9413,6 +9530,7 @@ async fn run_session_loop(
                         if !tuning_only {
                             state.domain_ip_cache.clear();
                             state.desync_cache.clear();
+                            state.inband_orchestrator.clear();
                         }
                         let tg_cfg_changed = state.profile.nodes.iter().any(|n| {
                             if let NodeKind::LocalCompat(new_c) = &n.kind {
@@ -9636,6 +9754,7 @@ async fn run_session_loop(
                         state.doh_cache.clear();
                         state.domain_ip_cache.clear();
                         state.desync_cache.clear();
+                            state.inband_orchestrator.clear();
                         state.tg_ws_cache.clear();
                         state.service_health.clear();
                         state.last_health_event_ms.clear();
@@ -9660,6 +9779,14 @@ async fn run_session_loop(
                             captive_portal: portal,
                         });
                         let _ = reply.send(());
+                    }
+                    SessionCmd::ExportPcap(reply) => {
+                        let data = if state.pcap_ring.is_enabled() {
+                            Some(state.pcap_ring.export_pcap_bytes())
+                        } else {
+                            None
+                        };
+                        let _ = reply.send(data);
                     }
                     SessionCmd::GetStatus(reply) => {
                         let _ = reply.send(state.snapshot());
@@ -10612,6 +10739,8 @@ mod tests {
             domain_ip_cache: Arc::new(DomainIpCache::default()),
             dns_status: Arc::new(Mutex::new(None)),
             desync_cache: Arc::new(DesyncStrategyCache::default()),
+            inband_orchestrator: Arc::new(crate::inband_orchestrator::InBandOrchestrator::new()),
+            pcap_ring: Arc::new(crate::pcap_ring::PcapRingBuffer::default()),
             tg_ws_cache: Arc::new(TelegramWsFailCache::default()),
             gfe_cache: Arc::new(RuntimeVipFailover::default()),
             proxy_pool_caches: Arc::new(Mutex::new(HashMap::new())),
