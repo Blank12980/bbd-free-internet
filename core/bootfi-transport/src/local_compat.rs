@@ -1170,7 +1170,7 @@ pub fn is_quic_443_datagram(dst_port: u16, payload: &[u8]) -> bool {
 }
 
 /// Returns true when `payload` starts with a WhatsApp Noise_XX handshake header
-/// (`WA<major><minor>` with binary major/minor version, or `ED\x00\x01` edge routing header).
+/// (`WA<major><minor>` with binary major/minor version, or `ED\x00<1..=4>` edge routing header).
 /// These binary frames must never be split with DPI desync, OOB urgent bytes, or low TTL.
 pub fn is_whatsapp_noise_handshake(payload: &[u8]) -> bool {
     if payload.len() >= 4 {
@@ -1181,11 +1181,177 @@ pub fn is_whatsapp_noise_handshake(payload: &[u8]) -> bool {
         {
             return true;
         }
-        if payload[0..4] == *b"ED\x00\x01" {
+        if payload[0] == b'E'
+            && payload[1] == b'D'
+            && payload[2] == 0x00
+            && (1..=4).contains(&payload[3])
+        {
             return true;
         }
     }
     false
+}
+
+/// Returns true for short partial prefixes of a WhatsApp `WA`/`ED` handshake as well as
+/// complete headers matching [`is_whatsapp_noise_handshake`].
+pub fn is_whatsapp_noise_prefix(payload: &[u8]) -> bool {
+    match payload {
+        b"W" | b"WA" | b"E" | b"ED" | b"ED\x00" => true,
+        [b'W', b'A', ver] => (2..=12).contains(ver),
+        _ => is_whatsapp_noise_handshake(payload),
+    }
+}
+
+/// Parses the expected total byte length of a WhatsApp Noise_XX ClientHello frame
+/// (optional `ED\x00<1..=4>` edge routing block followed by `WA<major><minor>` + 3-byte length).
+pub fn whatsapp_noise_handshake_expected_len(payload: &[u8]) -> Option<usize> {
+    let mut offset = 0usize;
+    if payload.len() >= 4
+        && payload[0] == b'E'
+        && payload[1] == b'D'
+        && payload[2] == 0x00
+        && (1..=4).contains(&payload[3])
+    {
+        if payload.len() < 7 {
+            return None;
+        }
+        let edge_len =
+            ((payload[4] as usize) << 16) | ((payload[5] as usize) << 8) | (payload[6] as usize);
+        if edge_len > 4096 {
+            return None;
+        }
+        offset = 7 + edge_len;
+    }
+
+    if payload.len() < offset + 7 {
+        return None;
+    }
+    if payload[offset] != b'W'
+        || payload[offset + 1] != b'A'
+        || !(2..=12).contains(&payload[offset + 2])
+        || payload[offset + 3] > 12
+    {
+        return None;
+    }
+    let hs_len = ((payload[offset + 4] as usize) << 16)
+        | ((payload[offset + 5] as usize) << 8)
+        | (payload[offset + 6] as usize);
+    if !(1..=16_384).contains(&hs_len) {
+        return None;
+    }
+    let total = offset.checked_add(7)?.checked_add(hs_len)?;
+    (total <= 20_480).then_some(total)
+}
+
+/// Returns true while `payload` looks like an incomplete WhatsApp Noise_XX ClientHello
+/// (partial `ED`/`WA` header or body shorter than the declared frame length).
+pub fn whatsapp_noise_handshake_incomplete(payload: &[u8]) -> bool {
+    if !is_whatsapp_noise_prefix(payload) {
+        return false;
+    }
+    if let Some(expected) = whatsapp_noise_handshake_expected_len(payload) {
+        return payload.len() < expected;
+    }
+    if payload.len() >= 4
+        && payload[0] == b'E'
+        && payload[1] == b'D'
+        && payload[2] == 0x00
+        && (1..=4).contains(&payload[3])
+    {
+        if payload.len() >= 7 {
+            let edge_len = ((payload[4] as usize) << 16)
+                | ((payload[5] as usize) << 8)
+                | (payload[6] as usize);
+            if edge_len > 4096 {
+                return false;
+            }
+            let wa_off = 7 + edge_len;
+            if payload.len() >= wa_off + 7 {
+                // Length was present but invalid / out of range.
+                return false;
+            }
+            if payload.len() >= wa_off + 4 {
+                if payload[wa_off] != b'W'
+                    || payload[wa_off + 1] != b'A'
+                    || !(2..=12).contains(&payload[wa_off + 2])
+                    || payload[wa_off + 3] > 12
+                {
+                    return false;
+                }
+            } else if payload.len() > wa_off {
+                let tail = &payload[wa_off..];
+                if tail[0] != b'W'
+                    || (tail.len() >= 2 && tail[1] != b'A')
+                    || (tail.len() >= 3 && !(2..=12).contains(&tail[2]))
+                {
+                    return false;
+                }
+            }
+        }
+        return payload.len() < 4103;
+    }
+    if payload.len() >= 7 && payload[0] == b'W' && payload[1] == b'A' {
+        return false;
+    }
+    payload.len() < 4103
+}
+
+/// Returns true for standard OS/OEM captive-portal & connectivity-check hostnames
+/// that should bypass DPI mutation so validation probes stay fast and unmodified.
+pub fn is_os_connectivity_check_host(host: &str) -> bool {
+    let norm = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    matches!(
+        norm.as_str(),
+        "connectivitycheck.gstatic.com"
+            | "connectivitycheck.android.com"
+            | "clients1.google.com"
+            | "clients3.google.com"
+            | "connect.rom.miui.com"
+            | "connectivitycheck.platform.hicloud.com"
+            | "connectivitycheck.cbg-app.huawei.com"
+            | "wifi.vivo.com.cn"
+            | "captive.apple.com"
+            | "www.msftconnecttest.com"
+            | "www.msftncsi.com"
+            | "dns.msftncsi.com"
+            | "detectportal.firefox.com"
+            | "nmcheck.gnome.org"
+            | "networkcheck.kde.org"
+    )
+}
+
+/// Returns true when `payload` starts with a plain HTTP `GET`/`HEAD` connectivity probe path.
+pub fn is_connectivity_204_http_request(payload: &[u8]) -> bool {
+    let cap = payload.len().min(256);
+    let head = &payload[..cap];
+    let line_end = head.windows(2).position(|w| w == b"\r\n").unwrap_or(cap);
+    let Ok(line) = std::str::from_utf8(&head[..line_end]) else {
+        return false;
+    };
+    let rest = if let Some(r) = line.strip_prefix("GET ") {
+        r
+    } else if let Some(r) = line.strip_prefix("HEAD ") {
+        r
+    } else {
+        return false;
+    };
+    let Some((target, _)) = rest.split_once(' ') else {
+        return false;
+    };
+    const PROBE_PATHS: [&str; 6] = [
+        "/generate_204",
+        "/gen_204",
+        "/hotspot-detect.html",
+        "/connecttest.txt",
+        "/ncsi.txt",
+        "/canonical.html",
+    ];
+    PROBE_PATHS.iter().any(|&p| {
+        target == p
+            || target
+                .strip_prefix(p)
+                .is_some_and(|suffix| suffix.starts_with('?'))
+    })
 }
 
 /// Returns true when `payload` is a STUN Binding Request (WhatsApp/WebRTC/Discord ICE)
@@ -3371,7 +3537,7 @@ pub(crate) async fn send_fake_chunk_async(
         };
         if let Some(orig_ttl) = set_tcp_ttl(stream, fake_ttl) {
             let ttl_guard = TcpTtlRestoreGuard {
-                stream,
+                stream: &mut *stream,
                 orig_ttl: Some(orig_ttl),
             };
             if let Some(mut state) = FakeMemfdState::new(&fake, real_data) {
@@ -4953,5 +5119,114 @@ mod tests {
             panic!("server join failed");
         };
         assert_eq!(got, expected);
+    }
+
+    #[test]
+    fn whatsapp_noise_prefix_and_expected_len_handle_split_ed_and_wa_headers() {
+        // Standalone WA header + 36-byte body (43 bytes total).
+        let mut wa_frame = b"WA\x06\x03\x00\x00\x24".to_vec();
+        wa_frame.extend_from_slice(&[0x42u8; 36]);
+
+        assert!(is_whatsapp_noise_prefix(b"W"));
+        assert!(is_whatsapp_noise_prefix(b"WA"));
+        assert!(is_whatsapp_noise_prefix(b"WA\x06"));
+        assert!(is_whatsapp_noise_prefix(&wa_frame[..4]));
+        assert!(is_whatsapp_noise_handshake(&wa_frame));
+        assert_eq!(whatsapp_noise_handshake_expected_len(&wa_frame[..6]), None);
+        assert!(whatsapp_noise_handshake_incomplete(&wa_frame[..6]));
+        assert_eq!(whatsapp_noise_handshake_expected_len(&wa_frame), Some(43));
+        assert!(whatsapp_noise_handshake_incomplete(&wa_frame[..20]));
+        assert!(!whatsapp_noise_handshake_incomplete(&wa_frame));
+
+        // ED\x00\x01 + 5-byte edge block + WA\x06\x03 + 12-byte body (7 + 5 + 7 + 12 = 31 bytes).
+        let mut ed_wa = b"ED\x00\x01\x00\x00\x05edge!".to_vec();
+        ed_wa.extend_from_slice(b"WA\x06\x03\x00\x00\x0c");
+        ed_wa.extend_from_slice(&[0x11u8; 12]);
+
+        assert!(is_whatsapp_noise_prefix(b"E"));
+        assert!(is_whatsapp_noise_prefix(b"ED"));
+        assert!(is_whatsapp_noise_prefix(b"ED\x00"));
+        assert!(is_whatsapp_noise_handshake(b"ED\x00\x02\x00\x00\x00"));
+        assert!(!is_whatsapp_noise_handshake(b"ED\x00\x05\x00\x00\x00"));
+        assert_eq!(whatsapp_noise_handshake_expected_len(&ed_wa[..6]), None);
+        assert!(whatsapp_noise_handshake_incomplete(&ed_wa[..6]));
+        assert!(whatsapp_noise_handshake_incomplete(&ed_wa[..12]));
+        assert!(whatsapp_noise_handshake_incomplete(&ed_wa[..15]));
+        assert_eq!(whatsapp_noise_handshake_expected_len(&ed_wa), Some(31));
+        assert!(whatsapp_noise_handshake_incomplete(&ed_wa[..30]));
+        assert!(!whatsapp_noise_handshake_incomplete(&ed_wa));
+
+        // Invalid non-WA body after ED header must stop waiting immediately.
+        let non_wa_after_ed = b"ED\x00\x01\x00\x00\x02abHTTP/1.1";
+        assert_eq!(whatsapp_noise_handshake_expected_len(non_wa_after_ed), None);
+        assert!(!whatsapp_noise_handshake_incomplete(non_wa_after_ed));
+
+        // Oversized ED length (> 4096) or zero/oversized WA length must not stall.
+        assert!(!whatsapp_noise_handshake_incomplete(
+            b"ED\x00\x01\x00\x20\x00abcd"
+        ));
+        assert!(!whatsapp_noise_handshake_incomplete(
+            b"WA\x06\x03\x00\x00\x00"
+        ));
+        assert!(!whatsapp_noise_handshake_incomplete(
+            b"WA\x06\x03\x01\x00\x00"
+        ));
+        assert!(!is_whatsapp_noise_prefix(b"GET / HTTP/1.1\r\n"));
+        assert!(!whatsapp_noise_handshake_incomplete(b"GET / HTTP/1.1\r\n"));
+    }
+
+    #[test]
+    fn os_connectivity_check_hosts_and_204_http_probes_detected_accurately() {
+        for host in [
+            "connectivitycheck.gstatic.com",
+            "CONNECTIVITYCHECK.ANDROID.COM.",
+            "clients1.google.com",
+            "clients3.google.com",
+            "connect.rom.miui.com",
+            "connectivitycheck.platform.hicloud.com",
+            "connectivitycheck.cbg-app.huawei.com",
+            "wifi.vivo.com.cn",
+            "captive.apple.com",
+            "www.msftconnecttest.com",
+            "www.msftncsi.com",
+            "dns.msftncsi.com",
+            "detectportal.firefox.com",
+            "nmcheck.gnome.org",
+            "networkcheck.kde.org",
+        ] {
+            assert!(is_os_connectivity_check_host(host), "expected {host} true");
+        }
+        for host in ["www.youtube.com", "mmg.whatsapp.net", "example.com", ""] {
+            assert!(
+                !is_os_connectivity_check_host(host),
+                "expected {host} false"
+            );
+        }
+
+        assert!(is_connectivity_204_http_request(
+            b"GET /generate_204 HTTP/1.1\r\nHost: connectivitycheck.gstatic.com\r\n\r\n"
+        ));
+        assert!(is_connectivity_204_http_request(
+            b"HEAD /gen_204?t=123 HTTP/1.1\r\nHost: clients3.google.com\r\n\r\n"
+        ));
+        assert!(is_connectivity_204_http_request(
+            b"GET /hotspot-detect.html HTTP/1.0\r\nHost: captive.apple.com\r\n\r\n"
+        ));
+        assert!(is_connectivity_204_http_request(
+            b"GET /connecttest.txt HTTP/1.1\r\nHost: www.msftconnecttest.com\r\n\r\n"
+        ));
+        assert!(is_connectivity_204_http_request(
+            b"GET /ncsi.txt HTTP/1.1\r\nHost: www.msftncsi.com\r\n\r\n"
+        ));
+        assert!(is_connectivity_204_http_request(
+            b"GET /canonical.html HTTP/1.1\r\nHost: detectportal.firefox.com\r\n\r\n"
+        ));
+        assert!(!is_connectivity_204_http_request(
+            b"GET /generate_204_fake HTTP/1.1\r\nHost: example.com\r\n\r\n"
+        ));
+        assert!(!is_connectivity_204_http_request(
+            b"POST /generate_204 HTTP/1.1\r\nHost: connectivitycheck.gstatic.com\r\n\r\n"
+        ));
+        assert!(!is_connectivity_204_http_request(b"\x16\x03\x01\x00\x20"));
     }
 }

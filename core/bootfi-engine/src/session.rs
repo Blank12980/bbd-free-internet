@@ -25,7 +25,8 @@ use bootfi_transport::{
     connect_wss_tcp_relay_with_options, dns_response_rcode, extract_dns_answers,
     extract_dns_min_ttl, extract_tls_sni_host, global_cf_proxy_pool, has_dns_rebinding_answer,
     http_connect, http_connect_with_compat, https_connect, https_connect_with_desync,
-    is_cloudflare_discord_eligible_host, is_google_gfe_eligible_host, is_quic_443_datagram,
+    is_cloudflare_discord_eligible_host, is_connectivity_204_http_request,
+    is_google_gfe_eligible_host, is_os_connectivity_check_host, is_quic_443_datagram,
     is_telegram_dc_ip, is_whatsapp_chat_host, is_whatsapp_mmx_eligible_host,
     parse_and_patch_mtproto_init, parse_dns_question, resolve_dns_doh, resolve_dns_doh_desync,
     resolve_dns_doh_over_stream, resolve_dns_dot, resolve_dns_dot_over_stream,
@@ -33,6 +34,7 @@ use bootfi_transport::{
     restore_tcp_window_clamp, send_udp_with_compat, socks5_connect, socks5_udp_associate,
     strategy_name, strategy_tcp_mss, strategy_tcp_window_clamp, telegram_dc_mtproto_fallback_addrs,
     telegram_ip_to_dc, tls_client_hello_expected_len, whatsapp_chat_fallback_addrs_with_family,
+    whatsapp_noise_handshake_expected_len, whatsapp_noise_handshake_incomplete,
     write_tcp_initial_with_compat, write_tcp_initial_with_strategy, CfFailureKind,
     CloudflareEdgeFallbackCache, DesyncStrategy, DesyncStrategyCache, DnsCacheKey,
     GoogleGfeFallbackCache, IsolatedDnsCache, MtprotoAbridgedSplitter, ProxyAuth, ProxyTarget,
@@ -1024,6 +1026,29 @@ impl SessionState {
         if let Some(tcp) = parsed.tcp {
             if !tcp.syn || tcp.ack || tcp.rst {
                 return;
+            }
+        }
+        // Fail fast on non-DNS probes targeting BootFI's own virtual TUN/DNS addresses
+        // (e.g. Android netd probing Private DNS on 198.18.0.2:853 or fd00:b007::2:853).
+        let is_virtual_tun_self_or_non_dns = (self.is_tun_dns_ip(flow_key.dst_ip)
+            && !flow_key.is_dns_port())
+            || flow_key.dst_ip == self.tun_client_ipv4
+            || flow_key.dst_ip == IpAddr::V6(Ipv6Addr::new(0xfd00, 0xb007, 0, 0, 0, 0, 0, 1));
+        if is_virtual_tun_self_or_non_dns {
+            match parsed.proto {
+                L4Proto::Tcp => {
+                    if let Some(rst) = build_tcp_rst_reply(&pkt) {
+                        self.try_send_tun_out(rst);
+                    }
+                    return;
+                }
+                L4Proto::Udp => {
+                    if let Some(icmp) = build_icmp_port_unreachable(&pkt) {
+                        self.try_send_tun_out(icmp);
+                    }
+                    return;
+                }
+                _ => {}
             }
         }
         let src_sa = SocketAddr::new(parsed.src_ip, parsed.src_port);
@@ -3528,6 +3553,13 @@ impl SessionState {
                 &mut client_done,
             )
             .await;
+            collect_whatsapp_noise_handshake_tail(
+                &mut initial,
+                &mut to_upstream_rx,
+                &mut pre_up_bytes,
+                &mut client_done,
+            )
+            .await;
 
             let extracted_domain = extract_tls_sni_host(&initial)
                 .or_else(|| extract_http_host_header(&initial))
@@ -4863,7 +4895,7 @@ fn resolve_dns_plan_for_owner_parts(
                                 "149.112.112.112".to_string(),
                             ],
                             fallback_mode: DnsFallbackMode::Balanced,
-                            backup_doh: Vec::new(),
+                            backup_doh: bootfi_model::default_backup_doh_endpoints(),
                             allow_plain_udp_fallback: false,
                         };
                         (
@@ -5002,6 +5034,7 @@ struct CachedDohEndpoint {
     path: String,
     use_desync: bool,
     is_backup: bool,
+    consecutive_failures: u8,
 }
 
 #[derive(Debug, Default)]
@@ -5029,8 +5062,60 @@ impl DohWinnerCache {
             .cloned()
     }
 
-    fn set(&self, ep: CachedDohEndpoint) {
+    fn set(&self, mut ep: CachedDohEndpoint) {
+        ep.consecutive_failures = 0;
         *self.winner.lock() = Some(ep);
+    }
+
+    fn record_success(
+        &self,
+        net_gen: NetworkGeneration,
+        policy_ver: PolicyVersion,
+        node_id: &str,
+        dns_fingerprint: u64,
+        addr: SocketAddr,
+    ) {
+        let mut guard = self.winner.lock();
+        if let Some(ep) = guard.as_mut() {
+            if ep.net_gen == net_gen
+                && ep.policy_ver == policy_ver
+                && ep.node_id == node_id
+                && ep.dns_fingerprint == dns_fingerprint
+                && ep.addr == addr
+            {
+                ep.consecutive_failures = 0;
+            }
+        }
+    }
+
+    fn record_failure(
+        &self,
+        net_gen: NetworkGeneration,
+        policy_ver: PolicyVersion,
+        node_id: &str,
+        dns_fingerprint: u64,
+        addr: SocketAddr,
+        immediate_evict: bool,
+    ) {
+        let mut guard = self.winner.lock();
+        let evict = guard.as_mut().is_some_and(|ep| {
+            if ep.net_gen != net_gen
+                || ep.policy_ver != policy_ver
+                || ep.node_id != node_id
+                || ep.dns_fingerprint != dns_fingerprint
+                || ep.addr != addr
+            {
+                return false;
+            }
+            if immediate_evict {
+                return true;
+            }
+            ep.consecutive_failures = ep.consecutive_failures.saturating_add(1);
+            ep.consecutive_failures >= 2
+        });
+        if evict {
+            *guard = None;
+        }
     }
 
     fn clear(&self) {
@@ -5216,6 +5301,7 @@ async fn try_single_doh_endpoint(
                     TcpDesyncMode::Auto | TcpDesyncMode::RawSplit
                 )
             {
+                let desync_timeout = timeout.min(Duration::from_millis(1000));
                 match resolve_dns_doh_desync(
                     target.addr,
                     target.host,
@@ -5223,7 +5309,7 @@ async fn try_single_doh_endpoint(
                     query,
                     tls,
                     local_compat,
-                    timeout,
+                    desync_timeout,
                     protector,
                 )
                 .await
@@ -5286,7 +5372,7 @@ async fn resolve_dns_over_node_checked(
                 NodeKind::LocalCompat(c) => c.clone(),
                 _ => LocalCompatProfile::default(),
             };
-            let per_try_timeout = timeout.min(Duration::from_millis(1800));
+            let per_try_timeout = timeout.min(Duration::from_millis(1200));
             let node_cache_key = if matches!(node.kind, NodeKind::Direct | NodeKind::LocalCompat(_))
             {
                 "local"
@@ -5322,6 +5408,13 @@ async fn resolve_dns_over_node_checked(
                     };
                     match cached_res {
                         Ok(resp) => {
+                            doh_cache.record_success(
+                                net_gen,
+                                policy_ver,
+                                node_cache_key,
+                                dns_fp,
+                                cached.addr,
+                            );
                             return DnsResolutionOutcome {
                                 result: Ok(resp),
                                 transport: "doh",
@@ -5333,6 +5426,16 @@ async fn resolve_dns_over_node_checked(
                             };
                         }
                         Err(err @ TransportError::TlsCert(_)) => {
+                            if live_epoch.load(Ordering::Acquire) == expected_epoch {
+                                doh_cache.record_failure(
+                                    net_gen,
+                                    policy_ver,
+                                    node_cache_key,
+                                    dns_fp,
+                                    cached.addr,
+                                    true,
+                                );
+                            }
                             return DnsResolutionOutcome {
                                 result: Err(err),
                                 transport: "doh",
@@ -5341,9 +5444,21 @@ async fn resolve_dns_over_node_checked(
                                 fallback_reason: Some("tls_cert_error".to_string()),
                             };
                         }
-                        Err(_) => {
+                        Err(err) => {
                             if live_epoch.load(Ordering::Acquire) == expected_epoch {
-                                doh_cache.clear();
+                                let conn_refused = matches!(
+                                    &err,
+                                    TransportError::Io(io_err)
+                                        if io_err.kind() == std::io::ErrorKind::ConnectionRefused
+                                );
+                                doh_cache.record_failure(
+                                    net_gen,
+                                    policy_ver,
+                                    node_cache_key,
+                                    dns_fp,
+                                    cached.addr,
+                                    conn_refused,
+                                );
                             }
                         }
                     }
@@ -5354,7 +5469,22 @@ async fn resolve_dns_over_node_checked(
             let mut last_err: Option<TransportError> = None;
             let mut last_fail_reason: Option<String> = None;
 
+            let mut primary_steps = Vec::new();
+            let mut backup_doh_steps = Vec::new();
+            let mut trailing_steps = Vec::new();
             for step in plan {
+                match step {
+                    DnsPlanStep::DoH {
+                        is_backup: true, ..
+                    } => backup_doh_steps.push(step),
+                    DnsPlanStep::PlainUdp { .. } if !backup_doh_steps.is_empty() => {
+                        trailing_steps.push(step)
+                    }
+                    _ => primary_steps.push(step),
+                }
+            }
+
+            for step in primary_steps {
                 if live_epoch.load(Ordering::Acquire) != expected_epoch {
                     return DnsResolutionOutcome {
                         result: Err(TransportError::Protocol(
@@ -5420,6 +5550,7 @@ async fn resolve_dns_over_node_checked(
                                             path: path.clone(),
                                             use_desync: used_desync,
                                             is_backup,
+                                            consecutive_failures: 0,
                                         });
                                     }
                                     return DnsResolutionOutcome {
@@ -5540,6 +5671,163 @@ async fn resolve_dns_over_node_checked(
                                     Some(format!("{:?}", err.failure_class()).to_ascii_lowercase());
                                 last_err = Some(err);
                             }
+                        }
+                    }
+                }
+            }
+
+            if !backup_doh_steps.is_empty() {
+                if live_epoch.load(Ordering::Acquire) != expected_epoch {
+                    return DnsResolutionOutcome {
+                        result: Err(TransportError::Protocol(
+                            "policy_or_network_changed".to_string(),
+                        )),
+                        transport: default_transport,
+                        provider_label: default_label,
+                        using_fallback: false,
+                        fallback_reason: Some("context_invalidated".to_string()),
+                    };
+                }
+                let mut race = tokio::task::JoinSet::new();
+                for bstep in backup_doh_steps {
+                    if let DnsPlanStep::DoH {
+                        host,
+                        port,
+                        path,
+                        bootstrap_ips,
+                        allow_system_bootstrap,
+                        ..
+                    } = bstep
+                    {
+                        let addrs = resolve_bootstrap_candidates(
+                            &host,
+                            port,
+                            &bootstrap_ips,
+                            prefer_v4,
+                            per_try_timeout,
+                            allow_system_bootstrap,
+                        )
+                        .await;
+                        let Some(addr) = addrs.into_iter().next() else {
+                            last_err = Some(TransportError::InvalidConfig(
+                                "strict_dns_missing_bootstrap".to_string(),
+                            ));
+                            last_fail_reason = Some("missing_bootstrap".to_string());
+                            continue;
+                        };
+                        let q_c = query.to_vec();
+                        let tls_c = tls.clone();
+                        let lc_c = local_compat.clone();
+                        let prot_c = Arc::clone(&protector);
+                        race.spawn(async move {
+                            let (res, used_desync) = try_single_doh_endpoint(
+                                DohTarget {
+                                    addr,
+                                    host: &host,
+                                    path: &path,
+                                },
+                                &q_c,
+                                &tls_c,
+                                &lc_c,
+                                per_try_timeout,
+                                prot_c.as_ref(),
+                            )
+                            .await;
+                            (addr, host, path, used_desync, res)
+                        });
+                    }
+                }
+                let mut tls_cert_err: Option<(String, TransportError)> = None;
+                while let Some(joined) = race.join_next().await {
+                    let Ok((addr, host, path, used_desync, res)) = joined else {
+                        continue;
+                    };
+                    match res {
+                        Ok(resp) => {
+                            race.abort_all();
+                            if live_epoch.load(Ordering::Acquire) == expected_epoch
+                                && matches!(dns_cfg, DnsConfig::DoH { .. })
+                            {
+                                doh_cache.set(CachedDohEndpoint {
+                                    net_gen,
+                                    policy_ver,
+                                    node_id: node_cache_key.to_string(),
+                                    dns_fingerprint: dns_fp,
+                                    addr,
+                                    host: host.clone(),
+                                    path,
+                                    use_desync: used_desync,
+                                    is_backup: true,
+                                    consecutive_failures: 0,
+                                });
+                            }
+                            return DnsResolutionOutcome {
+                                result: Ok(resp),
+                                transport: "doh",
+                                provider_label: host,
+                                using_fallback: true,
+                                fallback_reason: last_fail_reason
+                                    .or_else(|| Some("primary_unavailable".to_string())),
+                            };
+                        }
+                        Err(err @ TransportError::TlsCert(_)) => {
+                            // B06: Record TLS cert failure and never downgrade to plain UDP.
+                            tls_cert_err = Some((host, err));
+                        }
+                        Err(err) => {
+                            last_fail_reason =
+                                Some(format!("{:?}", err.failure_class()).to_ascii_lowercase());
+                            last_err = Some(err);
+                        }
+                    }
+                }
+                if let Some((host, err)) = tls_cert_err {
+                    return DnsResolutionOutcome {
+                        result: Err(err),
+                        transport: "doh",
+                        provider_label: host,
+                        using_fallback: true,
+                        fallback_reason: Some("tls_cert_error".to_string()),
+                    };
+                }
+            }
+
+            for step in trailing_steps {
+                if live_epoch.load(Ordering::Acquire) != expected_epoch {
+                    return DnsResolutionOutcome {
+                        result: Err(TransportError::Protocol(
+                            "policy_or_network_changed".to_string(),
+                        )),
+                        transport: default_transport,
+                        provider_label: default_label,
+                        using_fallback: false,
+                        fallback_reason: Some("context_invalidated".to_string()),
+                    };
+                }
+                if let DnsPlanStep::PlainUdp { server, is_backup } = step {
+                    match resolve_dns_udp(server, query, per_try_timeout, prot_ref).await {
+                        Ok(resp) => {
+                            return DnsResolutionOutcome {
+                                result: Ok(resp),
+                                transport: if is_backup {
+                                    "plain_udp_fallback"
+                                } else {
+                                    default_transport
+                                },
+                                provider_label: server.ip().to_string(),
+                                using_fallback: is_backup,
+                                fallback_reason: if is_backup {
+                                    last_fail_reason
+                                        .or_else(|| Some("encrypted_dns_unavailable".to_string()))
+                                } else {
+                                    None
+                                },
+                            };
+                        }
+                        Err(err) => {
+                            last_fail_reason =
+                                Some(format!("{:?}", err.failure_class()).to_ascii_lowercase());
+                            last_err = Some(err);
                         }
                     }
                 }
@@ -6989,6 +7277,33 @@ async fn collect_tls_client_hello_tail(
     }
 }
 
+async fn collect_whatsapp_noise_handshake_tail(
+    initial: &mut Vec<u8>,
+    to_upstream: &mut mpsc::Receiver<Vec<u8>>,
+    up_bytes: &mut u64,
+    client_done: &mut bool,
+) {
+    if whatsapp_noise_handshake_incomplete(initial) && !*client_done {
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(350);
+        while whatsapp_noise_handshake_incomplete(initial)
+            && initial.len() < 16_384
+            && !*client_done
+        {
+            match tokio::time::timeout_at(deadline, to_upstream.recv()).await {
+                Ok(Some(more)) if !more.is_empty() => {
+                    *up_bytes = up_bytes.saturating_add(more.len() as u64);
+                    initial.extend_from_slice(&more);
+                }
+                Ok(Some(_)) | Ok(None) => {
+                    *client_done = true;
+                    break;
+                }
+                Err(_) => break,
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn connect_tcp_with_fallbacks(
     dst_sa: SocketAddr,
@@ -7240,6 +7555,22 @@ async fn connect_tcp_with_fallbacks_inner(
             Err(first_err)
         }
     }
+}
+
+fn should_bypass_desync_for_whatsapp_chat(
+    initial: &[u8],
+    is_tls_hello: bool,
+    is_plain_http: bool,
+    effective_host: Option<&str>,
+    dst_port: u16,
+    svc_cat: Option<&str>,
+) -> bool {
+    bootfi_transport::is_whatsapp_noise_handshake(initial)
+        || (!is_tls_hello && !is_plain_http && effective_host.is_some_and(is_whatsapp_chat_host))
+        || (!is_tls_hello
+            && !is_plain_http
+            && (dst_port == 443 || dst_port == 5222)
+            && svc_cat.is_some_and(|c| c.starts_with("whatsapp")))
 }
 
 fn classify_flow_service(
@@ -7535,12 +7866,20 @@ async fn run_local_compat_tcp_flow(
         &mut client_done,
     )
     .await;
+    collect_whatsapp_noise_handshake_tail(
+        &mut initial,
+        &mut to_upstream_rx,
+        &mut pre_up_bytes,
+        &mut client_done,
+    )
+    .await;
 
+    let sni_or_domain = extract_tls_sni_host(&initial).or_else(|| resolved_domain.clone());
     let prefer_direct = profile.as_deref().is_some_and(|p| {
         compute_base_direct_ok(
             p,
             app_pkg.as_deref(),
-            resolved_domain.as_deref(),
+            sni_or_domain.as_deref(),
             &compat.sni_strategy_map,
         )
     });
@@ -7784,8 +8123,112 @@ async fn continue_local_compat_tcp_with_initial(
     }
 
     let sni_host = extract_tls_sni_host(&initial);
+    let http_host = extract_http_host_header(&initial);
+    let is_plain_http = http_host.is_some();
     let effective_host = sni_host.clone().or(resolved_domain);
     let is_tls_hello = tls_client_hello_expected_len(&initial).is_some();
+    let is_connectivity_probe = is_connectivity_204_http_request(&initial)
+        || effective_host
+            .as_deref()
+            .is_some_and(is_os_connectivity_check_host)
+        || http_host
+            .as_deref()
+            .is_some_and(is_os_connectivity_check_host);
+    if is_connectivity_probe && !is_tls_hello {
+        match connect_tcp_protected_with_opts(
+            dst_sa,
+            attempt_timeout,
+            protector.as_ref(),
+            true,
+            None,
+            None,
+        )
+        .await
+        {
+            Ok(mut s) => {
+                if s.write_all(&initial).await.is_err() || s.flush().await.is_err() {
+                    let _ = from_upstream_tx.send(Vec::new()).await;
+                    wake.notify_one();
+                    let _ = tel_tx
+                        .send(TelemetryMsg::FlowOutcome {
+                            node_id: node.id,
+                            session_id: sid,
+                            net_gen: ngen,
+                            policy_ver: pver,
+                            proto: TransportProto::Tcp,
+                            family: eff_family,
+                            quality,
+                            rtt_ms: None,
+                            jitter_ms: None,
+                            up_bytes: pre_up_bytes,
+                            down_bytes: 0,
+                            is_one_way: false,
+                            failure: Some(FailureClass::Network),
+                        })
+                        .await;
+                    return;
+                }
+                if client_done {
+                    let _ = s.shutdown().await;
+                }
+                let rtt = started.elapsed().as_millis() as u32;
+                let (total_up, total_down, failure, _) = pump_tcp_stream_inner(
+                    &mut s,
+                    &mut to_upstream_rx,
+                    &from_upstream_tx,
+                    &wake,
+                    None,
+                    false,
+                    pre_up_bytes,
+                    0,
+                    None,
+                    false,
+                    TCP_READ_IDLE_TIMEOUT,
+                )
+                .await;
+                let _ = tel_tx
+                    .send(TelemetryMsg::FlowOutcome {
+                        node_id: node.id,
+                        session_id: sid,
+                        net_gen: ngen,
+                        policy_ver: pver,
+                        proto: TransportProto::Tcp,
+                        family: eff_family,
+                        quality,
+                        rtt_ms: Some(rtt),
+                        jitter_ms: None,
+                        up_bytes: total_up,
+                        down_bytes: total_down,
+                        is_one_way: false,
+                        failure,
+                    })
+                    .await;
+            }
+            Err(e) => {
+                let _ = from_upstream_tx.send(Vec::new()).await;
+                wake.notify_one();
+                let _ = tel_tx
+                    .send(TelemetryMsg::FlowOutcome {
+                        node_id: node.id,
+                        session_id: sid,
+                        net_gen: ngen,
+                        policy_ver: pver,
+                        proto: TransportProto::Tcp,
+                        family: eff_family,
+                        quality,
+                        rtt_ms: None,
+                        jitter_ms: None,
+                        up_bytes: pre_up_bytes,
+                        down_bytes: 0,
+                        is_one_way: false,
+                        failure: Some(e.failure_class()),
+                    })
+                    .await;
+            }
+        }
+        return;
+    }
+    let prefer_direct = prefer_direct || (is_connectivity_probe && is_tls_hello);
     let is_tg_dc = is_telegram_dc_ip(dst_sa.ip());
     let svc_cat = classify_flow_service(
         effective_host.as_deref(),
@@ -7807,12 +8250,15 @@ async fn continue_local_compat_tcp_with_initial(
 
     // WhatsApp Noise_XX / ED chat connections are strict binary framing: pass through unmodified
     // with no OOB/TTL/split/MSS clamping, no 12s midstream-stall kill, and 300s mobile idle timeout.
-    // Guard host-based matching with `!is_tls_hello` so TLS ClientHellos still get DPI desync.
-    let is_wa_noise_chat = bootfi_transport::is_whatsapp_noise_handshake(&initial)
-        || (!is_tls_hello && effective_host.as_deref().is_some_and(is_whatsapp_chat_host))
-        || (!is_tls_hello
-            && dst_sa.port() == 5222
-            && svc_cat.is_some_and(|c| c.starts_with("whatsapp")));
+    // Guard host-based matching with `!is_tls_hello && !is_plain_http` so TLS/HTTP still work properly.
+    let is_wa_noise_chat = should_bypass_desync_for_whatsapp_chat(
+        &initial,
+        is_tls_hello,
+        is_plain_http,
+        effective_host.as_deref(),
+        dst_sa.port(),
+        svc_cat,
+    );
     if is_wa_noise_chat {
         let allow_v6 = gfe_cache.allow_ipv6.load(Ordering::Relaxed);
         let mut wa_addrs = Vec::with_capacity(5);
@@ -7831,6 +8277,9 @@ async fn continue_local_compat_tcp_with_initial(
         }
         let mut connected_ok: Option<(TcpStream, Vec<u8>)> = None;
         let mut last_wa_fail = FailureClass::Network;
+        let mut replay_buf = initial.clone();
+        let mut can_replay_handshake = true;
+        let total_wa_addrs = wa_addrs.len();
         for (idx, addr) in wa_addrs.into_iter().enumerate() {
             let try_timeout = if idx == 0 {
                 attempt_timeout.min(Duration::from_millis(2200))
@@ -7853,9 +8302,15 @@ async fn continue_local_compat_tcp_with_initial(
                     continue;
                 }
             };
-            if s.write_all(&initial).await.is_err() || s.flush().await.is_err() {
+            if s.write_all(&replay_buf).await.is_err() || s.flush().await.is_err() {
                 last_wa_fail = FailureClass::Network;
-                continue;
+                let retryable = can_replay_handshake
+                    && whatsapp_noise_handshake_expected_len(&replay_buf)
+                        .is_some_and(|exp| replay_buf.len() == exp);
+                if retryable && idx + 1 < total_wa_addrs {
+                    continue;
+                }
+                break;
             }
             if client_done {
                 let _ = s.shutdown().await;
@@ -7863,19 +8318,112 @@ async fn continue_local_compat_tcp_with_initial(
                 break;
             }
             let mut first_rx = vec![0u8; 4096];
-            match tokio::time::timeout(Duration::from_millis(2000), s.read(&mut first_rx)).await {
-                Ok(Ok(n)) if n > 0 => {
-                    connected_ok = Some((s, first_rx[..n].to_vec()));
-                    break;
+            let hard_deadline = tokio::time::Instant::now() + Duration::from_millis(4500);
+            let mut response_deadline =
+                (tokio::time::Instant::now() + Duration::from_millis(2500)).min(hard_deadline);
+            let mut retry_next_addr = false;
+            let mut fatal_no_retry = false;
+            loop {
+                tokio::select! {
+                    _ = from_upstream_tx.closed() => {
+                        let _ = tel_tx
+                            .send(TelemetryMsg::FlowOutcome {
+                                node_id: node.id,
+                                session_id: sid,
+                                net_gen: ngen,
+                                policy_ver: pver,
+                                proto: TransportProto::Tcp,
+                                family: eff_family,
+                                quality,
+                                rtt_ms: None,
+                                jitter_ms: None,
+                                up_bytes: pre_up_bytes,
+                                down_bytes: 0,
+                                is_one_way: false,
+                                failure: Some(FailureClass::ClientCancelled),
+                            })
+                            .await;
+                        return;
+                    }
+                    chunk = to_upstream_rx.recv(), if !client_done => {
+                        match chunk {
+                            Some(data) if data.is_empty() => {
+                                client_done = true;
+                                let _ = s.shutdown().await;
+                            }
+                            Some(data) => {
+                                pre_up_bytes = pre_up_bytes.saturating_add(data.len() as u64);
+                                if can_replay_handshake
+                                    && replay_buf.len().saturating_add(data.len()) <= 16_384
+                                {
+                                    replay_buf.extend_from_slice(&data);
+                                } else {
+                                    can_replay_handshake = false;
+                                }
+                                if s.write_all(&data).await.is_err() || s.flush().await.is_err() {
+                                    last_wa_fail = FailureClass::Network;
+                                    let retryable = can_replay_handshake
+                                        && whatsapp_noise_handshake_expected_len(&replay_buf)
+                                            .is_some_and(|exp| replay_buf.len() == exp);
+                                    if retryable && idx + 1 < total_wa_addrs {
+                                        retry_next_addr = true;
+                                    } else {
+                                        fatal_no_retry = true;
+                                    }
+                                    break;
+                                }
+                                response_deadline = (tokio::time::Instant::now() + Duration::from_millis(2500)).min(hard_deadline);
+                            }
+                            None => {
+                                client_done = true;
+                                let _ = s.shutdown().await;
+                            }
+                        }
+                    }
+                    res = s.read(&mut first_rx) => {
+                        match res {
+                            Ok(n) if n > 0 => {
+                                connected_ok = Some((s, first_rx[..n].to_vec()));
+                                break;
+                            }
+                            Ok(_) | Err(_) => {
+                                last_wa_fail = FailureClass::Network;
+                                let retryable = can_replay_handshake
+                                    && whatsapp_noise_handshake_expected_len(&replay_buf)
+                                        .is_some_and(|exp| replay_buf.len() == exp);
+                                if retryable && idx + 1 < total_wa_addrs {
+                                    retry_next_addr = true;
+                                } else {
+                                    fatal_no_retry = true;
+                                }
+                                break;
+                            }
+                        }
+                    }
+                    _ = tokio::time::sleep_until(response_deadline) => {
+                        let retryable = can_replay_handshake
+                            && whatsapp_noise_handshake_expected_len(&replay_buf)
+                                .is_some_and(|exp| replay_buf.len() == exp);
+                        if retryable && idx + 1 < total_wa_addrs {
+                            last_wa_fail = FailureClass::BlackholeZeroDownstream;
+                            retry_next_addr = true;
+                        } else if !retryable {
+                            // Server hasn't spoken yet and we do not have a complete retryable ClientHello;
+                            // hand the live socket straight to pump_tcp_stream_inner instead of killing it.
+                            connected_ok = Some((s, Vec::new()));
+                        } else {
+                            last_wa_fail = FailureClass::BlackholeZeroDownstream;
+                            fatal_no_retry = true;
+                        }
+                        break;
+                    }
                 }
-                Ok(Ok(_)) | Ok(Err(_)) => {
-                    last_wa_fail = FailureClass::Network;
-                    continue;
-                }
-                Err(_) => {
-                    last_wa_fail = FailureClass::BlackholeZeroDownstream;
-                    continue;
-                }
+            }
+            if connected_ok.is_some() || fatal_no_retry {
+                break;
+            }
+            if retry_next_addr {
+                continue;
             }
         }
         if let Some((mut s, first_bytes)) = connected_ok {
@@ -8115,6 +8663,82 @@ async fn continue_local_compat_tcp_with_initial(
             }
             if client_done {
                 let _ = s.shutdown().await;
+            }
+
+            if total_planned == 1 {
+                let pending_clamp = win_clamp.map(|_| WIN_CLAMP_RESTORE_BYTES as u64);
+                let rtt = started.elapsed().as_millis() as u32;
+                let (total_up, total_down, failure, midstream_stall) = pump_tcp_stream_inner(
+                    &mut s,
+                    &mut to_upstream_rx,
+                    &from_upstream_tx,
+                    &wake,
+                    None,
+                    false,
+                    pre_up_bytes,
+                    0,
+                    pending_clamp,
+                    is_tls_hello,
+                    if is_tls_hello {
+                        TCP_READ_IDLE_TIMEOUT
+                    } else {
+                        TCP_CHAT_IDLE_TIMEOUT
+                    },
+                )
+                .await;
+                if !midstream_stall && failure.is_none() && total_down > 0 {
+                    if let Some(idx) = strat_idx_opt {
+                        desync_cache.record_success_for_flow(ngen, dst_sa.ip(), cache_key, idx);
+                    }
+                    if let Some(strat) = strat_opt {
+                        desync_cache.record_family_success(ngen, strat);
+                    }
+                } else if midstream_stall
+                    || matches!(failure, Some(FailureClass::BlackholeZeroDownstream))
+                {
+                    if let Some(strat_idx) = strat_idx_opt {
+                        desync_cache.advance_for_flow_filtered(
+                            ngen,
+                            dst_sa.ip(),
+                            cache_key,
+                            strat_idx,
+                            allow_tls_rec,
+                        );
+                    }
+                    if let Some(strat) = strat_opt {
+                        desync_cache.record_family_failure(ngen, strat);
+                    }
+                }
+                emit_service_health_update(
+                    (ngen, pver),
+                    &tel_tx,
+                    svc_cat,
+                    strat_opt.map(|st| strategy_name(st).to_string()),
+                    None,
+                    total_down,
+                    midstream_stall,
+                    false,
+                    failure,
+                )
+                .await;
+                let _ = tel_tx
+                    .send(TelemetryMsg::FlowOutcome {
+                        node_id: node.id,
+                        session_id: sid,
+                        net_gen: ngen,
+                        policy_ver: pver,
+                        proto: TransportProto::Tcp,
+                        family: eff_family,
+                        quality,
+                        rtt_ms: Some(rtt),
+                        jitter_ms: None,
+                        up_bytes: total_up,
+                        down_bytes: total_down,
+                        is_one_way: false,
+                        failure,
+                    })
+                    .await;
+                return;
             }
 
             let mut first_rx = vec![0u8; 16_384];
@@ -9738,6 +10362,10 @@ async fn run_session_loop(
                         let _ = reply.send(Ok(new_ver));
                     }
                     SessionCmd::NotifyNetworkChange { network: net, reply } => {
+                        if net == state.network {
+                            let _ = reply.send(());
+                            continue;
+                        }
                         let portal = net.captive_portal;
                         let ngen = net.generation;
                         let now = state.clock.now_ms();
@@ -10609,6 +11237,7 @@ mod tests {
             path: "/dns-query".to_string(),
             use_desync: false,
             is_backup: false,
+            consecutive_failures: 0,
         });
         assert!(doh_cache
             .get(1, 1, "local", strict_cfg.config_fingerprint())
@@ -11791,6 +12420,899 @@ mod tests {
             }
         }
         assert!(saw_direct, "expected whatsapp direct health telemetry");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn whatsapp_split_ed_and_wa_noise_handshake_streams_without_deadlock(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+
+        let part1 = b"ED\x00\x01\x00\x00\x04edge".to_vec();
+        let part2 = b"WA\x06\x03".to_vec();
+        let mut part3 = vec![0x00, 0x00, 0x24, 0x12, 0x22, 0x0a, 0x20];
+        part3.extend_from_slice(&[0x5au8; 32]);
+
+        let mut expected_handshake = Vec::new();
+        expected_handshake.extend_from_slice(&part1);
+        expected_handshake.extend_from_slice(&part2);
+        expected_handshake.extend_from_slice(&part3);
+
+        let (up_tx, up_rx) = mpsc::channel(8);
+        let (down_tx, mut down_rx) = mpsc::channel(8);
+        let (tel_tx, _tel_rx) = mpsc::channel(8);
+        let compat = LocalCompatProfile {
+            desync_mode: TcpDesyncMode::Ttl3DisorderOob,
+            tcp_mss: Some(88),
+            fake_ttl: 3,
+            ..LocalCompatProfile::default()
+        };
+
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await?;
+            let mut got = vec![0u8; expected_handshake.len()];
+            stream.read_exact(&mut got).await?;
+            assert_eq!(got, expected_handshake);
+
+            let mut srv_hello = vec![0x00, 0x00, 0x40, 0x1a, 0x3e];
+            srv_hello.resize(3 + 0x40, 0x22);
+            stream.write_all(&srv_hello).await?;
+            stream.flush().await?;
+
+            // Bidirectional chat message exchange after handshake completes.
+            let mut chat_in = [0u8; 9];
+            stream.read_exact(&mut chat_in).await?;
+            assert_eq!(&chat_in, b"PING_CHAT");
+            stream.write_all(b"PONG_CHAT").await?;
+            stream.shutdown().await?;
+            Ok::<_, std::io::Error>(())
+        });
+
+        let client_task = tokio::spawn(continue_local_compat_tcp_with_initial(
+            NodeConfig {
+                kind: NodeKind::LocalCompat(compat.clone()),
+                ..NodeConfig::direct_default()
+            },
+            compat,
+            IpFamily::V4,
+            addr,
+            Some("com.whatsapp".into()),
+            Some("whatsapp".into()),
+            Some("g.whatsapp.net".into()),
+            false,
+            QualityProfile::Voice,
+            Duration::from_secs(2),
+            Instant::now(),
+            part1.len() as u64,
+            false,
+            part1,
+            &[],
+            Arc::new(NoopProtector),
+            Arc::default(),
+            Arc::default(),
+            Arc::default(),
+            up_rx,
+            down_tx,
+            Arc::default(),
+            tel_tx,
+            1,
+            1,
+            1,
+        ));
+
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        up_tx.send(part2).await?;
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        up_tx.send(part3).await?;
+
+        let srv_hello_chunk = tokio::time::timeout(Duration::from_secs(3), down_rx.recv())
+            .await?
+            .ok_or("expected ServerHello after split ED+WA handshake")?;
+        assert_eq!(&srv_hello_chunk[..4], &[0x00, 0x00, 0x40, 0x1a]);
+
+        up_tx.send(b"PING_CHAT".to_vec()).await?;
+        up_tx.send(Vec::new()).await?;
+        let mut chat_out = Vec::new();
+        while let Some(chunk) = tokio::time::timeout(Duration::from_secs(2), down_rx.recv()).await?
+        {
+            if chunk.is_empty() {
+                break;
+            }
+            chat_out.extend_from_slice(&chunk);
+        }
+        assert_eq!(&chat_out, b"PONG_CHAT");
+
+        client_task.await?;
+        server.await??;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn whatsapp_port443_binary_without_domain_cache_bypasses_oob_desync(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let non_wa_binary = [0x99u8, 0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11, 0x00];
+        assert!(should_bypass_desync_for_whatsapp_chat(
+            &non_wa_binary,
+            false,
+            false,
+            None,
+            443,
+            Some("whatsapp"),
+        ));
+        assert!(should_bypass_desync_for_whatsapp_chat(
+            &non_wa_binary,
+            false,
+            false,
+            None,
+            5222,
+            Some("whatsapp"),
+        ));
+        assert!(!should_bypass_desync_for_whatsapp_chat(
+            &non_wa_binary,
+            false,
+            false,
+            None,
+            8080,
+            Some("whatsapp"),
+        ));
+        assert!(!should_bypass_desync_for_whatsapp_chat(
+            &non_wa_binary,
+            true,
+            false,
+            None,
+            443,
+            Some("whatsapp"),
+        ));
+        assert!(!should_bypass_desync_for_whatsapp_chat(
+            &non_wa_binary,
+            false,
+            true,
+            None,
+            443,
+            Some("whatsapp"),
+        ));
+        assert!(!should_bypass_desync_for_whatsapp_chat(
+            &non_wa_binary,
+            false,
+            false,
+            None,
+            443,
+            Some("youtube"),
+        ));
+        assert!(!should_bypass_desync_for_whatsapp_chat(
+            &non_wa_binary,
+            false,
+            false,
+            None,
+            443,
+            None,
+        ));
+        let ed_payload = b"ED\x00\x01\x00\x00\x04edge".to_vec();
+        assert!(should_bypass_desync_for_whatsapp_chat(
+            &ed_payload,
+            false,
+            false,
+            None,
+            12345,
+            None,
+        ));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        // End-to-end check on ephemeral port using ED header without domain cache.
+        let payload = ed_payload;
+        let expected = payload.clone();
+        let (_up_tx, up_rx) = mpsc::channel(4);
+        let (down_tx, mut down_rx) = mpsc::channel(4);
+        let (tel_tx, mut tel_rx) = mpsc::channel(4);
+        let compat = LocalCompatProfile {
+            desync_mode: TcpDesyncMode::Ttl3DisorderOob,
+            tcp_mss: Some(88),
+            fake_ttl: 3,
+            ..LocalCompatProfile::default()
+        };
+
+        let client = continue_local_compat_tcp_with_initial(
+            NodeConfig {
+                kind: NodeKind::LocalCompat(compat.clone()),
+                ..NodeConfig::direct_default()
+            },
+            compat,
+            IpFamily::V4,
+            addr,
+            Some("com.whatsapp".into()),
+            None,
+            None,
+            false,
+            QualityProfile::Voice,
+            Duration::from_secs(1),
+            Instant::now(),
+            payload.len() as u64,
+            false,
+            payload,
+            &[],
+            Arc::new(NoopProtector),
+            Arc::default(),
+            Arc::default(),
+            Arc::default(),
+            up_rx,
+            down_tx,
+            Arc::default(),
+            tel_tx,
+            1,
+            1,
+            1,
+        );
+        let server = async {
+            let (mut stream, _) = listener.accept().await?;
+            let mut got = vec![0u8; expected.len()];
+            stream.read_exact(&mut got).await?;
+            assert_eq!(got, expected);
+            stream.write_all(b"OK_RAW").await?;
+            stream.shutdown().await?;
+            Ok::<_, std::io::Error>(())
+        };
+        let ((), srv_res) = tokio::join!(client, server);
+        srv_res?;
+        let reply = down_rx.recv().await.ok_or("expected server reply")?;
+        assert_eq!(&reply, b"OK_RAW");
+        let mut saw_direct = false;
+        while let Ok(msg) = tel_rx.try_recv() {
+            if let TelemetryMsg::ServiceHealthUpdate { strategy_name, .. } = msg {
+                assert_eq!(strategy_name.as_deref(), Some("direct"));
+                saw_direct = true;
+            }
+        }
+        assert!(
+            saw_direct,
+            "expected com.whatsapp binary flow to bypass desync via direct path"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn auto_mode_single_attempt_multi_write_non_tls_does_not_deadlock(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let part1 = b"GET /test HTTP/1.1\r\n".to_vec();
+        let part2 = b"Host: example.com\r\n\r\n".to_vec();
+        let mut expected = part1.clone();
+        expected.extend_from_slice(&part2);
+
+        let (up_tx, up_rx) = mpsc::channel(4);
+        let (down_tx, mut down_rx) = mpsc::channel(4);
+        let (tel_tx, _tel_rx) = mpsc::channel(4);
+        let compat = LocalCompatProfile {
+            desync_mode: TcpDesyncMode::Auto,
+            http_host_mix: false,
+            ..LocalCompatProfile::default()
+        };
+
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await?;
+            let mut got = vec![0u8; expected.len()];
+            stream.read_exact(&mut got).await?;
+            assert_eq!(got, expected);
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK")
+                .await?;
+            stream.shutdown().await?;
+            Ok::<_, std::io::Error>(())
+        });
+
+        let client_task = tokio::spawn(continue_local_compat_tcp_with_initial(
+            NodeConfig {
+                kind: NodeKind::LocalCompat(compat.clone()),
+                ..NodeConfig::direct_default()
+            },
+            compat,
+            IpFamily::V4,
+            addr,
+            None,
+            None,
+            None,
+            false,
+            QualityProfile::Default,
+            Duration::from_secs(2),
+            Instant::now(),
+            part1.len() as u64,
+            false,
+            part1,
+            &[],
+            Arc::new(NoopProtector),
+            Arc::default(),
+            Arc::default(),
+            Arc::default(),
+            up_rx,
+            down_tx,
+            Arc::default(),
+            tel_tx,
+            1,
+            1,
+            1,
+        ));
+
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        up_tx.send(part2).await?;
+        up_tx.send(Vec::new()).await?;
+
+        let started = Instant::now();
+        let mut resp = Vec::new();
+        while let Some(chunk) = tokio::time::timeout(Duration::from_secs(2), down_rx.recv()).await?
+        {
+            if chunk.is_empty() {
+                break;
+            }
+            resp.extend_from_slice(&chunk);
+        }
+        assert!(
+            started.elapsed() < Duration::from_millis(1200),
+            "should respond immediately without waiting for 1400ms read timeout"
+        );
+        assert!(resp.starts_with(b"HTTP/1.1 200 OK"));
+        client_task.await?;
+        server.await??;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn virtual_tun_dns_non53_port_returns_instant_tcp_rst_without_block_count(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use crate::tun_io::create_channel_tun_pair;
+        use smoltcp::wire::{IpAddress, Ipv4Packet, Ipv6Packet, TcpControl, TcpPacket, TcpRepr};
+
+        struct DummyOwner;
+        impl OwnerResolver for DummyOwner {
+            fn resolve_owner(
+                &self,
+                _proto: TransportProto,
+                _src: SocketAddr,
+                _dst: SocketAddr,
+            ) -> AppOwner {
+                AppOwner::Unknown
+            }
+        }
+        let (engine_tun, client_tun) = create_channel_tun_pair(32);
+        let cfg = BootfiSessionConfig {
+            tun_client_ipv4: IpAddr::V4(Ipv4Addr::new(198, 18, 0, 1)),
+            tun_dns_ip: IpAddr::V4(Ipv4Addr::new(198, 18, 0, 2)),
+            tun_dns_ipv6: Some(IpAddr::V6(Ipv6Addr::new(0xfd00, 0xb007, 0, 0, 0, 0, 0, 2))),
+            ..BootfiSessionConfig::default()
+        };
+        let handle = BootfiSession::start_with_system_clock(
+            cfg,
+            TunHandle::Channel(engine_tun),
+            Arc::new(NoopProtector),
+            Arc::new(DummyOwner),
+            Arc::new(NoopEventSink),
+        );
+
+        // IPv4 TCP SYN -> 198.18.0.2:853 (Android netd Private DNS probe)
+        let syn_repr = TcpRepr {
+            src_port: 44444,
+            dst_port: 853,
+            control: TcpControl::Syn,
+            seq_number: smoltcp::wire::TcpSeqNumber(100),
+            ack_number: None,
+            window_len: 65_535,
+            window_scale: None,
+            max_seg_size: None,
+            sack_permitted: false,
+            sack_ranges: [None, None, None],
+            timestamp: None,
+            payload: &[],
+        };
+        let mut syn_v4 = vec![0u8; 40];
+        let src_v4 = Ipv4Addr::new(198, 18, 0, 1);
+        let dst_v4 = Ipv4Addr::new(198, 18, 0, 2);
+        {
+            let mut ip = Ipv4Packet::new_unchecked(&mut syn_v4);
+            ip.set_version(4);
+            ip.set_header_len(20);
+            ip.set_total_len(40);
+            ip.set_hop_limit(64);
+            ip.set_next_header(smoltcp::wire::IpProtocol::Tcp);
+            ip.set_src_addr(src_v4);
+            ip.set_dst_addr(dst_v4);
+            ip.fill_checksum();
+        }
+        {
+            let mut tcp = TcpPacket::new_unchecked(&mut syn_v4[20..]);
+            syn_repr.emit(
+                &mut tcp,
+                &IpAddress::Ipv4(src_v4),
+                &IpAddress::Ipv4(dst_v4),
+                &smoltcp::phy::ChecksumCapabilities::default(),
+            );
+            tcp.fill_checksum(&IpAddress::Ipv4(src_v4), &IpAddress::Ipv4(dst_v4));
+        }
+        client_tun.send(syn_v4).await?;
+        let rst_v4 = tokio::time::timeout(Duration::from_secs(1), client_tun.recv())
+            .await?
+            .ok_or("expected instant IPv4 TCP RST")?;
+        let p4 = parse_ip_packet(&rst_v4).ok_or("invalid IPv4 RST packet")?;
+        assert!(p4.tcp.is_some_and(|t| t.rst));
+        assert_eq!(p4.src_ip, IpAddr::V4(dst_v4));
+        assert_eq!(p4.src_port, 853);
+
+        // IPv6 TCP SYN -> [fd00:b007::2]:853
+        let mut syn_v6 = vec![0u8; 60];
+        let src_v6 = Ipv6Addr::new(0xfd00, 0xb007, 0, 0, 0, 0, 0, 1);
+        let dst_v6 = Ipv6Addr::new(0xfd00, 0xb007, 0, 0, 0, 0, 0, 2);
+        {
+            let mut ip6 = Ipv6Packet::new_unchecked(&mut syn_v6);
+            ip6.set_version(6);
+            ip6.set_payload_len(20);
+            ip6.set_next_header(smoltcp::wire::IpProtocol::Tcp);
+            ip6.set_hop_limit(64);
+            ip6.set_src_addr(src_v6);
+            ip6.set_dst_addr(dst_v6);
+        }
+        {
+            let mut tcp = TcpPacket::new_unchecked(&mut syn_v6[40..]);
+            syn_repr.emit(
+                &mut tcp,
+                &IpAddress::Ipv6(src_v6),
+                &IpAddress::Ipv6(dst_v6),
+                &smoltcp::phy::ChecksumCapabilities::default(),
+            );
+            tcp.fill_checksum(&IpAddress::Ipv6(src_v6), &IpAddress::Ipv6(dst_v6));
+        }
+        client_tun.send(syn_v6).await?;
+        let rst_v6 = tokio::time::timeout(Duration::from_secs(1), client_tun.recv())
+            .await?
+            .ok_or("expected instant IPv6 TCP RST")?;
+        let p6 = parse_ip_packet(&rst_v6).ok_or("invalid IPv6 RST packet")?;
+        assert!(p6.tcp.is_some_and(|t| t.rst));
+        assert_eq!(p6.src_ip, IpAddr::V6(dst_v6));
+        assert_eq!(p6.src_port, 853);
+
+        let snap = handle.status().await?;
+        assert_eq!(snap.blocked_flows, 0);
+        handle.stop(Duration::from_secs(2)).await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn connectivity_check_204_http_probe_bypasses_http_host_mix_and_oob(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let req =
+            b"GET /generate_204 HTTP/1.1\r\nHost: connectivitycheck.gstatic.com\r\n\r\n".to_vec();
+        let expected = req.clone();
+        let (_up_tx, up_rx) = mpsc::channel(4);
+        let (down_tx, mut down_rx) = mpsc::channel(4);
+        let (tel_tx, _tel_rx) = mpsc::channel(4);
+        let compat = LocalCompatProfile {
+            desync_mode: TcpDesyncMode::Oob,
+            http_host_mix: true,
+            ..LocalCompatProfile::default()
+        };
+
+        let client = continue_local_compat_tcp_with_initial(
+            NodeConfig {
+                kind: NodeKind::LocalCompat(compat.clone()),
+                ..NodeConfig::direct_default()
+            },
+            compat,
+            IpFamily::V4,
+            addr,
+            None,
+            None,
+            None,
+            false,
+            QualityProfile::Default,
+            Duration::from_secs(2),
+            Instant::now(),
+            req.len() as u64,
+            false,
+            req,
+            &[],
+            Arc::new(NoopProtector),
+            Arc::default(),
+            Arc::default(),
+            Arc::default(),
+            up_rx,
+            down_tx,
+            Arc::default(),
+            tel_tx,
+            1,
+            1,
+            1,
+        );
+        let server = async {
+            let (mut stream, _) = listener.accept().await?;
+            let mut got = vec![0u8; expected.len()];
+            stream.read_exact(&mut got).await?;
+            assert_eq!(got, expected);
+            stream.write_all(b"HTTP/1.1 204 No Content\r\n\r\n").await?;
+            stream.shutdown().await?;
+            Ok::<_, std::io::Error>(())
+        };
+        let ((), srv_res) = tokio::join!(client, server);
+        srv_res?;
+        let resp = down_rx.recv().await.ok_or("expected 204 response")?;
+        assert!(resp.starts_with(b"HTTP/1.1 204 No Content"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn notify_network_change_identical_state_preserves_live_tcp_flow(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use crate::tun_io::create_channel_tun_pair;
+        use smoltcp::wire::{IpAddress, Ipv4Packet, TcpControl, TcpPacket, TcpRepr};
+
+        struct KnownDirectOwner;
+        impl OwnerResolver for KnownDirectOwner {
+            fn resolve_owner(
+                &self,
+                _proto: TransportProto,
+                _src: SocketAddr,
+                _dst: SocketAddr,
+            ) -> AppOwner {
+                AppOwner::Known {
+                    uid: 10042,
+                    package_name: "com.test.direct".to_string(),
+                }
+            }
+        }
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let target_port = listener.local_addr()?.port();
+        let echo_srv = tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await?;
+            let mut buf = [0u8; 64];
+            let n = s.read(&mut buf).await?;
+            if n > 0 {
+                s.write_all(&buf[..n]).await?;
+            }
+            s.shutdown().await?;
+            Ok::<_, std::io::Error>(())
+        });
+
+        let (engine_tun, client_tun) = create_channel_tun_pair(64);
+        let mapped_ip = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 55));
+        let mut connect_addr_map = HashMap::new();
+        connect_addr_map.insert(mapped_ip, IpAddr::V4(Ipv4Addr::LOCALHOST));
+        let net = NetworkState {
+            generation: 5,
+            ..NetworkState::default()
+        };
+        let cfg = BootfiSessionConfig {
+            network: net.clone(),
+            connect_addr_map,
+            ..BootfiSessionConfig::default()
+        };
+        let handle = BootfiSession::start_with_system_clock(
+            cfg,
+            TunHandle::Channel(engine_tun),
+            Arc::new(NoopProtector),
+            Arc::new(KnownDirectOwner),
+            Arc::new(NoopEventSink),
+        );
+
+        let src_ip = Ipv4Addr::new(10, 88, 0, 1);
+        let dst_ip = Ipv4Addr::new(203, 0, 113, 55);
+        let mut syn = vec![0u8; 40];
+        {
+            let mut ip = Ipv4Packet::new_unchecked(&mut syn);
+            ip.set_version(4);
+            ip.set_header_len(20);
+            ip.set_total_len(40);
+            ip.set_hop_limit(64);
+            ip.set_next_header(smoltcp::wire::IpProtocol::Tcp);
+            ip.set_src_addr(src_ip);
+            ip.set_dst_addr(dst_ip);
+            ip.fill_checksum();
+        }
+        let syn_repr = TcpRepr {
+            src_port: 50001,
+            dst_port: target_port,
+            control: TcpControl::Syn,
+            seq_number: smoltcp::wire::TcpSeqNumber(1000),
+            ack_number: None,
+            window_len: 65_535,
+            window_scale: None,
+            max_seg_size: None,
+            sack_permitted: false,
+            sack_ranges: [None, None, None],
+            timestamp: None,
+            payload: &[],
+        };
+        {
+            let mut tcp = TcpPacket::new_unchecked(&mut syn[20..]);
+            syn_repr.emit(
+                &mut tcp,
+                &IpAddress::Ipv4(src_ip),
+                &IpAddress::Ipv4(dst_ip),
+                &smoltcp::phy::ChecksumCapabilities::default(),
+            );
+            tcp.fill_checksum(&IpAddress::Ipv4(src_ip), &IpAddress::Ipv4(dst_ip));
+        }
+        client_tun.send(syn).await?;
+        let syn_ack = tokio::time::timeout(Duration::from_secs(2), client_tun.recv())
+            .await?
+            .ok_or("expected SYN/ACK")?;
+        let parsed_sa = parse_ip_packet(&syn_ack).ok_or("invalid SYN/ACK")?;
+        let sa_tcp = parsed_sa.tcp.ok_or("missing TCP header")?;
+        assert!(sa_tcp.syn && sa_tcp.ack);
+
+        // Sending identical NetworkState must NOT abort the established flow!
+        handle.notify_network_change(net).await?;
+        let snap = handle.status().await?;
+        assert_eq!(snap.active_flows, 1);
+
+        // Send ACK + payload and expect echo back.
+        let payload = b"KEEPALIVE";
+        let mut ack_data = vec![0u8; 40 + payload.len()];
+        {
+            let mut ip = Ipv4Packet::new_unchecked(&mut ack_data);
+            ip.set_version(4);
+            ip.set_header_len(20);
+            ip.set_total_len((40 + payload.len()) as u16);
+            ip.set_hop_limit(64);
+            ip.set_next_header(smoltcp::wire::IpProtocol::Tcp);
+            ip.set_src_addr(src_ip);
+            ip.set_dst_addr(dst_ip);
+            ip.fill_checksum();
+        }
+        let data_repr = TcpRepr {
+            src_port: 50001,
+            dst_port: target_port,
+            control: TcpControl::None,
+            seq_number: smoltcp::wire::TcpSeqNumber(1001),
+            ack_number: Some(smoltcp::wire::TcpSeqNumber(
+                sa_tcp.seq.wrapping_add(1) as i32
+            )),
+            window_len: 65_535,
+            window_scale: None,
+            max_seg_size: None,
+            sack_permitted: false,
+            sack_ranges: [None, None, None],
+            timestamp: None,
+            payload,
+        };
+        {
+            let mut tcp = TcpPacket::new_unchecked(&mut ack_data[20..]);
+            data_repr.emit(
+                &mut tcp,
+                &IpAddress::Ipv4(src_ip),
+                &IpAddress::Ipv4(dst_ip),
+                &smoltcp::phy::ChecksumCapabilities::default(),
+            );
+            tcp.fill_checksum(&IpAddress::Ipv4(src_ip), &IpAddress::Ipv4(dst_ip));
+        }
+        client_tun.send(ack_data).await?;
+
+        let mut echoed = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(Some(pkt)) =
+                tokio::time::timeout(Duration::from_millis(500), client_tun.recv()).await
+            {
+                if let Some(p) = parse_ip_packet(&pkt) {
+                    if p.tcp.is_some_and(|t| t.rst) {
+                        panic!("live TCP flow was unexpectedly reset by identical notify_network_change");
+                    }
+                    if p.payload_offset < p.total_len
+                        && &pkt[p.payload_offset..p.total_len] == b"KEEPALIVE"
+                    {
+                        echoed = true;
+                        break;
+                    }
+                }
+            }
+        }
+        assert!(
+            echoed,
+            "expected echoed payload after identical notify_network_change"
+        );
+        handle.stop(Duration::from_secs(2)).await;
+        let _ = echo_srv.await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn doh_backup_endpoints_race_in_parallel_when_primary_stalls(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use std::net::Ipv4Addr;
+
+        async fn spawn_timed_stall_server(
+            hit_time: Arc<Mutex<Option<Instant>>>,
+            stall: bool,
+        ) -> Result<(u16, tokio::task::JoinHandle<()>), TransportError> {
+            let l = TcpListener::bind("127.0.0.1:0").await?;
+            let port = l.local_addr()?.port();
+            let h = tokio::spawn(async move {
+                loop {
+                    let Ok((mut s, _)) = l.accept().await else {
+                        break;
+                    };
+                    let mut slot = hit_time.lock();
+                    if slot.is_none() {
+                        *slot = Some(Instant::now());
+                    }
+                    drop(slot);
+                    tokio::spawn(async move {
+                        if stall {
+                            let mut buf = [0u8; 64];
+                            let _ = s.read(&mut buf).await;
+                            tokio::time::sleep(Duration::from_secs(10)).await;
+                        } else {
+                            drop(s);
+                        }
+                    });
+                }
+            });
+            Ok((port, h))
+        }
+
+        let p_hit = Arc::new(Mutex::new(None));
+        let b1_hit = Arc::new(Mutex::new(None));
+        let b2_hit = Arc::new(Mutex::new(None));
+        let (p_port, p_task) = spawn_timed_stall_server(Arc::clone(&p_hit), true).await?;
+        let (b1_port, b1_task) = spawn_timed_stall_server(Arc::clone(&b1_hit), true).await?;
+        let (b2_port, b2_task) = spawn_timed_stall_server(Arc::clone(&b2_hit), false).await?;
+
+        let query = build_dns_query(0x55aa, "parallel.test", 1)?;
+        let dns_cfg = DnsConfig::DoH {
+            url: format!("https://127.0.0.1:{p_port}/dns-query"),
+            bootstrap_ips: vec!["127.0.0.1".to_string()],
+            fallback_mode: DnsFallbackMode::Balanced,
+            backup_doh: vec![
+                DnsBackupEndpoint {
+                    url: format!("https://127.0.0.1:{b1_port}/dns-query"),
+                    bootstrap_ips: vec!["127.0.0.1".to_string()],
+                },
+                DnsBackupEndpoint {
+                    url: format!("https://127.0.0.1:{b2_port}/dns-query"),
+                    bootstrap_ips: vec!["127.0.0.1".to_string()],
+                },
+            ],
+            allow_plain_udp_fallback: false,
+        };
+        let node = NodeConfig::direct_default();
+        let started = Instant::now();
+        let _ = resolve_dns_over_node_checked(
+            &node,
+            &dns_cfg,
+            &query,
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 53)), 53),
+            &SecretBundle::default(),
+            Duration::from_millis(500),
+            &[],
+            1,
+            1,
+            &DohWinnerCache::default(),
+            &Arc::new(Mutex::new(HashMap::new())),
+            &AtomicU64::new(1),
+            1,
+            Arc::new(NoopProtector),
+        )
+        .await;
+        let elapsed = started.elapsed();
+        let t1 = b1_hit
+            .lock()
+            .ok_or("expected backup #1 to be contacted after primary stalled")?;
+        let t2 = b2_hit
+            .lock()
+            .ok_or("expected backup #2 to be contacted in parallel with backup #1")?;
+        let delta = if t1 >= t2 { t1 - t2 } else { t2 - t1 };
+        assert!(
+            delta < Duration::from_millis(200),
+            "expected backup DoH endpoints to start in parallel, got delta {delta:?}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(2800),
+            "expected bounded parallel DoH failover, got {elapsed:?}"
+        );
+
+        // Verify DohWinnerCache 2-strike hysteresis & immediate eviction.
+        let winner_cache = DohWinnerCache::default();
+        let ep_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), p_port);
+        winner_cache.set(CachedDohEndpoint {
+            net_gen: 1,
+            policy_ver: 1,
+            node_id: "local".to_string(),
+            dns_fingerprint: 7,
+            addr: ep_addr,
+            host: "127.0.0.1".to_string(),
+            path: "/dns-query".to_string(),
+            use_desync: false,
+            is_backup: false,
+            consecutive_failures: 0,
+        });
+        winner_cache.record_failure(1, 1, "local", 7, ep_addr, false);
+        assert!(
+            winner_cache.get(1, 1, "local", 7).is_some(),
+            "single transient failure must not evict cached DoH winner"
+        );
+        winner_cache.record_success(1, 1, "local", 7, ep_addr);
+        winner_cache.record_failure(1, 1, "local", 7, ep_addr, false);
+        assert!(winner_cache.get(1, 1, "local", 7).is_some());
+        winner_cache.record_failure(1, 1, "local", 7, ep_addr, false);
+        assert!(
+            winner_cache.get(1, 1, "local", 7).is_none(),
+            "two consecutive failures must evict cached DoH winner"
+        );
+
+        winner_cache.set(CachedDohEndpoint {
+            net_gen: 1,
+            policy_ver: 1,
+            node_id: "local".to_string(),
+            dns_fingerprint: 7,
+            addr: ep_addr,
+            host: "127.0.0.1".to_string(),
+            path: "/dns-query".to_string(),
+            use_desync: false,
+            is_backup: false,
+            consecutive_failures: 0,
+        });
+        winner_cache.record_failure(1, 1, "local", 7, ep_addr, true);
+        assert!(
+            winner_cache.get(1, 1, "local", 7).is_none(),
+            "immediate eviction (TlsCert/ConnectionRefused) must clear cached winner at once"
+        );
+
+        // Verify CleanDoh includes default encrypted backup DoH endpoints.
+        let prof = ProfileConfig {
+            dns: DnsConfig::PlainUdp {
+                servers: vec!["1.1.1.1".to_string()],
+            },
+            domain_profiles: vec![bootfi_model::DomainProfileConfig {
+                id: "pack_base".to_string(),
+                name: "Base".to_string(),
+                description: String::new(),
+                enabled: true,
+                builtin: true,
+                strategy_chain: Vec::new(),
+                rules: vec![bootfi_model::DomainServiceRule {
+                    id: "whatsapp".to_string(),
+                    label: "WhatsApp".to_string(),
+                    enabled: true,
+                    domains: vec!["whatsapp.com".to_string()],
+                    cidrs: Vec::new(),
+                    action: DomainRouteAction::Auto,
+                    dns_policy: DomainDnsPolicy::CleanDoh,
+                    block_quic_443: false,
+                    udp_voice_compat: false,
+                    telegram_ws_bridge: false,
+                    probes: Vec::new(),
+                    resolved_binding: None,
+                    resolved_by_host: Default::default(),
+                }],
+            }],
+            ..ProfileConfig::default()
+        };
+        let (_, plan) = resolve_dns_plan_for_owner_parts(
+            &prof,
+            &AppOwner::Known {
+                uid: 1001,
+                package_name: "com.whatsapp".to_string(),
+            },
+            "www.whatsapp.com",
+            IpAddr::V4(Ipv4Addr::new(198, 18, 0, 2)),
+            &node,
+        );
+        match plan {
+            DnsOverridePlan::ExplicitDns(cfg) => match cfg.as_ref() {
+                DnsConfig::DoH { backup_doh, .. } => {
+                    assert_eq!(
+                        backup_doh.len(),
+                        bootfi_model::default_backup_doh_endpoints().len()
+                    );
+                    assert!(!backup_doh.is_empty());
+                }
+                other => panic!("expected DoH config for CleanDoh, got {other:?}"),
+            },
+            DnsOverridePlan::None => panic!("expected ExplicitDns for CleanDoh over PlainUdp"),
+        }
+
+        p_task.abort();
+        b1_task.abort();
+        b2_task.abort();
         Ok(())
     }
 }

@@ -12,7 +12,6 @@ import android.content.IntentFilter
 import android.content.pm.ServiceInfo
 import android.net.ConnectivityManager
 import android.net.IpPrefix
-import android.net.Network
 import android.net.VpnService
 import android.os.Build
 import android.os.ParcelFileDescriptor
@@ -244,6 +243,9 @@ class BootfiVpnService : VpnService() {
     @Volatile
     private var lastNotifUpdateMs: Long = 0L
 
+    @Volatile
+    private var lastNotifiedNetworkGen: Long = 0L
+
     private fun computeEffectiveIpv6(profile: ProfileConfig): Boolean {
         if (!profile.allowIpv6) return false
         val physicalV6 = networkMonitor?.state?.value?.hasIpv6 == true
@@ -393,8 +395,8 @@ class BootfiVpnService : VpnService() {
             context = applicationContext,
             scope = serviceScope,
             isOwnVpnActive = { activeSessionId != null },
-        ) { dto, underlying ->
-            handleNetworkUpdate(dto, underlying)
+        ) { dto, _ ->
+            handleNetworkUpdate(dto)
         }.also { monitor ->
             serviceScope.launch {
                 monitor.hasOtherActiveVpn.collect { otherVpn ->
@@ -555,6 +557,7 @@ class BootfiVpnService : VpnService() {
         cachedUserProfileForHealth = null
         appliedOverlayActiveInRust = false
         activeTunSignature = null
+        lastNotifiedNetworkGen = 0L
         if (sid != null) {
             runCatching { NativeEngine.nativeStopSession(sid) }
         }
@@ -910,6 +913,8 @@ class BootfiVpnService : VpnService() {
             networkMonitor?.state?.value?.let { net ->
                 if (!NativeEngine.nativeNotifyNetworkChange(resp.sessionId, BootfiJson.encodeToString(net))) {
                     android.util.Log.w("BootfiVpnService", "nativeNotifyNetworkChange returned false on start (sid=${resp.sessionId})")
+                } else {
+                    lastNotifiedNetworkGen = net.generation
                 }
             }
             promoteToForeground(
@@ -1016,6 +1021,7 @@ class BootfiVpnService : VpnService() {
         cachedUserProfileForHealth = null
         appliedOverlayActiveInRust = false
         activeTunSignature = null
+        lastNotifiedNetworkGen = 0L
         if (sid != null) {
             runCatching { NativeEngine.nativeStopSession(sid) }
         }
@@ -1243,8 +1249,12 @@ class BootfiVpnService : VpnService() {
                 handleReloadCommand(automatic = true)
             }
             val net = networkMonitor?.state?.value ?: return
-            if (!NativeEngine.nativeNotifyNetworkChange(sid, BootfiJson.encodeToString(net))) {
-                android.util.Log.w("BootfiVpnService", "nativeNotifyNetworkChange returned false on reconcile (sid=$sid)")
+            if (VpnNetworkPolicy.shouldNotifyNativeNetworkChange(lastNotifiedNetworkGen, net.generation)) {
+                if (!NativeEngine.nativeNotifyNetworkChange(sid, BootfiJson.encodeToString(net))) {
+                    android.util.Log.w("BootfiVpnService", "nativeNotifyNetworkChange returned false on reconcile (sid=$sid)")
+                } else {
+                    lastNotifiedNetworkGen = net.generation
+                }
             }
             refreshDiagnostics()
         }
@@ -1352,17 +1362,29 @@ class BootfiVpnService : VpnService() {
             }
         }
 
-        networkMonitor?.currentUnderlyingNetworks()?.let { nets ->
-            runCatching { builder.setUnderlyingNetworks(nets) }
-        }
+        // Inherit metered state from the underlying physical network instead of forcing metered=true on Wi-Fi.
+        builder.setMetered(false)
+        // Track the system default network automatically so ConnectivityService never holds a stale/unvalidated handle.
+        runCatching { builder.setUnderlyingNetworks(null) }
 
+        val excludeSystemConnectivity = VpnNetworkPolicy.shouldExcludeSystemConnectivityPackages(profile)
         var missingCount = 0
         when (val scope = profile.scope) {
             ScopeConfig.AllApps -> {
                 runCatching { builder.addDisallowedApplication(packageName) }
+                if (excludeSystemConnectivity) {
+                    VpnNetworkPolicy.SYSTEM_CONNECTIVITY_BYPASS_PACKAGES.forEach { pkg ->
+                        runCatching { builder.addDisallowedApplication(pkg) }
+                    }
+                }
             }
             is ScopeConfig.DenyList -> {
                 runCatching { builder.addDisallowedApplication(packageName) }
+                if (excludeSystemConnectivity) {
+                    VpnNetworkPolicy.SYSTEM_CONNECTIVITY_BYPASS_PACKAGES.forEach { pkg ->
+                        runCatching { builder.addDisallowedApplication(pkg) }
+                    }
+                }
                 scope.packages.filter { it != packageName }.forEach { pkg ->
                     if (runCatching { builder.addDisallowedApplication(pkg) }.isFailure) {
                         missingCount += 1
@@ -1395,7 +1417,7 @@ class BootfiVpnService : VpnService() {
         return runCatching { builder.establish() }.getOrNull()
     }
 
-    private fun handleNetworkUpdate(dto: NetworkStateDto, underlying: Array<Network>?) {
+    private fun handleNetworkUpdate(dto: NetworkStateDto) {
         val currentGen = globalState.value.networkState.generation
         if (dto.generation < currentGen) return
         val retention = profileRepo.getPrivacyConsents().historyRetention
@@ -1428,9 +1450,6 @@ class BootfiVpnService : VpnService() {
                 historySyncSeq = it.historySyncSeq + 1L,
             )
         }
-        if (underlying != null && ownedTun?.hasOpenOriginal() == true) {
-            runCatching { setUnderlyingNetworks(underlying) }
-        }
         if (sid == null) {
             syncAutoTuneSnapshotIdle()
             return
@@ -1443,8 +1462,12 @@ class BootfiVpnService : VpnService() {
                 dispatchScheduler(SchedulerEvent.Invalidate("network_changed"))
             }
         }
-        if (!NativeEngine.nativeNotifyNetworkChange(sid, BootfiJson.encodeToString(dto))) {
-            android.util.Log.w("BootfiVpnService", "nativeNotifyNetworkChange returned false on network change (sid=$sid)")
+        if (VpnNetworkPolicy.shouldNotifyNativeNetworkChange(lastNotifiedNetworkGen, dto.generation)) {
+            if (!NativeEngine.nativeNotifyNetworkChange(sid, BootfiJson.encodeToString(dto))) {
+                android.util.Log.w("BootfiVpnService", "nativeNotifyNetworkChange returned false on network change (sid=$sid)")
+            } else {
+                lastNotifiedNetworkGen = dto.generation
+            }
         }
         refreshDiagnostics()
         commandChannel.trySend(VpnCommand.NetworkTunReconcile(commandSeq.incrementAndGet()))
@@ -2768,4 +2791,26 @@ class BootfiVpnService : VpnService() {
                 ?.takeIf { it.isNotBlank() }
         }
     }
+}
+
+/**
+ * Pure JVM-testable helper governing Android VPN connectivity validation exclusions
+ * and deduplicated network-generation notifications to Rust.
+ */
+object VpnNetworkPolicy {
+    val SYSTEM_CONNECTIVITY_BYPASS_PACKAGES: List<String> = listOf(
+        "com.android.captiveportallogin",
+        "com.google.android.captiveportallogin",
+        "com.android.networkstack",
+        "com.google.android.networkstack",
+        "com.android.networkstack.inprocess",
+        "com.google.android.networkstack.inprocess",
+    )
+
+    fun shouldExcludeSystemConnectivityPackages(profile: ProfileConfig): Boolean =
+        profile.killSwitch == KillSwitchMode.AUTO_DIRECT_ALLOWED &&
+            (profile.scope is ScopeConfig.AllApps || profile.scope is ScopeConfig.DenyList)
+
+    fun shouldNotifyNativeNetworkChange(lastNotifiedGen: Long, currentGen: Long): Boolean =
+        currentGen > 0L && currentGen != lastNotifiedGen
 }

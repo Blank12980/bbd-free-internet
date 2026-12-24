@@ -1245,4 +1245,36 @@ class AutoTuneAndNetworkLayerTests {
         assertFalse(req.compatProfile.telegramCfProxyEnabled)
         assertTrue(req.compatProfile.telegramWsBridge)
     }
+
+    @Test
+    fun vpnNetworkPolicyExcludesSystemConnectivityOnlyInPermissiveModesAndDedupsGenerations() {
+        val autoAll = ProfileConfig(
+            killSwitch = KillSwitchMode.AUTO_DIRECT_ALLOWED,
+            scope = ScopeConfig.AllApps,
+        )
+        val autoDeny = autoAll.copy(scope = ScopeConfig.DenyList(setOf("com.bank")))
+        val autoAllow = autoAll.copy(scope = ScopeConfig.AllowList(setOf("com.whatsapp")))
+        val selectiveAll = autoAll.copy(killSwitch = KillSwitchMode.SELECTIVE)
+        val strictAll = autoAll.copy(killSwitch = KillSwitchMode.STRICT)
+
+        assertTrue(org.bootfi.android.service.VpnNetworkPolicy.shouldExcludeSystemConnectivityPackages(autoAll))
+        assertTrue(org.bootfi.android.service.VpnNetworkPolicy.shouldExcludeSystemConnectivityPackages(autoDeny))
+        assertFalse(org.bootfi.android.service.VpnNetworkPolicy.shouldExcludeSystemConnectivityPackages(autoAllow))
+        assertFalse(org.bootfi.android.service.VpnNetworkPolicy.shouldExcludeSystemConnectivityPackages(selectiveAll))
+        assertFalse(org.bootfi.android.service.VpnNetworkPolicy.shouldExcludeSystemConnectivityPackages(strictAll))
+
+        val pkgs = org.bootfi.android.service.VpnNetworkPolicy.SYSTEM_CONNECTIVITY_BYPASS_PACKAGES
+        assertEquals(pkgs.size, pkgs.distinct().size)
+        assertTrue(pkgs.contains("com.android.captiveportallogin"))
+        assertTrue(pkgs.contains("com.google.android.captiveportallogin"))
+        assertTrue(pkgs.contains("com.android.networkstack"))
+        assertTrue(pkgs.contains("com.google.android.networkstack"))
+        assertTrue(pkgs.contains("com.android.networkstack.inprocess"))
+        assertTrue(pkgs.contains("com.google.android.networkstack.inprocess"))
+
+        assertFalse(org.bootfi.android.service.VpnNetworkPolicy.shouldNotifyNativeNetworkChange(lastNotifiedGen = 0L, currentGen = 0L))
+        assertTrue(org.bootfi.android.service.VpnNetworkPolicy.shouldNotifyNativeNetworkChange(lastNotifiedGen = 0L, currentGen = 1L))
+        assertFalse(org.bootfi.android.service.VpnNetworkPolicy.shouldNotifyNativeNetworkChange(lastNotifiedGen = 3L, currentGen = 3L))
+        assertTrue(org.bootfi.android.service.VpnNetworkPolicy.shouldNotifyNativeNetworkChange(lastNotifiedGen = 3L, currentGen = 4L))
+    }
 }
