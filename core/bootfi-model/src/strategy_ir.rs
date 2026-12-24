@@ -66,6 +66,14 @@ pub enum IrTrigger {
     QuicInitial = 0x5,
     UdpInitial = 0x6,
     DnsQuery = 0x7,
+    /// Conditional predicate (inspired by zapret2 `condition:iff`): fire only when
+    /// observed TCP retransmissions >= `trigger_arg.unwrap_or(1)`.
+    OnRetransmit = 0x8,
+    /// Conditional predicate: fire only on failover/retry attempt >= `trigger_arg.unwrap_or(1)`.
+    OnRetryAttempt = 0x9,
+    /// Conditional predicate: fire only when outbound packet index is within `[start, end]`
+    /// packed into `trigger_arg` as `((start as u16) << 8) | (end as u16)` (1-indexed; `end == 0` means unbounded).
+    OutPacketRange = 0xA,
 }
 
 impl IrTrigger {
@@ -79,9 +87,30 @@ impl IrTrigger {
             0x5 => Some(Self::QuicInitial),
             0x6 => Some(Self::UdpInitial),
             0x7 => Some(Self::DnsQuery),
+            0x8 => Some(Self::OnRetransmit),
+            0x9 => Some(Self::OnRetryAttempt),
+            0xA => Some(Self::OutPacketRange),
             _ => None,
         }
     }
+
+    pub fn is_conditional(self) -> bool {
+        matches!(
+            self,
+            Self::OnRetransmit | Self::OnRetryAttempt | Self::OutPacketRange
+        )
+    }
+}
+
+/// Encodes an inclusive 1-based outbound packet range `(start, end)` for `IrTrigger::OutPacketRange`.
+/// `end == 0` represents an open upper bound (`>= start`).
+pub const fn encode_out_packet_range(start: u8, end: u8) -> u16 {
+    ((start as u16) << 8) | (end as u16)
+}
+
+/// Decodes `(start, end)` from `IrTrigger::OutPacketRange` `trigger_arg`.
+pub const fn decode_out_packet_range(arg: u16) -> (u8, u8) {
+    ((arg >> 8) as u8, (arg & 0xFF) as u8)
 }
 
 /// Header flags (upper 4 bits of Byte 1).
@@ -556,6 +585,9 @@ fn trigger_allowed_for_protocol(trigger: IrTrigger, protocol: IrProtocolContext)
                 | IrTrigger::TlsClientHello
                 | IrTrigger::TcpFirstPayload
                 | IrTrigger::TcpAfterBytes
+                | IrTrigger::OnRetransmit
+                | IrTrigger::OnRetryAttempt
+                | IrTrigger::OutPacketRange
         ),
         IrProtocolContext::Http => matches!(
             trigger,
@@ -563,18 +595,34 @@ fn trigger_allowed_for_protocol(trigger: IrTrigger, protocol: IrProtocolContext)
                 | IrTrigger::HttpFirstRequest
                 | IrTrigger::TcpFirstPayload
                 | IrTrigger::TcpAfterBytes
+                | IrTrigger::OnRetransmit
+                | IrTrigger::OnRetryAttempt
+                | IrTrigger::OutPacketRange
         ),
         IrProtocolContext::BinaryNoise => matches!(
             trigger,
-            IrTrigger::DirectNoop | IrTrigger::TcpFirstPayload | IrTrigger::TcpAfterBytes
+            IrTrigger::DirectNoop
+                | IrTrigger::TcpFirstPayload
+                | IrTrigger::TcpAfterBytes
+                | IrTrigger::OnRetransmit
+                | IrTrigger::OnRetryAttempt
+                | IrTrigger::OutPacketRange
         ),
         IrProtocolContext::Quic => matches!(
             trigger,
-            IrTrigger::DirectNoop | IrTrigger::QuicInitial | IrTrigger::UdpInitial
+            IrTrigger::DirectNoop
+                | IrTrigger::QuicInitial
+                | IrTrigger::UdpInitial
+                | IrTrigger::OnRetryAttempt
+                | IrTrigger::OutPacketRange
         ),
         IrProtocolContext::Dns => matches!(
             trigger,
-            IrTrigger::DirectNoop | IrTrigger::DnsQuery | IrTrigger::UdpInitial
+            IrTrigger::DirectNoop
+                | IrTrigger::DnsQuery
+                | IrTrigger::UdpInitial
+                | IrTrigger::OnRetryAttempt
+                | IrTrigger::OutPacketRange
         ),
     }
 }
@@ -633,8 +681,17 @@ pub fn validate_strategy_ir(
     }
     if ir.flags.has_trigger_arg != ir.trigger_arg.is_some()
         || (ir.trigger == IrTrigger::TcpAfterBytes && ir.trigger_arg.is_none())
+        || (ir.trigger == IrTrigger::OutPacketRange && ir.trigger_arg.is_none())
     {
         return Err(IrValidationError::TriggerArgMismatch);
+    }
+    if ir.trigger == IrTrigger::OutPacketRange {
+        if let Some(arg) = ir.trigger_arg {
+            let (start, end) = decode_out_packet_range(arg);
+            if start == 0 || (end != 0 && end < start) {
+                return Err(IrValidationError::TriggerArgMismatch);
+            }
+        }
     }
     if ir.ops.len() > MAX_IR_OPS {
         return Err(IrValidationError::TooManyOps(ir.ops.len()));
@@ -1020,6 +1077,67 @@ mod tests {
         assert_eq!(
             StrategyIr::from_canonical_str(" v1:1000"),
             Err(IrValidationError::InvalidHex)
+        );
+    }
+
+    #[test]
+    fn conditional_triggers_roundtrip_and_validate() {
+        let ir_retrans = StrategyIr {
+            version: STRATEGY_IR_VERSION,
+            trigger: IrTrigger::OnRetransmit,
+            flags: IrFlags {
+                has_trigger_arg: true,
+                preserve_tls_transcript: true,
+                ipv4_and_ipv6_safe: true,
+            },
+            trigger_arg: Some(2),
+            ops: vec![IrOp::new(IrOpcode::Split, IrAnchor::SniMid as u8, 0)],
+        };
+        let encoded = ir_retrans.to_canonical_str().expect("encode");
+        let decoded = StrategyIr::from_canonical_str(&encoded).expect("decode");
+        assert_eq!(decoded, ir_retrans);
+        assert!(decoded.trigger.is_conditional());
+        assert!(validate_strategy_ir(
+            &decoded,
+            RuntimeCaps::ANDROID_NON_ROOT,
+            IrProtocolContext::Tls
+        )
+        .is_ok());
+        assert!(validate_strategy_ir(
+            &decoded,
+            RuntimeCaps::ANDROID_NON_ROOT,
+            IrProtocolContext::Quic
+        )
+        .is_err());
+
+        let ir_range = StrategyIr {
+            version: STRATEGY_IR_VERSION,
+            trigger: IrTrigger::OutPacketRange,
+            flags: IrFlags {
+                has_trigger_arg: true,
+                preserve_tls_transcript: true,
+                ipv4_and_ipv6_safe: true,
+            },
+            trigger_arg: Some(encode_out_packet_range(1, 3)),
+            ops: vec![IrOp::new(IrOpcode::Split, IrAnchor::SniStart as u8, 0)],
+        };
+        assert!(validate_strategy_ir(
+            &ir_range,
+            RuntimeCaps::ANDROID_NON_ROOT,
+            IrProtocolContext::Tls
+        )
+        .is_ok());
+
+        // Invalid range (end < start) must fail validation.
+        let mut bad_range = ir_range.clone();
+        bad_range.trigger_arg = Some(encode_out_packet_range(4, 2));
+        assert_eq!(
+            validate_strategy_ir(
+                &bad_range,
+                RuntimeCaps::ANDROID_NON_ROOT,
+                IrProtocolContext::Tls
+            ),
+            Err(IrValidationError::TriggerArgMismatch)
         );
     }
 }

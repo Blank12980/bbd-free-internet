@@ -1354,6 +1354,21 @@ pub fn export_telemetry_v2_jsonl(events: &[bootfi_model::TelemetryEventV2]) -> S
     out
 }
 
+/// Exports a slice of synthetic L3 packets captured in `dpi_lab` into standard Wireshark `.pcap`
+/// bytes (`DLT_RAW`, nanosecond timestamps) for offline analysis.
+pub fn export_lab_packets_to_pcap(packets: &[Vec<u8>], redact_payload: bool) -> Vec<u8> {
+    let ring = bootfi_engine::PcapRingBuffer::new(
+        true,
+        redact_payload,
+        packets.len().max(16),
+        4 * 1024 * 1024,
+    );
+    for (idx, pkt) in packets.iter().enumerate() {
+        ring.record_l3_packet_at(pkt, 1_700_000_000 + (idx as u32), 0);
+    }
+    ring.export_pcap_bytes()
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod ir_lab_tests {

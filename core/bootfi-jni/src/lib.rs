@@ -567,6 +567,8 @@ pub extern "system" fn Java_org_bootfi_android_nativebridge_NativeEngine_nativeS
             connect_timeout: Duration::from_secs(6),
             tls_extra_roots_pem: Vec::new(),
             connect_addr_map: HashMap::new(),
+            pcap_capture_enabled: false,
+            pcap_redact_payload: true,
         };
 
         let (ready_tx, ready_rx) = oneshot::channel();
@@ -804,6 +806,31 @@ pub extern "system" fn Java_org_bootfi_android_nativebridge_NativeEngine_nativeE
         _ => "{\"active\":false,\"note\":\"no active session\"}".to_string(),
     };
     new_jstring(&mut env, &json)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_bootfi_android_nativebridge_NativeEngine_nativeExportPcap<
+    'local,
+>(
+    env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    session_id: jlong,
+) -> jni::sys::jbyteArray {
+    let res = catch_unwind(AssertUnwindSafe(|| -> Result<Option<Vec<u8>>, String> {
+        let sess = lookup_session(session_id as u64)?;
+        sess.runtime.block_on(async {
+            tokio::time::timeout(Duration::from_secs(5), sess.handle.export_pcap())
+                .await
+                .map_err(|_| "export_pcap timed out".to_string())?
+        })
+    }));
+    match res {
+        Ok(Ok(Some(bytes))) => match env.byte_array_from_slice(&bytes) {
+            Ok(arr) => arr.into_raw(),
+            Err(_) => std::ptr::null_mut(),
+        },
+        _ => std::ptr::null_mut(),
+    }
 }
 
 #[no_mangle]

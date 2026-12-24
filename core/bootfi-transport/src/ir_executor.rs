@@ -31,6 +31,12 @@ pub struct IrExecutionContext {
     pub estimated_hops: Option<u8>,
     pub attempt_seed: u64,
     pub dst_port: Option<u16>,
+    /// Observed TCP retransmission count on the flow (used by `IrTrigger::OnRetransmit`).
+    pub retrans_count: u32,
+    /// Failover/retry attempt index (0 = initial attempt, >=1 = retries; used by `IrTrigger::OnRetryAttempt`).
+    pub attempt_index: u8,
+    /// 1-based outbound packet sequence number (used by `IrTrigger::OutPacketRange`).
+    pub out_packet_index: u16,
 }
 
 impl Default for IrExecutionContext {
@@ -41,7 +47,35 @@ impl Default for IrExecutionContext {
             estimated_hops: None,
             attempt_seed: 0,
             dst_port: None,
+            retrans_count: 0,
+            attempt_index: 0,
+            out_packet_index: 1,
         }
+    }
+}
+
+/// Evaluates whether a `StrategyIr` trigger predicate matches the current runtime context.
+/// When `false`, the executor falls back to a clean passthrough without mutating innocent traffic.
+pub fn should_trigger_ir(ir: &StrategyIr, ctx: &IrExecutionContext) -> bool {
+    match ir.trigger {
+        IrTrigger::DirectNoop => false,
+        IrTrigger::OnRetransmit => {
+            let threshold = u32::from(ir.trigger_arg.unwrap_or(1).max(1));
+            ctx.retrans_count >= threshold
+        }
+        IrTrigger::OnRetryAttempt => {
+            let threshold = ir.trigger_arg.unwrap_or(1).max(1);
+            u16::from(ctx.attempt_index) >= threshold
+        }
+        IrTrigger::OutPacketRange => {
+            let Some(arg) = ir.trigger_arg else {
+                return false;
+            };
+            let (start, end) = bootfi_model::decode_out_packet_range(arg);
+            let idx = ctx.out_packet_index;
+            idx >= u16::from(start) && (end == 0 || idx <= u16::from(end))
+        }
+        _ => true,
     }
 }
 
@@ -311,7 +345,7 @@ pub fn compile_strategy_ir(
         }
     }
 
-    if ir.trigger == IrTrigger::DirectNoop || payload.is_empty() {
+    if !should_trigger_ir(ir, ctx) || payload.is_empty() {
         return Ok(IrExecutionPlan {
             canonical_ir,
             preconnect,
@@ -1192,5 +1226,80 @@ mod tests {
             .flat_map(|c| c.data.iter().copied())
             .collect();
         assert_eq!(b_reassembled, ch);
+    }
+
+    #[test]
+    fn conditional_trigger_gates_desync_execution() {
+        let ir = StrategyIr {
+            version: bootfi_model::STRATEGY_IR_VERSION,
+            trigger: IrTrigger::OnRetransmit,
+            flags: bootfi_model::IrFlags {
+                has_trigger_arg: true,
+                preserve_tls_transcript: true,
+                ipv4_and_ipv6_safe: true,
+            },
+            trigger_arg: Some(2),
+            ops: vec![IrOp::new(IrOpcode::Split, IrAnchor::Abs as u8, 4)],
+        };
+        let payload = b"0123456789abcdef";
+
+        // Below threshold -> clean passthrough (1 unsplit chunk).
+        let ctx_clean = IrExecutionContext {
+            retrans_count: 0,
+            ..IrExecutionContext::default()
+        };
+        let plan_clean = compile_strategy_ir(&ir, payload, &ctx_clean).expect("compile clean");
+        assert_eq!(plan_clean.chunks.len(), 1);
+        assert_eq!(plan_clean.chunks[0].data, payload);
+
+        // At threshold -> split activates (2 chunks).
+        let ctx_retrans = IrExecutionContext {
+            retrans_count: 2,
+            ..IrExecutionContext::default()
+        };
+        let plan_retrans =
+            compile_strategy_ir(&ir, payload, &ctx_retrans).expect("compile retrans");
+        assert_eq!(plan_retrans.chunks.len(), 2);
+
+        // OutPacketRange [2, 3]
+        let ir_range = StrategyIr {
+            version: bootfi_model::STRATEGY_IR_VERSION,
+            trigger: IrTrigger::OutPacketRange,
+            flags: bootfi_model::IrFlags {
+                has_trigger_arg: true,
+                preserve_tls_transcript: true,
+                ipv4_and_ipv6_safe: true,
+            },
+            trigger_arg: Some(bootfi_model::encode_out_packet_range(2, 3)),
+            ops: vec![IrOp::new(IrOpcode::Split, IrAnchor::Abs as u8, 4)],
+        };
+        assert!(!should_trigger_ir(
+            &ir_range,
+            &IrExecutionContext {
+                out_packet_index: 1,
+                ..IrExecutionContext::default()
+            }
+        ));
+        assert!(should_trigger_ir(
+            &ir_range,
+            &IrExecutionContext {
+                out_packet_index: 2,
+                ..IrExecutionContext::default()
+            }
+        ));
+        assert!(should_trigger_ir(
+            &ir_range,
+            &IrExecutionContext {
+                out_packet_index: 3,
+                ..IrExecutionContext::default()
+            }
+        ));
+        assert!(!should_trigger_ir(
+            &ir_range,
+            &IrExecutionContext {
+                out_packet_index: 4,
+                ..IrExecutionContext::default()
+            }
+        ));
     }
 }

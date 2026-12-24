@@ -54,6 +54,8 @@ object NativeEngine {
 
     external fun nativeExportDiagnostics(sessionId: Long): String
 
+    external fun nativeExportPcap(sessionId: Long): ByteArray?
+
     external fun nativeProbeNode(
         nodeJson: String,
         secretsJson: String,
