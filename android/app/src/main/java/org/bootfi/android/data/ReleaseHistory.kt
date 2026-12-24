@@ -26,11 +26,32 @@ data class ReleaseHistoryEntry(
 object BootfiReleaseHistory {
     val BUNDLED_RELEASES: List<ReleaseHistoryEntry> = listOf(
         ReleaseHistoryEntry(
-            tag = "v1.6.0",
-            date = "2026-12-23",
+            tag = "v1.6.1",
+            date = "2026-12-24",
             badgeRu = "Текущая",
             badgeEn = "Current",
             isCurrent = true,
+            notesRu = listOf(
+                "WhatsApp: разбор и сборка разделённых Noise-заголовков ED/WA, двунаправленное ожидание ответа вместо read-timeout и обход OOB-десинхронизации для бинарного трафика на 443/5222.",
+                "Исправлен расчёт prefer_direct с учётом извлечённого SNI и убран deadlock однопопыточного режима AUTO для не-TLS потоков.",
+                "Android VPN: добавлены setMetered(false) и setUnderlyingNetworks(null) — убраны ложные предупреждения «Нет интернета» на Wi-Fi.",
+                "Исключены системные пакеты проверки связности (captiveportallogin/networkstack) в AutoDirectAllowed (AllApps/DenyList), добавлен прямой проход /generate_204 и мгновенный RST/ICMP на не-53 запросы к виртуальным TUN/DNS адресам (:853).",
+                "Дедупликация и идемпотентность NotifyNetworkChange по поколению сети, default_backup_doh_endpoints() для CleanDoh, гистерезис DohWinnerCache и параллельная гонка backup DoH через JoinSet.",
+            ),
+            notesEn = listOf(
+                "WhatsApp: split ED/WA Noise header parsing and reassembly, bidirectional handshake wait instead of blocking read timeouts, and OOB desync bypass for binary chat traffic on ports 443/5222.",
+                "Applied extracted TLS SNI to prefer_direct decisions and removed the single-attempt AUTO deadlock for non-TLS flows.",
+                "Android VPN: set setMetered(false) and setUnderlyingNetworks(null) to eliminate false \"No internet\" warnings on Wi-Fi.",
+                "Excluded system connectivity packages (captiveportallogin/networkstack) under AutoDirectAllowed (AllApps/DenyList), passed /generate_204 probes unmodified, and returned instant RST/ICMP for non-53 traffic to virtual TUN/DNS addresses (:853).",
+                "Made NotifyNetworkChange idempotent and deduplicated by network generation, added default_backup_doh_endpoints() to CleanDoh, added 2-strike hysteresis to DohWinnerCache, and raced backup DoH servers in parallel via JoinSet.",
+            ),
+        ),
+        ReleaseHistoryEntry(
+            tag = "v1.6.0",
+            date = "2026-12-23",
+            badgeRu = "IR v1 / Nano",
+            badgeEn = "IR v1 / Nano",
+            isCurrent = false,
             notesRu = listOf(
                 "Strategy IR v1: компактный 5–20-байтовый байткод примитивов, валидатор, протокольная Action Mask и единый исполнитель ir_executor.rs.",
                 "Встроенная int8-модель BootFI-Nano v0.1 (4,13 КиБ весов, 0 внешних ML-зависимостей) в Rust-ядре.",

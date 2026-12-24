@@ -13,8 +13,8 @@ android {
         applicationId = "org.bootfi.android"
         minSdk = 29
         targetSdk = 35
-        versionCode = 21
-        versionName = "1.6.0"
+        versionCode = 22
+        versionName = "1.6.1"
         resourceConfigurations += listOf("en", "ru")
 
         buildConfigField("String", "GITHUB_REPO", "\"Blank12980/bbd-free-internet\"")

@@ -4,6 +4,8 @@
 
 ## [Unreleased]
 
+## [1.6.1] - 2026-12-24
+
 ### Исправлено (WhatsApp Noise и индикатор сети Android)
 - **WhatsApp (`bootfi-transport`, `bootfi-engine`):** добавлены разбор и сборка разделённых заголовков `ED\x00<1..=4>`/`WA<major><minor>` (`is_whatsapp_noise_prefix`, `whatsapp_noise_handshake_expected_len`, `whatsapp_noise_handshake_incomplete`, `collect_whatsapp_noise_handshake_tail`); убран блокирующий read-timeout при ожидании ответа в Noise-хэндшейке (двунаправленное ожидание `tokio::select!`) и в однопопыточном `AUTO`-режиме для не-TLS потоков; бинарный не-TLS/не-HTTP трафик `com.whatsapp` на портах `443`/`5222` обходит `AUTO_CHAIN`/`MSG_OOB` даже без записи в `domain_ip_cache`; в `run_local_compat_tcp_flow` учтён извлечённый SNI при расчёте `prefer_direct`.
 - **Ложные предупреждения «Нет интернета» на Android (`BootfiVpnService`, `bootfi-transport`, `bootfi-engine`):** в `VpnService.Builder` добавлены `setMetered(false)` (наследование metered-статуса от физической сети вместо принудительного `true` на Wi-Fi) и `setUnderlyingNetworks(null)` (синхронное отслеживание системной сети по умолчанию без устаревших хэндлов); в `AutoDirectAllowed` с `AllApps`/`DenyList` исключены системные пакеты проверки связности (`captiveportallogin`, `networkstack`); добавлены мгновенный TCP RST / ICMP Port Unreachable на не-53 трафик к виртуальным TUN/DNS адресам (`198.18.0.2:853`, `fd00:b007::2:853`) без увеличения `blocked_flows`, прямой проход OS connectivity probes (`/generate_204` и др.), идемпотентность и дедупликация `NotifyNetworkChange` по поколению сети, резервные `default_backup_doh_endpoints()` для `CleanDoh`, гистерезис сброса `DohWinnerCache` и параллельная гонка backup DoH-серверов через `JoinSet`.
