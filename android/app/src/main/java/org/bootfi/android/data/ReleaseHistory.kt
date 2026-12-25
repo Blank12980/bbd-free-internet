@@ -26,11 +26,32 @@ data class ReleaseHistoryEntry(
 object BootfiReleaseHistory {
     val BUNDLED_RELEASES: List<ReleaseHistoryEntry> = listOf(
         ReleaseHistoryEntry(
-            tag = "v1.6.1",
-            date = "2026-12-24",
+            tag = "v1.6.2",
+            date = "2026-12-25",
             badgeRu = "Текущая",
             badgeEn = "Current",
             isCurrent = true,
+            notesRu = listOf(
+                "DPI-обход и Strategy IR v1: 6-уровневая сортировка Phase 3 в ir_executor, корректное размещение oob_byte и Disorder TTL в FakeDecoy, ранний выход should_trigger_ir до Phase 1, MIN_WINDOW_CLAMP_BYTES = 1024, валидация QUIC Initial SNI и защита DesyncFirstWriteStream / UDP decoy в LocalCompat.",
+                "InBandOrchestrator: разделение стратегий по (host, протокол), сигнал HandshakeTimeout, строгий разбор HTTP DPI-редиректов, монотонный SystemClock и продвижение проверенной стратегии в AUTO-плане.",
+                "Автономный подбор и AutoTune: фильтр tls_record_split и наследование штрафов категорий в diagnostics.rs, сохранение привязок alt-port 8443, case-insensitive VerifyOnly, защита partial merge и interruptedRetry, исключение reserve-only успехов из schedulerSuccesses и синхронный откат RouteTrials.",
+                "Отказоустойчивость ядра (RouteEngine, DNS, WASM, PCAP): фильтрация voice_silence и auto_routing в select_route_with_fallbacks, вытеснение last_good и эскалация blackhole 30s -> 300s, RFC 1035/Content-Length валидация DoH/DoT, изоляция DohWinnerCache по (node, dns_fp), DoT desync fallback, фикс deadlock в WasmTransportStream::poll_read и обход IPv4/IPv6 фрагментов в pcap_ring.",
+                "Адаптивность Android: отслеживание смены hostname privateDnsServer, вызов onNetworkChanged вне refreshLock, переякорение baselineUsefulBytes и обработка сброса счётчиков в ProfileApplyTracker, чистый readyProfileRaw при REBUILD_TUN и фильтрация handleNativeEvent по activeSessionId.",
+            ),
+            notesEn = listOf(
+                "DPI bypass & Strategy IR v1: 6-tier Phase 3 precedence in ir_executor, correct oob_byte and Disorder TTL placement in FakeDecoy, early should_trigger_ir exit before Phase 1, MIN_WINDOW_CLAMP_BYTES = 1024, QUIC Initial SNI validation, and DesyncFirstWriteStream / UDP decoy safeguards in LocalCompat.",
+                "InBandOrchestrator: per-(host, protocol) isolation, HandshakeTimeout signal, hardened HTTP DPI redirect parsing, monotonic SystemClock timestamps, and AUTO-plan promotion of proven strategies.",
+                "Autonomous strategy selection & AutoTune: tls_record_split filtering and parent-category penalty inheritance in diagnostics.rs, preserved alt-port 8443 bindings, case-insensitive VerifyOnly, partial merge and interruptedRetry preservation, reserve-only exclusion from schedulerSuccesses, and synchronized RouteTrials rollback.",
+                "Core fault tolerance (RouteEngine, DNS, WASM, PCAP): voice_silence and auto_routing enforcement in select_route_with_fallbacks, last_good eviction and 30s -> 300s blackhole escalation, RFC 1035/Content-Length validation for DoH/DoT, DohWinnerCache isolation by (node, dns_fp), DoT desync fallback, WasmTransportStream::poll_read deadlock fix, and IPv4/IPv6 fragment handling in pcap_ring.",
+                "Android adaptivity: privateDnsServer hostname change detection, onNetworkChanged dispatch outside refreshLock, ProfileApplyTracker offline baseline re-anchoring and counter-reset failure detection, clean readyProfileRaw on REBUILD_TUN, and activeSessionId filtering in handleNativeEvent.",
+            ),
+        ),
+        ReleaseHistoryEntry(
+            tag = "v1.6.1",
+            date = "2026-12-24",
+            badgeRu = "WhatsApp / Сеть",
+            badgeEn = "WhatsApp / Net",
+            isCurrent = false,
             notesRu = listOf(
                 "WhatsApp: разбор и сборка разделённых Noise-заголовков ED/WA, двунаправленное ожидание ответа вместо read-timeout и обход OOB-десинхронизации для бинарного трафика на 443/5222.",
                 "Исправлен расчёт prefer_direct с учётом извлечённого SNI и убран deadlock однопопыточного режима AUTO для не-TLS потоков.",
