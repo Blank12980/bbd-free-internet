@@ -93,7 +93,6 @@ object AutonomousStrategyPlanner {
         val penalized = linkedMapOf<String, MutableList<String>>()
         val failures = linkedMapOf<String, Int>()
         val successCounts = linkedMapOf<String, Int>()
-        val cleanSuccessCounts = linkedMapOf<String, Int>()
         val reserveRoles = linkedSetOf<String>()
         var totalCleanSuccess = 0L
 
@@ -137,15 +136,12 @@ object AutonomousStrategyPlanner {
                 if (dCleanSucc > 0L && cur.consecutiveFailures == 0) {
                     recovered.add(cat)
                     val cleanInc = dCleanSucc.coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
-                    cleanSuccessCounts[cat] = cleanInc
                     successCounts[cat] = cleanInc
                     totalCleanSuccess = (totalCleanSuccess + cleanInc.toLong())
                         .coerceAtMost(Int.MAX_VALUE.toLong())
                 } else if (dSucc > 0L && cur.consecutiveFailures == 0) {
                     val inc = dSucc.coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
                     successCounts[cat] = inc
-                    totalCleanSuccess = (totalCleanSuccess + inc.toLong())
-                        .coerceAtMost(Int.MAX_VALUE.toLong())
                 }
             }
         }

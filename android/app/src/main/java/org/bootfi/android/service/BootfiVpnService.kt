@@ -1220,9 +1220,9 @@ class BootfiVpnService : VpnService() {
                     lockdown = isLockdownEnabled,
                 )
                 stopSessionInternal(revokedBySystem = false, stopServiceAfter = false, isReconfigure = true)
-                startSessionInternal(
+                return startSessionInternal(
                     commandSeq.incrementAndGet(),
-                    readyProfile,
+                    readyProfileRaw,
                     secJson,
                     isReconfigure = true,
                     canonicalProfileForRollback = readyProfileRaw,
@@ -1969,10 +1969,17 @@ class BootfiVpnService : VpnService() {
             if (sequence != autoTuneSeq.get()) cur else cur.copy(autoTune = cur.autoTune.copy(pendingApply = true))
         }
         val command = VpnCommand.ApplyAutoTune(commandSeq.incrementAndGet(), overlay, launch, sequence, ack)
+        var appliedOk = false
         return try {
-            commandChannel.trySend(command).isSuccess && withTimeoutOrNull(10_000L) { ack.await() } == true
+            appliedOk = commandChannel.trySend(command).isSuccess && withTimeoutOrNull(10_000L) { ack.await() } == true
+            appliedOk
         } finally {
             ack.cancel()
+            if (!appliedOk) {
+                updateGlobalState { cur ->
+                    if (sequence != autoTuneSeq.get()) cur else cur.copy(autoTune = cur.autoTune.copy(pendingApply = false))
+                }
+            }
         }
     }
 
@@ -2045,7 +2052,7 @@ class BootfiVpnService : VpnService() {
                         if (!isActive || !isCurrentProbe(launch, netKey, mySeq)) return@launch
                         synchronized(schedulerLock) {
                             if (mySeq != autoTuneSeq.get()) return@launch
-                            val (_, rbEffects) = dispatchScheduler(
+                            val (rbState, rbEffects) = dispatchScheduler(
                                 SchedulerEvent.ProbeCompleted(launch.operationId, launch.context, true, 1, false),
                             )
                             if (rbEffects.any { it is SchedulerEffect.DropStaleResult }) return@launch
@@ -2056,8 +2063,11 @@ class BootfiVpnService : VpnService() {
                             }
                             updateGlobalState { cur ->
                                 cur.copy(autoTune = previous.copy(
-                                    phase = AutoTunePhase.PARTIAL,
+                                    phase = if (rbState.retryScheduled) rbState.phase else AutoTunePhase.PARTIAL,
+                                    activeGlobalMode = fallback.desyncMode,
                                     activeCategoryModes = fallback.categoryModes,
+                                    nextRetryAtMs = rbState.retryWallTime(),
+                                    pendingApply = false,
                                     currentStage = "rollback",
                                     services = previous.services.map { badge ->
                                         if (badge.profileId != repair.profile || badge.category != repair.service) badge
@@ -2406,6 +2416,7 @@ class BootfiVpnService : VpnService() {
 
     private fun handleNativeEvent(eventJson: String) {
         val parsed = runCatching { BootfiJson.decodeFromString<EngineEventDto>(eventJson) }.getOrNull()
+        if (parsed != null && parsed.sessionId != activeSessionId) return
         if (parsed?.eventType == "service_health_changed") {
             if (parsed.sessionId == activeSessionId && healthRefreshRequested.compareAndSet(false, true)) {
                 serviceScope.launch {

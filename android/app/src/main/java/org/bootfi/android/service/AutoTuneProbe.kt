@@ -86,10 +86,12 @@ internal class AutoTuneProbe(
         }
         if (learned != null && !launch.requireFullSearch) {
             val verification = pass(AvailabilityDiagMode.VERIFY_ONLY) ?: return null
+            val hasExternalNodes = effective.nodes.any { it.enabled && it.kind.isExternalTunnel() }
             val hasRetryablePathBlock = verification.report.targets.any {
                 AutonomousStrategyPlanner.isBlockedStatus(it.status) &&
                     it.status != ServiceCheckStatus.CERT_MITM &&
                     it.status != ServiceCheckStatus.WAF_BLOCKED &&
+                    (it.status != ServiceCheckStatus.GEO_BLOCKED || hasExternalNodes) &&
                     ProbeLimits.shared.deadline(it.host, nowMono()) == null
             }
             if (verification.outcome != ProbeOutcome.PARTIAL || !hasRetryablePathBlock) {
@@ -144,7 +146,8 @@ internal class AutoTuneResult private constructor(
                     (binding.startsWith("$key@") && binding.substringAfter('@') in hosts)
             }.toMutableMap()
             if (scope.host != null) {
-                measured.resolvedServiceStrategies[key]?.let { bindings.putIfAbsent("$key@${scope.host}", it) }
+                val normHost = scope.host.trim().trimEnd('.').lowercase()
+                measured.resolvedServiceStrategies[key]?.let { bindings.putIfAbsent("$key@$normHost", it) }
             }
             val baseline = previous ?: LearnedNetworkStrategy(
                 org.bootfi.android.model.TcpDesyncMode.AUTO, updatedAtMs = nowMs,
@@ -167,8 +170,6 @@ internal class AutoTuneResult private constructor(
                 measured.categoryModes[scope.service]?.let { nextModes[scope.service] = it }
             }
             val nextMss = AutonomousStrategyPlanner.requiredTcpMssForMode(baseline.desyncMode)
-                ?: measured.tcpMss
-                ?: baseline.tcpMss
             val nextTgDc = if (scope.service == "telegram") {
                 baseline.telegramDcIps + measured.telegramDcIps
             } else {
@@ -294,8 +295,15 @@ internal class AutoTuneResult private constructor(
             val svc = k.substringAfter(':')
             svc in skippedServices
         }
+        val outageServices = report.targets
+            .filter { it.category != "reference" && it.status == ServiceCheckStatus.SERVICE_UNAVAILABLE }
+            .map { it.serviceId ?: it.category }
+            .toSet()
+        val protectedFromOverwrite = skippedServices + servicesWithSkippedHosts + outageServices
+        val protectedKeep = keep.filterKeys { it in protectedFromOverwrite || it in skippedHosts }
+        val mergedCategoryModes = (keep + measured.categoryModes) + protectedKeep
         return measured.copy(
-            categoryModes = keep + measured.categoryModes,
+            categoryModes = mergedCategoryModes,
             resolvedServiceStrategies = priorBindings + newBindings,
             serviceStatuses = keptStatuses + measured.serviceStatuses,
             tcpMss = measured.tcpMss ?: previous.tcpMss.takeIf { keep.isNotEmpty() },

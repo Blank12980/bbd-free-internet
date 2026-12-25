@@ -1673,8 +1673,8 @@ where
 
 /// Pure helper checking if a strategy name maps to a `DesyncStrategy`.
 pub fn parse_desync_strategy_name(name: &str) -> Option<DesyncStrategy> {
-    match name {
-        "raw_split" => Some(DesyncStrategy::RawSplitSni),
+    match name.trim().to_ascii_lowercase().as_str() {
+        "raw_split" | "raw_split_sni" | "split_sni" => Some(DesyncStrategy::RawSplitSni),
         "raw_multisplit" | "raw_multi_split" => Some(DesyncStrategy::RawMultiSplitSni),
         "mss_split" => Some(DesyncStrategy::MssSplitSni),
         "split1_oob_sni" => Some(DesyncStrategy::Split1OobSni),
@@ -1711,7 +1711,7 @@ pub fn parse_desync_strategy_name(name: &str) -> Option<DesyncStrategy> {
         "oob" => Some(DesyncStrategy::OobTlsRec),
         "disoob" | "dis_oob" => Some(DesyncStrategy::DisOobTlsRec),
         "oob_pos1" => Some(DesyncStrategy::OobPos1),
-        "fake_ttl_tlsrec" => Some(DesyncStrategy::FakeTtlTlsRec),
+        "fake_ttl_tlsrec" | "geneva_composite" => Some(DesyncStrategy::FakeTtlTlsRec),
         "fake_ttl_oob" => Some(DesyncStrategy::FakeTtlOob),
         "hybrid_tlsrec_oob" => Some(DesyncStrategy::HybridTlsRecOob),
         "hybrid_mss_oob" => Some(DesyncStrategy::HybridMssOob),
@@ -1720,7 +1720,7 @@ pub fn parse_desync_strategy_name(name: &str) -> Option<DesyncStrategy> {
         "ttl2_disorder_mss" => Some(DesyncStrategy::Ttl2DisorderMss),
         "ttl3_disorder_oob" => Some(DesyncStrategy::Ttl3DisorderOob),
         "tlsrec_ver_fuzz" => Some(DesyncStrategy::TlsRecVerFuzzSni),
-        "sni_micro_ladder" => Some(DesyncStrategy::SniMicroLadder),
+        "sni_micro_ladder" | "sni_padding_split" => Some(DesyncStrategy::SniMicroLadder),
         "hybrid_winclamp_oob" => Some(DesyncStrategy::HybridWinClampOob),
         _ => None,
     }

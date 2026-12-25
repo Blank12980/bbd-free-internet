@@ -227,7 +227,7 @@ object AutoTuneScheduler {
                 lastOperationId = nextOperationId,
                 operationStartedMonoMs = now,
                 pendingIsOneShotManual = manual,
-                interruptedRetry = seeded.retryReason.takeIf { manual || scoped },
+                interruptedRetry = (seeded.retryReason ?: seeded.interruptedRetry).takeIf { manual || scoped },
                 runningScope = signal.scope,
                 retryReason = null,
             )

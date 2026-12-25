@@ -1350,7 +1350,16 @@ pub(crate) fn is_strategy_penalized(
             }
         })
     };
+    let child_role_match = !category.is_empty()
+        && category != "*"
+        && !category.contains('.')
+        && penalized.iter().any(|(k, l)| {
+            k.strip_prefix(category)
+                .is_some_and(|rest| rest.starts_with('.'))
+                && matches_list(l)
+        });
     penalized.get(category).is_some_and(|l| matches_list(l))
+        || child_role_match
         || category
             .split_once('.')
             .and_then(|(service, _)| penalized.get(service))
@@ -3939,7 +3948,7 @@ async fn run_target_strategy_wave(
 
     let slots = Arc::new(Semaphore::new(4));
     for &strat in wave {
-        if !compat.tls_record_split && strategy_name(strat).starts_with("early_") {
+        if !compat.tls_record_split && crate::local_compat::strategy_uses_tls_record_split(strat) {
             continue;
         }
         for (ep_ip, ep_host) in &endpoints {
@@ -4047,21 +4056,23 @@ async fn run_target_strategy_wave(
                     continue;
                 }
                 if item.ok {
-                    winners
-                        .entry(item.strategy.clone())
-                        .or_insert((ep_ip, ep_host));
+                    let existing_ok_rtt = results
+                        .iter()
+                        .find(|r| r.strategy == item.strategy && r.ok)
+                        .and_then(|r| r.tls_rtt_ms);
+                    let is_faster = existing_ok_rtt
+                        .is_none_or(|prev| item.tls_rtt_ms.unwrap_or(u32::MAX) < prev)
+                        || !winners.contains_key(&item.strategy);
+                    if is_faster {
+                        winners.insert(item.strategy.clone(), (ep_ip, ep_host));
+                        results.retain(|r| r.strategy != item.strategy);
+                        results.push(item);
+                    }
                     if grace_deadline.is_none() {
                         grace_deadline =
                             Some(tokio::time::Instant::now() + Duration::from_millis(400));
                     }
-                }
-                if !results
-                    .iter()
-                    .any(|r| r.strategy == item.strategy && (r.ok || !item.ok))
-                {
-                    if item.ok {
-                        results.retain(|r| r.strategy != item.strategy);
-                    }
+                } else if !results.iter().any(|r| r.strategy == item.strategy) {
                     results.push(item);
                 }
                 if winners.len() >= max_wins_needed {
@@ -4706,7 +4717,10 @@ fn build_summary_with_context(
                 edge_ip_override,
                 edge_port_override,
             };
-            if is_ok && t.port == 443 && t.host.parse::<IpAddr>().is_err() {
+            if is_ok
+                && (t.port == 443 || t.tls_ok == Some(true) || binding.edge_port_override.is_some())
+                && t.host.parse::<IpAddr>().is_err()
+            {
                 resolved_service_strategies.insert(
                     format!("{key}@{}", t.host.to_ascii_lowercase()),
                     binding.clone(),
@@ -4839,6 +4853,10 @@ fn cached_strategy(req: &AvailabilityDiagRequest, spec: &DynTargetSpec) -> Optio
         .or(req.cached_desync_hint)
         .filter(|mode| *mode != TcpDesyncMode::Auto)
         .map(|mode| resolve_strategy(mode, None))
+        .filter(|strategy| {
+            req.compat_profile.tls_record_split
+                || !crate::local_compat::strategy_uses_tls_record_split(*strategy)
+        })
         .filter(|strategy| {
             !is_strategy_penalized(
                 &req.penalized_strategies,
@@ -5221,9 +5239,12 @@ async fn run_diagnostic_stages(
                             explicit_desync = Some(*mode);
                         }
                         DomainRouteAction::Auto => {
+                            let norm_host =
+                                spec.host.trim().trim_end_matches('.').to_ascii_lowercase();
                             if let Some(rb) = rule
                                 .resolved_by_host
-                                .get(&spec.host)
+                                .get(&norm_host)
+                                .or_else(|| rule.resolved_by_host.get(&spec.host))
                                 .or(rule.resolved_binding.as_ref())
                             {
                                 learned_outer_desync =
@@ -5462,7 +5483,111 @@ async fn run_diagnostic_stages(
                 }
 
                 if !solved
-                    && out.needs_desync
+                    && out.report.status == ServiceCheckStatus::IpTcpBlocked
+                    && explicit_desync.is_none()
+                    && target_mode(req, spec).is_none()
+                    && learned_desync.is_none()
+                    && spec.is_tls
+                {
+                    if let Some(edge_sa) = learned_edge_override {
+                        let edge_rem =
+                            hard_deadline.saturating_duration_since(tokio::time::Instant::now());
+                        if edge_rem >= Duration::from_millis(250) {
+                            let edge_budget = edge_rem.min(Duration::from_millis(1600));
+                            if let Ok(tcp_stream) = connect_tcp_protected(
+                                edge_sa,
+                                edge_budget,
+                                protector.as_ref(),
+                                true,
+                            )
+                            .await
+                            {
+                                let direct_res = probe_direct_tls_and_l7(
+                                    tcp_stream,
+                                    spec,
+                                    tls_timeout.min(edge_rem),
+                                )
+                                .await;
+                                if direct_res.cert_mitm {
+                                    out.needs_desync = false;
+                                    out.needs_geo_ip_bypass = false;
+                                    out.report.status = ServiceCheckStatus::CertMitm;
+                                    out.report.root_cause = BlockRootCause::PathCertMitm;
+                                    out.report.tls_ok = Some(false);
+                                    out.report.detail = direct_res.direct_err.or_else(|| {
+                                        Some("TLS certificate verification failed".to_string())
+                                    });
+                                    solved = true;
+                                } else if matches!(
+                                    direct_res.l7_root_cause,
+                                    BlockRootCause::ServiceRateLimited
+                                        | BlockRootCause::ServiceOutage
+                                        | BlockRootCause::ServiceAccessDenied
+                                ) {
+                                    apply_service_response_to_outcome(
+                                        out,
+                                        direct_res.l7_root_cause,
+                                        direct_res.http_status,
+                                        direct_res.retry_after,
+                                        direct_res.direct_err.unwrap_or_else(|| {
+                                            format!(
+                                                "HTTP {}",
+                                                direct_res.http_status.unwrap_or_default()
+                                            )
+                                        }),
+                                    );
+                                    solved = true;
+                                } else if matches!(
+                                    direct_res.l7_root_cause,
+                                    BlockRootCause::ServiceGeoBlocked
+                                        | BlockRootCause::ServiceWafChallenge
+                                ) {
+                                    out.needs_desync = false;
+                                    out.needs_geo_ip_bypass = true;
+                                    out.report.status = if direct_res.l7_root_cause
+                                        == BlockRootCause::ServiceWafChallenge
+                                    {
+                                        ServiceCheckStatus::WafBlocked
+                                    } else {
+                                        ServiceCheckStatus::GeoBlocked
+                                    };
+                                    out.report.root_cause = direct_res.l7_root_cause;
+                                    out.report.http_status = direct_res.http_status;
+                                } else if direct_res.direct_tls_ok && direct_res.body_ok {
+                                    out.edge_ip_override = Some(edge_sa.ip());
+                                    if edge_sa.port() != spec.port {
+                                        out.port_override = Some(edge_sa.port());
+                                        out.report.port = edge_sa.port();
+                                    }
+                                    out.resolved_ip = Some(edge_sa.ip());
+                                    out.needs_desync = false;
+                                    out.needs_geo_ip_bypass = false;
+                                    out.report.status = ServiceCheckStatus::OkDirect;
+                                    out.report.resolved_ip = Some(edge_sa.ip().to_string());
+                                    out.report.tcp_ok = true;
+                                    out.report.tls_ok = Some(true);
+                                    out.report.tls_rtt_ms = direct_res.tls_rtt_ms;
+                                    out.report.http_status = direct_res.http_status;
+                                    out.report.http_dpi_redirect = direct_res.http_dpi_redirect;
+                                    out.report.body_probe_kb = direct_res.body_probe_kb;
+                                    out.report.best_desync = None;
+                                    out.report.root_cause = BlockRootCause::None;
+                                    out.report.winning_method = Some(DomainStrategyMethod::Direct);
+                                    out.report.detail =
+                                        Some(format!("Direct TLS + L7 OK (edge {edge_sa})"));
+                                    solved = true;
+                                } else {
+                                    out.needs_desync = true;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if !solved
+                    && (out.needs_desync
+                        || (learned_edge_override.is_some()
+                            && out.report.status == ServiceCheckStatus::IpTcpBlocked))
                     && (out.resolved_ip.is_some()
                         || learned_edge_override.is_some()
                         || !out.ws_endpoints.is_empty())
@@ -5590,10 +5715,10 @@ async fn run_diagnostic_stages(
 
                 let final_tok = match out.report.status {
                     ServiceCheckStatus::OkDirect => "ok_direct",
-                    ServiceCheckStatus::OkWithDesync
-                    | ServiceCheckStatus::OkViaSmartDns
-                    | ServiceCheckStatus::OkViaProxy
-                    | ServiceCheckStatus::OkViaRelay => "ok_desync",
+                    ServiceCheckStatus::OkWithDesync => "ok_desync",
+                    ServiceCheckStatus::OkViaSmartDns => "ok_via_smart_dns",
+                    ServiceCheckStatus::OkViaProxy => "ok_via_proxy",
+                    ServiceCheckStatus::OkViaRelay => "ok_via_relay",
                     ServiceCheckStatus::ServiceUnavailable => "service_unavailable",
                     _ => "blocked",
                 };
@@ -8882,5 +9007,198 @@ mod tests {
         let summary = build_summary(true, Vec::new(), false, &[ok]);
         assert_eq!(summary.bypass_ok_count, 1);
         assert_eq!(summary.verdict_code, "desync_recommended");
+    }
+
+    #[test]
+    fn iter2_tls_record_split_disabled_filters_all_tlsrec_strategies_in_wave_and_cache() {
+        let spec = DynTargetSpec {
+            id: "yt".to_string(),
+            category: "youtube".to_string(),
+            label: "YT".to_string(),
+            host: "www.youtube.com".to_string(),
+            port: 443,
+            is_tls: true,
+            fixed_ip: None,
+            check_http80: false,
+            check_body_probe: false,
+            check_ws_upgrade: false,
+            l7_spec: None,
+            check_quic: false,
+            profile_id: None,
+            service_id: None,
+            strategy_chain: Vec::new(),
+        };
+        let mut req = AvailabilityDiagRequest {
+            mode: AvailabilityDiagMode::Full,
+            compat_profile: LocalCompatProfile {
+                tls_record_split: false,
+                ..LocalCompatProfile::default()
+            },
+            ..AvailabilityDiagRequest::default()
+        };
+        for mode in [
+            TcpDesyncMode::WinClampMssDisorder,
+            TcpDesyncMode::TlsRecMicro16,
+            TcpDesyncMode::Disorder1TlsRecSni,
+        ] {
+            req.cached_desync_hint = Some(mode);
+            assert_eq!(cached_strategy(&req, &spec), None);
+        }
+        req.cached_desync_hint = Some(TcpDesyncMode::RawSplit);
+        assert_eq!(
+            cached_strategy(&req, &spec),
+            Some(DesyncStrategy::RawSplitSni)
+        );
+
+        let rt = match tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        {
+            Ok(r) => r,
+            Err(e) => panic!("runtime init failed: {e}"),
+        };
+        let wres = rt.block_on(run_target_strategy_wave(
+            spec,
+            Some(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1))),
+            Vec::new(),
+            Some(1),
+            None,
+            None,
+            &[
+                DesyncStrategy::WinClampMssDisorder,
+                DesyncStrategy::TlsRecMicro16,
+                DesyncStrategy::Disorder1TlsRecSni,
+            ],
+            1,
+            Duration::from_millis(500),
+            Duration::from_millis(300),
+            req.compat_profile.clone(),
+            Arc::new(Semaphore::new(2)),
+            Arc::new(crate::NoopProtector),
+            Arc::new(AtomicBool::new(false)),
+        ));
+        assert!(wres.results.is_empty());
+    }
+
+    #[test]
+    fn iter2_role_penalty_demotes_category_default_without_cross_penalizing_sibling_role() {
+        let mut penalized = BTreeMap::new();
+        penalized.insert("youtube.video".to_string(), vec!["raw_oob".to_string()]);
+        assert!(is_strategy_penalized(
+            &penalized,
+            "youtube.video",
+            "raw_oob"
+        ));
+        assert!(is_strategy_penalized(&penalized, "youtube", "raw_oob"));
+        assert!(!is_strategy_penalized(&penalized, "youtube.api", "raw_oob"));
+
+        let target = ServiceTargetReport {
+            id: "yt_video".to_string(),
+            category: "youtube".to_string(),
+            label: "YT Video".to_string(),
+            host: "rr1.googlevideo.com".to_string(),
+            port: 443,
+            status: ServiceCheckStatus::OkWithDesync,
+            resolved_ip: Some("142.250.74.14".to_string()),
+            dns_ms: Some(5),
+            dns_hijacked: false,
+            tcp_ok: true,
+            tcp_rtt_ms: Some(20),
+            tls_ok: Some(true),
+            tls_rtt_ms: Some(40),
+            retry_after: None,
+            http_status: Some(200),
+            http_dpi_redirect: false,
+            body_probe_kb: None,
+            quic_ok: None,
+            quic_rtt_ms: None,
+            quic_probes: Vec::new(),
+            best_desync: Some("raw_oob".to_string()),
+            strategies: vec![
+                StrategyProbeResult {
+                    strategy: "raw_oob".to_string(),
+                    ok: true,
+                    tls_rtt_ms: Some(40),
+                    body_ok: None,
+                    error: None,
+                },
+                StrategyProbeResult {
+                    strategy: "raw_split".to_string(),
+                    ok: true,
+                    tls_rtt_ms: Some(60),
+                    body_ok: None,
+                    error: None,
+                },
+            ],
+            detail: None,
+            profile_id: Some("base_pack".to_string()),
+            service_id: Some("youtube".to_string()),
+            root_cause: BlockRootCause::PathDpiTls,
+            winning_method: Some(DomainStrategyMethod::DpiDesync),
+            smart_dns_id: None,
+            backup_smart_dns_id: None,
+            proxy_node_id: None,
+            lock_diagnosis: None,
+        };
+        let summary = build_summary_with_smart_dns_and_penalties(
+            true,
+            Vec::new(),
+            false,
+            &[target],
+            Vec::new(),
+            &penalized,
+        );
+        assert_eq!(
+            summary.recommended_category_modes.get("youtube").copied(),
+            Some(TcpDesyncMode::RawSplit)
+        );
+    }
+
+    #[test]
+    fn iter2_summary_preserves_host_binding_for_alt_https_port() {
+        let target = ServiceTargetReport {
+            id: "discord_api".to_string(),
+            category: "discord".to_string(),
+            label: "Discord".to_string(),
+            host: "discord.com".to_string(),
+            port: 8443,
+            status: ServiceCheckStatus::OkDirect,
+            resolved_ip: Some("162.159.135.42".to_string()),
+            dns_ms: Some(5),
+            dns_hijacked: false,
+            tcp_ok: true,
+            tcp_rtt_ms: Some(25),
+            tls_ok: Some(true),
+            tls_rtt_ms: Some(55),
+            retry_after: None,
+            http_status: Some(200),
+            http_dpi_redirect: false,
+            body_probe_kb: None,
+            quic_ok: None,
+            quic_rtt_ms: None,
+            quic_probes: Vec::new(),
+            best_desync: None,
+            strategies: Vec::new(),
+            detail: None,
+            profile_id: Some("base_pack".to_string()),
+            service_id: Some("discord".to_string()),
+            root_cause: BlockRootCause::None,
+            winning_method: Some(DomainStrategyMethod::Direct),
+            smart_dns_id: None,
+            backup_smart_dns_id: None,
+            proxy_node_id: None,
+            lock_diagnosis: Some(LockLayerState {
+                whitelist_blocked: true,
+                whitelist_bypass: Some("cf_clean_edge:162.159.135.42:8443".to_string()),
+                unlocked: true,
+                ..LockLayerState::default()
+            }),
+        };
+        let summary = build_summary(true, Vec::new(), false, &[target]);
+        let binding = summary
+            .resolved_service_strategies
+            .get("base_pack:discord@discord.com");
+        assert!(binding.is_some());
+        assert_eq!(binding.and_then(|b| b.edge_port_override), Some(8443));
     }
 }

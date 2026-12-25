@@ -562,10 +562,13 @@ enum class TcpDesyncMode {
             val norm = token.trim().lowercase()
             if (norm.isEmpty()) return null
             return when (norm) {
+                "raw_split_sni", "split_sni" -> RAW_SPLIT
                 "raw_multisplit", "raw_multi_split" -> RAW_MULTI_SPLIT
                 "dis_oob", "disoob" -> DIS_OOB
                 "oob", "raw_oob" -> OOB
                 "disorder", "raw_disorder" -> DISORDER
+                "geneva_composite" -> FAKE_TTL_TLSREC
+                "sni_padding_split" -> SNI_MICRO_LADDER
                 else -> entries.firstOrNull { it.wireName() == norm }
             }
         }

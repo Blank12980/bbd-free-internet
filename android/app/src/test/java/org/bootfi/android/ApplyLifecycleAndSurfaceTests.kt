@@ -306,4 +306,115 @@ class ApplyLifecycleAndSurfaceTests {
         assertTrue(promoted is ObservationDecision.PromoteToConfirmed)
         assertEquals(ApplyPhase.CONFIRMED, tracker.snapshot().phase)
     }
+
+    @Test
+    fun iter3_profileApplyTrackerResetsByteBaselineAfterOfflineAndDetectsFailuresAfterCounterReset() {
+        var clock = 0L
+        val tracker = ProfileApplyTracker(monoClockMs = { clock }, confirmWindowMs = 60_000L)
+        val profile = ProfileConfig(profileId = "p2", name = "Test", revision = 3)
+        val attempt = tracker.beginApply(sessionId = 1L, profile = profile, networkGeneration = 1L)
+        assertTrue(tracker.onApplySucceeded(attempt, policyVersion = 1L, initialUsefulBytes = 0L, initialCriticalFailures = 0))
+
+        clock = 10_000L
+        tracker.onObservationTick(
+            ObservationInput(
+                networkGeneration = 1L,
+                baseNetworkAvailable = true,
+                activeOrCompletedUsefulBytes = 5_000L,
+                healthyOrWorkingNodes = 0,
+                criticalFailureCount = 0,
+                policyBlockCount = 0L,
+                unhealthyNodes = 0,
+            ),
+        )
+        assertEquals(ApplyPhase.OBSERVING, tracker.snapshot().phase)
+
+        // Brief offline gap on same networkGeneration clears observationStartedAtMonoMs.
+        clock = 20_000L
+        tracker.onObservationTick(
+            ObservationInput(
+                networkGeneration = 1L,
+                baseNetworkAvailable = false,
+                activeOrCompletedUsefulBytes = 5_000L,
+                healthyOrWorkingNodes = 0,
+                criticalFailureCount = 0,
+                policyBlockCount = 0L,
+                unhealthyNodes = 0,
+            ),
+        )
+        // Return online with NO new bytes and 0 healthy nodes -> baseline must re-anchor so pre-outage bytes do not count.
+        clock = 25_000L
+        tracker.onObservationTick(
+            ObservationInput(
+                networkGeneration = 1L,
+                baseNetworkAvailable = true,
+                activeOrCompletedUsefulBytes = 5_000L,
+                healthyOrWorkingNodes = 0,
+                criticalFailureCount = 0,
+                policyBlockCount = 0L,
+                unhealthyNodes = 0,
+            ),
+        )
+        assertEquals(ApplyPhase.APPLIED_UNVERIFIED, tracker.snapshot().phase)
+        assertFalse(tracker.snapshot().hasRequiredEvidence)
+
+        clock = 90_000L
+        val afterNoNewBytes = tracker.onObservationTick(
+            ObservationInput(
+                networkGeneration = 1L,
+                baseNetworkAvailable = true,
+                activeOrCompletedUsefulBytes = 5_000L,
+                healthyOrWorkingNodes = 0,
+                criticalFailureCount = 0,
+                policyBlockCount = 0L,
+                unhealthyNodes = 0,
+            ),
+        )
+        assertEquals(ObservationDecision.NoChange, afterNoNewBytes)
+        assertEquals(ApplyPhase.APPLIED_UNVERIFIED, tracker.snapshot().phase)
+
+        // Counter reset after engine restart: initialCriticalFailures=5 -> 0 -> 1 must reset window!
+        clock = 100_000L
+        val attempt2 = tracker.beginApply(sessionId = 2L, profile = profile, networkGeneration = 2L)
+        assertTrue(tracker.onApplySucceeded(attempt2, policyVersion = 2L, initialUsefulBytes = 0L, initialCriticalFailures = 5))
+        clock = 110_000L
+        tracker.onObservationTick(
+            ObservationInput(
+                networkGeneration = 2L,
+                baseNetworkAvailable = true,
+                activeOrCompletedUsefulBytes = 1_024L,
+                healthyOrWorkingNodes = 1,
+                criticalFailureCount = 0,
+                policyBlockCount = 0L,
+                unhealthyNodes = 0,
+            ),
+        )
+        clock = 159_000L
+        tracker.onObservationTick(
+            ObservationInput(
+                networkGeneration = 2L,
+                baseNetworkAvailable = true,
+                activeOrCompletedUsefulBytes = 2_048L,
+                healthyOrWorkingNodes = 1,
+                criticalFailureCount = 1,
+                policyBlockCount = 0L,
+                unhealthyNodes = 0,
+            ),
+        )
+        assertEquals(ApplyPhase.APPLIED_UNVERIFIED, tracker.snapshot().phase)
+        clock = 161_000L
+        val notPromoted = tracker.onObservationTick(
+            ObservationInput(
+                networkGeneration = 2L,
+                baseNetworkAvailable = true,
+                activeOrCompletedUsefulBytes = 3_072L,
+                healthyOrWorkingNodes = 1,
+                criticalFailureCount = 1,
+                policyBlockCount = 0L,
+                unhealthyNodes = 0,
+            ),
+        )
+        assertEquals(ObservationDecision.NoChange, notPromoted)
+        assertEquals(ApplyPhase.OBSERVING, tracker.snapshot().phase)
+    }
 }

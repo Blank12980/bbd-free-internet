@@ -231,8 +231,11 @@ fn reassemble_crypto_frames(plaintext: &[u8]) -> Option<Vec<u8>> {
                 let _largest = read_quic_varint(plaintext, &mut pos)?;
                 let _delay = read_quic_varint(plaintext, &mut pos)?;
                 let range_count = read_quic_varint(plaintext, &mut pos)?;
+                if range_count > 64 {
+                    return None;
+                }
                 let _first_range = read_quic_varint(plaintext, &mut pos)?;
-                for _ in 0..range_count.min(64) {
+                for _ in 0..range_count {
                     let _gap = read_quic_varint(plaintext, &mut pos)?;
                     let _ack_range = read_quic_varint(plaintext, &mut pos)?;
                 }
@@ -270,9 +273,27 @@ fn reassemble_crypto_frames(plaintext: &[u8]) -> Option<Vec<u8>> {
     if fragments.is_empty() || max_end == 0 {
         return None;
     }
-    let mut out = vec![0u8; max_end];
+    fragments.sort_by_key(|(offset, _)| *offset);
+    let mut contiguous_end = 0usize;
+    for &(offset, data) in &fragments {
+        if offset > contiguous_end {
+            break;
+        }
+        let end = offset.saturating_add(data.len());
+        if end > contiguous_end {
+            contiguous_end = end;
+        }
+    }
+    if contiguous_end == 0 {
+        return None;
+    }
+    let mut out = vec![0u8; contiguous_end];
     for (offset, data) in fragments {
-        out[offset..offset + data.len()].copy_from_slice(data);
+        if offset >= contiguous_end {
+            break;
+        }
+        let end = offset.saturating_add(data.len()).min(contiguous_end);
+        out[offset..end].copy_from_slice(&data[..(end - offset)]);
     }
     Some(out)
 }
@@ -336,9 +357,7 @@ fn extract_sni_from_tls_handshake(hs: &[u8]) -> Option<String> {
                     let raw = std::str::from_utf8(&hs[sp..sp + name_len]).ok()?;
                     let cleaned = raw.trim().trim_end_matches('.').to_ascii_lowercase();
                     if !cleaned.is_empty()
-                        && cleaned.bytes().all(|b| {
-                            b.is_ascii_alphanumeric() || b == b'-' || b == b'.' || b == b'_'
-                        })
+                        && rustls_pki_types::DnsName::try_from(cleaned.as_str()).is_ok()
                     {
                         return Some(cleaned);
                     }
@@ -510,5 +529,27 @@ mod tests {
         let last = pkt.len() - 1;
         pkt[last] ^= 0xFF; // corrupt GCM tag
         assert!(extract_quic_initial_sni(&pkt).is_none());
+    }
+
+    #[test]
+    fn rejects_oversized_ack_ranges_gapped_crypto_and_malformed_sni() {
+        // ACK frame with range_count = 65 must be rejected instead of desyncing offset.
+        let mut ack_pt = vec![0x02, 0x01, 0x00];
+        encode_varint(65, &mut ack_pt);
+        ack_pt.push(0x00);
+        assert!(reassemble_crypto_frames(&ack_pt).is_none());
+
+        // Gapped CRYPTO frame starting at offset 10 (missing offset 0) must return None.
+        let ch = build_tls_client_hello("example.com");
+        let mut gap_start = vec![0x06, 0x0a];
+        encode_varint(ch.len() as u64, &mut gap_start);
+        gap_start.extend_from_slice(&ch);
+        assert!(reassemble_crypto_frames(&gap_start).is_none());
+
+        // Malformed SNI consisting solely of dots must fail DnsName validation.
+        let bad_ch = build_tls_client_hello("...");
+        assert!(extract_sni_from_tls_handshake(&bad_ch).is_none());
+        let dash_ch = build_tls_client_hello("---");
+        assert!(extract_sni_from_tls_handshake(&dash_ch).is_none());
     }
 }

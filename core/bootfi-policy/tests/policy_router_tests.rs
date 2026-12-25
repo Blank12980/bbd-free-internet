@@ -2166,3 +2166,168 @@ fn iter3_select_route_with_fallbacks_prefers_external_over_local_compat_and_dire
     let direct_pos = fallbacks.iter().position(|(id, _)| id == "direct");
     assert!(wg2_pos < compat_pos && compat_pos < direct_pos);
 }
+
+#[test]
+fn iter3_select_route_with_fallbacks_respects_manual_mode_and_voice_silence() {
+    let ext1 = wg_node("ext1", 10, false);
+    let ext2 = wg_node("ext2", 20, false);
+    let direct = NodeConfig::direct_default();
+    let mut engine = RouteEngine::new(1, 1, 1, &[ext1, ext2, direct]);
+
+    let (manual_sel, manual_fallbacks) = engine.select_route_with_fallbacks(&RouteQuery {
+        candidates: &["ext1".into(), "ext2".into(), "direct".into()],
+        proto: TransportProto::Tcp,
+        requested_family: IpFamily::V4,
+        quality: QualityProfile::Default,
+        auto_routing: false,
+        allow_v6_to_v4_fallback: false,
+        now_ms: 100,
+    });
+    assert_eq!(
+        manual_sel.action,
+        DecisionAction::Allow {
+            node_id: "ext1".into()
+        }
+    );
+    assert_eq!(manual_fallbacks, vec![("ext1".into(), IpFamily::V4)]);
+
+    for ts in [200u64, 300u64] {
+        engine.record_outcome(&RouteOutcome {
+            node_id: "ext1",
+            session_id: 1,
+            net_gen: 1,
+            policy_ver: 1,
+            proto: TransportProto::Udp,
+            family: IpFamily::V4,
+            quality: QualityProfile::Voice,
+            sample: None,
+            failure: None,
+            now_ms: ts,
+        });
+    }
+
+    let (voice_sel, voice_fallbacks) = engine.select_route_with_fallbacks(&RouteQuery {
+        candidates: &["ext1".into(), "ext2".into(), "direct".into()],
+        proto: TransportProto::Udp,
+        requested_family: IpFamily::V4,
+        quality: QualityProfile::Voice,
+        auto_routing: true,
+        allow_v6_to_v4_fallback: false,
+        now_ms: 400,
+    });
+    assert_eq!(
+        voice_sel.action,
+        DecisionAction::Allow {
+            node_id: "ext2".into()
+        }
+    );
+    assert_eq!(voice_fallbacks, vec![("ext2".into(), IpFamily::V4)]);
+}
+
+#[test]
+fn iter3_cooldown_evicts_last_good_and_blackhole_escalates_without_shortening_long_cooldown() {
+    let wg1 = wg_node("wg1", 10, false);
+    let wg2 = wg_node("wg2", 20, false);
+    let mut engine = RouteEngine::new(1, 1, 1, &[wg1, wg2]);
+
+    for nid in ["wg1", "wg2"] {
+        engine.record_outcome(&RouteOutcome {
+            node_id: nid,
+            session_id: 1,
+            net_gen: 1,
+            policy_ver: 1,
+            proto: TransportProto::Tcp,
+            family: IpFamily::V4,
+            quality: QualityProfile::Default,
+            sample: Some(RouteSample {
+                success: true,
+                latency_ms: 20,
+                jitter_ms: 2,
+                throughput_kbps: 5000,
+            }),
+            failure: None,
+            now_ms: 1_000,
+        });
+    }
+
+    // Put wg1 (last_good) into cooldown via 3 coalesced-window failures.
+    for ts in [2_000u64, 5_000u64, 8_000u64] {
+        engine.record_outcome(&RouteOutcome {
+            node_id: "wg1",
+            session_id: 1,
+            net_gen: 1,
+            policy_ver: 1,
+            proto: TransportProto::Tcp,
+            family: IpFamily::V4,
+            quality: QualityProfile::Default,
+            sample: None,
+            failure: Some(FailureClass::Network),
+            now_ms: ts,
+        });
+    }
+    assert!(matches!(
+        engine.node_health("wg1"),
+        Some(NodeHealthState::Cooldown { until_ms: 38_000 })
+    ));
+
+    // After wg1 cooldown expires, wg2 (still Healthy) must win instead of stale last_good wg1.
+    let sel = engine.select_route(&RouteQuery {
+        candidates: &["wg1".into(), "wg2".into()],
+        proto: TransportProto::Tcp,
+        requested_family: IpFamily::V4,
+        quality: QualityProfile::Default,
+        auto_routing: true,
+        allow_v6_to_v4_fallback: false,
+        now_ms: 40_000,
+    });
+    assert_eq!(
+        sel.action,
+        DecisionAction::Allow {
+            node_id: "wg2".into()
+        }
+    );
+
+    // Blackhole escalation on wg2: 30s -> 300s, and another blackhole inside 300s must not shorten it.
+    let (bh1, h1) = engine.record_flow_transfer_with_health(&FlowTransferStats {
+        node_id: "wg2",
+        session_id: 1,
+        net_gen: 1,
+        policy_ver: 1,
+        up_bytes: 20_000,
+        down_bytes: 0,
+        is_one_way: false,
+        now_ms: 50_000,
+    });
+    assert!(bh1);
+    assert_eq!(h1, Some(NodeHealthState::Cooldown { until_ms: 80_000 }));
+
+    let (bh2, h2) = engine.record_flow_transfer_with_health(&FlowTransferStats {
+        node_id: "wg2",
+        session_id: 1,
+        net_gen: 1,
+        policy_ver: 1,
+        up_bytes: 20_000,
+        down_bytes: 0,
+        is_one_way: false,
+        now_ms: 85_000,
+    });
+    assert!(bh2);
+    assert_eq!(h2, Some(NodeHealthState::Cooldown { until_ms: 385_000 }));
+
+    let (bh3, h3) = engine.record_flow_transfer_with_health(&FlowTransferStats {
+        node_id: "wg2",
+        session_id: 1,
+        net_gen: 1,
+        policy_ver: 1,
+        up_bytes: 20_000,
+        down_bytes: 0,
+        is_one_way: false,
+        now_ms: 90_000,
+    });
+    assert!(bh3);
+    assert_eq!(h3, None);
+    assert_eq!(
+        engine.node_health("wg2"),
+        Some(NodeHealthState::Cooldown { until_ms: 385_000 })
+    );
+}

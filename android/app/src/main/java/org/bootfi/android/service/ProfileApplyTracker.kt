@@ -269,8 +269,21 @@ class ProfileApplyTracker(
         }
 
         // Critical failure or currently unhealthy node resets the continuous 60-second window (explicit policy blocks do NOT!).
-        if (input.unhealthyNodes > 0 || input.criticalFailureCount > lastObservedCriticalFailures) {
-            lastObservedCriticalFailures = maxOf(lastObservedCriticalFailures, input.criticalFailureCount)
+        if (input.activeOrCompletedUsefulBytes < baselineUsefulBytes) {
+            baselineUsefulBytes = 0L
+        }
+        val counterReset = input.criticalFailureCount < lastObservedCriticalFailures
+        val newCriticalFailures = if (counterReset) {
+            input.criticalFailureCount > 0
+        } else {
+            input.criticalFailureCount > lastObservedCriticalFailures
+        }
+        if (counterReset && !newCriticalFailures) {
+            lastObservedCriticalFailures = input.criticalFailureCount
+            baselineCriticalFailures = input.criticalFailureCount
+        }
+        if (input.unhealthyNodes > 0 || newCriticalFailures) {
+            lastObservedCriticalFailures = input.criticalFailureCount
             baselineCriticalFailures = input.criticalFailureCount
             baselineUsefulBytes = input.activeOrCompletedUsefulBytes
             state = state.copy(
@@ -282,17 +295,22 @@ class ProfileApplyTracker(
             return ObservationDecision.NoChange
         }
 
-        val usefulDelta = (input.activeOrCompletedUsefulBytes - baselineUsefulBytes).coerceAtLeast(0L)
-        val hasEvidence = usefulDelta > 0L || input.healthyOrWorkingNodes > 0
         val startMs = state.observationStartedAtMonoMs ?: run {
+            baselineUsefulBytes = input.activeOrCompletedUsefulBytes
+            baselineCriticalFailures = input.criticalFailureCount
+            lastObservedCriticalFailures = input.criticalFailureCount
+            val hasEvidenceNow = input.healthyOrWorkingNodes > 0
             state = state.copy(
-                phase = if (hasEvidence) ApplyPhase.OBSERVING else ApplyPhase.APPLIED_UNVERIFIED,
+                phase = if (hasEvidenceNow) ApplyPhase.OBSERVING else ApplyPhase.APPLIED_UNVERIFIED,
                 observationStartedAtMonoMs = now,
                 observationElapsedMs = 0L,
-                hasRequiredEvidence = hasEvidence,
+                hasRequiredEvidence = hasEvidenceNow,
             )
             return ObservationDecision.NoChange
         }
+
+        val usefulDelta = (input.activeOrCompletedUsefulBytes - baselineUsefulBytes).coerceAtLeast(0L)
+        val hasEvidence = usefulDelta > 0L || input.healthyOrWorkingNodes > 0
 
         val elapsed = (now - startMs).coerceAtLeast(0L)
         if (!hasEvidence) {

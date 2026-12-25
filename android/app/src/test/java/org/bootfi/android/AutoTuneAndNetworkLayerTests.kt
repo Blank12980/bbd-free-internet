@@ -1277,4 +1277,46 @@ class AutoTuneAndNetworkLayerTests {
         assertFalse(org.bootfi.android.service.VpnNetworkPolicy.shouldNotifyNativeNetworkChange(lastNotifiedGen = 3L, currentGen = 3L))
         assertTrue(org.bootfi.android.service.VpnNetworkPolicy.shouldNotifyNativeNetworkChange(lastNotifiedGen = 3L, currentGen = 4L))
     }
+
+    @Test
+    fun iter3_networkClassifierDetectsPrivateDnsHostnameChange() {
+        val base = PhysicalLinkObservation(
+            primaryHandle = 77L,
+            transport = "wifi",
+            hasIpv4 = true,
+            hasIpv6 = false,
+            hasNat64 = false,
+            isMetered = false,
+            captivePortal = false,
+            privateDnsMode = "strict",
+            privateDnsServer = "dns.google",
+            dnsServers = listOf("8.8.8.8"),
+        )
+        val t1 = NetworkIdentityClassifier.classify(base, null, null, null, currentGeneration = 1L)
+        assertTrue(t1.changed)
+        assertEquals(2L, t1.generation)
+
+        val sameHostDiffCase = base.copy(privateDnsServer = " DNS.GOOGLE ")
+        val tSame = NetworkIdentityClassifier.classify(
+            sameHostDiffCase,
+            prevSignature = t1.signature,
+            prevPrimaryHandle = base.primaryHandle,
+            prevTransport = base.transport,
+            currentGeneration = t1.generation,
+        )
+        assertFalse(tSame.changed)
+        assertEquals(2L, tSame.generation)
+
+        val switchedHost = base.copy(privateDnsServer = "one.one.one.one")
+        val tChanged = NetworkIdentityClassifier.classify(
+            switchedHost,
+            prevSignature = t1.signature,
+            prevPrimaryHandle = base.primaryHandle,
+            prevTransport = base.transport,
+            currentGeneration = t1.generation,
+        )
+        assertTrue(tChanged.changed)
+        assertEquals(3L, tChanged.generation)
+        assertEquals("one.one.one.one", tChanged.dto.privateDnsServer)
+    }
 }

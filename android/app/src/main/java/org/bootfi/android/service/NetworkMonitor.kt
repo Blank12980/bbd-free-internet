@@ -122,9 +122,10 @@ object NetworkIdentityClassifier {
     ): ClassifiedNetworkTransition {
         val normalizedDns = normalizeDns(obs.dnsServers)
         val dnsSig = normalizedDns.joinToString(",")
+        val pdnsServerNorm = obs.privateDnsServer?.trim()?.lowercase().orEmpty()
         val identity = PrivateDnsDetector.hashIdentity(obs.transport, obs.primaryHandle, dnsSig)
         val sig = "$identity|${obs.hasIpv4}|${obs.hasIpv6}|${obs.hasNat64}|${obs.isMetered}|" +
-            "${obs.captivePortal}|${obs.privateDnsMode}|$dnsSig"
+            "${obs.captivePortal}|${obs.privateDnsMode}|$pdnsServerNorm|$dnsSig"
         val changed = sig != prevSignature
         val nextGen = if (changed) currentGeneration + 1L else currentGeneration
         val confidence = when {
@@ -288,6 +289,7 @@ class NetworkMonitor(
     }
 
     fun refreshNow() {
+        var emitChanged: Pair<NetworkStateDto, Array<Network>?>? = null
         synchronized(refreshLock) {
             val physicalNetwork = findBestPhysicalNetwork()
             val caps = physicalNetwork?.let { cm.getNetworkCapabilities(it) }
@@ -377,9 +379,11 @@ class NetworkMonitor(
                 lastTransport = transport
                 generation.set(res.generation)
                 _state.value = res.dto
-                val underlying = effectiveUnderlying?.let { arrayOf(it) }
-                onNetworkChanged(res.dto, underlying)
+                emitChanged = res.dto to effectiveUnderlying?.let { arrayOf(it) }
             }
+        }
+        emitChanged?.let { (dto, underlying) ->
+            onNetworkChanged(dto, underlying)
         }
     }
 

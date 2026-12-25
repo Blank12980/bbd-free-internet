@@ -201,16 +201,17 @@ fn register_water_v1_imports(linker: &mut Linker<WaterV1HostState>) -> Result<()
                     return -1;
                 }
                 state.dialed = true;
-                let rem_timeout = state
-                    .deadline
-                    .saturating_duration_since(Instant::now())
-                    .min(state.timeout);
-                if rem_timeout.is_zero() {
-                    return -1;
-                }
+                let deadline = state.deadline;
+                let timeout = state.timeout;
                 let addrs = state.upstream_addrs.clone();
                 let protector = Arc::clone(&state.protector);
                 for addr in addrs {
+                    let rem_timeout = deadline
+                        .saturating_duration_since(Instant::now())
+                        .min(timeout);
+                    if rem_timeout.is_zero() {
+                        return -1;
+                    }
                     let domain = if addr.is_ipv4() {
                         Domain::IPV4
                     } else {
@@ -806,13 +807,18 @@ impl<S> WasmTransportStream<S> {
 
 impl<S> AsyncRead for WasmTransportStream<S>
 where
-    S: AsyncRead + Unpin,
+    S: AsyncRead + AsyncWrite + Unpin,
 {
     fn poll_read(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
+        if self.write_wire_pos < self.write_wire_buf.len() {
+            if let Poll::Ready(Err(e)) = self.flush_wire_buf(cx) {
+                return Poll::Ready(Err(e));
+            }
+        }
         if !self.read_plain_buf.is_empty() {
             let take = buf.remaining().min(self.read_plain_buf.len());
             let (head, tail) = self.read_plain_buf.as_slices();
@@ -1256,6 +1262,7 @@ impl WasmObfsFilter {
 
         let mut wasm_cfg = WasmConfig::default();
         wasm_cfg.consume_fuel(true);
+        wasm_cfg.wasm_multi_memory(false);
         let engine = Engine::new(&wasm_cfg);
         let module = Module::new(&engine, &verified.wasm_bytes)
             .map_err(|e| TransportError::InvalidConfig(format!("WASM obfs compile error: {e}")))?;
@@ -1267,8 +1274,10 @@ impl WasmObfsFilter {
 
         let limits = StoreLimitsBuilder::new()
             .memory_size(mem_limit)
-            .instances(1)
+            .memories(1)
             .tables(2)
+            .table_elements(4096)
+            .instances(1)
             .build();
         let mut store = Store::new(&engine, WasmHostState { limits });
         store.limiter(|state| &mut state.limits);
@@ -1979,5 +1988,41 @@ mod tests {
         let decoded = filter.decode_packet(&obfs).expect("decode");
         assert_eq!(decoded, plain);
         assert_eq!(filter.padding_hint(plain.len()), Some(16));
+    }
+
+    #[tokio::test]
+    async fn iter3_wasm_transport_stream_flushes_pending_write_during_poll_read() {
+        let wasm = build_xor_wasm_module();
+        let cfg = sign_cfg(&wasm);
+        let Ok(verified) = verify_signed_wasm_module(&cfg) else {
+            panic!("verify failed");
+        };
+        let Ok(tr) =
+            WasmStreamTransform::instantiate(&verified, cfg.max_memory_bytes, cfg.fuel_per_call)
+        else {
+            panic!("instantiate failed");
+        };
+        let (client, mut server) = tokio::io::duplex(4);
+        let mut ws = WasmTransportStream::new(client, tr);
+        let payload = b"0123456789abcdef";
+        let expected_wire: Vec<u8> = payload.iter().map(|b| b ^ 0x5a).collect();
+
+        let peer = tokio::spawn(async move {
+            let mut buf = vec![0u8; payload.len()];
+            let _ = server.read_exact(&mut buf).await;
+            assert_eq!(buf, expected_wire);
+            let _ = server.write_all(&buf).await;
+        });
+
+        // Deliberately do NOT call flush() before read_exact().
+        if let Err(e) = ws.write_all(payload).await {
+            panic!("write_all failed: {e}");
+        }
+        let mut reply = vec![0u8; payload.len()];
+        let read_res =
+            tokio::time::timeout(Duration::from_secs(2), ws.read_exact(&mut reply)).await;
+        assert!(matches!(read_res, Ok(Ok(_))));
+        assert_eq!(reply, payload);
+        let _ = peer.await;
     }
 }

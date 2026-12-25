@@ -1581,4 +1581,277 @@ class AutoTuneResilienceTests {
         assertNotNull(learned)
         assertEquals(priorServiceBinding, learned!!.resolvedServiceStrategies["pack_base:youtube"])
     }
+
+    @Test
+    fun iter2_scopedProbeDoesNotLeakGlobalTcpMssAndLowercasesHostBinding() {
+        val base = learned.copy(
+            desyncMode = TcpDesyncMode.AUTO,
+            tcpMss = null,
+            resolvedServiceStrategies = emptyMap(),
+        )
+        val scope = ProbeScope(
+            profile = "pack_base",
+            service = "youtube",
+            role = "youtube.api",
+            host = "YouTubeI.GoogleAPIs.com",
+        )
+        val report = AvailabilityDiagReportDto(
+            ok = true,
+            mode = AvailabilityDiagMode.FULL,
+            summary = AvailabilityDiagSummaryDto(
+                baseInternetOk = true,
+                bypassOkCount = 1,
+                recommendedDesyncMode = TcpDesyncMode.WINCLAMP_MSS_DISORDER,
+                recommendedCategoryModes = mapOf("youtube" to TcpDesyncMode.WINCLAMP_MSS_DISORDER),
+                resolvedServiceStrategies = mapOf(
+                    "pack_base:youtube" to ResolvedDomainStrategy(
+                        method = DomainStrategyMethod.DPI_DESYNC,
+                        desyncMode = TcpDesyncMode.WINCLAMP_MSS_DISORDER,
+                        tcpMss = 88,
+                    ),
+                ),
+            ),
+            targets = listOf(
+                ServiceTargetReportDto(
+                    id = "yt_api",
+                    category = "youtube",
+                    serviceId = "youtube",
+                    profileId = "pack_base",
+                    label = "YT API",
+                    host = "youtubei.googleapis.com",
+                    port = 443,
+                    status = ServiceCheckStatus.OK_WITH_DESYNC,
+                    bestDesync = "winclamp_mss_disorder",
+                    tcpOk = true,
+                    tlsOk = true,
+                ),
+            ),
+        )
+        val result = AutoTuneResult.from(report, AvailabilityDiagMode.FULL)
+        val updated = result.learn(profile, base, nowMs = 10_000L, scope = scope)
+        assertNotNull(updated)
+        assertNull(updated!!.tcpMss)
+        assertTrue("pack_base:youtube@youtubei.googleapis.com" in updated.resolvedServiceStrategies)
+        assertFalse("pack_base:youtube@YouTubeI.GoogleAPIs.com" in updated.resolvedServiceStrategies)
+    }
+
+    @Test
+    fun iter2_verifyOnlyDoesNotEscalateGeoBlockWithoutExternalNodes() {
+        val localOnlyProfile = profile.copy(
+            nodes = profile.nodes.filter { !it.kind.isExternalTunnel() },
+        )
+        val launch = SchedulerEffect.LaunchProbe(
+            operationId = 42L,
+            context = context,
+            isOneShotManual = false,
+            requireFullSearch = false,
+        )
+        val geoReport = AvailabilityDiagReportDto(
+            ok = true,
+            mode = AvailabilityDiagMode.VERIFY_ONLY,
+            summary = AvailabilityDiagSummaryDto(baseInternetOk = true, blockedCount = 1),
+            targets = listOf(
+                ServiceTargetReportDto(
+                    id = "openai",
+                    category = "ai",
+                    serviceId = "ai",
+                    profileId = "pack_base",
+                    label = "AI",
+                    host = "api.openai.com",
+                    port = 443,
+                    status = ServiceCheckStatus.GEO_BLOCKED,
+                    tcpOk = true,
+                    tlsOk = true,
+                ),
+            ),
+        )
+        val seenLocal = mutableListOf<AvailabilityDiagMode>()
+        AutoTuneProbe(
+            profile = localOnlyProfile,
+            consents = PrivacyConsentState(),
+            learned = learned,
+            penalties = emptyMap(),
+            launch = launch,
+            networkKey = "wifi:test",
+        ).run(isCurrent = { true }) { req ->
+            seenLocal += req.mode
+            geoReport.copy(mode = req.mode)
+        }
+        assertEquals(listOf(AvailabilityDiagMode.VERIFY_ONLY), seenLocal)
+
+        val withExternalProfile = localOnlyProfile.copy(
+            nodes = localOnlyProfile.nodes + org.bootfi.android.model.NodeConfig(
+                id = "ext_proxy",
+                name = "Proxy",
+                enabled = true,
+                kind = org.bootfi.android.model.NodeKind.HttpsProxy(host = "proxy.example", port = 443),
+            ),
+        )
+        val seenExternal = mutableListOf<AvailabilityDiagMode>()
+        AutoTuneProbe(
+            profile = withExternalProfile,
+            consents = PrivacyConsentState(),
+            learned = learned,
+            penalties = emptyMap(),
+            launch = launch,
+            networkKey = "wifi:test",
+        ).run(isCurrent = { true }) { req ->
+            seenExternal += req.mode
+            geoReport.copy(mode = req.mode)
+        }
+        assertEquals(listOf(AvailabilityDiagMode.VERIFY_ONLY, AvailabilityDiagMode.FULL), seenExternal)
+    }
+
+    @Test
+    fun iter2_reserveOnlySuccessDoesNotPopulateSchedulerCleanSuccesses() {
+        val prev = mapOf(
+            "youtube.video" to ServiceRuntimeHealthDto(fallbackCount = 0, fallbackSuccessCount = 0, successCount = 2),
+        )
+        val cur = mapOf(
+            "youtube.video" to ServiceRuntimeHealthDto(
+                fallbackCount = 1,
+                fallbackSuccessCount = 2,
+                successCount = 2,
+                consecutiveFailures = 0,
+                lastFailedStrategy = "raw_oob",
+            ),
+        )
+        val eval = AutonomousStrategyPlanner.evaluateServiceHealthDeltas(prev, cur)
+        assertTrue("youtube.video" in eval.reserveRoles)
+        assertEquals(0, eval.schedulerSuccesses)
+    }
+
+    @Test
+    fun iter2_manualGlobalPreemptingScopedProbePreservesInterruptedRetry() {
+        val scope = ProbeScope("pack_base", "youtube", "youtube.video", "rr1.googlevideo.com")
+        val initial = SchedulerState(
+            phase = AutoTunePhase.PROBING,
+            activeOperationId = 1L,
+            lastOperationId = 1L,
+            activeContext = context,
+            runningScope = scope,
+            pendingIsOneShotManual = false,
+            interruptedRetry = org.bootfi.android.service.RetryReason.FAILURE,
+            nextRetryAllowedMonoMs = 120_000L,
+        )
+        val (afterPreempt, preemptEffects) = AutoTuneScheduler.reduce(
+            state = initial,
+            event = SchedulerEvent.SignalEvaluate(
+                reason = "manual_global",
+                context = context,
+                hasNetwork = true,
+                hasCaptivePortal = false,
+                backgroundPermitted = true,
+                hasFreshCache = false,
+                isManualMode = false,
+                isOneShotManual = true,
+                scope = null,
+            ),
+            monotonicNowMs = 10_000L,
+        )
+        assertTrue(preemptEffects.any { it is SchedulerEffect.CancelActiveProbe })
+        assertEquals(org.bootfi.android.service.RetryReason.FAILURE, afterPreempt.interruptedRetry)
+
+        val (afterCancel, cancelEffects) = AutoTuneScheduler.reduce(
+            state = afterPreempt,
+            event = SchedulerEvent.ProbeCompleted(
+                operationId = afterPreempt.activeOperationId!!,
+                context = context,
+                baseInternetOk = false,
+                effectiveBlockedCount = 0,
+                isCancelled = true,
+            ),
+            monotonicNowMs = 15_000L,
+        )
+        assertEquals(AutoTunePhase.DEGRADED_RETRY, afterCancel.phase)
+        assertEquals(org.bootfi.android.service.RetryReason.FAILURE, afterCancel.retryReason)
+        assertEquals(120_000L, afterCancel.nextRetryAllowedMonoMs)
+        assertTrue(cancelEffects.any { it is SchedulerEffect.ScheduleRetryTimer })
+    }
+
+    @Test
+    fun iter2_probeScopeForRoleNormalizesHostCaseAndNanoAliasesMap() {
+        val basePack = profile.domainProfiles.first()
+        val mixedRule = basePack.rules.first { it.id == "youtube" }.copy(
+            probes = listOf(
+                org.bootfi.android.model.DomainProbeSpec(
+                    host = "YouTubeI.GoogleAPIs.COM.",
+                    port = 443,
+                    isTls = true,
+                ),
+            ),
+        )
+        val mixedProfile = profile.copy(
+            domainProfiles = listOf(basePack.copy(rules = listOf(mixedRule))),
+        )
+        val scope = ProbeScope.forRole(mixedProfile, "youtube.api")
+        assertNotNull(scope)
+        assertEquals("youtubei.googleapis.com", scope!!.host)
+
+        assertEquals(TcpDesyncMode.RAW_SPLIT, TcpDesyncMode.fromRustStrategy("raw_split_sni"))
+        assertEquals(TcpDesyncMode.RAW_SPLIT, TcpDesyncMode.fromRustStrategy("split_sni"))
+        assertEquals(TcpDesyncMode.FAKE_TTL_TLSREC, TcpDesyncMode.fromRustStrategy("geneva_composite"))
+        assertEquals(TcpDesyncMode.SNI_MICRO_LADDER, TcpDesyncMode.fromRustStrategy("sni_padding_split"))
+    }
+
+    @Test
+    fun iter2_fullPartialMergePreservesPriorCategoryModeWhenSiblingRateLimited() {
+        val prior = learned.copy(
+            categoryModes = mapOf("youtube" to TcpDesyncMode.SPLIT),
+        )
+        val report = AvailabilityDiagReportDto(
+            ok = true,
+            mode = AvailabilityDiagMode.FULL,
+            summary = AvailabilityDiagSummaryDto(
+                baseInternetOk = true,
+                bypassOkCount = 1,
+                recommendedDesyncMode = TcpDesyncMode.RAW_SPLIT,
+                recommendedCategoryModes = mapOf("youtube" to TcpDesyncMode.RAW_SPLIT),
+            ),
+            targets = listOf(
+                ServiceTargetReportDto(
+                    id = "yt_web",
+                    category = "youtube",
+                    serviceId = "youtube",
+                    profileId = "pack_base",
+                    label = "YT Web",
+                    host = "www.youtube.com",
+                    port = 443,
+                    status = ServiceCheckStatus.OK_WITH_DESYNC,
+                    bestDesync = "raw_split",
+                    tcpOk = true,
+                    tlsOk = true,
+                ),
+                ServiceTargetReportDto(
+                    id = "yt_api",
+                    category = "youtube",
+                    serviceId = "youtube",
+                    profileId = "pack_base",
+                    label = "YT API",
+                    host = "youtubei.googleapis.com",
+                    port = 443,
+                    status = ServiceCheckStatus.SERVICE_UNAVAILABLE,
+                    httpStatus = 429,
+                    tcpOk = true,
+                    tlsOk = true,
+                ),
+                ServiceTargetReportDto(
+                    id = "discord_web",
+                    category = "discord",
+                    serviceId = "discord",
+                    profileId = "pack_base",
+                    label = "Discord",
+                    host = "discord.com",
+                    port = 443,
+                    status = ServiceCheckStatus.OK_DIRECT,
+                    tcpOk = true,
+                    tlsOk = true,
+                ),
+            ),
+        )
+        val result = AutoTuneResult.from(report, AvailabilityDiagMode.FULL)
+        val merged = result.learn(profile, prior, nowMs = 20_000L)
+        assertNotNull(merged)
+        assertEquals(TcpDesyncMode.SPLIT, merged!!.categoryModes["youtube"])
+    }
 }

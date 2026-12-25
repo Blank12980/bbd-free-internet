@@ -28,6 +28,7 @@ pub enum InBandFailureSignal {
     HttpDpiRedirect,
     TcpStall16k,
     ConnectTimeout,
+    HandshakeTimeout,
     HandshakeEof,
 }
 
@@ -81,7 +82,7 @@ struct HostOrchestratorEntry {
 /// Thread-safe bounded per-host in-band strategy orchestrator backed by `BootFI-Nano`.
 #[derive(Debug, Default)]
 pub struct InBandOrchestrator {
-    hosts: Mutex<HashMap<String, HostOrchestratorEntry>>,
+    hosts: Mutex<HashMap<(String, IrProtocolContext), HostOrchestratorEntry>>,
 }
 
 impl InBandOrchestrator {
@@ -91,9 +92,19 @@ impl InBandOrchestrator {
         }
     }
 
-    /// Returns the currently pinned `StrategyIr` for `host` (if any failover has occurred).
+    /// Returns the currently pinned TLS `StrategyIr` for `host` (if any failover has occurred).
     pub fn active_strategy(&self, host: &str, now_ms: u64) -> Option<ActiveHostStrategy> {
-        let key = normalize_host_key(host)?;
+        self.active_strategy_for(host, IrProtocolContext::Tls, now_ms)
+    }
+
+    /// Returns the currently pinned `StrategyIr` for `(host, protocol)` (if any failover has occurred).
+    pub fn active_strategy_for(
+        &self,
+        host: &str,
+        protocol: IrProtocolContext,
+        now_ms: u64,
+    ) -> Option<ActiveHostStrategy> {
+        let key = (normalize_host_key(host)?, protocol);
         let mut map = self.hosts.lock();
         let entry = map.get(&key)?;
         if now_ms.saturating_sub(entry.last_updated_ms) > HOST_ENTRY_TTL_MS {
@@ -110,8 +121,8 @@ impl InBandOrchestrator {
         })
     }
 
-    /// Records an in-band failure for `host` and immediately advances to the next `BootFI-Nano`
-    /// top-K candidate (circularly). Returns the newly selected strategy.
+    /// Records an in-band failure for `(host, ctx.protocol)` and immediately advances to the next
+    /// `BootFI-Nano` top-K candidate (circularly). Returns the newly selected strategy.
     pub fn record_failure(
         &self,
         host: &str,
@@ -119,7 +130,7 @@ impl InBandOrchestrator {
         ctx: InBandContext,
         now_ms: u64,
     ) -> Option<ActiveHostStrategy> {
-        let key = normalize_host_key(host)?;
+        let key = (normalize_host_key(host)?, ctx.protocol);
         let mut map = self.hosts.lock();
 
         if let Some(entry) = map.get_mut(&key) {
@@ -199,11 +210,17 @@ impl InBandOrchestrator {
         })
     }
 
-    /// Pins the currently active strategy on live connection success and resets `fail_streak`.
+    /// Pins the currently active TLS strategy on live connection success and resets `fail_streak`.
     pub fn record_success(&self, host: &str, now_ms: u64) {
-        let Some(key) = normalize_host_key(host) else {
+        self.record_success_for(host, IrProtocolContext::Tls, now_ms);
+    }
+
+    /// Pins the currently active strategy for `(host, protocol)` on live connection success and resets `fail_streak`.
+    pub fn record_success_for(&self, host: &str, protocol: IrProtocolContext, now_ms: u64) {
+        let Some(host_key) = normalize_host_key(host) else {
             return;
         };
+        let key = (host_key, protocol);
         let mut map = self.hosts.lock();
         if let Some(entry) = map.get_mut(&key) {
             entry.fail_streak = 0;
@@ -223,17 +240,22 @@ impl InBandOrchestrator {
     }
 }
 
-/// Detects common ISP/DPI HTTP 302/307 block-page redirects (`zapret-auto.lua` `is_dpi_redirect`).
+/// Detects common ISP/DPI HTTP 301/302/303/307/308 block-page redirects (`zapret-auto.lua` `is_dpi_redirect`).
 pub fn is_dpi_http_redirect(response: &[u8], expected_host: Option<&str>) -> bool {
-    let Ok(text) = std::str::from_utf8(&response[..response.len().min(1024)]) else {
-        return false;
-    };
+    let capped = &response[..response.len().min(2048)];
+    let header_end = capped
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .or_else(|| capped.windows(2).position(|w| w == b"\n\n"))
+        .unwrap_or(capped.len());
+    let text = String::from_utf8_lossy(&capped[..header_end]);
     let mut lines = text.lines();
     let Some(status) = lines.next() else {
         return false;
     };
+    let status_code = status.split_whitespace().nth(1);
     let is_3xx = status.starts_with("HTTP/1.")
-        && (status.contains(" 302") || status.contains(" 307") || status.contains(" 301"));
+        && matches!(status_code, Some("301" | "302" | "303" | "307" | "308"));
     if !is_3xx {
         return false;
     }
@@ -298,7 +320,10 @@ fn build_nano_features(signal: InBandFailureSignal, ctx: InBandContext) -> NanoS
         syn_rtt_ms: ctx.syn_rtt_ms,
         fail_or_ttfb_ms: ctx.fail_or_ttfb_ms,
         fail_is_rst: matches!(signal, InBandFailureSignal::IncomingRst),
-        fail_is_timeout: matches!(signal, InBandFailureSignal::ConnectTimeout),
+        fail_is_timeout: matches!(
+            signal,
+            InBandFailureSignal::ConnectTimeout | InBandFailureSignal::HandshakeTimeout
+        ),
         fail_is_eof: matches!(signal, InBandFailureSignal::HandshakeEof),
         fail_is_stall_16k: matches!(signal, InBandFailureSignal::TcpStall16k),
         fail_is_geo_403: matches!(signal, InBandFailureSignal::HttpDpiRedirect),
@@ -374,5 +399,80 @@ mod tests {
 
         let legit_rel = b"HTTP/1.1 302 Found\r\nLocation: /login\r\n\r\n";
         assert!(!is_dpi_http_redirect(legit_rel, Some("example.com")));
+
+        // Status 200 containing "302" in reason phrase must NOT trigger redirect.
+        let fake_200 = b"HTTP/1.1 200 OK 302\r\nLocation: http://warning.rt.ru/\r\n\r\n";
+        assert!(!is_dpi_http_redirect(fake_200, Some("example.com")));
+
+        // 303 and 308 redirects to block host are detected, even with non-UTF-8 Windows-1251 body.
+        let mut win1251_303 =
+            b"HTTP/1.1 303 See Other\r\nLocation: http://blocked.isp.example/\r\n\r\n".to_vec();
+        win1251_303.extend_from_slice(&[0xC1, 0xEB, 0xEE, 0xEA]);
+        assert!(is_dpi_http_redirect(&win1251_303, Some("example.com")));
+
+        let redir_308 =
+            b"HTTP/1.1 308 Permanent Redirect\r\nLocation: http://other.isp.example/\r\n\r\n";
+        assert!(is_dpi_http_redirect(redir_308, Some("example.com")));
+    }
+
+    #[test]
+    fn isolates_protocols_per_host_and_distinguishes_handshake_timeout() {
+        let orch = InBandOrchestrator::new();
+        let tls_first = orch
+            .record_failure(
+                "example.com",
+                InBandFailureSignal::HandshakeTimeout,
+                InBandContext {
+                    protocol: IrProtocolContext::Tls,
+                    ..Default::default()
+                },
+                1000,
+            )
+            .expect("tls strategy");
+        let http_first = orch
+            .record_failure(
+                "example.com",
+                InBandFailureSignal::HttpDpiRedirect,
+                InBandContext {
+                    protocol: IrProtocolContext::Http,
+                    ..Default::default()
+                },
+                1100,
+            )
+            .expect("http strategy");
+        assert_eq!(
+            orch.active_strategy_for("example.com", IrProtocolContext::Tls, 1200)
+                .map(|s| s.canonical_ir),
+            Some(tls_first.canonical_ir.clone())
+        );
+        assert_eq!(
+            orch.active_strategy_for("example.com", IrProtocolContext::Http, 1200)
+                .map(|s| s.canonical_ir),
+            Some(http_first.canonical_ir.clone())
+        );
+        orch.record_success_for("example.com", IrProtocolContext::Http, 1300);
+        assert_eq!(
+            orch.active_strategy_for("example.com", IrProtocolContext::Tls, 1300)
+                .map(|s| s.attempt_index),
+            Some(1)
+        );
+        assert_eq!(
+            orch.active_strategy_for("example.com", IrProtocolContext::Http, 1300)
+                .map(|s| s.attempt_index),
+            Some(0)
+        );
+
+        let feat = build_nano_features(
+            InBandFailureSignal::HandshakeTimeout,
+            InBandContext::default(),
+        );
+        assert!(feat.syn_ok);
+        assert!(feat.fail_is_timeout);
+        let connect_feat = build_nano_features(
+            InBandFailureSignal::ConnectTimeout,
+            InBandContext::default(),
+        );
+        assert!(!connect_feat.syn_ok);
+        assert!(connect_feat.fail_is_timeout);
     }
 }

@@ -73,7 +73,13 @@ async fn exchange<S: AsyncRead + AsyncWrite + Unpin>(
             };
             let k_lower = k.trim().to_ascii_lowercase();
             let val = v.trim();
-            if k_lower == "retry-after" && !val.is_empty() {
+            if k_lower == "retry-after"
+                && !val.is_empty()
+                && val.len() <= 40
+                && val
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b' ' | b',' | b':'))
+            {
                 retry_after = Some(val.to_string());
             } else if k_lower == "cf-mitigated" && val.eq_ignore_ascii_case("challenge") {
                 cf_challenge = true;
@@ -213,6 +219,35 @@ mod tests {
             if status == 503 {
                 assert_eq!(result.root_cause, BlockRootCause::ServiceOutage);
             }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn iter2_gateway_sanitizes_malformed_or_oversized_retry_after(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        for (hdr_val, expected) in [
+            ("120", Some("120".to_string())),
+            (
+                "Wed, 21 Oct 2015 07:28:00 GMT",
+                Some("Wed, 21 Oct 2015 07:28:00 GMT".to_string()),
+            ),
+            ("999;evil=1", None),
+            ("12345678901234567890123456789012345678901", None),
+        ] {
+            let (mut client, mut peer) = tokio::io::duplex(2048);
+            let server = async move {
+                let mut req = [0u8; 1024];
+                let _ = peer.read(&mut req).await?;
+                let resp =
+                    format!("HTTP/1.1 429 Too Many Requests\r\nRetry-After: {hdr_val}\r\n\r\n");
+                peer.write_all(resp.as_bytes()).await?;
+                Ok::<_, Box<dyn std::error::Error>>(())
+            };
+            let (result, res) = tokio::join!(probe(&mut client, Duration::from_secs(1)), server);
+            res?;
+            assert_eq!(result.root_cause, BlockRootCause::ServiceRateLimited);
+            assert_eq!(result.retry_after, expected);
         }
         Ok(())
     }

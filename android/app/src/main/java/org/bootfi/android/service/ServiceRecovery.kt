@@ -52,7 +52,7 @@ data class ProbeScope(
             } else {
                 null
             }
-            return ProbeScope(id, service, role, host)
+            return ProbeScope(id, service, role, host?.trim()?.trimEnd('.')?.lowercase())
         }
 
         fun from(target: ServiceTargetReportDto): ProbeScope? {

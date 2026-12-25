@@ -661,6 +661,72 @@ pub async fn resolve_dns_udp(
     }
 }
 
+fn validate_dns_wire_response(query: &[u8], resp: &[u8]) -> Result<(), TransportError> {
+    if resp.len() < 12 {
+        return Err(TransportError::Protocol(
+            "DNS response shorter than 12-byte header".to_string(),
+        ));
+    }
+    if (resp[2] & 0x80) == 0 {
+        return Err(TransportError::Protocol(
+            "DNS payload missing QR response flag".to_string(),
+        ));
+    }
+    if query.len() >= 2 && resp[0..2] != query[0..2] {
+        return Err(TransportError::Protocol(
+            "DNS response transaction ID mismatch".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn parse_doh_http_response(raw: &[u8], query: &[u8]) -> Result<Vec<u8>, TransportError> {
+    let Some(split_pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
+        return Err(TransportError::Protocol(
+            "malformed DoH HTTP response".to_string(),
+        ));
+    };
+    let head = String::from_utf8_lossy(&raw[..split_pos]);
+    let status = head
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|c| c.parse::<u16>().ok())
+        .unwrap_or(0);
+    if !(200..=299).contains(&status) {
+        return Err(TransportError::Protocol(format!(
+            "DoH HTTP status {status}"
+        )));
+    }
+    let body = &raw[split_pos + 4..];
+    let is_chunked = head.lines().any(|line| {
+        let lower = line.to_ascii_lowercase();
+        lower.starts_with("transfer-encoding:") && lower.contains("chunked")
+    });
+    let wire = if is_chunked {
+        decode_http_chunked_body(body)?
+    } else if let Some(content_len) = head.lines().find_map(|line| {
+        let (name, val) = line.split_once(':')?;
+        if name.trim().eq_ignore_ascii_case("content-length") {
+            val.trim().parse::<usize>().ok()
+        } else {
+            None
+        }
+    }) {
+        if body.len() < content_len {
+            return Err(TransportError::Protocol(format!(
+                "truncated DoH HTTP body ({} < {content_len})",
+                body.len()
+            )));
+        }
+        body[..content_len].to_vec()
+    } else {
+        body.to_vec()
+    };
+    validate_dns_wire_response(query, &wire)?;
+    Ok(wire)
+}
+
 /// Resolves a length-prefixed RFC 1035 TCP DNS query over any connected stream.
 pub async fn resolve_dns_tcp_over_stream<S>(
     stream: &mut S,
@@ -702,6 +768,7 @@ where
     tokio::time::timeout(timeout, stream.read_exact(&mut resp))
         .await
         .map_err(|_| TransportError::Timeout("TCP/DoT DNS body read timed out".to_string()))??;
+    validate_dns_wire_response(query, &resp)?;
     Ok(resp)
 }
 
@@ -824,33 +891,7 @@ where
     .await
     .map_err(|_| TransportError::Timeout("DoH response timed out".to_string()))??;
 
-    let Some(split_pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
-        return Err(TransportError::Protocol(
-            "malformed DoH HTTP response".to_string(),
-        ));
-    };
-    let head = String::from_utf8_lossy(&raw[..split_pos]);
-    let status = head
-        .lines()
-        .next()
-        .and_then(|l| l.split_whitespace().nth(1))
-        .and_then(|c| c.parse::<u16>().ok())
-        .unwrap_or(0);
-    if !(200..=299).contains(&status) {
-        return Err(TransportError::Protocol(format!(
-            "DoH HTTP status {status}"
-        )));
-    }
-    let body = &raw[split_pos + 4..];
-    let is_chunked = head.lines().any(|line| {
-        let lower = line.to_ascii_lowercase();
-        lower.starts_with("transfer-encoding:") && lower.contains("chunked")
-    });
-    if is_chunked {
-        decode_http_chunked_body(body)
-    } else {
-        Ok(body.to_vec())
-    }
+    parse_doh_http_response(&raw, query)
 }
 
 /// Resolves a raw DNS wire query over verified DNS-over-HTTPS POST (`RFC 8484`).
@@ -906,6 +947,7 @@ pub async fn resolve_dns_doh_with_desync_fallback(
     .await
     {
         Ok(resp) => Ok(resp),
+        Err(e @ TransportError::TlsCert(_)) => Err(e),
         Err(_) => {
             let compat = LocalCompatProfile {
                 tcp_split_pos: Some(2),
@@ -973,7 +1015,7 @@ pub async fn resolve_smart_dns_addrs(
     if addrs.is_empty() {
         for &(doh_addr, doh_host, doh_path) in bootstrap_doh {
             if let Ok(q) = build_dns_query(0x7109, &provider.host, 1) {
-                if let Ok(resp) = resolve_dns_doh(
+                if let Ok(resp) = resolve_dns_doh_with_desync_fallback(
                     doh_addr,
                     doh_host,
                     doh_path,
@@ -1128,4 +1170,117 @@ pub async fn resolve_dns_via_smart_provider(
         }
     }
     Err(last_err)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn iter3_doh_rejects_captive_portal_html_and_truncated_content_length() {
+        let Ok(query) = build_dns_query(0x1234, "example.com", 1) else {
+            panic!("build_dns_query failed");
+        };
+        let Some(valid_resp) = build_dns_error_response(&query, 0) else {
+            panic!("build_dns_error_response failed");
+        };
+
+        let html_portal =
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n\r\n<html><body>Login</body></html>";
+        assert!(matches!(
+            parse_doh_http_response(html_portal, &query),
+            Err(TransportError::Protocol(_))
+        ));
+
+        let mut truncated = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/dns-message\r\nContent-Length: {}\r\n\r\n",
+            valid_resp.len() + 8
+        )
+        .into_bytes();
+        truncated.extend_from_slice(&valid_resp);
+        assert!(matches!(
+            parse_doh_http_response(&truncated, &query),
+            Err(TransportError::Protocol(msg)) if msg.contains("truncated")
+        ));
+
+        let mut wrong_id_resp = valid_resp.clone();
+        wrong_id_resp[0] ^= 0xFF;
+        let mut wrong_id_http = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
+            wrong_id_resp.len()
+        )
+        .into_bytes();
+        wrong_id_http.extend_from_slice(&wrong_id_resp);
+        assert!(matches!(
+            parse_doh_http_response(&wrong_id_http, &query),
+            Err(TransportError::Protocol(msg)) if msg.contains("transaction ID")
+        ));
+
+        let mut ok_http = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
+            valid_resp.len()
+        )
+        .into_bytes();
+        ok_http.extend_from_slice(&valid_resp);
+        assert_eq!(
+            parse_doh_http_response(&ok_http, &query).ok(),
+            Some(valid_resp.clone())
+        );
+
+        let chunked = format!(
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n",
+            valid_resp.len()
+        );
+        let mut chunked_bytes = chunked.into_bytes();
+        chunked_bytes.extend_from_slice(&valid_resp);
+        chunked_bytes.extend_from_slice(b"\r\n0\r\n\r\n");
+        assert_eq!(
+            parse_doh_http_response(&chunked_bytes, &query).ok(),
+            Some(valid_resp)
+        );
+    }
+
+    #[tokio::test]
+    async fn iter3_tcp_dns_rejects_mismatched_and_non_qr_wire_responses() {
+        let Ok(query) = build_dns_query(0x4321, "example.org", 1) else {
+            panic!("build_dns_query failed");
+        };
+        let Some(mut valid_resp) = build_dns_error_response(&query, 0) else {
+            panic!("build_dns_error_response failed");
+        };
+
+        let (mut client, mut server) = tokio::io::duplex(512);
+        let bad_payload = b"<html>login!</html>".to_vec();
+        let server_task = tokio::spawn(async move {
+            let mut req_buf = [0u8; 256];
+            let _ = server.read(&mut req_buf).await;
+            let len = (bad_payload.len() as u16).to_be_bytes();
+            let _ = server.write_all(&len).await;
+            let _ = server.write_all(&bad_payload).await;
+        });
+        assert!(matches!(
+            resolve_dns_tcp_over_stream(&mut client, &query, Duration::from_secs(2)).await,
+            Err(TransportError::Protocol(_))
+        ));
+        let _ = server_task.await;
+
+        valid_resp[0] = 0x43;
+        valid_resp[1] = 0x21;
+        let expected = valid_resp.clone();
+        let (mut client2, mut server2) = tokio::io::duplex(512);
+        let server_task2 = tokio::spawn(async move {
+            let mut req_buf = [0u8; 256];
+            let _ = server2.read(&mut req_buf).await;
+            let len = (valid_resp.len() as u16).to_be_bytes();
+            let _ = server2.write_all(&len).await;
+            let _ = server2.write_all(&valid_resp).await;
+        });
+        assert_eq!(
+            resolve_dns_tcp_over_stream(&mut client2, &query, Duration::from_secs(2))
+                .await
+                .ok(),
+            Some(expected)
+        );
+        let _ = server_task2.await;
+    }
 }

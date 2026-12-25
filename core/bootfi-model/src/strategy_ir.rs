@@ -10,7 +10,7 @@ pub const MAX_TOTAL_DELAY_MS: u16 = 250;
 pub const MAX_TOTAL_FAKE_DECOY_REPEATS: u8 = 4;
 pub const MIN_MSS_CLAMP_BYTES: u16 = 88;
 pub const MIN_BINARY_NOISE_MSS_BYTES: u16 = 536;
-pub const MIN_WINDOW_CLAMP_BYTES: u16 = 64;
+pub const MIN_WINDOW_CLAMP_BYTES: u16 = 1024;
 pub const SAFE_FALLBACK_DECOY_TTL: u8 = 3;
 
 /// Runtime capability flags separating Tier A (Android non-root) from Tier B (raw sockets / root).
@@ -1139,5 +1139,41 @@ mod tests {
             ),
             Err(IrValidationError::TriggerArgMismatch)
         );
+    }
+
+    #[test]
+    fn enforces_1024_byte_minimum_window_clamp() {
+        let too_small = StrategyIr {
+            version: STRATEGY_IR_VERSION,
+            trigger: IrTrigger::TlsClientHello,
+            flags: IrFlags::default(),
+            trigger_arg: None,
+            ops: vec![IrOp::new(IrOpcode::WindowClamp, 15, 0)],
+        };
+        assert_eq!(
+            validate_strategy_ir(
+                &too_small,
+                RuntimeCaps::ANDROID_NON_ROOT,
+                IrProtocolContext::Tls
+            ),
+            Err(IrValidationError::WindowClampBelowMinimum {
+                actual: 960,
+                min: 1024,
+            })
+        );
+
+        let min_ok = StrategyIr {
+            version: STRATEGY_IR_VERSION,
+            trigger: IrTrigger::TlsClientHello,
+            flags: IrFlags::default(),
+            trigger_arg: None,
+            ops: vec![IrOp::new(IrOpcode::WindowClamp, 16, 0)],
+        };
+        assert!(validate_strategy_ir(
+            &min_ok,
+            RuntimeCaps::ANDROID_NON_ROOT,
+            IrProtocolContext::Tls
+        )
+        .is_ok());
     }
 }

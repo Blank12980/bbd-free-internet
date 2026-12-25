@@ -414,6 +414,11 @@ pub struct DesyncStrategyCache {
     pacer: HandshakePacer,
 }
 
+fn normalize_cache_key(key: &str) -> Option<String> {
+    let norm = key.trim().trim_end_matches('.').to_ascii_lowercase();
+    (!norm.is_empty()).then_some(norm)
+}
+
 impl DesyncStrategyCache {
     pub fn preferred(&self, net_gen: u64, ip: IpAddr) -> usize {
         self.preferred_for_flow(net_gen, ip, None)
@@ -442,11 +447,11 @@ impl DesyncStrategyCache {
             }
             0
         };
-        if let Some(key) = sni_key.filter(|k| !k.is_empty()) {
+        if let Some(key) = sni_key.and_then(normalize_cache_key) {
             let start = self
                 .sni_winners
                 .lock()
-                .get(&(net_gen, ip.is_ipv6(), key.to_owned()))
+                .get(&(net_gen, ip.is_ipv6(), key))
                 .map_or(0, |history| history.primary);
             return first_eligible(start);
         }
@@ -458,9 +463,10 @@ impl DesyncStrategyCache {
     }
 
     pub fn reserve_for_flow(&self, net_gen: u64, ip: IpAddr, sni: Option<&str>) -> Option<usize> {
+        let key = sni.and_then(normalize_cache_key)?;
         self.sni_winners
             .lock()
-            .get(&(net_gen, ip.is_ipv6(), sni?.to_owned()))?
+            .get(&(net_gen, ip.is_ipv6(), key))?
             .reserve
     }
 
@@ -476,12 +482,12 @@ impl DesyncStrategyCache {
         idx: usize,
     ) {
         let wrapped = idx % AUTO_CHAIN.len();
-        if let Some(key) = sni_key.filter(|k| !k.is_empty()) {
+        if let Some(key) = sni_key.and_then(normalize_cache_key) {
             let mut sni_guard = self.sni_winners.lock();
             if sni_guard.len() >= 1024 {
                 sni_guard.clear();
             }
-            let id = (net_gen, ip.is_ipv6(), key.to_owned());
+            let id = (net_gen, ip.is_ipv6(), key);
             let previous = sni_guard.get(&id);
             let reserve = previous.and_then(|history| {
                 if history.confirmed && history.primary != wrapped {
@@ -550,12 +556,12 @@ impl DesyncStrategyCache {
         }
         let is_eligible =
             |idx: usize| allow_tls_record_split || !strategy_uses_tls_record_split(AUTO_CHAIN[idx]);
-        if let Some(key) = sni_key.filter(|k| !k.is_empty()) {
+        if let Some(key) = sni_key.and_then(normalize_cache_key) {
             let mut sni_guard = self.sni_winners.lock();
             if sni_guard.len() >= 1024 {
                 sni_guard.clear();
             }
-            let id = (net_gen, ip.is_ipv6(), key.to_owned());
+            let id = (net_gen, ip.is_ipv6(), key);
             if let Some(history) = sni_guard.get_mut(&id) {
                 if history.primary == failed_idx || !is_eligible(history.primary) {
                     let reserve = history
@@ -1034,7 +1040,6 @@ pub async fn send_tcp_oob(stream: &mut TcpStream, data_with_oob: &[u8]) -> io::R
     if data_with_oob.is_empty() {
         return Ok(());
     }
-    #[cfg(unix)]
     #[cfg(unix)]
     {
         use std::os::fd::AsRawFd;
@@ -4088,12 +4093,47 @@ fn ready_to_write_oob(
     }
 }
 
+impl Drop for DesyncFirstWriteStream {
+    fn drop(&mut self) {
+        if let FirstWritePhase::Writing {
+            orig_ttl,
+            ttl_lowered,
+            fake_stage,
+            ..
+        } = &mut self.phase
+        {
+            if *ttl_lowered {
+                restore_tcp_ttl(&self.inner, orig_ttl.take());
+                *ttl_lowered = false;
+            }
+            if let Some(
+                FakePollStage::Sending { orig_ttl, .. } | FakePollStage::Sleeping { orig_ttl, .. },
+            ) = fake_stage.as_mut()
+            {
+                restore_tcp_ttl(&self.inner, orig_ttl.take());
+            }
+        }
+    }
+}
+
 impl AsyncRead for DesyncFirstWriteStream {
     fn poll_read(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
+        if matches!(self.phase, FirstWritePhase::Writing { .. }) {
+            match self.drive_writing(cx) {
+                Poll::Ready(Ok(_)) => {
+                    self.phase = FirstWritePhase::Done;
+                }
+                Poll::Ready(Err(e)) => {
+                    self.phase = FirstWritePhase::Done;
+                    return Poll::Ready(Err(e));
+                }
+                Poll::Pending => {}
+            }
+        }
         let prev_len = buf.filled().len();
         let res = Pin::new(&mut self.inner).poll_read(cx, buf);
         if !self.win_clamp_restored
@@ -4259,36 +4299,34 @@ pub async fn send_udp_with_compat(
     let need_decoys = (profile.quic_upgrade_v2 && is_quic_v1_initial)
         || ((is_quic_v1_initial || is_voice_handshake) && decoy_count > 0);
 
-    if need_decoys {
-        let orig_ttl = if profile.fake_ttl > 0 {
-            set_udp_ttl(sock, target, u32::from(profile.fake_ttl.clamp(1, 32)))
-        } else {
-            None
-        };
-        let ttl_guard = UdpTtlRestoreGuard {
-            sock,
-            target,
-            orig_ttl,
-        };
+    if need_decoys && !is_loopback_ip(target.ip()) && profile.fake_ttl > 0 {
+        if let Some(orig_ttl) = set_udp_ttl(sock, target, u32::from(profile.fake_ttl.clamp(1, 32)))
+        {
+            let ttl_guard = UdpTtlRestoreGuard {
+                sock,
+                target,
+                orig_ttl: Some(orig_ttl),
+            };
 
-        if profile.quic_upgrade_v2 && is_quic_v1_initial {
-            if let Some(decoy) = build_quic_v2_upgrade_decoy(payload) {
-                let _ = sock.send_to(&decoy, target).await;
+            if profile.quic_upgrade_v2 && is_quic_v1_initial {
+                if let Some(decoy) = build_quic_v2_upgrade_decoy(payload) {
+                    let _ = sock.send_to(&decoy, target).await;
+                }
             }
-        }
 
-        if (is_quic_v1_initial || is_voice_handshake) && decoy_count > 0 {
-            for round in 0..decoy_count {
-                let decoy = if is_voice_handshake && !is_quic_v1_initial {
-                    build_stun_voice_decoy(round)
-                } else {
-                    build_pseudo_quic_decoy(round, 64.min(payload.len()))
-                };
-                let _ = sock.send_to(&decoy, target).await;
+            if (is_quic_v1_initial || is_voice_handshake) && decoy_count > 0 {
+                for round in 0..decoy_count {
+                    let decoy = if is_voice_handshake && !is_quic_v1_initial {
+                        build_stun_voice_decoy(round)
+                    } else {
+                        build_pseudo_quic_decoy(round, 64.min(payload.len()))
+                    };
+                    let _ = sock.send_to(&decoy, target).await;
+                }
             }
-        }
 
-        drop(ttl_guard);
+            drop(ttl_guard);
+        }
     }
 
     if is_quic_v1_initial
@@ -5228,5 +5266,118 @@ mod tests {
             b"POST /generate_204 HTTP/1.1\r\nHost: connectivitycheck.gstatic.com\r\n\r\n"
         ));
         assert!(!is_connectivity_204_http_request(b"\x16\x03\x01\x00\x20"));
+    }
+
+    #[tokio::test]
+    async fn iter1_desync_first_write_stream_completes_on_read_without_flush() {
+        let listener = match TcpListener::bind("127.0.0.1:0").await {
+            Ok(l) => l,
+            Err(e) => panic!("bind failed: {e}"),
+        };
+        let addr = match listener.local_addr() {
+            Ok(a) => a,
+            Err(e) => panic!("local_addr failed: {e}"),
+        };
+        let hello = sample_tls_client_hello("www.youtube.com");
+        let expected_min = hello.len() + 5;
+        let srv = tokio::spawn(async move {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                return Vec::new();
+            };
+            let mut got = Vec::new();
+            let mut buf = [0u8; 2048];
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+            while tokio::time::Instant::now() < deadline {
+                match tokio::time::timeout(Duration::from_millis(300), sock.read(&mut buf)).await {
+                    Ok(Ok(n)) if n > 0 => {
+                        got.extend_from_slice(&buf[..n]);
+                        if got.len() >= expected_min {
+                            let _ = sock.write_all(b"OK_REPLY").await;
+                            break;
+                        }
+                    }
+                    _ => break,
+                }
+            }
+            got
+        });
+
+        let tcp = match TcpStream::connect(addr).await {
+            Ok(s) => s,
+            Err(e) => panic!("connect failed: {e}"),
+        };
+        let compat = LocalCompatProfile {
+            tls_record_split: true,
+            split_delay_ms: 5,
+            ..LocalCompatProfile::default()
+        };
+        let mut wrapped =
+            DesyncFirstWriteStream::with_strategy(tcp, compat, DesyncStrategy::EarlyTwoPaced);
+        if let Err(e) = wrapped.write_all(&hello).await {
+            panic!("write_all failed: {e}");
+        }
+        // Intentionally DO NOT call flush() before read()!
+        let mut reply = [0u8; 16];
+        let n = match tokio::time::timeout(Duration::from_secs(2), wrapped.read(&mut reply)).await {
+            Ok(Ok(n)) => n,
+            other => panic!("expected reply without flush, got {other:?}"),
+        };
+        assert_eq!(&reply[..n], b"OK_REPLY");
+        let _ = srv.await;
+    }
+
+    #[test]
+    fn iter1_desync_cache_normalizes_case_and_trailing_dot() {
+        let cache = DesyncStrategyCache::default();
+        let ip = IpAddr::V4(std::net::Ipv4Addr::new(142, 250, 74, 14));
+        cache.record_success_for_flow(1, ip, Some("YouTube.COM."), 5);
+        assert_eq!(cache.preferred_for_flow(1, ip, Some("youtube.com")), 5);
+        cache.record_success_for_flow(1, ip, Some(" youtube.com "), 7);
+        assert_eq!(cache.reserve_for_flow(1, ip, Some("YOUTUBE.COM.")), Some(5));
+        let next = cache.advance_for_flow(1, ip, Some("YouTube.com."), 7);
+        assert_eq!(next, 5);
+    }
+
+    #[tokio::test]
+    async fn iter1_send_udp_with_compat_skips_decoys_on_loopback_and_zero_ttl() {
+        let srv = match UdpSocket::bind("127.0.0.1:0").await {
+            Ok(s) => s,
+            Err(e) => panic!("bind failed: {e}"),
+        };
+        let dst = match srv.local_addr() {
+            Ok(a) => a,
+            Err(e) => panic!("local_addr failed: {e}"),
+        };
+        let cli = match UdpSocket::bind("127.0.0.1:0").await {
+            Ok(s) => s,
+            Err(e) => panic!("cli bind failed: {e}"),
+        };
+        let mut quic_init = vec![0xc3u8; 1200];
+        quic_init[1..5].copy_from_slice(&[0x00, 0x00, 0x00, 0x01]);
+        quic_init[5] = 8;
+        let compat = LocalCompatProfile {
+            quic_upgrade_v2: true,
+            udp_decoy_count: 4,
+            fake_ttl: 3,
+            ..LocalCompatProfile::default()
+        };
+        let sent = match send_udp_with_compat(&cli, dst, &quic_init, &compat).await {
+            Ok(n) => n,
+            Err(e) => panic!("send failed: {e}"),
+        };
+        assert_eq!(sent, 1200);
+        let mut buf = [0u8; 2048];
+        let (n, _) =
+            match tokio::time::timeout(Duration::from_millis(300), srv.recv_from(&mut buf)).await {
+                Ok(Ok(r)) => r,
+                other => panic!("expected real packet, got {other:?}"),
+            };
+        assert_eq!(&buf[..n], quic_init.as_slice());
+        // No leaked decoy datagram should follow.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(120), srv.recv_from(&mut buf))
+                .await
+                .is_err()
+        );
     }
 }

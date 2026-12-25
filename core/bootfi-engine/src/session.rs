@@ -29,11 +29,12 @@ use bootfi_transport::{
     is_google_gfe_eligible_host, is_os_connectivity_check_host, is_quic_443_datagram,
     is_telegram_dc_ip, is_whatsapp_chat_host, is_whatsapp_mmx_eligible_host,
     parse_and_patch_mtproto_init, parse_dns_question, resolve_dns_doh, resolve_dns_doh_desync,
-    resolve_dns_doh_over_stream, resolve_dns_dot, resolve_dns_dot_over_stream,
-    resolve_dns_tcp_over_stream, resolve_dns_udp, resolve_sni_override_mode, resolve_strategy,
-    restore_tcp_window_clamp, send_udp_with_compat, socks5_connect, socks5_udp_associate,
-    strategy_name, strategy_tcp_mss, strategy_tcp_window_clamp, telegram_dc_mtproto_fallback_addrs,
-    telegram_ip_to_dc, tls_client_hello_expected_len, whatsapp_chat_fallback_addrs_with_family,
+    resolve_dns_doh_over_stream, resolve_dns_dot, resolve_dns_dot_desync,
+    resolve_dns_dot_over_stream, resolve_dns_tcp_over_stream, resolve_dns_udp,
+    resolve_sni_override_mode, resolve_strategy, restore_tcp_window_clamp, send_udp_with_compat,
+    socks5_connect, socks5_udp_associate, strategy_name, strategy_tcp_mss,
+    strategy_tcp_window_clamp, telegram_dc_mtproto_fallback_addrs, telegram_ip_to_dc,
+    tls_client_hello_expected_len, whatsapp_chat_fallback_addrs_with_family,
     whatsapp_noise_handshake_expected_len, whatsapp_noise_handshake_incomplete,
     write_tcp_initial_with_compat, write_tcp_initial_with_strategy, CfFailureKind,
     CloudflareEdgeFallbackCache, DesyncStrategy, DesyncStrategyCache, DnsCacheKey,
@@ -1170,27 +1171,20 @@ impl SessionState {
                 self.tcp_flow_meta.remove(&flow_key);
                 return;
             }
-            self.spawn_tcp_dns_bridge(node_cfg, owner, dst_sa, to_up_rx, from_up_tx, now_ms);
+            self.spawn_tcp_dns_bridge(node_cfg, owner, dst_sa, to_up_rx, from_up_tx);
             return;
         }
 
         let has_enabled_domain_profiles =
             !is_bypass && self.profile.domain_profiles.iter().any(|p| p.enabled);
         let cached_domain = if has_enabled_domain_profiles {
-            self.domain_ip_cache
-                .lookup(parsed.dst_ip, now_ms)
-                .or_else(|| {
-                    if flow_key.proto == TransportProto::Udp {
-                        let sni = bootfi_transport::extract_quic_initial_sni(
-                            &pkt[parsed.payload_offset..parsed.total_len],
-                        )?;
-                        self.domain_ip_cache
-                            .insert_single(parsed.dst_ip, &sni, 300, now_ms);
-                        Some(sni)
-                    } else {
-                        None
-                    }
-                })
+            resolve_flow_domain_for_policy(
+                &self.domain_ip_cache,
+                flow_key.proto,
+                parsed.dst_ip,
+                &pkt[parsed.payload_offset..parsed.total_len],
+                now_ms,
+            )
         } else {
             None
         };
@@ -1296,6 +1290,9 @@ impl SessionState {
                                 !matches!(
                                     self.route_engine.node_health(&n.id),
                                     Some(NodeHealthState::NeedsFix { .. })
+                                ) && !matches!(
+                                    self.route_engine.node_health(&n.id),
+                                    Some(NodeHealthState::Cooldown { until_ms }) if now_ms < until_ms
                                 )
                             }),
                         _ => None,
@@ -1765,6 +1762,7 @@ impl SessionState {
 
         let profile_for_dns = Arc::clone(&self.profile);
         let pool_caches = Arc::clone(&self.proxy_pool_caches);
+        let clock = Arc::clone(&self.clock);
         while self.dns_tasks.try_join_next().is_some() {}
         if self.dns_tasks.len() >= self.max_flows {
             self.record_block_event("dns", DecisionReason::ResourceLimitExceeded, &[]);
@@ -1791,6 +1789,7 @@ impl SessionState {
             .await;
 
             prioritize_dns_response_with_profile(&profile_for_dns, &eff_node, &qname, &mut outcome);
+            let fin_now_ms = clock.now_ms();
             let (reply_bytes, failed_outcome) = finalize_dns_reply(
                 &query,
                 &qname,
@@ -1803,7 +1802,7 @@ impl SessionState {
                 expected_epoch,
                 policy_ver,
                 block_rebinding,
-                now_ms,
+                fin_now_ms,
             );
             if live_epoch.load(Ordering::Acquire) == expected_epoch && failed_outcome {
                 dns_failed_flows.fetch_add(1, Ordering::Relaxed);
@@ -1833,7 +1832,6 @@ impl SessionState {
         dns_dst: SocketAddr,
         mut to_upstream_rx: mpsc::Receiver<Vec<u8>>,
         from_upstream_tx: mpsc::Sender<Vec<u8>>,
-        now_ms: u64,
     ) {
         let protector = Arc::clone(&self.protector);
         let profile = Arc::clone(&self.profile);
@@ -1845,6 +1843,8 @@ impl SessionState {
         let doh_cache = Arc::clone(&self.doh_cache);
         let domain_ip_cache = Arc::clone(&self.domain_ip_cache);
         let dns_status = Arc::clone(&self.dns_status);
+        let dns_failed_flows = Arc::clone(&self.dns_failed_flows);
+        let clock = Arc::clone(&self.clock);
         let live_epoch = Arc::clone(&self.live_context_epoch);
         let expected_epoch = self.live_context_epoch.load(Ordering::Acquire);
         let net_gen = self.network.generation;
@@ -1900,11 +1900,12 @@ impl SessionState {
                         &qname,
                         qtype,
                     );
-                    let reply = if let Some(mut hit) = cache.get(&key, now_ms, qid) {
+                    let query_now_ms = clock.now_ms();
+                    let reply = if let Some(mut hit) = cache.get(&key, query_now_ms, qid) {
                         if let Some(order) = find_preferred_addresses(&profile, &eff_node, &qname) {
                             let _ = bootfi_transport::order_verified_answers(&mut hit, &qname, order);
                         }
-                        domain_ip_cache.insert_answers(&qname, &hit, now_ms);
+                        domain_ip_cache.insert_answers(&qname, &hit, query_now_ms);
                         hit
                     } else if has_ipv4
                         && qtype == 28
@@ -1937,7 +1938,8 @@ impl SessionState {
                         )
                         .await;
                         prioritize_dns_response_with_profile(&profile, &eff_node, &qname, &mut outcome);
-                        finalize_dns_reply(
+                        let fin_now_ms = clock.now_ms();
+                        let (reply_bytes, failed_outcome) = finalize_dns_reply(
                             &query,
                             &qname,
                             outcome,
@@ -1949,9 +1951,12 @@ impl SessionState {
                             expected_epoch,
                             policy_ver,
                             block_rebinding,
-                            now_ms,
-                        )
-                        .0
+                            fin_now_ms,
+                        );
+                        if live_epoch.load(Ordering::Acquire) == expected_epoch && failed_outcome {
+                            dns_failed_flows.fetch_add(1, Ordering::Relaxed);
+                        }
+                        reply_bytes
                     };
                     if !reply.is_empty() && reply.len() <= usize::from(u16::MAX) {
                         let mut framed = Vec::with_capacity(2 + reply.len());
@@ -5037,9 +5042,11 @@ struct CachedDohEndpoint {
     consecutive_failures: u8,
 }
 
+const MAX_DOH_WINNER_ENTRIES: usize = 32;
+
 #[derive(Debug, Default)]
 struct DohWinnerCache {
-    winner: Mutex<Option<CachedDohEndpoint>>,
+    winners: Mutex<HashMap<(String, u64), CachedDohEndpoint>>,
 }
 
 impl DohWinnerCache {
@@ -5050,21 +5057,26 @@ impl DohWinnerCache {
         node_id: &str,
         dns_fingerprint: u64,
     ) -> Option<CachedDohEndpoint> {
-        let guard = self.winner.lock();
+        let guard = self.winners.lock();
         guard
-            .as_ref()
-            .filter(|ep| {
-                ep.net_gen == net_gen
-                    && ep.policy_ver == policy_ver
-                    && ep.node_id == node_id
-                    && ep.dns_fingerprint == dns_fingerprint
-            })
+            .get(&(node_id.to_string(), dns_fingerprint))
+            .filter(|ep| ep.net_gen == net_gen && ep.policy_ver == policy_ver)
             .cloned()
     }
 
     fn set(&self, mut ep: CachedDohEndpoint) {
         ep.consecutive_failures = 0;
-        *self.winner.lock() = Some(ep);
+        let mut guard = self.winners.lock();
+        guard.retain(|_, existing| {
+            existing.net_gen == ep.net_gen && existing.policy_ver == ep.policy_ver
+        });
+        let key = (ep.node_id.clone(), ep.dns_fingerprint);
+        if guard.len() >= MAX_DOH_WINNER_ENTRIES && !guard.contains_key(&key) {
+            if let Some(evict_key) = guard.keys().next().cloned() {
+                guard.remove(&evict_key);
+            }
+        }
+        guard.insert(key, ep);
     }
 
     fn record_success(
@@ -5075,14 +5087,9 @@ impl DohWinnerCache {
         dns_fingerprint: u64,
         addr: SocketAddr,
     ) {
-        let mut guard = self.winner.lock();
-        if let Some(ep) = guard.as_mut() {
-            if ep.net_gen == net_gen
-                && ep.policy_ver == policy_ver
-                && ep.node_id == node_id
-                && ep.dns_fingerprint == dns_fingerprint
-                && ep.addr == addr
-            {
+        let mut guard = self.winners.lock();
+        if let Some(ep) = guard.get_mut(&(node_id.to_string(), dns_fingerprint)) {
+            if ep.net_gen == net_gen && ep.policy_ver == policy_ver && ep.addr == addr {
                 ep.consecutive_failures = 0;
             }
         }
@@ -5097,14 +5104,10 @@ impl DohWinnerCache {
         addr: SocketAddr,
         immediate_evict: bool,
     ) {
-        let mut guard = self.winner.lock();
-        let evict = guard.as_mut().is_some_and(|ep| {
-            if ep.net_gen != net_gen
-                || ep.policy_ver != policy_ver
-                || ep.node_id != node_id
-                || ep.dns_fingerprint != dns_fingerprint
-                || ep.addr != addr
-            {
+        let key = (node_id.to_string(), dns_fingerprint);
+        let mut guard = self.winners.lock();
+        let evict = guard.get_mut(&key).is_some_and(|ep| {
+            if ep.net_gen != net_gen || ep.policy_ver != policy_ver || ep.addr != addr {
                 return false;
             }
             if immediate_evict {
@@ -5114,12 +5117,12 @@ impl DohWinnerCache {
             ep.consecutive_failures >= 2
         });
         if evict {
-            *guard = None;
+            guard.remove(&key);
         }
     }
 
     fn clear(&self) {
-        *self.winner.lock() = None;
+        self.winners.lock().clear();
     }
 }
 
@@ -5295,12 +5298,11 @@ async fn try_single_doh_endpoint(
         Ok(resp) => (Ok(resp), false),
         Err(err @ TransportError::TlsCert(_)) => (Err(err), false),
         Err(err) => {
-            if local_compat.tls_record_split
-                || matches!(
-                    local_compat.desync_mode,
-                    TcpDesyncMode::Auto | TcpDesyncMode::RawSplit
-                )
-            {
+            let is_conn_refused = matches!(
+                &err,
+                TransportError::Io(io_err) if io_err.kind() == std::io::ErrorKind::ConnectionRefused
+            );
+            if !is_conn_refused {
                 let desync_timeout = timeout.min(Duration::from_millis(1000));
                 match resolve_dns_doh_desync(
                     target.addr,
@@ -5637,10 +5639,60 @@ async fn resolve_dns_over_node_checked(
                                     };
                                 }
                                 Err(err) => {
-                                    last_fail_reason = Some(
-                                        format!("{:?}", err.failure_class()).to_ascii_lowercase(),
+                                    let is_conn_refused = matches!(
+                                        &err,
+                                        TransportError::Io(io_err)
+                                            if io_err.kind() == std::io::ErrorKind::ConnectionRefused
                                     );
-                                    last_err = Some(err);
+                                    if !is_conn_refused {
+                                        let desync_timeout =
+                                            per_try_timeout.min(Duration::from_millis(1000));
+                                        match resolve_dns_dot_desync(
+                                            addr,
+                                            &host,
+                                            query,
+                                            &tls,
+                                            &local_compat,
+                                            desync_timeout,
+                                            prot_ref,
+                                        )
+                                        .await
+                                        {
+                                            Ok(resp) => {
+                                                return DnsResolutionOutcome {
+                                                    result: Ok(resp),
+                                                    transport: "dot",
+                                                    provider_label: host,
+                                                    using_fallback: false,
+                                                    fallback_reason: None,
+                                                };
+                                            }
+                                            Err(err2 @ TransportError::TlsCert(_)) => {
+                                                return DnsResolutionOutcome {
+                                                    result: Err(err2),
+                                                    transport: "dot",
+                                                    provider_label: host,
+                                                    using_fallback: false,
+                                                    fallback_reason: Some(
+                                                        "tls_cert_error".to_string(),
+                                                    ),
+                                                };
+                                            }
+                                            Err(err2) => {
+                                                last_fail_reason = Some(
+                                                    format!("{:?}", err2.failure_class())
+                                                        .to_ascii_lowercase(),
+                                                );
+                                                last_err = Some(err2);
+                                            }
+                                        }
+                                    } else {
+                                        last_fail_reason = Some(
+                                            format!("{:?}", err.failure_class())
+                                                .to_ascii_lowercase(),
+                                        );
+                                        last_err = Some(err);
+                                    }
                                 }
                             }
                         }
@@ -8535,6 +8587,18 @@ async fn continue_local_compat_tcp_with_initial(
     }
 
     let cache_key = effective_host.as_deref().or(svc_cat).or(sni_group);
+    let inband_proto = if is_tls_hello {
+        bootfi_model::IrProtocolContext::Tls
+    } else if is_plain_http {
+        bootfi_model::IrProtocolContext::Http
+    } else {
+        bootfi_model::IrProtocolContext::Any
+    };
+    let inband_host_buf = dst_sa.ip().to_string();
+    let inband_host = effective_host
+        .as_deref()
+        .or(cache_key)
+        .unwrap_or(inband_host_buf.as_str());
     let effective_mode =
         resolve_sni_override_mode(effective_host.as_deref(), &compat.sni_strategy_map)
             .or_else(|| {
@@ -8554,7 +8618,7 @@ async fn continue_local_compat_tcp_with_initial(
         let allow_tls_rec = compat.tls_record_split && is_tls_hello;
         let start_idx =
             desync_cache.preferred_for_flow_filtered(ngen, dst_sa.ip(), cache_key, allow_tls_rec);
-        let mut attempt_plan = build_auto_attempt_plan(start_idx, is_tls_hello);
+        let mut attempt_plan = build_auto_attempt_plan(start_idx, is_tls_hello, allow_tls_rec);
         if !allow_tls_rec {
             attempt_plan
                 .retain(|(_, s)| !s.is_some_and(bootfi_transport::strategy_uses_tls_record_split));
@@ -8600,6 +8664,15 @@ async fn continue_local_compat_tcp_with_initial(
             attempt_plan.retain(|(_, strategy)| strategy.is_some());
             attempt_plan.insert(0, (None, None));
         }
+        promote_inband_strategy(
+            &mut attempt_plan,
+            &gfe_cache.inband,
+            inband_host,
+            inband_proto,
+            SystemClock.now_ms(),
+            prefer_direct,
+            allow_tls_rec,
+        );
         // Never repeat an application write or TLS early data on a second connection.
         if !bootfi_transport::standalone_client_hello(&initial) {
             attempt_plan.truncate(1);
@@ -8646,6 +8719,16 @@ async fn continue_local_compat_tcp_with_initial(
                 None => s.write_all(&initial).await,
             };
             if write_res.is_err() {
+                let _ = gfe_cache.inband.record_failure(
+                    inband_host,
+                    crate::inband_orchestrator::InBandFailureSignal::IncomingRst,
+                    crate::inband_orchestrator::InBandContext {
+                        is_ipv6: eff_family == IpFamily::V6,
+                        protocol: inband_proto,
+                        ..Default::default()
+                    },
+                    SystemClock.now_ms(),
+                );
                 if let Some(strat_idx) = strat_idx_opt {
                     desync_cache.advance_for_flow_filtered(
                         ngen,
@@ -8668,34 +8751,45 @@ async fn continue_local_compat_tcp_with_initial(
             if total_planned == 1 {
                 let pending_clamp = win_clamp.map(|_| WIN_CLAMP_RESTORE_BYTES as u64);
                 let rtt = started.elapsed().as_millis() as u32;
-                let (total_up, total_down, failure, midstream_stall) = pump_tcp_stream_inner(
-                    &mut s,
-                    &mut to_upstream_rx,
-                    &from_upstream_tx,
-                    &wake,
-                    None,
-                    false,
-                    pre_up_bytes,
-                    0,
-                    pending_clamp,
-                    is_tls_hello,
-                    if is_tls_hello {
-                        TCP_READ_IDLE_TIMEOUT
-                    } else {
-                        TCP_CHAT_IDLE_TIMEOUT
-                    },
-                )
-                .await;
-                if !midstream_stall && failure.is_none() && total_down > 0 {
-                    if let Some(idx) = strat_idx_opt {
-                        desync_cache.record_success_for_flow(ngen, dst_sa.ip(), cache_key, idx);
-                    }
-                    if let Some(strat) = strat_opt {
-                        desync_cache.record_family_success(ngen, strat);
-                    }
-                } else if midstream_stall
-                    || matches!(failure, Some(FailureClass::BlackholeZeroDownstream))
-                {
+                let mut first_down_sample = Vec::new();
+                let (total_up, total_down, failure, midstream_stall) =
+                    pump_tcp_stream_inner_sampled(
+                        &mut s,
+                        &mut to_upstream_rx,
+                        &from_upstream_tx,
+                        &wake,
+                        None,
+                        false,
+                        pre_up_bytes,
+                        0,
+                        pending_clamp,
+                        is_tls_hello,
+                        if is_tls_hello {
+                            TCP_READ_IDLE_TIMEOUT
+                        } else {
+                            TCP_CHAT_IDLE_TIMEOUT
+                        },
+                        is_plain_http.then_some(&mut first_down_sample),
+                    )
+                    .await;
+                let http_dpi_redir = is_plain_http
+                    && crate::inband_orchestrator::is_dpi_http_redirect(
+                        &first_down_sample,
+                        effective_host.as_deref(),
+                    );
+                let inband_now_ms = SystemClock.now_ms();
+                if http_dpi_redir {
+                    let _ = gfe_cache.inband.record_failure(
+                        inband_host,
+                        crate::inband_orchestrator::InBandFailureSignal::HttpDpiRedirect,
+                        crate::inband_orchestrator::InBandContext {
+                            is_ipv6: eff_family == IpFamily::V6,
+                            protocol: inband_proto,
+                            bytes_recv: total_down,
+                            ..Default::default()
+                        },
+                        inband_now_ms,
+                    );
                     if let Some(strat_idx) = strat_idx_opt {
                         desync_cache.advance_for_flow_filtered(
                             ngen,
@@ -8707,6 +8801,56 @@ async fn continue_local_compat_tcp_with_initial(
                     }
                     if let Some(strat) = strat_opt {
                         desync_cache.record_family_failure(ngen, strat);
+                    }
+                } else if !midstream_stall && failure.is_none() && total_down > 0 {
+                    if let Some(idx) = strat_idx_opt {
+                        desync_cache.record_success_for_flow(ngen, dst_sa.ip(), cache_key, idx);
+                    }
+                    if let Some(strat) = strat_opt {
+                        desync_cache.record_family_success(ngen, strat);
+                    }
+                    gfe_cache
+                        .inband
+                        .record_success_for(inband_host, inband_proto, inband_now_ms);
+                } else if midstream_stall
+                    || matches!(
+                        failure,
+                        Some(FailureClass::BlackholeZeroDownstream | FailureClass::Network)
+                    )
+                {
+                    let sig = if midstream_stall {
+                        crate::inband_orchestrator::InBandFailureSignal::TcpStall16k
+                    } else if matches!(failure, Some(FailureClass::BlackholeZeroDownstream)) {
+                        crate::inband_orchestrator::InBandFailureSignal::HandshakeTimeout
+                    } else {
+                        crate::inband_orchestrator::InBandFailureSignal::HandshakeEof
+                    };
+                    let _ = gfe_cache.inband.record_failure(
+                        inband_host,
+                        sig,
+                        crate::inband_orchestrator::InBandContext {
+                            is_ipv6: eff_family == IpFamily::V6,
+                            protocol: inband_proto,
+                            bytes_recv: total_down,
+                            ..Default::default()
+                        },
+                        inband_now_ms,
+                    );
+                    if midstream_stall
+                        || matches!(failure, Some(FailureClass::BlackholeZeroDownstream))
+                    {
+                        if let Some(strat_idx) = strat_idx_opt {
+                            desync_cache.advance_for_flow_filtered(
+                                ngen,
+                                dst_sa.ip(),
+                                cache_key,
+                                strat_idx,
+                                allow_tls_rec,
+                            );
+                        }
+                        if let Some(strat) = strat_opt {
+                            desync_cache.record_family_failure(ngen, strat);
+                        }
                     }
                 }
                 emit_service_health_update(
@@ -8787,15 +8931,7 @@ async fn continue_local_compat_tcp_with_initial(
                             &first_rx[..n],
                             effective_host.as_deref(),
                         );
-                    let inband_host_buf = dst_sa.ip().to_string();
-                    let inband_host = effective_host
-                        .as_deref()
-                        .or(cache_key)
-                        .unwrap_or(inband_host_buf.as_str());
-                    let inband_now_ms = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map(|d| d.as_millis() as u64)
-                        .unwrap_or(0);
+                    let inband_now_ms = SystemClock.now_ms();
                     if (is_tls_fatal || is_http_dpi_redir) && attempt + 1 < total_planned {
                         let sig = if is_http_dpi_redir {
                             crate::inband_orchestrator::InBandFailureSignal::HttpDpiRedirect
@@ -8807,11 +8943,7 @@ async fn continue_local_compat_tcp_with_initial(
                             sig,
                             crate::inband_orchestrator::InBandContext {
                                 is_ipv6: eff_family == IpFamily::V6,
-                                protocol: if is_tls_hello {
-                                    bootfi_model::IrProtocolContext::Tls
-                                } else {
-                                    bootfi_model::IrProtocolContext::Http
-                                },
+                                protocol: inband_proto,
                                 ..Default::default()
                             },
                             inband_now_ms,
@@ -8884,7 +9016,11 @@ async fn continue_local_compat_tcp_with_initial(
                         if let Some(strat) = strat_opt {
                             desync_cache.record_family_success(ngen, strat);
                         }
-                        gfe_cache.inband.record_success(inband_host, inband_now_ms);
+                        gfe_cache.inband.record_success_for(
+                            inband_host,
+                            inband_proto,
+                            inband_now_ms,
+                        );
                     }
                     if midstream_stall
                         || matches!(failure, Some(FailureClass::BlackholeZeroDownstream))
@@ -8899,11 +9035,7 @@ async fn continue_local_compat_tcp_with_initial(
                             sig,
                             crate::inband_orchestrator::InBandContext {
                                 is_ipv6: eff_family == IpFamily::V6,
-                                protocol: if is_tls_hello {
-                                    bootfi_model::IrProtocolContext::Tls
-                                } else {
-                                    bootfi_model::IrProtocolContext::Http
-                                },
+                                protocol: inband_proto,
                                 bytes_recv: total_down,
                                 ..Default::default()
                             },
@@ -8954,6 +9086,16 @@ async fn continue_local_compat_tcp_with_initial(
                     return;
                 }
                 Ok(Ok(_)) => {
+                    let _ = gfe_cache.inband.record_failure(
+                        inband_host,
+                        crate::inband_orchestrator::InBandFailureSignal::HandshakeEof,
+                        crate::inband_orchestrator::InBandContext {
+                            is_ipv6: eff_family == IpFamily::V6,
+                            protocol: inband_proto,
+                            ..Default::default()
+                        },
+                        SystemClock.now_ms(),
+                    );
                     if let Some(strat_idx) = strat_idx_opt {
                         desync_cache.advance_for_flow_filtered(
                             ngen,
@@ -8968,7 +9110,22 @@ async fn continue_local_compat_tcp_with_initial(
                     }
                     last_failure = Some(FailureClass::Network);
                 }
-                Ok(Err(_)) => {
+                Ok(Err(e)) => {
+                    let sig = if e.kind() == std::io::ErrorKind::ConnectionReset {
+                        crate::inband_orchestrator::InBandFailureSignal::IncomingRst
+                    } else {
+                        crate::inband_orchestrator::InBandFailureSignal::HandshakeEof
+                    };
+                    let _ = gfe_cache.inband.record_failure(
+                        inband_host,
+                        sig,
+                        crate::inband_orchestrator::InBandContext {
+                            is_ipv6: eff_family == IpFamily::V6,
+                            protocol: inband_proto,
+                            ..Default::default()
+                        },
+                        SystemClock.now_ms(),
+                    );
                     if let Some(strat_idx) = strat_idx_opt {
                         desync_cache.advance_for_flow_filtered(
                             ngen,
@@ -8984,6 +9141,16 @@ async fn continue_local_compat_tcp_with_initial(
                     last_failure = Some(FailureClass::Network);
                 }
                 Err(_) => {
+                    let _ = gfe_cache.inband.record_failure(
+                        inband_host,
+                        crate::inband_orchestrator::InBandFailureSignal::HandshakeTimeout,
+                        crate::inband_orchestrator::InBandContext {
+                            is_ipv6: eff_family == IpFamily::V6,
+                            protocol: inband_proto,
+                            ..Default::default()
+                        },
+                        SystemClock.now_ms(),
+                    );
                     if let Some(strat_idx) = strat_idx_opt {
                         desync_cache.advance_for_flow_filtered(
                             ngen,
@@ -9290,6 +9457,14 @@ async fn continue_local_compat_tcp_with_initial(
     let mut expanded_fallbacks = false;
 
     while let Some(cand) = queue.pop_front() {
+        if !tried.is_empty() {
+            if let Some(host) = effective_host.as_deref() {
+                let pace_wait = desync_cache.pace_handshake(host, Instant::now());
+                if !pace_wait.is_zero() {
+                    tokio::time::sleep(pace_wait).await;
+                }
+            }
+        }
         tried.push(cand);
         let mss = cand.and_then(|s| strategy_tcp_mss(s, &compat));
         let win_clamp = cand.and_then(strategy_tcp_window_clamp);
@@ -9321,6 +9496,16 @@ async fn continue_local_compat_tcp_with_initial(
         };
         let mut saw_tls_fatal = false;
         if write_res.is_err() {
+            let _ = gfe_cache.inband.record_failure(
+                inband_host,
+                crate::inband_orchestrator::InBandFailureSignal::IncomingRst,
+                crate::inband_orchestrator::InBandContext {
+                    is_ipv6: eff_family == IpFamily::V6,
+                    protocol: inband_proto,
+                    ..Default::default()
+                },
+                SystemClock.now_ms(),
+            );
             last_failure = Some(FailureClass::Network);
         } else {
             if client_done {
@@ -9412,6 +9597,39 @@ async fn continue_local_compat_tcp_with_initial(
                         {
                             desync_cache.clear_explicit_fallback(ngen, &flow_cache_key);
                         }
+                        let inband_now_ms = SystemClock.now_ms();
+                        if !midstream_stall && failure.is_none() && total_down > n as u64 {
+                            gfe_cache.inband.record_success_for(
+                                inband_host,
+                                inband_proto,
+                                inband_now_ms,
+                            );
+                        } else if midstream_stall
+                            || matches!(
+                                failure,
+                                Some(FailureClass::BlackholeZeroDownstream | FailureClass::Network)
+                            )
+                        {
+                            let sig = if midstream_stall {
+                                crate::inband_orchestrator::InBandFailureSignal::TcpStall16k
+                            } else if matches!(failure, Some(FailureClass::BlackholeZeroDownstream))
+                            {
+                                crate::inband_orchestrator::InBandFailureSignal::HandshakeTimeout
+                            } else {
+                                crate::inband_orchestrator::InBandFailureSignal::HandshakeEof
+                            };
+                            let _ = gfe_cache.inband.record_failure(
+                                inband_host,
+                                sig,
+                                crate::inband_orchestrator::InBandContext {
+                                    is_ipv6: eff_family == IpFamily::V6,
+                                    protocol: inband_proto,
+                                    bytes_recv: total_down,
+                                    ..Default::default()
+                                },
+                                inband_now_ms,
+                            );
+                        }
                         let used_fallback = cand != Some(explicit_strat);
                         let cand_name = cand.map(|s| strategy_name(s).to_string());
                         let failed_explicit =
@@ -9452,12 +9670,60 @@ async fn continue_local_compat_tcp_with_initial(
                         return;
                     }
                     saw_tls_fatal = true;
+                    let _ = gfe_cache.inband.record_failure(
+                        inband_host,
+                        crate::inband_orchestrator::InBandFailureSignal::IncomingRst,
+                        crate::inband_orchestrator::InBandContext {
+                            is_ipv6: eff_family == IpFamily::V6,
+                            protocol: inband_proto,
+                            ..Default::default()
+                        },
+                        SystemClock.now_ms(),
+                    );
                     last_failure = Some(FailureClass::Network);
                 }
-                Ok(Ok(_)) | Ok(Err(_)) => {
+                Ok(Ok(_)) => {
+                    let _ = gfe_cache.inband.record_failure(
+                        inband_host,
+                        crate::inband_orchestrator::InBandFailureSignal::HandshakeEof,
+                        crate::inband_orchestrator::InBandContext {
+                            is_ipv6: eff_family == IpFamily::V6,
+                            protocol: inband_proto,
+                            ..Default::default()
+                        },
+                        SystemClock.now_ms(),
+                    );
+                    last_failure = Some(FailureClass::Network);
+                }
+                Ok(Err(e)) => {
+                    let sig = if e.kind() == std::io::ErrorKind::ConnectionReset {
+                        crate::inband_orchestrator::InBandFailureSignal::IncomingRst
+                    } else {
+                        crate::inband_orchestrator::InBandFailureSignal::HandshakeEof
+                    };
+                    let _ = gfe_cache.inband.record_failure(
+                        inband_host,
+                        sig,
+                        crate::inband_orchestrator::InBandContext {
+                            is_ipv6: eff_family == IpFamily::V6,
+                            protocol: inband_proto,
+                            ..Default::default()
+                        },
+                        SystemClock.now_ms(),
+                    );
                     last_failure = Some(FailureClass::Network);
                 }
                 Err(_) => {
+                    let _ = gfe_cache.inband.record_failure(
+                        inband_host,
+                        crate::inband_orchestrator::InBandFailureSignal::HandshakeTimeout,
+                        crate::inband_orchestrator::InBandContext {
+                            is_ipv6: eff_family == IpFamily::V6,
+                            protocol: inband_proto,
+                            ..Default::default()
+                        },
+                        SystemClock.now_ms(),
+                    );
                     last_failure = Some(FailureClass::BlackholeZeroDownstream);
                 }
             }
@@ -9465,6 +9731,24 @@ async fn continue_local_compat_tcp_with_initial(
 
         if !expanded_fallbacks {
             expanded_fallbacks = true;
+            if let Some(active) = gfe_cache.inband.active_strategy_for(
+                inband_host,
+                inband_proto,
+                SystemClock.now_ms(),
+            ) {
+                if let Some(strat) =
+                    bootfi_transport::parse_desync_strategy_name(&active.legacy_name)
+                {
+                    if compat.tls_record_split
+                        || !bootfi_transport::strategy_uses_tls_record_split(strat)
+                    {
+                        let cand_opt = Some(strat);
+                        if !tried.contains(&cand_opt) && !queue.contains(&cand_opt) {
+                            queue.push_back(cand_opt);
+                        }
+                    }
+                }
+            }
             let extras: [Option<DesyncStrategy>; 10] = if saw_tls_fatal {
                 [
                     None,
@@ -9493,6 +9777,11 @@ async fn continue_local_compat_tcp_with_initial(
                 ]
             };
             for extra in extras {
+                if extra.is_some_and(|s| {
+                    !compat.tls_record_split && bootfi_transport::strategy_uses_tls_record_split(s)
+                }) {
+                    continue;
+                }
                 if !tried.contains(&extra) && !queue.contains(&extra) {
                     queue.push_back(extra);
                 }
@@ -9674,12 +9963,44 @@ async fn pump_tcp_stream_inner(
     from_upstream: &mpsc::Sender<Vec<u8>>,
     wake: &Notify,
     compat: Option<&bootfi_model::LocalCompatProfile>,
+    first_write: bool,
+    initial_up: u64,
+    initial_down: u64,
+    restore_clamp_at_bytes: Option<u64>,
+    enable_16k_stall_watchdog: bool,
+    idle_timeout: Duration,
+) -> (u64, u64, Option<FailureClass>, bool) {
+    pump_tcp_stream_inner_sampled(
+        stream,
+        to_upstream,
+        from_upstream,
+        wake,
+        compat,
+        first_write,
+        initial_up,
+        initial_down,
+        restore_clamp_at_bytes,
+        enable_16k_stall_watchdog,
+        idle_timeout,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn pump_tcp_stream_inner_sampled(
+    stream: &mut TcpStream,
+    to_upstream: &mut mpsc::Receiver<Vec<u8>>,
+    from_upstream: &mpsc::Sender<Vec<u8>>,
+    wake: &Notify,
+    compat: Option<&bootfi_model::LocalCompatProfile>,
     mut first_write: bool,
     initial_up: u64,
     initial_down: u64,
     mut restore_clamp_at_bytes: Option<u64>,
     enable_16k_stall_watchdog: bool,
     idle_timeout: Duration,
+    mut first_down_sample: Option<&mut Vec<u8>>,
 ) -> (u64, u64, Option<FailureClass>, bool) {
     let mut up_bytes = initial_up;
     let mut down_bytes = initial_down;
@@ -9747,6 +10068,12 @@ async fn pump_tcp_stream_inner(
                     }
                     Ok(n) => {
                         down_bytes = down_bytes.saturating_add(n as u64);
+                        if let Some(sample) = first_down_sample.as_deref_mut() {
+                            if sample.len() < 2048 {
+                                let take = n.min(2048 - sample.len());
+                                sample.extend_from_slice(&rx_buf[..take]);
+                            }
+                        }
                         if let Some(threshold) = restore_clamp_at_bytes {
                             if down_bytes >= threshold {
                                 restore_tcp_window_clamp(stream);
@@ -10378,11 +10705,13 @@ async fn run_session_loop(
                             .store(state.profile.allow_ipv6 && state.network.has_ipv6, Ordering::Relaxed);
                         state.gfe_cache.cf.clear();
                         state.gfe_cache.pool_caches.lock().clear();
+                        state.dns_tasks.abort_all();
+                        *state.dns_status.lock() = None;
                         state.dns_cache.clear();
                         state.doh_cache.clear();
                         state.domain_ip_cache.clear();
                         state.desync_cache.clear();
-                            state.inband_orchestrator.clear();
+                        state.inband_orchestrator.clear();
                         state.tg_ws_cache.clear();
                         state.service_health.clear();
                         state.last_health_event_ms.clear();
@@ -10923,27 +11252,91 @@ async fn resolve_bootstrap_candidates(
     out
 }
 
+fn resolve_flow_domain_for_policy(
+    domain_ip_cache: &DomainIpCache,
+    proto: TransportProto,
+    dst_ip: IpAddr,
+    payload: &[u8],
+    now_ms: u64,
+) -> Option<String> {
+    if proto == TransportProto::Udp {
+        if let Some(sni) = bootfi_transport::extract_quic_initial_sni(payload) {
+            domain_ip_cache.insert_single(dst_ip, &sni, 300, now_ms);
+            return Some(sni);
+        }
+    }
+    domain_ip_cache.lookup(dst_ip, now_ms)
+}
+
+fn promote_inband_strategy(
+    attempt_plan: &mut Vec<(Option<usize>, Option<DesyncStrategy>)>,
+    inband: &crate::inband_orchestrator::InBandOrchestrator,
+    host: &str,
+    protocol: bootfi_model::IrProtocolContext,
+    now_ms: u64,
+    prefer_direct: bool,
+    allow_tls_rec: bool,
+) {
+    let Some(active) = inband.active_strategy_for(host, protocol, now_ms) else {
+        return;
+    };
+    let Some(strat) = bootfi_transport::parse_desync_strategy_name(&active.legacy_name) else {
+        return;
+    };
+    if !allow_tls_rec && bootfi_transport::strategy_uses_tls_record_split(strat) {
+        return;
+    }
+    let idx_opt = AUTO_CHAIN.iter().position(|&s| s == strat);
+    attempt_plan.retain(|(_, s)| *s != Some(strat));
+    let insert_at = if prefer_direct && !attempt_plan.is_empty() {
+        1
+    } else {
+        0
+    };
+    attempt_plan.insert(insert_at, (idx_opt, Some(strat)));
+    if attempt_plan.len() > 9 {
+        if attempt_plan.last() == Some(&(None, None)) && attempt_plan.len() >= 2 {
+            attempt_plan.remove(attempt_plan.len() - 2);
+        } else {
+            attempt_plan.pop();
+        }
+    }
+}
+
 fn build_auto_attempt_plan(
     start_idx: usize,
     is_tls_hello: bool,
+    allow_tls_rec: bool,
 ) -> Vec<(Option<usize>, Option<DesyncStrategy>)> {
+    let is_eligible = |idx: usize| {
+        allow_tls_rec || !bootfi_transport::strategy_uses_tls_record_split(AUTO_CHAIN[idx])
+    };
     let normalized_start = start_idx % AUTO_CHAIN.len();
+    let eligible_count = (0..AUTO_CHAIN.len()).filter(|&i| is_eligible(i)).count();
     let max_attempts = AUTO_CHAIN.len().min(9);
     let desync_slots = if is_tls_hello {
-        max_attempts - 1
+        (max_attempts - 1).min(eligible_count)
     } else {
-        max_attempts
+        max_attempts.min(eligible_count)
     };
     let mut attempt_plan: Vec<(Option<usize>, Option<DesyncStrategy>)> =
-        Vec::with_capacity(max_attempts);
+        Vec::with_capacity(desync_slots + usize::from(is_tls_hello));
     if normalized_start == 0 {
-        for (idx, strat) in AUTO_CHAIN.iter().enumerate().take(desync_slots) {
-            attempt_plan.push((Some(idx), Some(*strat)));
+        for (idx, strat) in AUTO_CHAIN.iter().enumerate() {
+            if attempt_plan.len() >= desync_slots {
+                break;
+            }
+            if is_eligible(idx) {
+                attempt_plan.push((Some(idx), Some(*strat)));
+            }
         }
     } else {
-        attempt_plan.push((Some(normalized_start), Some(AUTO_CHAIN[normalized_start])));
+        if is_eligible(normalized_start) && attempt_plan.len() < desync_slots {
+            attempt_plan.push((Some(normalized_start), Some(AUTO_CHAIN[normalized_start])));
+        }
         for safe_idx in [0usize, 1usize] {
             if attempt_plan.len() < desync_slots
+                && is_eligible(safe_idx)
                 && !attempt_plan.iter().any(|(i, _)| *i == Some(safe_idx))
             {
                 attempt_plan.push((Some(safe_idx), Some(AUTO_CHAIN[safe_idx])));
@@ -10954,7 +11347,7 @@ fn build_auto_attempt_plan(
                 break;
             }
             let cand_idx = (normalized_start + step) % AUTO_CHAIN.len();
-            if !attempt_plan.iter().any(|(i, _)| *i == Some(cand_idx)) {
+            if is_eligible(cand_idx) && !attempt_plan.iter().any(|(i, _)| *i == Some(cand_idx)) {
                 attempt_plan.push((Some(cand_idx), Some(AUTO_CHAIN[cand_idx])));
             }
         }
@@ -11992,19 +12385,19 @@ mod tests {
 
     #[test]
     fn auto_attempt_plan_covers_wave2_and_plain_tls_fallback() {
-        let from_zero = build_auto_attempt_plan(0, true);
+        let from_zero = build_auto_attempt_plan(0, true, true);
         assert_eq!(from_zero.len(), 9);
         assert_eq!(from_zero.last(), Some(&(None, None)));
         assert!(from_zero
             .iter()
             .any(|(idx_opt, _)| idx_opt.is_some_and(|i| i >= 6)));
 
-        let rotated = build_auto_attempt_plan(12, true);
+        let rotated = build_auto_attempt_plan(12, true, true);
         assert_eq!(rotated.len(), 9);
         assert_eq!(rotated[0].0, Some(12));
         assert_eq!(rotated.last(), Some(&(None, None)));
 
-        let non_tls = build_auto_attempt_plan(0, false);
+        let non_tls = build_auto_attempt_plan(0, false, true);
         assert_eq!(non_tls.len(), 9);
         assert!(non_tls
             .iter()
@@ -13313,6 +13706,231 @@ mod tests {
         p_task.abort();
         b1_task.abort();
         b2_task.abort();
+        Ok(())
+    }
+
+    #[test]
+    fn iter1_auto_plan_refills_eligible_non_tlsrec_and_promotes_inband_strategy() {
+        let plan = build_auto_attempt_plan(8, true, false);
+        assert!(plan.len() >= 8);
+        assert_eq!(plan.last(), Some(&(None, None)));
+        for (_, strat) in &plan {
+            if let Some(s) = strat {
+                assert!(!bootfi_transport::strategy_uses_tls_record_split(*s));
+            }
+        }
+
+        let orch = crate::inband_orchestrator::InBandOrchestrator::new();
+        let Some(active) = orch.record_failure(
+            "video.example.com",
+            crate::inband_orchestrator::InBandFailureSignal::IncomingRst,
+            crate::inband_orchestrator::InBandContext {
+                protocol: bootfi_model::IrProtocolContext::Tls,
+                ..Default::default()
+            },
+            1000,
+        ) else {
+            panic!("expected inband active strategy");
+        };
+        let Some(mapped) = bootfi_transport::parse_desync_strategy_name(&active.legacy_name) else {
+            panic!(
+                "nano legacy name must map to DesyncStrategy: {}",
+                active.legacy_name
+            );
+        };
+
+        let mut promoted = build_auto_attempt_plan(0, true, true);
+        promote_inband_strategy(
+            &mut promoted,
+            &orch,
+            "video.example.com",
+            bootfi_model::IrProtocolContext::Tls,
+            1500,
+            false,
+            true,
+        );
+        assert_eq!(promoted[0].1, Some(mapped));
+        assert_eq!(promoted.len(), 9);
+        assert_eq!(promoted.last(), Some(&(None, None)));
+
+        let mut direct_promoted = build_auto_attempt_plan(0, true, true);
+        direct_promoted.retain(|(_, s)| s.is_some());
+        direct_promoted.insert(0, (None, None));
+        promote_inband_strategy(
+            &mut direct_promoted,
+            &orch,
+            "video.example.com",
+            bootfi_model::IrProtocolContext::Tls,
+            1500,
+            true,
+            true,
+        );
+        assert_eq!(direct_promoted[0].1, None);
+        assert_eq!(direct_promoted[1].1, Some(mapped));
+    }
+
+    #[test]
+    fn iter1_quic_initial_sni_overrides_stale_shared_cdn_cache_entry() {
+        // Pre-encrypted RFC 9001 QUIC v1 Initial packet carrying TLS ClientHello SNI "www.youtube.com".
+        const PKT: [u8; 111] = [
+            0xc0, 0x00, 0x00, 0x00, 0x01, 0x08, 0x83, 0x94, 0xc8, 0xf0, 0x3e, 0x51, 0x57, 0x08,
+            0x00, 0x00, 0x40, 0x5d, 0x95, 0xab, 0x6c, 0x3a, 0xeb, 0xfb, 0x06, 0x87, 0xc2, 0x8d,
+            0xe2, 0xde, 0x8d, 0xb5, 0x23, 0x6d, 0xf7, 0x34, 0x72, 0x76, 0x9b, 0x9a, 0xb2, 0xe6,
+            0x71, 0x19, 0x95, 0xf1, 0x35, 0x44, 0xf4, 0x4f, 0x15, 0xe3, 0x28, 0xca, 0xd5, 0xea,
+            0x5e, 0x45, 0xa6, 0x96, 0x90, 0x2c, 0x24, 0x34, 0x53, 0x9c, 0xf9, 0x46, 0x19, 0x09,
+            0xde, 0xc9, 0x92, 0xdc, 0x02, 0x44, 0x60, 0x18, 0xb6, 0x02, 0xce, 0xb1, 0x6d, 0x21,
+            0xb1, 0xd0, 0xcf, 0x59, 0x3a, 0xeb, 0xe2, 0x34, 0xe2, 0x46, 0x4a, 0xf5, 0x33, 0xae,
+            0xb1, 0x6e, 0xcb, 0xed, 0x31, 0x32, 0x9a, 0x4d, 0xd3, 0x0c, 0xf9, 0xb9, 0x08,
+        ];
+
+        let cache = DomainIpCache::default();
+        let shared_gfe_ip = IpAddr::V4(Ipv4Addr::new(142, 250, 74, 14));
+        cache.insert_single(shared_gfe_ip, "www.google.com", 300, 1000);
+        let resolved =
+            resolve_flow_domain_for_policy(&cache, TransportProto::Udp, shared_gfe_ip, &PKT, 1001);
+        assert_eq!(resolved.as_deref(), Some("www.youtube.com"));
+        assert_eq!(
+            cache.lookup(shared_gfe_ip, 1002).as_deref(),
+            Some("www.youtube.com")
+        );
+    }
+
+    #[test]
+    fn iter3_doh_winner_cache_isolates_distinct_dns_fingerprints() {
+        let winner_cache = DohWinnerCache::default();
+        let addr_a = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 443);
+        let addr_b = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(9, 9, 9, 9)), 443);
+        winner_cache.set(CachedDohEndpoint {
+            net_gen: 1,
+            policy_ver: 1,
+            node_id: "local".to_string(),
+            dns_fingerprint: 7,
+            addr: addr_a,
+            host: "one.one.one.one".to_string(),
+            path: "/dns-query".to_string(),
+            use_desync: false,
+            is_backup: false,
+            consecutive_failures: 0,
+        });
+        winner_cache.set(CachedDohEndpoint {
+            net_gen: 1,
+            policy_ver: 1,
+            node_id: "local".to_string(),
+            dns_fingerprint: 9,
+            addr: addr_b,
+            host: "dns.quad9.net".to_string(),
+            path: "/dns-query".to_string(),
+            use_desync: false,
+            is_backup: false,
+            consecutive_failures: 0,
+        });
+        assert!(winner_cache.get(1, 1, "local", 7).is_some());
+        assert!(winner_cache.get(1, 1, "local", 9).is_some());
+
+        winner_cache.record_failure(1, 1, "local", 7, addr_a, false);
+        winner_cache.record_failure(1, 1, "local", 7, addr_a, false);
+        assert!(winner_cache.get(1, 1, "local", 7).is_none());
+        assert!(winner_cache.get(1, 1, "local", 9).is_some());
+
+        winner_cache.set(CachedDohEndpoint {
+            net_gen: 2,
+            policy_ver: 1,
+            node_id: "local".to_string(),
+            dns_fingerprint: 11,
+            addr: addr_a,
+            host: "one.one.one.one".to_string(),
+            path: "/dns-query".to_string(),
+            use_desync: false,
+            is_backup: false,
+            consecutive_failures: 0,
+        });
+        assert!(winner_cache.get(1, 1, "local", 9).is_none());
+        assert!(winner_cache.get(2, 1, "local", 11).is_some());
+    }
+
+    #[tokio::test]
+    async fn iter3_notify_network_change_clears_stale_dns_status(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use crate::tun_io::create_channel_tun_pair;
+
+        struct KnownDirectOwner;
+        impl OwnerResolver for KnownDirectOwner {
+            fn resolve_owner(
+                &self,
+                _proto: TransportProto,
+                _src: SocketAddr,
+                _dst: SocketAddr,
+            ) -> AppOwner {
+                AppOwner::Known {
+                    uid: 10042,
+                    package_name: "com.test.direct".to_string(),
+                }
+            }
+        }
+
+        let closed_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let closed_port = closed_listener.local_addr()?.port();
+        drop(closed_listener);
+
+        let (engine_tun, client_tun) = create_channel_tun_pair(64);
+        let profile = ProfileConfig {
+            dns: DnsConfig::DoH {
+                url: format!("https://127.0.0.1:{closed_port}/dns-query"),
+                bootstrap_ips: vec!["127.0.0.1".to_string()],
+                fallback_mode: DnsFallbackMode::Strict,
+                backup_doh: Vec::new(),
+                allow_plain_udp_fallback: false,
+            },
+            ..ProfileConfig::default()
+        };
+        let cfg = BootfiSessionConfig {
+            profile,
+            network: NetworkState {
+                generation: 1,
+                ..NetworkState::default()
+            },
+            connect_timeout: Duration::from_millis(300),
+            ..BootfiSessionConfig::default()
+        };
+        let handle = BootfiSession::start_with_system_clock(
+            cfg,
+            TunHandle::Channel(engine_tun),
+            Arc::new(NoopProtector),
+            Arc::new(KnownDirectOwner),
+            Arc::new(NoopEventSink),
+        );
+
+        let query = build_dns_query(0x7777, "status-reset.test", 1)?;
+        let Some(dns_pkt) = try_build_ipv4_udp_packet(
+            std::net::SocketAddrV4::new(Ipv4Addr::new(10, 88, 0, 1), 55111),
+            std::net::SocketAddrV4::new(Ipv4Addr::new(10, 88, 0, 2), 53),
+            &query,
+        ) else {
+            return Err("failed to build DNS packet".into());
+        };
+        client_tun.send(dns_pkt).await?;
+
+        let mut saw_status = false;
+        for _ in 0..40 {
+            if handle.status().await?.dns_status.is_some() {
+                saw_status = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(saw_status, "expected DNS failure to populate dns_status");
+
+        handle
+            .notify_network_change(NetworkState {
+                generation: 2,
+                ..NetworkState::default()
+            })
+            .await?;
+        assert!(
+            handle.status().await?.dns_status.is_none(),
+            "notify_network_change must clear stale dns_status"
+        );
+        handle.stop(Duration::from_secs(2)).await;
         Ok(())
     }
 }

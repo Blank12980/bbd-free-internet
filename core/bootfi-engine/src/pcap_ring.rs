@@ -95,6 +95,7 @@ impl PcapRingBuffer {
         } else {
             &pkt[..pkt.len().min(65_535)]
         };
+        let slice = &slice[..slice.len().min(self.max_bytes)];
         let frame = CapturedFrame {
             ts_sec,
             ts_nsec,
@@ -156,9 +157,46 @@ fn l3_l4_header_len(pkt: &[u8]) -> usize {
             if ihl < 20 || ihl > pkt.len() {
                 return pkt.len().min(20);
             }
+            let frag_off = u16::from_be_bytes([pkt[6], pkt[7]]) & 0x1fff;
+            if frag_off != 0 {
+                return ihl;
+            }
             (ihl, pkt[9])
         }
-        6 if pkt.len() >= 40 => (40, pkt[6]),
+        6 if pkt.len() >= 40 => {
+            let mut offset = 40usize;
+            let mut proto = pkt[6];
+            for _ in 0..8 {
+                match proto {
+                    0 | 43 | 60 => {
+                        if offset + 8 > pkt.len() {
+                            return offset;
+                        }
+                        let next = pkt[offset];
+                        let ext_len = (usize::from(pkt[offset + 1]) + 1) * 8;
+                        offset = offset.saturating_add(ext_len);
+                        if offset > pkt.len() {
+                            return pkt.len();
+                        }
+                        proto = next;
+                    }
+                    44 => {
+                        if offset + 8 > pkt.len() {
+                            return offset;
+                        }
+                        let next = pkt[offset];
+                        let frag_off_flags = u16::from_be_bytes([pkt[offset + 2], pkt[offset + 3]]);
+                        offset += 8;
+                        proto = next;
+                        if (frag_off_flags & 0xfff8) != 0 {
+                            return offset;
+                        }
+                    }
+                    _ => break,
+                }
+            }
+            (offset, proto)
+        }
         _ => return pkt.len().min(40),
     };
     let l4_len = match proto {
@@ -219,5 +257,64 @@ mod tests {
         assert_eq!(incl_len, 28);
         assert_eq!(orig_len, pkt.len() as u32);
         assert!(!bytes.windows(6).any(|w| w == b"SECRET"));
+    }
+
+    #[test]
+    fn iter3_redacts_non_initial_ipv4_fragment_without_leaking_payload() {
+        let payload = b"SECRET_TCP_BODY_MUST_BE_REDACTED";
+        let total_len = (20 + payload.len()) as u16;
+        let mut pkt = vec![0u8; 20 + payload.len()];
+        pkt[0] = 0x45; // IPv4, IHL=5 (20 bytes)
+        pkt[2..4].copy_from_slice(&total_len.to_be_bytes());
+        pkt[6..8].copy_from_slice(&1u16.to_be_bytes()); // frag_off = 1 (non-initial fragment)
+        pkt[9] = 6; // TCP
+        pkt[20..].copy_from_slice(payload);
+
+        let ring = PcapRingBuffer::new(true, true, 16, 64 * 1024);
+        ring.record_l3_packet_at(&pkt, 1_700_000_002, 100);
+        let bytes = ring.export_pcap_bytes();
+        let incl_len = u32::from_be_bytes(bytes[32..36].try_into().unwrap());
+        let orig_len = u32::from_be_bytes(bytes[36..40].try_into().unwrap());
+        assert_eq!(incl_len, 20);
+        assert_eq!(orig_len, pkt.len() as u32);
+        assert!(!bytes.windows(6).any(|w| w == b"SECRET"));
+    }
+
+    #[test]
+    fn iter3_walks_ipv6_extension_headers_and_redacts_payload_preserving_l4_header() {
+        // IPv6 (40) + Hop-by-Hop (8) + TCP (20) + payload
+        let payload = b"SECRET_V6_PAYLOAD";
+        let mut pkt = vec![0u8; 40 + 8 + 20 + payload.len()];
+        pkt[0] = 0x60; // IPv6
+        pkt[4..6].copy_from_slice(&((8 + 20 + payload.len()) as u16).to_be_bytes());
+        pkt[6] = 0; // Hop-by-Hop
+        pkt[40] = 6; // next header = TCP
+        pkt[41] = 0; // ext len = (0 + 1) * 8 = 8 bytes
+        pkt[48 + 12] = 0x50; // TCP data offset = 5 (20 bytes)
+        pkt[68..].copy_from_slice(payload);
+
+        let ring = PcapRingBuffer::new(true, true, 16, 64 * 1024);
+        ring.record_l3_packet_at(&pkt, 1_700_000_003, 200);
+        let bytes = ring.export_pcap_bytes();
+        let incl_len = u32::from_be_bytes(bytes[32..36].try_into().unwrap());
+        assert_eq!(incl_len, 68);
+        assert!(!bytes.windows(6).any(|w| w == b"SECRET"));
+
+        // IPv6 (40) + non-initial Fragment (8) + payload
+        let frag_payload = b"SECRET_FRAG_DATA_1234";
+        let mut frag = vec![0u8; 40 + 8 + frag_payload.len()];
+        frag[0] = 0x60;
+        frag[4..6].copy_from_slice(&((8 + frag_payload.len()) as u16).to_be_bytes());
+        frag[6] = 44; // Fragment header
+        frag[40] = 6; // next header = TCP
+        frag[42..44].copy_from_slice(&0x0008u16.to_be_bytes()); // offset = 1 (non-initial)
+        frag[48..].copy_from_slice(frag_payload);
+
+        let ring2 = PcapRingBuffer::new(true, true, 16, 64 * 1024);
+        ring2.record_l3_packet_at(&frag, 1_700_000_004, 300);
+        let bytes2 = ring2.export_pcap_bytes();
+        let incl_len2 = u32::from_be_bytes(bytes2[32..36].try_into().unwrap());
+        assert_eq!(incl_len2, 48);
+        assert!(!bytes2.windows(6).any(|w| w == b"SECRET"));
     }
 }

@@ -505,13 +505,17 @@ impl RouteEngine {
             return (primary, Vec::new());
         };
         let mut ordered = vec![(primary_id.clone(), primary.effective_family)];
+        if !query.auto_routing {
+            return (primary, ordered);
+        }
         let candidates = query.candidates;
         let proto = query.proto;
         let requested_family = query.requested_family;
+        let quality = query.quality;
         let allow_v6_to_v4_fallback = query.allow_v6_to_v4_fallback;
         let now_ms = query.now_ms;
 
-        let mut fallbacks: Vec<(u8, bool, NodeId, IpFamily)> = Vec::new();
+        let mut raw_fallbacks: Vec<(NodeId, IpFamily)> = Vec::new();
         for id in candidates {
             if id == primary_id {
                 continue;
@@ -540,13 +544,41 @@ impl RouteEngine {
                 }
                 _ => continue,
             };
-            fallbacks.push((
-                node_tier(rt),
-                rt.health == NodeHealthState::Healthy,
-                id.clone(),
-                fam,
-            ));
+            raw_fallbacks.push((id.clone(), fam));
         }
+
+        if proto == TransportProto::Udp && quality == QualityProfile::Voice {
+            let fam_idx = usize::from(requested_family == IpFamily::V6);
+            let has_non_direct = !self.nodes.get(primary_id).is_some_and(|rt| rt.is_direct)
+                || raw_fallbacks
+                    .iter()
+                    .any(|(id, _)| !self.nodes.get(id).is_some_and(|rt| rt.is_direct));
+            if has_non_direct {
+                raw_fallbacks.retain(|(id, _)| !self.nodes.get(id).is_some_and(|rt| rt.is_direct));
+            }
+            let not_silenced = |id: &NodeId| {
+                self.nodes.get(id).is_some_and(|rt| {
+                    let (misses, until) = rt.voice_silence[fam_idx];
+                    misses < 2 || now_ms >= until
+                })
+            };
+            if not_silenced(primary_id) || raw_fallbacks.iter().any(|(id, _)| not_silenced(id)) {
+                raw_fallbacks.retain(|(id, _)| not_silenced(id));
+            }
+        }
+
+        let mut fallbacks: Vec<(u8, bool, NodeId, IpFamily)> = raw_fallbacks
+            .into_iter()
+            .filter_map(|(id, fam)| {
+                let rt = self.nodes.get(&id)?;
+                Some((
+                    node_tier(rt),
+                    rt.health == NodeHealthState::Healthy,
+                    id,
+                    fam,
+                ))
+            })
+            .collect();
         fallbacks.sort_by_key(|b| std::cmp::Reverse((b.0, b.1)));
         for (_, _, id, fam) in fallbacks {
             ordered.push((id, fam));
@@ -841,6 +873,7 @@ impl RouteEngine {
         }
 
         let mut update_last_good = false;
+        let mut evict_last_good = false;
         match failure {
             None => {
                 if !matches!(rt.health, NodeHealthState::NeedsFix { .. }) {
@@ -873,6 +906,7 @@ impl RouteEngine {
             Some(fc) if fc.requires_user_fix() => {
                 rt.failure_count = rt.failure_count.saturating_add(1);
                 rt.health = NodeHealthState::NeedsFix { reason: fc };
+                evict_last_good = true;
             }
             Some(_) => {
                 rt.failure_count = rt.failure_count.saturating_add(1);
@@ -898,12 +932,16 @@ impl RouteEngine {
                             rt.health = NodeHealthState::Cooldown {
                                 until_ms: now_ms.saturating_add(duration),
                             };
+                            evict_last_good = true;
                         }
                     }
                 }
             }
         }
         let changed = (rt.health != prev_health).then_some(rt.health);
+        if evict_last_good {
+            self.last_good.retain(|_, id| id != node_id);
+        }
         if update_last_good {
             let key = (quality, proto, family);
             let cur_tier = self.nodes.get(node_id).map_or(0, node_tier);
@@ -964,16 +1002,39 @@ impl RouteEngine {
             return (false, None);
         }
         if !is_one_way && up_bytes >= BLACKHOLE_THRESHOLD_BYTES && down_bytes == 0 {
+            let mut found = false;
+            let mut evict_last_good = false;
+            let mut changed = None;
             if let Some(rt) = self.nodes.get_mut(node_id) {
+                found = true;
                 rt.failure_count = rt.failure_count.saturating_add(1);
                 if rt.is_local_only || matches!(rt.health, NodeHealthState::NeedsFix { .. }) {
                     return (true, None);
                 }
+                if matches!(
+                    rt.health,
+                    NodeHealthState::Cooldown { until_ms } if now_ms < until_ms
+                ) {
+                    return (true, None);
+                }
                 let prev = rt.health;
-                rt.health = NodeHealthState::Cooldown {
-                    until_ms: now_ms.saturating_add(COOLDOWN_SHORT_MS),
+                rt.consecutive_failures = rt.consecutive_failures.saturating_add(1);
+                let duration = if rt.escalated_once {
+                    COOLDOWN_LONG_MS
+                } else {
+                    rt.escalated_once = true;
+                    COOLDOWN_SHORT_MS
                 };
-                let changed = (rt.health != prev).then_some(rt.health);
+                rt.health = NodeHealthState::Cooldown {
+                    until_ms: now_ms.saturating_add(duration),
+                };
+                changed = (rt.health != prev).then_some(rt.health);
+                evict_last_good = true;
+            }
+            if found {
+                if evict_last_good {
+                    self.last_good.retain(|_, id| id != node_id);
+                }
                 return (true, changed);
             }
         }
