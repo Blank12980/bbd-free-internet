@@ -22,7 +22,7 @@ object ConfigParsers {
             return Result.failure(IllegalArgumentException("Empty import text"))
         }
         return if (text.startsWith("[Interface]", ignoreCase = true) ||
-            text.contains("PrivateKey", ignoreCase = true)
+            (!text.contains("://") && text.contains("PrivateKey", ignoreCase = true))
         ) {
             parseWireGuardConf(text, defaultPriority)
         } else {
@@ -198,7 +198,7 @@ object ConfigParsers {
         val id = "${scheme}_${UUID.randomUUID().toString().take(8)}"
         val pwRef = if (password != null) "${id}_pw" else null
         val secrets = if (password != null && pwRef != null) mapOf(pwRef to password) else emptyMap()
-        val allowPlaintext = queryParams["allow_plaintext"] == "true"
+        // Never enable plaintext auth automatically from an imported URI query parameter (BUG-068).
 
         val kind = when (scheme) {
             "socks5", "socks5h" -> NodeKind.Socks5(
@@ -209,7 +209,7 @@ object ConfigParsers {
                 udpAssociate = queryParams["udp"] != "false",
                 remoteDns = scheme == "socks5h" || queryParams["remote_dns"] != "false",
                 allowIpv6 = queryParams["ipv6"] == "true",
-                allowInsecurePlaintextAuth = allowPlaintext,
+                allowInsecurePlaintextAuth = false,
             )
             "http" -> NodeKind.HttpProxy(
                 host = host,
@@ -217,7 +217,7 @@ object ConfigParsers {
                 username = username,
                 passwordRef = pwRef,
                 allowIpv6 = queryParams["ipv6"] == "true",
-                allowInsecurePlaintextAuth = allowPlaintext,
+                allowInsecurePlaintextAuth = false,
             )
             "https" -> NodeKind.HttpsProxy(
                 host = host,
@@ -412,11 +412,23 @@ object ConfigParsers {
                 )
             }
             "wss" -> {
+                val reservedKeys = setOf("token", "sni", "desync", "ipv6")
+                val keptQuery = uri.rawQuery?.takeIf { it.isNotBlank() }?.split('&')
+                    ?.filter { part ->
+                        val k = part.substringBefore('=').let(::urlDecode).lowercase()
+                        k.isNotEmpty() && k !in reservedKeys
+                    }
+                    ?.takeIf { it.isNotEmpty() }
+                    ?.joinToString("&")
                 val cleanUrl = buildString {
                     append("wss://")
                     append(if (':' in host) "[$host]" else host)
                     if (uri.port > 0) append(":${uri.port}")
                     append(uri.rawPath?.takeIf { it.isNotBlank() } ?: "/")
+                    if (keptQuery != null) {
+                        append('?')
+                        append(keptQuery)
+                    }
                 }
                 val token = queryParams["token"]?.takeIf { it.isNotBlank() } ?: password
                 val tokRef = if (token != null) "${id}_tok" else null
@@ -515,8 +527,8 @@ object ConfigParsers {
     }
 
     fun requiresPlaintextAuthConsent(parsed: ParsedNodeImport): Boolean = when (val k = parsed.node.kind) {
-        is NodeKind.Socks5 -> k.passwordRef != null && !k.allowInsecurePlaintextAuth
-        is NodeKind.HttpProxy -> k.passwordRef != null && !k.allowInsecurePlaintextAuth
+        is NodeKind.Socks5 -> (k.username != null || k.passwordRef != null) && !k.allowInsecurePlaintextAuth
+        is NodeKind.HttpProxy -> (k.username != null || k.passwordRef != null) && !k.allowInsecurePlaintextAuth
         else -> false
     }
 

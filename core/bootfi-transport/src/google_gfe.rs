@@ -107,7 +107,8 @@ async fn query_doh_ips_for_host(
     let mut set = JoinSet::new();
     for (doh_sa, doh_host, doh_path) in doh_list {
         for qtype in [1u16, 28u16] {
-            let Ok(query) = build_dns_query(0x7c19, host, qtype) else {
+            let tx_id: u16 = rand::random();
+            let Ok(query) = build_dns_query(tx_id, host, qtype) else {
                 continue;
             };
             let sa = *doh_sa;

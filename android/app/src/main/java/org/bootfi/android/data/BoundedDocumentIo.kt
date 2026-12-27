@@ -124,6 +124,9 @@ object BoundedDocumentIo {
         if (utf8Bytes.size > maxBytes) {
             return Result.failure(IllegalArgumentException("document_too_large"))
         }
+        if (exceedsRawJsonDepth(rawJson, maxDepth)) {
+            return Result.failure(IllegalArgumentException("json_too_deep"))
+        }
         val parsed = runCatching { BootfiJson.parseToJsonElement(rawJson) }
             .getOrElse { return Result.failure(IllegalArgumentException("invalid_json")) }
         val obj = parsed as? JsonObject
@@ -132,6 +135,34 @@ object BoundedDocumentIo {
             return Result.failure(IllegalArgumentException("json_too_deep"))
         }
         return Result.success(obj)
+    }
+
+    /** Iterative bracket/brace depth check executed before allocating/recursing in the JSON parser. */
+    private fun exceedsRawJsonDepth(raw: String, maxDepth: Int): Boolean {
+        var depth = 0
+        var inString = false
+        var escaped = false
+        for (ch in raw) {
+            if (inString) {
+                if (escaped) {
+                    escaped = false
+                } else if (ch == '\\') {
+                    escaped = true
+                } else if (ch == '"') {
+                    inString = false
+                }
+                continue
+            }
+            when (ch) {
+                '"' -> inString = true
+                '{', '[' -> {
+                    depth++
+                    if (depth > maxDepth) return true
+                }
+                '}', ']' -> if (depth > 0) depth--
+            }
+        }
+        return false
     }
 
     private fun measureJsonDepth(el: JsonElement, limit: Int, current: Int = 1): Int {

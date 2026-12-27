@@ -49,14 +49,12 @@ import org.bootfi.android.ui.components.BootfiCard
 import org.bootfi.android.ui.components.BootfiGhostButton
 import org.bootfi.android.ui.components.BootfiTextField
 import org.bootfi.android.ui.components.BootfiTonalButton
-import org.bootfi.android.ui.components.DnsShieldCanvas
 import org.bootfi.android.ui.components.InlineStatusTag
 import org.bootfi.android.ui.components.QuietAlertStrip
 import org.bootfi.android.ui.components.QuietRow
 import org.bootfi.android.ui.components.QuietSegmentedRow
 import org.bootfi.android.ui.components.QuietSwitchRow
 import org.bootfi.android.ui.components.SemanticTone
-import org.bootfi.android.ui.components.ShieldBarrierCanvas
 import org.bootfi.android.ui.components.isRussianLocale
 import org.bootfi.android.ui.components.safeStartActivity
 import org.bootfi.android.ui.theme.BootfiMonoStyle
@@ -148,10 +146,10 @@ fun ProtectionScreen(
             .padding(horizontal = 16.dp, vertical = 14.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp),
     ) {
-        // Card 1: Kill Switch · 3D Dome
+        // Card 1: Kill Switch
         BootfiCard(
             kicker = stringResource(R.string.prot_kill_switch_title),
-            title = if (isRussian) "Kill Switch · 3D Купол" else "Kill Switch · 3D Dome",
+            title = "Kill Switch",
             trailing = {
                 val ksLabel = when {
                     state.service.isLockdownEnabled -> "Lockdown"
@@ -170,15 +168,6 @@ fun ProtectionScreen(
                 )
             },
         ) {
-            ShieldBarrierCanvas(
-                isStrict = state.profile.killSwitch == KillSwitchMode.STRICT,
-                isLockdown = state.service.isLockdownEnabled,
-                reducedMotion = state.dev.reducedMotion,
-                slowMotion = state.dev.slowMotion,
-                killSwitchMode = state.profile.killSwitch,
-                modifier = Modifier.fillMaxWidth().height(248.dp),
-            )
-
             QuietSegmentedRow(
                 items = listOf(
                     KillSwitchMode.STRICT to stringResource(R.string.ks_strict),
@@ -242,18 +231,6 @@ fun ProtectionScreen(
             kicker = stringResource(R.string.prot_dns_title),
             title = if (isRussian) "Защита DNS и резервы" else "DNS Protection & Backups",
         ) {
-            DnsShieldCanvas(
-                dnsModeLabel = when (state.profile.dns) {
-                    DnsConfig.SystemTunnel -> "System"
-                    is DnsConfig.DoH -> "DoH/443"
-                    is DnsConfig.DoT -> "DoT/853"
-                    is DnsConfig.PlainUdp -> "UDP/53"
-                },
-                fallbackLabel = if (allowPlainFallback) "Plain" else fallbackMode.name.lowercase(),
-                reducedMotion = state.dev.reducedMotion,
-                slowMotion = state.dev.slowMotion,
-                modifier = Modifier.fillMaxWidth().height(186.dp),
-            )
             QuietSegmentedRow(
                 items = listOf(
                     DnsTab.DOH to "DoH",

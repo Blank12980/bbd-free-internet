@@ -1,0 +1,67 @@
+{
+  "format": "bootfi.plugin/v1",
+  "abi_version": 1,
+  "id": "org.bootfi.example.smart-route",
+  "name": "Smart Route & Policy Example",
+  "version": "1.0.0",
+  "author": "BootFI",
+  "description": "Reference Strategy IR, Policy, DNS, AutoTune, Subscription, and Observer plugin",
+  "license": "Apache-2.0",
+  "capabilities": [
+    "strategy_provider",
+    "policy_hook",
+    "dns_hook",
+    "auto_tune_advisor",
+    "subscription_parser",
+    "event_observer",
+    "kv_state",
+    "log"
+  ],
+  "hooks": [
+    "strategy_provider",
+    "policy_hook",
+    "dns_hook",
+    "auto_tune_advisor",
+    "subscription_parser",
+    "event_observer"
+  ],
+  "config_schema": [
+    {
+      "key": "preferred_node_id",
+      "label": "Preferred node ID",
+      "description": "Node promoted when already allowed by BootFI policy",
+      "field_type": "string",
+      "required": false
+    },
+    {
+      "key": "strategy_ir_hex",
+      "label": "Strategy IR v1 bytecode",
+      "description": "Optional canonical v1:<hex> string returned by StrategyProvider",
+      "field_type": "string",
+      "required": false,
+      "default_value": "v1:1121100200"
+    },
+    {
+      "key": "fallback_desync_mode",
+      "label": "Fallback desync mode",
+      "description": "Named TcpDesyncMode returned when no IR is set",
+      "field_type": "enum",
+      "required": false,
+      "default_value": "early_two",
+      "enum_options": ["early_two", "early_four", "early_name", "raw_split"]
+    }
+  ],
+  "network_scope": {
+    "allowed_hosts": [],
+    "allowed_ports": [],
+    "allow_ipv6": false
+  },
+  "limits": {
+    "max_memory_bytes": 4194304,
+    "fuel_per_call": 2000000,
+    "call_timeout_ms": 5000,
+    "max_concurrent_sockets": 8
+  },
+  "min_core_version": "1.6.2",
+  "wasm_sha256_hex": ""
+}

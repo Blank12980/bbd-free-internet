@@ -7,7 +7,7 @@ import android.os.Build
 import android.service.quicksettings.Tile
 import android.service.quicksettings.TileService
 import org.bootfi.android.R
-import org.bootfi.android.data.ProfileRepository
+import org.bootfi.android.data.BootfiSharedStores
 import org.bootfi.android.model.ProfileLoadResult
 import org.bootfi.android.ui.MainActivity
 
@@ -62,7 +62,7 @@ class BootfiQuickTileService : TileService() {
 
     private fun handleTileClick() {
         val snap = BootfiVpnService.globalState.value
-        val repo = ProfileRepository(applicationContext)
+        val repo = BootfiSharedStores.profileRepository(applicationContext)
         val loadRes = repo.loadState()
         val consentOk = VpnService.prepare(applicationContext) == null
         val projection = BootfiSurfaceProjection.project(snap, loadRes, consentOk)

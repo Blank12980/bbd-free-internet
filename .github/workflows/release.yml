@@ -30,10 +30,17 @@ jobs:
       - name: Check repository hygiene
         run: python scripts/check-repo-hygiene.py
 
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Telemetry Worker v2 tests
+        run: node --test workers/telemetry-ingest/test/ingest.test.mjs
+
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
-          targets: aarch64-linux-android,x86_64-linux-android,armv7-linux-androideabi
+          targets: aarch64-linux-android,x86_64-linux-android,armv7-linux-androideabi,wasm32-unknown-unknown
 
       - uses: Swatinem/rust-cache@v2
 
@@ -41,8 +48,14 @@ jobs:
         run: |
           cargo fmt --all -- --check
           cargo clippy --workspace --all-targets -- -D warnings
+          RUSTFLAGS="-D warnings" cargo check --manifest-path examples/plugins/xor-obfs-plugin/Cargo.toml --target wasm32-unknown-unknown
+          RUSTFLAGS="-D warnings" cargo check --manifest-path examples/plugins/smart-route-plugin/Cargo.toml --target wasm32-unknown-unknown
           cargo test --workspace
           cargo run -p bootfi-bench
+
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check advisories licenses bans sources
 
       - uses: actions/setup-java@v4
         with:

@@ -33,6 +33,8 @@ pub enum DecisionReason {
     TlsCertError,
     BlackholeDetected,
     ResourceLimitExceeded,
+    PluginBlocked,
+    PluginRoutePreferred,
 }
 
 /// Root-cause failure classification for route health and cooldown accounting.

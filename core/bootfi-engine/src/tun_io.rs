@@ -311,3 +311,23 @@ pub mod unix_tun {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn channel_tun_pair_roundtrips_and_reports_closed_pipe() {
+        let (a, b) = create_channel_tun_pair(2); // clamped to 16
+        let h_a = TunHandle::Channel(a);
+        let h_b = TunHandle::Channel(b);
+        assert!(h_a.send_packet(vec![1, 2, 3]).await.is_ok());
+        assert_eq!(h_b.recv_packet().await, Some(vec![1, 2, 3]));
+        assert!(h_b.send_packet(vec![4, 5]).await.is_ok());
+        assert_eq!(h_a.recv_packet().await, Some(vec![4, 5]));
+        h_b.close();
+        assert_eq!(h_a.recv_packet().await, None);
+        let err = h_a.send_packet(vec![9]).await;
+        assert!(matches!(err, Err(e) if e.kind() == io::ErrorKind::BrokenPipe));
+    }
+}

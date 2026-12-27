@@ -67,14 +67,19 @@ dependencies = [
  "base64",
  "bootfi-engine",
  "bootfi-model",
+ "bootfi-plugin-api",
+ "bootfi-plugin-host",
+ "bootfi-plugin-sdk",
  "bootfi-policy",
  "bootfi-transport",
  "boringtun",
  "parking_lot",
  "serde",
  "serde_json",
+ "smart-route-plugin",
  "smoltcp",
  "tokio",
+ "xor-obfs-plugin",
 ]
 
 [[package]]
@@ -82,6 +87,8 @@ name = "bootfi-engine"
 version = "1.6.2"
 dependencies = [
  "bootfi-model",
+ "bootfi-plugin-api",
+ "bootfi-plugin-host",
  "bootfi-policy",
  "bootfi-transport",
  "bytes",
@@ -89,6 +96,7 @@ dependencies = [
  "libc",
  "parking_lot",
  "rand 0.8.8",
+ "serde_json",
  "smoltcp",
  "thiserror 2.0.21",
  "tokio",
@@ -101,14 +109,18 @@ version = "1.6.2"
 dependencies = [
  "bootfi-engine",
  "bootfi-model",
+ "bootfi-plugin-api",
+ "bootfi-plugin-host",
  "bootfi-policy",
  "bootfi-transport",
  "jni",
  "libc",
  "parking_lot",
+ "rand 0.8.8",
  "serde",
  "serde_json",
  "tokio",
+ "tracing",
  "zeroize",
 ]
 
@@ -117,6 +129,7 @@ name = "bootfi-model"
 version = "1.6.2"
 dependencies = [
  "base64",
+ "bootfi-plugin-api",
  "hex",
  "ipnet",
  "serde",
@@ -127,10 +140,53 @@ dependencies = [
 ]
 
 [[package]]
+name = "bootfi-plugin-api"
+version = "1.6.2"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "zeroize",
+]
+
+[[package]]
+name = "bootfi-plugin-host"
+version = "1.6.2"
+dependencies = [
+ "base64",
+ "bootfi-model",
+ "bootfi-plugin-api",
+ "hex",
+ "parking_lot",
+ "ring",
+ "rustls",
+ "rustls-pki-types",
+ "serde",
+ "serde_json",
+ "sha2",
+ "socket2 0.5.10",
+ "tokio",
+ "tracing",
+ "wasmi",
+ "webpki-roots 0.26.11",
+]
+
+[[package]]
+name = "bootfi-plugin-sdk"
+version = "1.6.2"
+dependencies = [
+ "bootfi-plugin-api",
+ "rand 0.8.8",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "bootfi-policy"
 version = "1.6.2"
 dependencies = [
  "bootfi-model",
+ "bootfi-plugin-api",
  "ipnet",
  "serde",
 ]
@@ -142,6 +198,8 @@ dependencies = [
  "base64",
  "blake2",
  "bootfi-model",
+ "bootfi-plugin-api",
+ "bootfi-plugin-host",
  "bootfi-policy",
  "boringtun",
  "bytes",
@@ -1184,6 +1242,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3244542535d5de959d90ec55d1b5ff0fd2bb7b1310223907d5f11932847f7b59"
 
 [[package]]
+name = "smart-route-plugin"
+version = "1.6.2"
+dependencies = [
+ "bootfi-plugin-sdk",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "smoltcp"
 version = "0.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1740,6 +1807,15 @@ dependencies = [
  "rand_core 0.6.4",
  "serde",
  "zeroize",
+]
+
+[[package]]
+name = "xor-obfs-plugin"
+version = "1.6.2"
+dependencies = [
+ "bootfi-plugin-sdk",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

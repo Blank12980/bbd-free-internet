@@ -63,10 +63,16 @@ pub async fn connect_webtunnel(
             "WebTunnel URL must not contain whitespace or control chars".to_string(),
         ));
     }
-    let wss_url = if let Some(rest) = trimmed.strip_prefix("https://") {
-        format!("wss://{rest}")
-    } else if trimmed.starts_with("wss://") {
-        trimmed.to_string()
+    let wss_url = if trimmed
+        .get(..8)
+        .is_some_and(|s| s.eq_ignore_ascii_case("https://"))
+    {
+        format!("wss://{}", &trimmed[8..])
+    } else if trimmed
+        .get(..6)
+        .is_some_and(|s| s.eq_ignore_ascii_case("wss://"))
+    {
+        format!("wss://{}", &trimmed[6..])
     } else {
         return Err(TransportError::InvalidConfig(
             "WebTunnel URL must start with https:// or wss://".to_string(),
@@ -141,5 +147,60 @@ mod tests {
             .windows(b"bridge.example.org".len())
             .position(|w| w == b"bridge.example.org");
         assert!(pos.is_some_and(|p| p > 1460));
+    }
+
+    #[tokio::test]
+    async fn webtunnel_validates_url_and_reports_refused_loopback() {
+        let tls = TlsClientProfile::default();
+        let compat = LocalCompatProfile::default();
+        let noop = crate::socket::NoopProtector;
+
+        for bad_url in [
+            "",
+            "http://example.com/p",
+            "https://bad url/p",
+            "https://a\nb/p",
+        ] {
+            let cfg = WebTunnelConfig {
+                url: bad_url.to_string(),
+                sni_override: None,
+                desync_mode: TcpDesyncMode::Auto,
+                sni_push_out: false,
+                fingerprint: TlsFingerprintPreset::Chrome,
+                allow_ipv6: false,
+            };
+            let res = connect_webtunnel(
+                &cfg,
+                "example.com",
+                443,
+                &tls,
+                &compat,
+                None,
+                None,
+                Duration::from_millis(200),
+                &noop,
+            )
+            .await;
+            assert!(matches!(res, Err(TransportError::InvalidConfig(_))));
+        }
+
+        // Unreachable loopback port exercises wss:// normalization & probe_webtunnel error propagation
+        let closed_port = match tokio::net::TcpListener::bind("127.0.0.1:0").await {
+            Ok(l) => l.local_addr().map(|a| a.port()).unwrap_or(1),
+            Err(e) => panic!("bind: {e}"),
+        };
+        let cfg = WebTunnelConfig {
+            url: format!("wss://127.0.0.1:{closed_port}/wt"),
+            sni_override: None,
+            desync_mode: TcpDesyncMode::Auto,
+            sni_push_out: true,
+            fingerprint: TlsFingerprintPreset::Firefox,
+            allow_ipv6: false,
+        };
+        assert!(
+            probe_webtunnel(&cfg, &tls, Duration::from_millis(250), &noop)
+                .await
+                .is_err()
+        );
     }
 }

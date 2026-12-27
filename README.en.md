@@ -77,6 +77,7 @@ python scripts\check-repo-hygiene.py
 - [docs/serverless-relay.md](docs/serverless-relay.md) — personal serverless WSS/XHTTP Relay setup (Cloudflare Workers & Google Cloud Run).
 - [docs/advanced-transports.md](docs/advanced-transports.md) — advanced transports reference (VLESS/REALITY, Hysteria2, WARP, TrustTunnel, AnyTLS, TURN, WebRTC SFU, WebTunnel, W.A.T.E.R. v1, UnifiedPush).
 - [docs/proxy-aggregator-workflow.md](docs/proxy-aggregator-workflow.md) — GitHub Actions Ed25519-signed subscription aggregator.
+- [docs/plugins.md](docs/plugins.md) — hybrid Rust/WASM plugin system (`.bfplug`, `bootfi-plugin-sdk`, 11 hooks, Ed25519 signing, and Android UI, RU).
 
 ## License
 

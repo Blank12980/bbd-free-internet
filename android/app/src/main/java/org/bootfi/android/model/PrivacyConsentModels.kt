@@ -22,6 +22,8 @@ data class PrivacyConsentState(
     val allowExternalCfProxyRelay: Boolean = false,
     val allowSmartDnsRelay: Boolean = false,
     val allowSignedWasmTransports: Boolean = false,
+    val allowRustPlugins: Boolean = false,
+    val allowUnsignedLocalPlugins: Boolean = false,
     val allowExternalProxyScrapers: Boolean = false,
     val allowDnsTunneling: Boolean = false,
     val allowUnifiedPushBootstrap: Boolean = false,
@@ -42,6 +44,8 @@ data class PrivacyConsentState(
             backgroundAutoTuneProbes ||
             allowExternalCfProxyRelay ||
             allowSignedWasmTransports ||
+            allowRustPlugins ||
+            allowUnsignedLocalPlugins ||
             allowExternalProxyScrapers ||
             allowDnsTunneling ||
             allowUnifiedPushBootstrap ||

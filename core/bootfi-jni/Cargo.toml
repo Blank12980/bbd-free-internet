@@ -16,13 +16,17 @@ workspace = true
 [dependencies]
 bootfi-engine = { path = "../bootfi-engine" }
 bootfi-model = { path = "../bootfi-model" }
+bootfi-plugin-api = { path = "../bootfi-plugin-api" }
+bootfi-plugin-host = { path = "../bootfi-plugin-host" }
 bootfi-policy = { path = "../bootfi-policy" }
 bootfi-transport = { path = "../bootfi-transport" }
 jni.workspace = true
 parking_lot.workspace = true
+rand.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
+tracing.workspace = true
 zeroize.workspace = true
 
 [target.'cfg(unix)'.dependencies]

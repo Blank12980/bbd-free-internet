@@ -117,7 +117,9 @@ impl<S> WebRtcSfuStream<S> {
             let mut buf = Vec::with_capacity(plain.len() + SFU_TAG_LEN);
             buf.extend_from_slice(plain);
             let nonce = sfu_nonce(1, self.tx_seq);
-            self.tx_seq = self.tx_seq.saturating_add(1);
+            self.tx_seq = self.tx_seq.checked_add(1).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::BrokenPipe, "SFU TX nonce sequence exhausted")
+            })?;
             key.seal_in_place_append_tag(nonce, Aad::empty(), &mut buf)
                 .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "SFU encrypt failed"))?;
             buf
@@ -134,7 +136,9 @@ impl<S> WebRtcSfuStream<S> {
         if let Some(ref key) = self.rx_key {
             let mut buf = wire.to_vec();
             let nonce = sfu_nonce(2, self.rx_seq);
-            self.rx_seq = self.rx_seq.saturating_add(1);
+            self.rx_seq = self.rx_seq.checked_add(1).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::BrokenPipe, "SFU RX nonce sequence exhausted")
+            })?;
             let plain = key
                 .open_in_place(nonce, Aad::empty(), &mut buf)
                 .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "SFU decrypt failed"))?;
@@ -446,5 +450,43 @@ mod tests {
         }
         assert_eq!(&out, b"sfu-data-ok");
         let _ = srv.await;
+    }
+
+    #[tokio::test]
+    async fn webrtc_sfu_stream_rejects_tampered_tag_and_probe_fails_fast_on_bad_url() {
+        let (c_io, mut s_io) = tokio::io::duplex(256);
+        let shared = [0x55u8; 32];
+        let salt = [9u8; 8];
+        let (tx_k, rx_k) = derive_sfu_keys(&shared, &salt);
+        let Ok(mut stream) = WebRtcSfuStream::encrypted(c_io, tx_k, rx_k) else {
+            panic!("init");
+        };
+        let srv = tokio::spawn(async move {
+            let pkt = vec![0xaa; 24];
+            let _ = s_io.write_all(&(pkt.len() as u16).to_be_bytes()).await;
+            let _ = s_io.write_all(&pkt).await;
+        });
+        let mut buf = [0u8; 16];
+        assert!(stream.read(&mut buf).await.is_err());
+        let _ = srv.await;
+
+        let cfg = bootfi_model::WebRtcSfuConfig {
+            signaling_url: "http://insecure.example/sfu".to_string(),
+            mode: bootfi_model::WebRtcSfuMode::LiveKitWs,
+            sni_override: None,
+            auth_token_ref: None,
+            peer_pubkey_hex: None,
+            frame_pacing_ms: 20,
+            allow_ipv6: false,
+        };
+        assert!(probe_webrtc_sfu(
+            &cfg,
+            None,
+            &TlsClientProfile::default(),
+            Duration::from_millis(200),
+            &crate::socket::NoopProtector,
+        )
+        .await
+        .is_err());
     }
 }

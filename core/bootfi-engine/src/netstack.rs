@@ -378,8 +378,12 @@ impl TcpUserspaceStack {
             {
                 // Retry EOF notification on subsequent pumps if the bounded upstream queue is temporarily full.
                 match entry.to_upstream.try_send(Vec::new()) {
-                    Ok(()) | Err(mpsc::error::TrySendError::Closed(_)) => {
+                    Ok(()) => {
                         entry.client_fin_sent = true;
+                    }
+                    Err(mpsc::error::TrySendError::Closed(_)) => {
+                        entry.client_fin_sent = true;
+                        sock.abort();
                     }
                     Err(mpsc::error::TrySendError::Full(_)) => {}
                 }
@@ -631,6 +635,71 @@ mod tests {
         // Feed no valid SYN -> socket remains in Listen and must be cleaned up.
         let _ = stack.process_packet(None, 10);
         assert!(!stack.verify_flow_accepted(&key));
+        assert_eq!(stack.active_flow_count(), 0);
+        assert_eq!(stack.allocated_queue_bytes(), 0);
+    }
+
+    #[test]
+    fn netstack_evicts_finished_aborts_by_node_and_handles_tun_dns_and_rx_backpressure() {
+        let mut stack = TcpUserspaceStack::new_with_tun_dns(
+            1420,
+            8,
+            TcpUserspaceStack::per_flow_alloc_bytes() * 4,
+            Ipv4Addr::new(10, 88, 0, 2),
+            0,
+        );
+        let src = SocketAddrV4::new(Ipv4Addr::new(10, 88, 0, 1), 43001);
+        let dst = SocketAddrV4::new(Ipv4Addr::new(93, 184, 216, 34), 443);
+        let key_a = FlowKey {
+            proto: TransportProto::Tcp,
+            src_ip: IpAddr::V4(*src.ip()),
+            src_port: src.port(),
+            dst_ip: IpAddr::V4(*dst.ip()),
+            dst_port: dst.port(),
+        };
+        let key_b = FlowKey {
+            src_port: 43002,
+            ..key_a.clone()
+        };
+        let Some((_to_up_a, from_up_a)) = stack.open_flow(key_a.clone(), "node-a".into()) else {
+            panic!("open flow a");
+        };
+        let Some((_to_up_b, _from_up_b)) = stack.open_flow(key_b.clone(), "node-b".into()) else {
+            panic!("open flow b");
+        };
+        assert!(stack.has_flow(&key_a));
+        assert_eq!(stack.active_flow_count(), 2);
+
+        // Drive flow A handshake + send downstream bytes + close downstream channel.
+        let syn = build_tcp_v4_pkt(src, dst, 2000, None, smoltcp::wire::TcpControl::Syn, &[]);
+        let replies = stack.process_packet(Some(syn), 10);
+        let Some(syn_ack) = replies.first() else {
+            panic!("expected SYN/ACK");
+        };
+        let sa_seq = u32::from_be_bytes([syn_ack[24], syn_ack[25], syn_ack[26], syn_ack[27]]);
+        let ack = build_tcp_v4_pkt(
+            src,
+            dst,
+            2001,
+            Some(sa_seq.wrapping_add(1)),
+            smoltcp::wire::TcpControl::None,
+            &[],
+        );
+        let _ = stack.process_packet(Some(ack), 15);
+        assert!(stack.verify_flow_accepted(&key_a));
+        assert!(from_up_a.try_send(b"hello-from-upstream".to_vec()).is_ok());
+        drop(from_up_a);
+        let out_pkts = stack.process_packet(None, 20);
+        assert!(!out_pkts.is_empty());
+
+        // Abort only node-b flows (in Listen -> dropped without RST); node-a stays alive.
+        let _rsts = stack.abort_flows_by_node(|_k, nid| nid == "node-b", 25);
+        assert!(!stack.has_flow(&key_b));
+        assert_eq!(stack.active_flow_count(), 1);
+
+        // Reclaim time-wait & abort all remaining cleanly.
+        stack.reclaim_time_wait_flows();
+        let _ = stack.abort_all(100_001);
         assert_eq!(stack.active_flow_count(), 0);
         assert_eq!(stack.allocated_queue_bytes(), 0);
     }

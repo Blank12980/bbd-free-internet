@@ -37,7 +37,7 @@ BootFI сопоставляет адреса IPv4 и IPv6 по результа�
 1. Откройте [GitHub Releases](https://github.com/Blank12980/bbd-free-internet/releases) и скачайте подписанный `bootfi-vX.Y.Z-universal-release.apk` вместе с `SHA256SUMS.txt`.
 2. Проверьте контрольную сумму:
    ```powershell
-   certutil -hashfile bootfi-v1.4.1-universal-release.apk SHA256
+   certutil -hashfile bootfi-v1.6.2-universal-release.apk SHA256
    ```
 3. Внутри уже установленного приложения проверка обновлений привязана к этому же репозиторию (`Система → Обновления (GitHub Releases)`): BootFI загружает релиз, сверяет SHA-256 с `SHA256SUMS.txt` и запускает системный установщик Android.
 
@@ -81,6 +81,7 @@ python scripts\check-repo-hygiene.py
 - [docs/serverless-relay.md](docs/serverless-relay.md) — настройка персонального WSS/XHTTP Relay (Cloudflare Workers и Google Cloud Run).
 - [docs/advanced-transports.md](docs/advanced-transports.md) — справочник расширенных транспортов (VLESS/REALITY, Hysteria2, WARP, TrustTunnel, AnyTLS, TURN, WebRTC SFU, WebTunnel, W.A.T.E.R. v1, UnifiedPush).
 - [docs/proxy-aggregator-workflow.md](docs/proxy-aggregator-workflow.md) — GitHub Actions агрегатор подписанных Ed25519 подписок.
+- [docs/plugins.md](docs/plugins.md) — система гибридных плагинов Rust/WASM (`.bfplug`, `bootfi-plugin-sdk`, 11 хуков, подписи Ed25519 и Android UI).
 - [CONTRIBUTING.md](CONTRIBUTING.md) и [SECURITY.md](SECURITY.md) — правила контрибуции и раскрытия уязвимостей.
 
 ## Лицензия

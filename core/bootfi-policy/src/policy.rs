@@ -308,3 +308,80 @@ pub fn evaluate_policy(
         private_dns_conflict,
     }
 }
+
+/// Applies an advisory `PolicyHook` plugin response strictly subordinate to BootFI's
+/// fail-closed policy invariants:
+/// - Never unblocks a `PolicyDecision::Block`.
+/// - Never introduces a node outside the already-approved `candidates` list.
+/// - Allows tightening (`Block`) and reordering (`PreferNode` within `candidates`).
+pub fn apply_plugin_policy_advisory(
+    decision: PolicyDecision,
+    advisory: &bootfi_plugin_api::PluginPolicyResponse,
+) -> (PolicyDecision, Option<String>) {
+    match decision {
+        PolicyDecision::Block { .. } => (decision, None),
+        PolicyDecision::AllowCandidates {
+            mut candidates,
+            mut quality,
+            mut primary_reason,
+            private_dns_conflict,
+        } => match advisory {
+            bootfi_plugin_api::PluginPolicyResponse::Pass => (
+                PolicyDecision::AllowCandidates {
+                    candidates,
+                    quality,
+                    primary_reason,
+                    private_dns_conflict,
+                },
+                None,
+            ),
+            bootfi_plugin_api::PluginPolicyResponse::Block { .. } => (
+                PolicyDecision::Block {
+                    reason: DecisionReason::PluginBlocked,
+                },
+                None,
+            ),
+            bootfi_plugin_api::PluginPolicyResponse::PreferNode { node_id, .. } => {
+                if let Some(pos) = candidates.iter().position(|c| c == node_id) {
+                    let chosen = candidates.remove(pos);
+                    candidates.insert(0, chosen);
+                    primary_reason = DecisionReason::PluginRoutePreferred;
+                }
+                (
+                    PolicyDecision::AllowCandidates {
+                        candidates,
+                        quality,
+                        primary_reason,
+                        private_dns_conflict,
+                    },
+                    None,
+                )
+            }
+            bootfi_plugin_api::PluginPolicyResponse::Classify {
+                quality_hint,
+                strategy_hint,
+                ..
+            } => {
+                if let Some(ref hint) = quality_hint {
+                    quality = match hint.trim().to_ascii_lowercase().as_str() {
+                        "voice" => QualityProfile::Voice,
+                        "video" => QualityProfile::Video,
+                        "files" => QualityProfile::Files,
+                        "saver" => QualityProfile::Saver,
+                        "default" => QualityProfile::Default,
+                        _ => quality,
+                    };
+                }
+                (
+                    PolicyDecision::AllowCandidates {
+                        candidates,
+                        quality,
+                        primary_reason,
+                        private_dns_conflict,
+                    },
+                    strategy_hint.clone(),
+                )
+            }
+        },
+    }
+}

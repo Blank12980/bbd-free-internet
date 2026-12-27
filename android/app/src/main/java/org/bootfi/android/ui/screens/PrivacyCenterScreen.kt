@@ -57,6 +57,8 @@ fun PrivacyCenterScreen(
     onSetBackgroundAutoTuneProbes: (Boolean) -> Unit,
     onSetAllowExternalCfProxyRelay: (Boolean) -> Unit,
     onSetAllowSignedWasmTransports: (Boolean) -> Unit = {},
+    onSetAllowRustPlugins: (Boolean) -> Unit = {},
+    onSetAllowUnsignedLocalPlugins: (Boolean) -> Unit = {},
     onSetAllowExternalProxyScrapers: (Boolean) -> Unit = {},
     onSetAllowDnsTunneling: (Boolean) -> Unit = {},
     onSetAllowUnifiedPushBootstrap: (Boolean) -> Unit = {},
@@ -88,6 +90,7 @@ fun PrivacyCenterScreen(
         consents.backgroundAutoTuneProbes,
         consents.allowExternalCfProxyRelay,
         consents.allowSignedWasmTransports,
+        consents.allowRustPlugins,
         consents.allowExternalProxyScrapers,
         consents.allowDnsTunneling,
         consents.allowUnifiedPushBootstrap,
@@ -161,7 +164,7 @@ fun PrivacyCenterScreen(
     }
 
     // Top summary strip with inline "Revoke all"
-    val canRevoke = enabledOptionalBgCount > 0 || consents.rememberNetworkStrategies
+    val canRevoke = enabledOptionalBgCount > 0 || consents.rememberNetworkStrategies || consents.allowUnsignedLocalPlugins
     QuietAlertStrip(
         title = stringResource(R.string.privacy_header_summary_fmt, enabledOptionalBgCount),
         body = stringResource(R.string.privacy_header_detail),
@@ -224,13 +227,13 @@ fun PrivacyCenterScreen(
         }
     }
 
-    // Card 2: Compact 9-Consents Card
+    // Card 2: Compact 10-Consents Card
     BootfiCard(
         kicker = "Opt-In",
-        title = if (isRussian) "Согласия (9 модулей)" else "Optional Consents (9)",
+        title = if (isRussian) "Согласия (10 модулей)" else "Optional Consents (10)",
         trailing = {
             InlineStatusTag(
-                text = "$enabledOptionalBgCount / 9",
+                text = "$enabledOptionalBgCount / 10",
                 tone = if (enabledOptionalBgCount == 0) SemanticTone.PROTECTED else SemanticTone.DIRECT,
                 mono = true,
             )
@@ -258,6 +261,20 @@ fun PrivacyCenterScreen(
             checked = consents.allowSignedWasmTransports,
             onCheckedChange = onSetAllowSignedWasmTransports,
         )
+        QuietSwitchRow(
+            title = stringResource(R.string.privacy_toggle_rust_plugins),
+            subtitle = stringResource(R.string.privacy_toggle_rust_plugins_sub),
+            checked = consents.allowRustPlugins,
+            onCheckedChange = onSetAllowRustPlugins,
+        )
+        if (consents.allowRustPlugins) {
+            QuietSwitchRow(
+                title = stringResource(R.string.privacy_toggle_unsigned_plugins),
+                subtitle = stringResource(R.string.privacy_toggle_unsigned_plugins_sub),
+                checked = consents.allowUnsignedLocalPlugins,
+                onCheckedChange = onSetAllowUnsignedLocalPlugins,
+            )
+        }
         QuietSwitchRow(
             title = stringResource(R.string.privacy_toggle_proxy_pools),
             subtitle = stringResource(R.string.privacy_toggle_proxy_pools_sub),
@@ -335,6 +352,7 @@ fun PrivacyCenterScreen(
                 OutboundEndpointCategory.ANONYMOUS_TELEMETRY -> consents.allowAnonymousTelemetry to consents.lastTelemetryUploadMs
                 OutboundEndpointCategory.CF_PROXY_RELAY -> consents.allowExternalCfProxyRelay to null
                 OutboundEndpointCategory.SIGNED_WASM_TRANSPORTS -> consents.allowSignedWasmTransports to null
+                OutboundEndpointCategory.RUST_PLUGINS -> consents.allowRustPlugins to null
                 OutboundEndpointCategory.EXTERNAL_PROXY_POOLS -> consents.allowExternalProxyScrapers to null
                 OutboundEndpointCategory.DNS_TUNNELING -> consents.allowDnsTunneling to null
                 OutboundEndpointCategory.UNIFIED_PUSH_BOOTSTRAP -> consents.allowUnifiedPushBootstrap to null

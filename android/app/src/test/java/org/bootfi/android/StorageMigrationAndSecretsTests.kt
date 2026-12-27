@@ -166,9 +166,9 @@ class StorageMigrationAndSecretsTests {
         val repo = ProfileRepository(storage, "org.bootfi.android")
         val initial = (repo.initialize() as ProfileLoadResult.Ready).activeProfile
 
-        // Fail commit on final container write -> previous container stays valid.
+        // Fail commit on final container write -> saveActive fails closed and previous container stays valid.
         storage.failOnWriteKeys += ProfileRepository.KEY_CONTAINER_V2
-        repo.saveActive(initial.copy(name = "BrokenWrite"))
+        assertTrue(runCatching { repo.saveActive(initial.copy(name = "BrokenWrite")) }.isFailure)
         storage.failOnWriteKeys.clear()
         val afterFailedWrite = repo.loadState() as ProfileLoadResult.Ready
         assertEquals(initial.name, afterFailedWrite.activeProfile.name)

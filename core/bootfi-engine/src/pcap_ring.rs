@@ -201,13 +201,8 @@ fn l3_l4_header_len(pkt: &[u8]) -> usize {
     };
     let l4_len = match proto {
         6 => {
-            // TCP
-            if pkt.len() >= l3_len + 20 {
-                let data_off = usize::from(pkt[l3_len + 12] >> 4) * 4;
-                data_off.clamp(20, 60)
-            } else {
-                20
-            }
+            // TCP: redact at most the fixed 20-byte header so a spoofed `data_off` cannot leak payload bytes.
+            20
         }
         17 => 8, // UDP
         _ => 0,
@@ -316,5 +311,32 @@ mod tests {
         let incl_len2 = u32::from_be_bytes(bytes2[32..36].try_into().unwrap());
         assert_eq!(incl_len2, 48);
         assert!(!bytes2.windows(6).any(|w| w == b"SECRET"));
+    }
+
+    #[test]
+    fn disabled_empty_clear_and_edge_header_lengths() {
+        let disabled = PcapRingBuffer::default();
+        assert!(!disabled.is_enabled());
+        disabled.record_l3_packet(&sample_ipv4_udp_packet(b"abc"));
+        assert_eq!(disabled.packet_count(), 0);
+
+        let ring = PcapRingBuffer::new(true, true, 4, 128);
+        assert!(ring.is_enabled());
+        ring.record_l3_packet(&sample_ipv4_udp_packet(b"abc"));
+        assert_eq!(ring.packet_count(), 1);
+        ring.clear();
+        assert_eq!(ring.packet_count(), 0);
+        // Header length edge cases: empty, invalid version, truncated IPv4 IHL, truncated IPv6 ext.
+        assert_eq!(l3_l4_header_len(&[]), 0);
+        assert_eq!(l3_l4_header_len(&[0x30; 5]), 5);
+        assert_eq!(l3_l4_header_len(&[0x40; 24]), 20);
+        let mut short_v6 = vec![0u8; 44];
+        short_v6[0] = 0x60;
+        short_v6[6] = 0; // Hop-by-Hop, but truncated < 48
+        assert_eq!(l3_l4_header_len(&short_v6), 40);
+        let mut short_frag6 = vec![0u8; 44];
+        short_frag6[0] = 0x60;
+        short_frag6[6] = 44; // Fragment header truncated
+        assert_eq!(l3_l4_header_len(&short_frag6), 40);
     }
 }

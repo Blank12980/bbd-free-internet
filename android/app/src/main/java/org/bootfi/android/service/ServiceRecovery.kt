@@ -333,7 +333,9 @@ internal class ServiceRecovery(
         val http = failed.httpStatus?.takeIf { it == 429 || it in 500..599 }
         val delays = if (http == null) listOf(5_000L, 20_000L, 60_000L) else listOf(60_000L, 180_000L)
         val scope = if (http != null) ProbeScope.from(failed) ?: task.scope else task.scope
-        if (paused.any { it.covers(scope) }) return
+        if (paused.any { it.covers(scope) } ||
+            exhaustedUntil.any { (k, until) -> k.covers(scope) && until > now }
+        ) return
         val delay = delays.getOrNull(task.attempt)
         val server = limits.deadline(failed.host, now)
         if (delay == null || (server != null && server - now > 30 * 60_000L)) {

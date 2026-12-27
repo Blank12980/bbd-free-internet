@@ -73,7 +73,7 @@ class TelemetryCollectorTests {
     @Test
     fun endpointValidatorAcceptsHttpsAndRejectsUnsafeUrls() {
         assertEquals(
-            "https://bootfi-telemetry-ingest.demo.workers.dev/v1/telemetry",
+            "https://bootfi-telemetry-ingest.demo.workers.dev/v2/telemetry",
             TelemetryEndpointValidator.normalize("https://bootfi-telemetry-ingest.demo.workers.dev"),
         )
         assertEquals(
@@ -138,7 +138,7 @@ class TelemetryCollectorTests {
             nowMs = 1_766_400_456_000L,
         )
         assertTrue(uploaded)
-        assertEquals("https://bootfi-telemetry-ingest.demo.workers.dev/v1/telemetry", capturedUrl)
+        assertEquals("https://bootfi-telemetry-ingest.demo.workers.dev/v2/telemetry", capturedUrl)
         assertEquals(0, collector.bufferedCount())
 
         val gunzipped = GZIPInputStream(ByteArrayInputStream(capturedBytes!!)).readBytes().toString(Charsets.UTF_8)
@@ -445,8 +445,32 @@ class TelemetryCollectorTests {
         assertNull(TelemetryEndpointValidator.normalize("https://collector.internal/v1/telemetry"))
         assertNull(TelemetryEndpointValidator.normalize("https://intranet/v1/telemetry"))
         assertEquals(
-            "https://collector.example.com/v1/telemetry",
+            "https://collector.example.com/v2/telemetry",
             TelemetryEndpointValidator.normalize("https://collector.example.com"),
         )
+    }
+
+    @Test
+    fun bug048_statsSnapshotProducesValidEscapedJson() {
+        val storage = InMemoryProfileStorage()
+        val collector = TelemetryCollector(
+            storage = storage,
+            appVersion = "1.6.2\"rc1",
+            defaultEndpointUrl = "https://collector.example.com",
+            buildChannel = "release",
+        )
+        val snap = collector.statsSnapshot(PrivacyConsentState(allowAnonymousTelemetry = true))
+        val obj = BootfiJson.parseToJsonElement(snap.previewJson) as kotlinx.serialization.json.JsonObject
+        assertEquals("1.6.2\"rc1", (obj["app_version"] as kotlinx.serialization.json.JsonPrimitive).content)
+    }
+
+    @Test
+    fun bug076_sanitizeErrorCodeUsesWordBoundaries() {
+        assertEquals("other_error", TelemetryCollector.sanitizeErrorCode("failed after 1403ms"))
+        assertEquals("other_error", TelemetryCollector.sanitizeErrorCode("payload 1500 bytes"))
+        assertEquals("other_error", TelemetryCollector.sanitizeErrorCode("code 24290"))
+        assertEquals("http_403", TelemetryCollector.sanitizeErrorCode("upstream HTTP 403 denied"))
+        assertEquals("http_5xx", TelemetryCollector.sanitizeErrorCode("gateway 502 bad"))
+        assertEquals("rate_limited", TelemetryCollector.sanitizeErrorCode("HTTP 429 retry"))
     }
 }

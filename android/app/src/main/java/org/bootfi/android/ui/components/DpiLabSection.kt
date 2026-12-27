@@ -39,6 +39,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import org.bootfi.android.R
 import org.bootfi.android.data.TelemetryManifestStatus
+import org.bootfi.android.model.StrategyControlMode
 import org.bootfi.android.model.TcpDesyncMode
 import org.bootfi.android.ui.MainUiState
 import org.bootfi.android.ui.theme.BootfiMonoStyle
@@ -141,6 +142,7 @@ fun DpiLabSection(
     },
     onOpenCfWorkerWizard: () -> Unit = {},
     onOpenTelegramCfWizard: () -> Unit = {},
+    onSwitchToManualMode: () -> Unit = {},
 ) {
     val colors = LocalBootfiColors.current
     val isRussian = isRussianLocale()
@@ -229,8 +231,17 @@ fun DpiLabSection(
 
     Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
         // Card 1: Interactive DPI Lab Simulator
+        if (state.strategyControlMode != StrategyControlMode.MANUAL) {
+            QuietAlertStrip(
+                title = stringResource(R.string.autotune_badge_manual),
+                body = stringResource(R.string.dpi_lab_manual_switch_hint),
+                tone = SemanticTone.WARNING,
+                actionLabel = stringResource(R.string.autotune_badge_manual),
+                onAction = onSwitchToManualMode,
+            )
+        }
         BootfiCard(
-            kicker = "bootfi-bench",
+            kicker = stringResource(R.string.dpi_lab_scorecard_sim_kicker),
             title = "DPI_LAB · ${if (isRussian) "Симулятор ТСПУ" else "DPI Simulator"}",
             trailing = {
                 TextButton(onClick = onOpenAutoTuneCenter, modifier = Modifier.heightIn(min = 40.dp)) {
@@ -371,7 +382,7 @@ fun DpiLabSection(
 
         // Card 2: 8-Strategy TransportScorecard Benchmark
         BootfiCard(
-            kicker = "TransportScorecard",
+            kicker = stringResource(R.string.dpi_lab_scorecard_sim_kicker),
             title = if (isRussian) "Бенчмарк 8 стратегий" else "8-Strategy Benchmark",
             trailing = {
                 BootfiTonalButton(
@@ -482,33 +493,10 @@ fun DpiLabSection(
                 showDivider = false,
             )
 
-            TelemetryPipeCanvas(
-                enabled = telEnabled,
-                isManifestMode = !useCustomEndpoint,
-                manifestStatusLabel = when (manifest.status) {
-                    TelemetryManifestStatus.UNCONFIGURED_TBD -> "TBD"
-                    TelemetryManifestStatus.LOADING -> "Loading…"
-                    TelemetryManifestStatus.LOADED -> "Loaded"
-                    TelemetryManifestStatus.CACHE_FALLBACK -> "Cache"
-                    TelemetryManifestStatus.FAILED -> "Error"
-                },
-                queuedEvents = state.telemetryBufferedCount,
-                sentBatches = state.telemetrySentBatches,
-                sending = state.telemetrySending,
-                reducedMotion = state.dev.reducedMotion,
-                slowMotion = state.dev.slowMotion,
-                modifier = Modifier.fillMaxWidth().height(196.dp),
-            )
-
             QuietSegmentedRow(
                 items = listOf(false to stringResource(R.string.v2_tel_mode_manifest), true to stringResource(R.string.v2_tel_mode_custom)),
                 selected = useCustomEndpoint,
-                onSelect = { custom ->
-                    useCustomEndpoint = custom
-                    if (!custom && state.privacyConsents.telemetryEndpointUrl.isNotBlank()) {
-                        onSetTelemetryCustomUrl("")
-                    }
-                },
+                onSelect = { custom -> useCustomEndpoint = custom },
             )
 
             if (!useCustomEndpoint) {

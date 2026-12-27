@@ -145,3 +145,97 @@ where
 pub fn has_android_conscrypt_store() -> bool {
     Path::new("/apex/com.android.conscrypt/cacerts").is_dir()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::net::{TcpListener, TcpStream};
+
+    #[tokio::test]
+    async fn tls_profile_variants_and_loopback_trust_verification() {
+        assert!(contains_pem_marker(b"hdr\n-----BEGIN CERTIFICATE-----\n"));
+        assert!(!contains_pem_marker(b"plain der bytes"));
+        let _ = has_android_conscrypt_store();
+
+        let Ok((cert_pem, server_config)) =
+            crate::hysteria2::tests::build_loopback_tls_fixture(false)
+        else {
+            panic!("build_loopback_tls_fixture failed");
+        };
+        let mut store = RootCertStore::empty();
+        load_pem_certs_into(&mut store, &cert_pem);
+        assert!(!store.is_empty());
+
+        for prof in [
+            TlsClientProfile {
+                classical_curves_only: true,
+                extra_roots_pem: vec![cert_pem.clone()],
+                alpn_http11: false,
+                alpn_h2: true,
+            },
+            TlsClientProfile {
+                classical_curves_only: false,
+                extra_roots_pem: Vec::new(),
+                alpn_http11: true,
+                alpn_h2: false,
+            },
+        ] {
+            assert!(build_tls_client_config(&prof).is_ok());
+        }
+
+        // Invalid SNI rejected cleanly
+        let (c, _s) = tokio::io::duplex(64);
+        assert!(matches!(
+            connect_tls_stream(
+                c,
+                "bad\nsni",
+                &TlsClientProfile::default(),
+                Duration::from_secs(1)
+            )
+            .await,
+            Err(TransportError::InvalidConfig(_))
+        ));
+
+        // Loopback TLS server: trusted succeeds, untrusted classifies as TransportError::TlsCert
+        let Ok(listener) = TcpListener::bind("127.0.0.1:0").await else {
+            panic!("bind");
+        };
+        let Ok(addr) = listener.local_addr() else {
+            panic!("addr");
+        };
+        let acceptor = tokio_rustls::TlsAcceptor::from(server_config);
+        let srv = tokio::spawn(async move {
+            for _ in 0..2 {
+                if let Ok((sock, _)) = listener.accept().await {
+                    let _ = acceptor.accept(sock).await;
+                }
+            }
+        });
+
+        let Ok(s1) = TcpStream::connect(addr).await else {
+            panic!("connect 1");
+        };
+        let trusted = TlsClientProfile {
+            extra_roots_pem: vec![cert_pem],
+            ..Default::default()
+        };
+        assert!(
+            connect_tls_stream(s1, "localhost", &trusted, Duration::from_secs(2))
+                .await
+                .is_ok()
+        );
+
+        let Ok(s2) = TcpStream::connect(addr).await else {
+            panic!("connect 2");
+        };
+        let err = connect_tls_stream(
+            s2,
+            "localhost",
+            &TlsClientProfile::default(),
+            Duration::from_secs(2),
+        )
+        .await;
+        assert!(matches!(err, Err(TransportError::TlsCert(_))));
+        let _ = tokio::time::timeout(Duration::from_secs(2), srv).await;
+    }
+}

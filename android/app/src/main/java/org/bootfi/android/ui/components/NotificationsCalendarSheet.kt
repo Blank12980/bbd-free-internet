@@ -83,6 +83,8 @@ fun NotificationsCalendarSheet(
     onOpenDpiLab: () -> Unit,
     onOpenUpdates: () -> Unit,
     onDismiss: () -> Unit,
+    onOpenHome: () -> Unit = {},
+    onOpenProtection: () -> Unit = {},
 ) {
     val colors = LocalBootfiColors.current
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -148,10 +150,10 @@ fun NotificationsCalendarSheet(
                             add(Triple("Update ${state.updateInfo.latestTag}", "Verified SHA-256 GitHub Release", SemanticTone.PROTECTED to onOpenUpdates))
                         }
                         if (state.service.networkState.captivePortal) {
-                            add(Triple(stringResource(R.string.captive_title), stringResource(R.string.captive_body), SemanticTone.WARNING to onOpenDpiLab))
+                            add(Triple(stringResource(R.string.captive_title), stringResource(R.string.captive_body), SemanticTone.WARNING to onOpenHome))
                         }
                         if (state.service.networkState.privateDnsMode == "strict") {
-                            add(Triple(stringResource(R.string.pdns_conflict_title, state.service.networkState.privateDnsServer.orEmpty()), stringResource(R.string.pdns_conflict_body), SemanticTone.WARNING to onOpenDpiLab))
+                            add(Triple(stringResource(R.string.pdns_conflict_title, state.service.networkState.privateDnsServer.orEmpty()), stringResource(R.string.pdns_conflict_body), SemanticTone.WARNING to onOpenProtection))
                         }
                     }
                     if (alerts.isEmpty()) {
@@ -227,14 +229,43 @@ fun NotificationsCalendarSheet(
 
                 NotifSheetTab.ERRORS -> {
                     Text(stringResource(R.string.v2_loader_preview_title), style = MaterialTheme.typography.labelMedium, color = colors.fgMuted)
-                    BootfiExpressiveLoader(
-                        mode = loaderMode,
-                        progressPct = if (loaderMode == LoaderVisualMode.VERIFYING) 84 else 62,
-                        label = loaderMode.name.lowercase().replaceFirstChar { it.uppercase() },
-                        reducedMotion = state.dev.reducedMotion,
-                        slowMotion = state.dev.slowMotion,
-                        modifier = Modifier.fillMaxWidth().height(150.dp),
-                    )
+                    val modeTone = when (loaderMode) {
+                        LoaderVisualMode.CONNECTING -> SemanticTone.DIRECT
+                        LoaderVisualMode.PROBING -> SemanticTone.PROTECTED
+                        LoaderVisualMode.VERIFYING -> SemanticTone.CYAN
+                        LoaderVisualMode.RECOVERING -> SemanticTone.WARNING
+                    }
+                    val modePct = if (loaderMode == LoaderVisualMode.VERIFYING) 84 else 62
+                    BootfiCompactCard(contentPadding = 12.dp) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                QuietSpinner(color = toneForeground(modeTone), reducedMotion = state.dev.reducedMotion)
+                                Text(
+                                    text = loaderMode.name.lowercase().replaceFirstChar { it.uppercase() },
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = colors.fg,
+                                )
+                            }
+                            Text(
+                                text = "$modePct%",
+                                style = BootfiMonoStyle.copy(fontWeight = FontWeight.Bold),
+                                color = toneForeground(modeTone),
+                            )
+                        }
+                        QuietProgressBar(
+                            progress = modePct / 100f,
+                            tone = modeTone,
+                            reducedMotion = state.dev.reducedMotion,
+                            slowMotion = state.dev.slowMotion,
+                        )
+                    }
                     FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         QuietChip("Connect", loaderMode == LoaderVisualMode.CONNECTING) { loaderMode = LoaderVisualMode.CONNECTING }
                         QuietChip("AutoTune", loaderMode == LoaderVisualMode.PROBING) { loaderMode = LoaderVisualMode.PROBING }

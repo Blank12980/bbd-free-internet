@@ -580,7 +580,7 @@ object DomainProfileDefaults {
                     val hasWs2 = nextRule.probes.any { it.host == "kws2.web.telegram.org" && it.checkWsUpgrade }
                     if (!hasWs2) {
                         val defaultTgProbes = canonicalBase.rules.first { it.id == "telegram" }.probes
-                        nextRule = nextRule.copy(telegramWsBridge = true, probes = defaultTgProbes)
+                        nextRule = nextRule.copy(probes = defaultTgProbes)
                     }
                 }
                 if (dp.id == PACK_BASE_ID && dp.builtin && nextRule.id == "discord") {

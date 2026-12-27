@@ -162,6 +162,12 @@ pub struct DiagnosticSnapshot {
     #[serde(default)]
     pub tunnel_established_flows: u64,
     #[serde(default)]
+    pub local_compat_up_bytes: u64,
+    #[serde(default)]
+    pub local_compat_down_bytes: u64,
+    #[serde(default)]
+    pub local_compat_established_flows: u64,
+    #[serde(default)]
     pub cancelled_flows: u64,
     #[serde(default)]
     pub queue_drop_full: u64,

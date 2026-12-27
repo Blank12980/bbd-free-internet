@@ -189,6 +189,18 @@ object ProfileSchemaCodec {
                 } else {
                     node
                 }
+                is NodeKind.Plugin -> {
+                    val remapped = if (k.secretRefs.isNotEmpty()) {
+                        nodesNeedingKeys += node.id
+                        k.secretRefs.mapValues { (slot, _) ->
+                            newUnboundRef(node.id, slot.take(8))
+                        }
+                    } else {
+                        k.secretRefs
+                    }
+                    // Always reset isEncryptedTunnel on import until plugin signature is verified locally (BUG-007).
+                    node.copy(kind = k.copy(secretRefs = remapped, isEncryptedTunnel = false))
+                }
                 is NodeKind.ProxyPool -> {
                     var next = k
                     var changed = false
@@ -211,8 +223,19 @@ object ProfileSchemaCodec {
                 NodeKind.Direct, is NodeKind.LocalCompat -> node
             }
         }
+        val nextPlugins = profile.plugins.map { att ->
+            if (att.secretRefs.isEmpty()) {
+                att
+            } else {
+                nodesNeedingKeys += "plugin:${att.pluginId}"
+                val remapped = att.secretRefs.mapValues { (slot, _) ->
+                    newUnboundRef(att.pluginId, slot.take(8))
+                }
+                att.copy(secretRefs = remapped)
+            }
+        }
         return IsolatedImportOutcome(
-            profile = profile.copy(nodes = nextNodes),
+            profile = profile.copy(nodes = nextNodes, plugins = nextPlugins),
             nodesRequiringKeys = nodesNeedingKeys.distinct(),
         )
     }

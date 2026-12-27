@@ -143,15 +143,10 @@ fun AutoTuneCenterSheet(
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
 
-            AutoTuneRadarCanvas(
-                services = auto.services,
+            AutoTuneWaveRow(
                 isRunning = isRunning,
-                waveLabel = auto.currentStage.ifBlank { selectedMode.name }.uppercase(),
                 activeWave = activeWave,
-                reducedMotion = state.dev.reducedMotion,
-                slowMotion = state.dev.slowMotion,
-                isOverlayCanvas = true,
-                modifier = Modifier.fillMaxWidth().height(196.dp),
+                isRussian = isRussian,
             )
 
             // 2 Stat Cards: Network type + rate limit / Next countdown or power-save

@@ -74,6 +74,7 @@ pub struct Socks5UdpSession {
     _control_stream: TcpStream,
     udp_socket: UdpSocket,
     relay_addr: SocketAddr,
+    rx_buf: tokio::sync::Mutex<Vec<u8>>,
 }
 
 impl Socks5UdpSession {
@@ -101,7 +102,7 @@ impl Socks5UdpSession {
     }
 
     pub async fn recv_from(&self, out: &mut [u8]) -> Result<(SocketAddr, usize), TransportError> {
-        let mut buf = vec![0u8; 65_535];
+        let mut buf = self.rx_buf.lock().await;
         let n = self.udp_socket.recv(&mut buf).await?;
         let (addr, offset) = decode_socks5_udp_packet(&buf[..n])?;
         let payload = &buf[offset..n];
@@ -184,6 +185,7 @@ pub async fn socks5_udp_associate(
         _control_stream: control_stream,
         udp_socket,
         relay_addr,
+        rx_buf: tokio::sync::Mutex::new(vec![0u8; 65_535]),
     })
 }
 
@@ -489,7 +491,12 @@ fn decode_socks5_udp_packet(pkt: &[u8]) -> Result<(SocketAddr, usize), Transport
                     "truncated domain UDP relay header".to_string(),
                 ));
             }
-            (IpAddr::V4(Ipv4Addr::UNSPECIFIED), 5 + dlen)
+            let domain = std::str::from_utf8(&pkt[5..5 + dlen]).map_err(|_| {
+                TransportError::Protocol("invalid UTF-8 domain in SOCKS5 UDP reply".to_string())
+            })?;
+            return Err(TransportError::Protocol(format!(
+                "SOCKS5 UDP reply used unrepresentable domain ATYP=0x03 ({domain})"
+            )));
         }
         _ => {
             return Err(TransportError::Protocol(
@@ -635,5 +642,101 @@ where
         _ => Err(TransportError::Protocol(format!(
             "HTTP CONNECT rejected: {status_line}"
         ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn proxy_target_http_connect_responses_and_socks5_address_encoding() {
+        let sa_v4: SocketAddr = "192.0.2.1:443"
+            .parse()
+            .unwrap_or_else(|e| panic!("sa: {e}"));
+        let sa_v6: SocketAddr = "[2001:db8::1]:8443"
+            .parse()
+            .unwrap_or_else(|e| panic!("sa: {e}"));
+        assert_eq!(
+            ProxyTarget::SocketAddr(sa_v4).host_port_string(),
+            "192.0.2.1:443"
+        );
+        assert_eq!(
+            ProxyTarget::Domain {
+                host: "example.org".to_string(),
+                port: 80
+            }
+            .host_port_string(),
+            "example.org:80"
+        );
+
+        let mut buf = Vec::new();
+        assert!(encode_socks5_addr(&mut buf, &ProxyTarget::SocketAddr(sa_v4)).is_ok());
+        assert_eq!(buf[0], 0x01);
+        buf.clear();
+        assert!(encode_socks5_addr(&mut buf, &ProxyTarget::SocketAddr(sa_v6)).is_ok());
+        assert_eq!(buf[0], 0x04);
+        buf.clear();
+        assert!(encode_socks5_addr(
+            &mut buf,
+            &ProxyTarget::Domain {
+                host: "example.org".to_string(),
+                port: 443
+            }
+        )
+        .is_ok());
+        assert_eq!(buf[0], 0x03);
+        assert!(encode_socks5_addr(
+            &mut buf,
+            &ProxyTarget::Domain {
+                host: "a".repeat(256),
+                port: 443
+            }
+        )
+        .is_err());
+
+        // HTTP CONNECT formatting & header injection rejection
+        assert!(format_http_connect_request(
+            &ProxyTarget::Domain {
+                host: "evil\r\nX-Bad: 1".to_string(),
+                port: 443
+            },
+            None
+        )
+        .is_err());
+        let ok_req = format_http_connect_request(
+            &ProxyTarget::SocketAddr(sa_v6),
+            Some(ProxyAuth {
+                username: "u",
+                password: "p",
+                allow_plaintext_auth: true,
+            }),
+        );
+        assert!(ok_req.is_ok_and(|s| s.contains("Proxy-Authorization: Basic dTpw\r\n")));
+
+        // HTTP CONNECT response statuses: 200, 407, 401, 502, EOF
+        for (raw, expect_ok, expect_auth) in [
+            (
+                &b"HTTP/1.1 200 Connection Established\r\n\r\n"[..],
+                true,
+                false,
+            ),
+            (b"HTTP/1.1 407 Proxy Auth Required\r\n\r\n", false, true),
+            (b"HTTP/1.1 401 Unauthorized\r\n\r\n", false, true),
+            (b"HTTP/1.1 502 Bad Gateway\r\n\r\n", false, false),
+            (b"", false, false),
+        ] {
+            let (mut c, mut s) = tokio::io::duplex(256);
+            let _ = s.write_all(raw).await;
+            drop(s);
+            let res = read_http_connect_response(&mut c, Duration::from_millis(500)).await;
+            if expect_ok {
+                assert!(res.is_ok());
+            } else if expect_auth {
+                assert!(matches!(res, Err(TransportError::Auth(_))));
+            } else {
+                assert!(res.is_err());
+            }
+        }
     }
 }

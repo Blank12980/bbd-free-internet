@@ -10,6 +10,7 @@ enum class OutboundEndpointCategory {
     DNS_RESOLVER,
     CF_PROXY_RELAY,
     SIGNED_WASM_TRANSPORTS,
+    RUST_PLUGINS,
     EXTERNAL_PROXY_POOLS,
     DNS_TUNNELING,
     UNIFIED_PUSH_BOOTSTRAP,
@@ -41,6 +42,7 @@ data class OutboundEndpointEntry(
         OutboundEndpointCategory.DNS_RESOLVER -> true
         OutboundEndpointCategory.CF_PROXY_RELAY -> consents.allowExternalCfProxyRelay
         OutboundEndpointCategory.SIGNED_WASM_TRANSPORTS -> consents.allowSignedWasmTransports
+        OutboundEndpointCategory.RUST_PLUGINS -> consents.allowRustPlugins
         OutboundEndpointCategory.EXTERNAL_PROXY_POOLS -> consents.allowExternalProxyScrapers
         OutboundEndpointCategory.DNS_TUNNELING -> consents.allowDnsTunneling
         OutboundEndpointCategory.UNIFIED_PUSH_BOOTSTRAP -> consents.allowUnifiedPushBootstrap
@@ -72,7 +74,7 @@ object OutboundEndpointRegistry {
         OutboundEndpointEntry(
             category = OutboundEndpointCategory.ACTIVE_DPI_PROBES,
             recipient = "User-configured probe targets (HTTPS/TLS test endpoints) over active network",
-            endpointSummary = "TCP/TLS/HTTP probes triggered during Auto-Tune",
+            endpointSummary = "TCP/TLS/HTTP probes triggered during Auto-Tune (includes 77.88.55.242:443 direct connectivity probe)",
             purpose = "Measure desync strategy success on the current network",
             dataDisclosed = "Probe SNI/HTTP requests to test domains and client IP",
             consentMode = OutboundConsentMode.OPT_IN_DEFAULT_OFF,
@@ -115,6 +117,15 @@ object OutboundEndpointRegistry {
             revocationEffect = "Immediately disables all WasmTransport nodes in runtime policy",
         ),
         OutboundEndpointEntry(
+            category = OutboundEndpointCategory.RUST_PLUGINS,
+            recipient = "User-installed Ed25519-signed (or dev-pinned) Rust/WASM plugins",
+            endpointSummary = "Sandboxed wasmi ABI v1 runtime with manifest capability & SSRF enforcement",
+            purpose = "Extend BootFI with custom transports, DPI obfuscators, policy/DNS hooks, Strategy IR providers, diagnostics, and subscription parsers",
+            dataDisclosed = "Only traffic/metadata explicitly permitted by each plugin's declared manifest capabilities and profile attachments",
+            consentMode = OutboundConsentMode.OPT_IN_DEFAULT_OFF,
+            revocationEffect = "Immediately disables all Plugin nodes, clears runtime plugin attachments, and reloads the active VPN engine",
+        ),
+        OutboundEndpointEntry(
             category = OutboundEndpointCategory.EXTERNAL_PROXY_POOLS,
             recipient = "User-configured HTTPS ProxyIP / EdgeTunnel / Subscription URI pool URLs",
             endpointSummary = "Bounded HTTPS GET (<= 256 KiB, <= 512 entries, private IPs rejected)",
@@ -153,7 +164,7 @@ object OutboundEndpointRegistry {
         OutboundEndpointEntry(
             category = OutboundEndpointCategory.ANONYMOUS_TELEMETRY,
             recipient = "Configured Cloudflare Worker ingest endpoint (-> R2 bucket)",
-            endpointSummary = "HTTPS POST /v1/telemetry (gzipped NDJSON/JSON batch, <= 64 KiB, unmetered only)",
+            endpointSummary = "HTTPS POST /v2/telemetry (gzipped NDJSON/JSON batch, <= 96 KiB, unmetered only)",
             purpose = "Collect anonymous DPI probe metrics to train lightweight strategy-selection models",
             dataDisclosed = "Service class, network type, IPv4/IPv6 family, timings, error/status codes, strategy outcomes, rotating 24h salt, and coarse edge ASN/country; zero domains, SNI, raw IPs, or device IDs",
             consentMode = OutboundConsentMode.OPT_IN_DEFAULT_OFF,

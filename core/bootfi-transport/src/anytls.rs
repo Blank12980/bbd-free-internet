@@ -93,6 +93,8 @@ fn parse_first_padding_len(scheme: Option<&str>) -> u16 {
                 let first = v.trim();
                 if let Some((lo, hi)) = first.split_once('-') {
                     if let (Ok(a), Ok(b)) = (lo.trim().parse::<u16>(), hi.trim().parse::<u16>()) {
+                        let a = a.min(1024);
+                        let b = b.min(1024);
                         if b >= a {
                             let span = u32::from(b - a) + 1;
                             return a + ((rand::thread_rng().next_u32() % span) as u16);
@@ -645,5 +647,46 @@ mod tests {
         }
         assert_eq!(&out, b"anytls-echo");
         let _ = srv.await;
+    }
+
+    #[test]
+    fn anytls_codecs_and_padding_scheme_edge_cases() {
+        let auth = encode_anytls_auth_header("pw", 10);
+        assert_eq!(auth.len(), 32 + 2 + 10);
+        assert_eq!(u16::from_be_bytes([auth[32], auth[33]]), 10);
+
+        let f = encode_frame(CMD_PSH, 42, b"abc");
+        assert_eq!(&f, &[CMD_PSH, 0, 0, 0, 42, 0, 3, b'a', b'b', b'c']);
+
+        let v4 = encode_socks_target(&ProxyTarget::SocketAddr(
+            "192.0.2.1:443"
+                .parse()
+                .unwrap_or_else(|e| panic!("sa: {e}")),
+        ));
+        assert_eq!(v4[0], 0x01);
+        assert_eq!(v4.len(), 7);
+        let v6 = encode_socks_target(&ProxyTarget::SocketAddr(
+            "[2001:db8::1]:443"
+                .parse()
+                .unwrap_or_else(|e| panic!("sa: {e}")),
+        ));
+        assert_eq!(v6[0], 0x04);
+        assert_eq!(v6.len(), 19);
+        let dom = encode_socks_target(&ProxyTarget::Domain {
+            host: "example.org".to_string(),
+            port: 8443,
+        });
+        assert_eq!(dom[0], 0x03);
+        assert_eq!(dom[1], 11);
+
+        assert_eq!(parse_first_padding_len(None), DEFAULT_PADDING_LEN as u16);
+        assert_eq!(parse_first_padding_len(Some("0=24")), 24);
+        assert_eq!(parse_first_padding_len(Some("0=5000")), 1024);
+        let ranged = parse_first_padding_len(Some("0=10-20"));
+        assert!((10..=20).contains(&ranged));
+        assert_eq!(
+            parse_first_padding_len(Some("1=5-10")),
+            DEFAULT_PADDING_LEN as u16
+        );
     }
 }

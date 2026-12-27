@@ -81,8 +81,7 @@ object ServiceAvailabilityCalculator {
         }
         val scoredHosts = if (telegramWsPassing) {
             hosts.filterNot {
-                val h = it.host.trim()
-                h.isNotEmpty() && h.all { ch -> ch.isDigit() || ch == '.' || ch == ':' } && !isPassStatus(it.status)
+                isRawIpLiteral(it.host) && !isPassStatus(it.status)
             }.ifEmpty { hosts }
         } else {
             hosts
@@ -174,5 +173,15 @@ object ServiceAvailabilityCalculator {
             hostChecks = scoredHosts,
             avgRttMs = if (rtts.isNotEmpty()) rtts.average().toInt() else badge.rttMs?.takeIf { it > 0 },
         )
+    }
+
+    internal fun isRawIpLiteral(raw: String): Boolean {
+        val trimmed = raw.trim().removePrefix("[").removeSuffix("]")
+        if (trimmed.isEmpty()) return false
+        if (':' in trimmed) {
+            return trimmed.all { ch -> ch.isDigit() || ch in 'a'..'f' || ch in 'A'..'F' || ch == ':' || ch == '.' }
+        }
+        val parts = trimmed.split('.')
+        return parts.size == 4 && parts.all { p -> p.toIntOrNull()?.let { it in 0..255 } == true }
     }
 }

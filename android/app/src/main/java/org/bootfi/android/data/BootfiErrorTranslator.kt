@@ -44,6 +44,10 @@ object BootfiErrorTranslator {
                     "No eligible targets for check (rate-limited or none configured)"
                 text == "policy_apply_failed" ->
                     "Could not apply settings; previous configuration kept"
+                text == "plugin_blocked" ->
+                    "Blocked by active Rust/WASM plugin policy hook"
+                text == "plugin_route_preferred" ->
+                    "Route preferred by active Rust/WASM plugin"
                 text == "diagnostics_busy" ->
                     "Another diagnostic check is already running"
                 text.startsWith("HTTP proxy auth error") || text.contains("407") ->
@@ -73,6 +77,8 @@ object BootfiErrorTranslator {
             text == "Native startup failed" -> "Сбой запуска нативного VPN-ядра"
             text == "Invalid probe response" -> "Некорректный ответ модуля проверки узла"
             text == "Profile validation failed" -> "Профиль не прошёл проверку"
+            text == "plugin_blocked" -> "Заблокировано активным Rust/WASM-плагином"
+            text == "plugin_route_preferred" -> "Маршрут выбран активным Rust/WASM-плагином"
             text == "Invalid profile" -> "Некорректная конфигурация профиля"
             text == "Invalid rule" -> "Некорректное правило маршрутизации"
             text == "Probe failed" -> "Сбой проверки узла"

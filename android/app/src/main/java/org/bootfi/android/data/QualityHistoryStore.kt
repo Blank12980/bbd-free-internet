@@ -56,9 +56,10 @@ class QualityHistoryStore(
             add(entry)
             addAll(existingPersisted)
         }.take(MAX_ENTRIES)
-        savePersistedLocked(combined)
-        sessionList.clear()
-        sessionList.addAll(combined)
+        if (savePersistedLocked(combined)) {
+            sessionList.clear()
+            sessionList.addAll(combined)
+        }
         return entry
     }
 
@@ -72,7 +73,9 @@ class QualityHistoryStore(
         }
         val cutoffMs = nowMs - retentionDurationMs(retention)
         val persisted = loadPersistedLocked(cutoffMs, nowMs)
-        return if (persisted.isNotEmpty()) persisted else sessionList.filter { it.timestampMs >= cutoffMs }
+        sessionList.clear()
+        sessionList.addAll(persisted)
+        return persisted
     }
 
     /**
@@ -89,9 +92,10 @@ class QualityHistoryStore(
         }
         val cutoffMs = nowMs - retentionDurationMs(retention)
         val pruned = loadPersistedLocked(cutoffMs, nowMs)
-        savePersistedLocked(pruned)
-        sessionList.clear()
-        sessionList.addAll(pruned)
+        if (savePersistedLocked(pruned)) {
+            sessionList.clear()
+            sessionList.addAll(pruned)
+        }
     }
 
     @Synchronized
@@ -113,13 +117,15 @@ class QualityHistoryStore(
             .take(MAX_ENTRIES)
     }
 
-    private fun savePersistedLocked(entries: List<QualityHistoryEntry>) {
+    private fun savePersistedLocked(entries: List<QualityHistoryEntry>): Boolean {
         val trimmed = entries.toMutableList()
         while (true) {
             val encoded = BootfiJson.encodeToString(QualityHistoryEnvelope(entries = trimmed))
             if (encoded.toByteArray(Charsets.UTF_8).size <= MAX_BYTES || trimmed.isEmpty()) {
-                storage.putString(KEY_QUALITY_HISTORY_V1, encoded)
-                break
+                return runCatching {
+                    storage.putString(KEY_QUALITY_HISTORY_V1, encoded)
+                    true
+                }.getOrDefault(false)
             }
             trimmed.removeAt(trimmed.lastIndex)
         }

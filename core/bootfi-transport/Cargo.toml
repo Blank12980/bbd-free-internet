@@ -16,6 +16,8 @@ workspace = true
 base64.workspace = true
 blake2.workspace = true
 bootfi-model = { path = "../bootfi-model" }
+bootfi-plugin-api = { path = "../bootfi-plugin-api" }
+bootfi-plugin-host = { path = "../bootfi-plugin-host" }
 bootfi-policy = { path = "../bootfi-policy" }
 boringtun.workspace = true
 bytes.workspace = true

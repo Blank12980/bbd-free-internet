@@ -265,10 +265,26 @@ pub fn is_dpi_http_redirect(response: &[u8], expected_host: Option<&str>) -> boo
         return false;
     };
     let loc = loc_line[9..].trim().to_ascii_lowercase();
-    if loc.is_empty() || loc.starts_with('/') {
+    if loc.is_empty() || (loc.starts_with('/') && !loc.starts_with("//")) {
         return false;
     }
-    // Check well-known ISP block-page URL markers.
+    let exp_norm = expected_host
+        .map(|e| e.trim().trim_end_matches('.').to_ascii_lowercase())
+        .filter(|e| !e.is_empty());
+    let (scheme_is_http, redir_host_opt) = if let Some(rest) = loc.strip_prefix("http://") {
+        (true, extract_redirect_authority_host(rest))
+    } else if let Some(rest) = loc.strip_prefix("https://") {
+        (false, extract_redirect_authority_host(rest))
+    } else if let Some(rest) = loc.strip_prefix("//") {
+        (false, extract_redirect_authority_host(rest))
+    } else {
+        (false, None)
+    };
+    let same_origin = match (redir_host_opt.as_deref(), exp_norm.as_deref()) {
+        (Some(rh), Some(exp)) => rh == exp || rh.ends_with(&format!(".{exp}")),
+        _ => false,
+    };
+    // Check well-known ISP block-page URL markers only on cross-origin redirects (or unknown host).
     const BLOCK_MARKERS: [&str; 6] = [
         "warning.rt.ru",
         "block.",
@@ -277,26 +293,32 @@ pub fn is_dpi_http_redirect(response: &[u8], expected_host: Option<&str>) -> boo
         "zapret",
         "eais",
     ];
-    if BLOCK_MARKERS.iter().any(|m| loc.contains(m)) {
+    if !same_origin && BLOCK_MARKERS.iter().any(|m| loc.contains(m)) {
         return true;
     }
     // If redirected to an unrelated plain HTTP host different from expected_host.
-    if let (Some(rest), Some(exp)) = (loc.strip_prefix("http://"), expected_host) {
-        let redir_host = rest
-            .split(['/', ':', '?'])
-            .next()
-            .unwrap_or("")
-            .trim_end_matches('.');
-        let exp_norm = exp.trim().trim_end_matches('.').to_ascii_lowercase();
-        if !redir_host.is_empty()
-            && !exp_norm.is_empty()
-            && redir_host != exp_norm
-            && !redir_host.ends_with(&format!(".{exp_norm}"))
+    if scheme_is_http {
+        if let (Some(redir_host), Some(exp_norm)) = (redir_host_opt.as_deref(), exp_norm.as_deref())
         {
-            return true;
+            if !redir_host.is_empty() && !same_origin {
+                let _ = exp_norm;
+                return true;
+            }
         }
     }
     false
+}
+
+fn extract_redirect_authority_host(after_scheme: &str) -> Option<String> {
+    let authority = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
+    let host_port = authority.rsplit_once('@').map_or(authority, |(_, hp)| hp);
+    let host = if let Some(rest) = host_port.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else {
+        host_port.split(':').next().unwrap_or("")
+    };
+    let cleaned = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    (!cleaned.is_empty()).then_some(cleaned)
 }
 
 fn normalize_host_key(host: &str) -> Option<String> {
@@ -326,7 +348,7 @@ fn build_nano_features(signal: InBandFailureSignal, ctx: InBandContext) -> NanoS
         ),
         fail_is_eof: matches!(signal, InBandFailureSignal::HandshakeEof),
         fail_is_stall_16k: matches!(signal, InBandFailureSignal::TcpStall16k),
-        fail_is_geo_403: matches!(signal, InBandFailureSignal::HttpDpiRedirect),
+        fail_is_geo_403: false,
         fail_is_429_5xx: false,
         dns_hijacked: false,
         bytes_recv: ctx.bytes_recv,
@@ -474,5 +496,63 @@ mod tests {
         );
         assert!(!connect_feat.syn_ok);
         assert!(connect_feat.fail_is_timeout);
+    }
+
+    #[test]
+    fn redirect_helpers_host_normalization_and_all_failure_signals() {
+        assert_eq!(
+            normalize_host_key("  EXAMPLE.COM. "),
+            Some("example.com".to_string())
+        );
+        assert_eq!(normalize_host_key("  . "), None);
+        assert_eq!(
+            extract_redirect_authority_host("User@Block.Example.NET:8443/warn?id=1"),
+            Some("block.example.net".to_string())
+        );
+        assert_eq!(
+            extract_redirect_authority_host("[2001:db8::1]:8080/blocked"),
+            Some("2001:db8::1".to_string())
+        );
+        assert_eq!(extract_redirect_authority_host("/relative"), None);
+        assert!(!is_dpi_http_redirect(b"not http", Some("example.com")));
+        assert!(!is_dpi_http_redirect(
+            b"HTTP/1.1 302 Found\r\nLocation: http://sub.example.com/ok\r\n\r\n",
+            Some("example.com")
+        ));
+
+        let signals = [
+            InBandFailureSignal::IncomingRst,
+            InBandFailureSignal::ConnectTimeout,
+            InBandFailureSignal::HandshakeTimeout,
+            InBandFailureSignal::HandshakeEof,
+            InBandFailureSignal::TcpStall16k,
+            InBandFailureSignal::TcpRetransmitBurst,
+            InBandFailureSignal::HttpDpiRedirect,
+        ];
+        for sig in signals {
+            let f = build_nano_features(sig, InBandContext::default());
+            assert!(f.diff_neutral_ok_target_fail);
+        }
+
+        let orch = InBandOrchestrator::new();
+        assert!(orch
+            .record_failure(
+                "",
+                InBandFailureSignal::IncomingRst,
+                InBandContext::default(),
+                1
+            )
+            .is_none());
+        let _ = orch.record_failure(
+            "stall.example",
+            InBandFailureSignal::TcpStall16k,
+            InBandContext {
+                is_cellular: true,
+                bytes_recv: 16_384,
+                ..Default::default()
+            },
+            100,
+        );
+        assert_eq!(orch.tracked_host_count(), 1);
     }
 }

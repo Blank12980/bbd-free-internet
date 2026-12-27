@@ -1,0 +1,534 @@
+use super::sample_wg_node;
+use bootfi_model::*;
+use std::collections::{BTreeMap, BTreeSet};
+
+#[test]
+fn secret_value_redacts_debug_and_bundle_hides_contents() {
+    let secret = SecretValue::new("super-secret-private-key");
+    let dbg = format!("{secret:?}");
+    assert!(!dbg.contains("super-secret-private-key"));
+    assert!(dbg.contains("REDACTED"));
+
+    let mut bundle = SecretBundle::default();
+    bundle.insert("wg_priv", "super-secret-private-key");
+    let bundle_dbg = format!("{bundle:?}");
+    assert!(!bundle_dbg.contains("super-secret-private-key"));
+    assert!(bundle_dbg.contains("count: 1"));
+}
+
+#[test]
+fn validate_rejects_own_package_in_allow_list_and_strips_cleanly() {
+    let mut profile = ProfileConfig::default();
+    let mut pkgs = BTreeSet::new();
+    pkgs.insert("org.bootfi.android".to_string());
+    pkgs.insert("com.example.browser".to_string());
+    profile.scope = ScopeConfig::AllowList { packages: pkgs };
+
+    let report = validate_profile(&profile, "org.bootfi.android");
+    assert!(!report.valid);
+    assert!(report
+        .errors
+        .iter()
+        .any(|e| e.code == ValidationCode::OwnPackageInAllowList));
+
+    let sanitized = strip_own_package_from_allow_list(&profile, "org.bootfi.android");
+    let report2 = validate_profile(&sanitized, "org.bootfi.android");
+    assert!(report2.valid, "errors: {:?}", report2.errors);
+}
+
+#[test]
+fn validate_rejects_empty_allow_list_and_strict_without_external_node() {
+    let profile = ProfileConfig {
+        scope: ScopeConfig::AllowList {
+            packages: BTreeSet::new(),
+        },
+        kill_switch: KillSwitchMode::Strict,
+        ..Default::default()
+    };
+
+    let report = validate_profile(&profile, "org.bootfi.android");
+    assert!(!report.valid);
+    assert!(report
+        .errors
+        .iter()
+        .any(|e| e.code == ValidationCode::EmptyAllowList));
+    assert!(report
+        .errors
+        .iter()
+        .any(|e| e.code == ValidationCode::NoTunnelForStrictRule));
+}
+
+#[test]
+fn validate_enforces_rfc1929_plaintext_password_rule_on_socks5() {
+    let mut profile = ProfileConfig::default();
+    profile.nodes.push(NodeConfig {
+        id: "s5".to_string(),
+        name: "Socks5".to_string(),
+        enabled: true,
+        priority: 20,
+        kind: NodeKind::Socks5(Socks5Config {
+            host: "198.51.100.10".to_string(),
+            port: 1080,
+            username: Some("alice".to_string()),
+            password_ref: Some("s5_pw".to_string()),
+            udp_associate: true,
+            remote_dns: true,
+            allow_ipv6: false,
+            allow_insecure_plaintext_auth: false,
+        }),
+    });
+
+    let report = validate_profile(&profile, "org.bootfi.android");
+    assert!(!report.valid);
+    assert!(report
+        .errors
+        .iter()
+        .any(|e| e.code == ValidationCode::InsecurePlaintextAuth));
+
+    if let NodeKind::Socks5(ref mut s5) = profile.nodes[1].kind {
+        s5.allow_insecure_plaintext_auth = true;
+    }
+    assert!(validate_profile(&profile, "org.bootfi.android").valid);
+}
+
+#[test]
+fn validate_enforces_mtu_alignment_and_wg_key() {
+    let mut profile = ProfileConfig {
+        mtu: MtuConfig {
+            tun_mtu: 1400,
+            wireguard_mtu: 1450,
+        },
+        ..Default::default()
+    };
+    let mut wg = sample_wg_node("wg1");
+    if let NodeKind::WireGuard(ref mut inner) = wg.kind {
+        inner.peer_public_key_b64 = "not-base64!".to_string();
+        inner.mtu = 1450;
+    }
+    profile.nodes.push(wg);
+
+    let report = validate_profile(&profile, "org.bootfi.android");
+    assert!(!report.valid);
+    assert!(report
+        .errors
+        .iter()
+        .any(|e| e.code == ValidationCode::InvalidMtu));
+    assert!(report
+        .errors
+        .iter()
+        .any(|e| e.code == ValidationCode::InvalidKeyFormat));
+}
+
+#[test]
+fn network_identity_hashes_without_exposing_raw_parts() {
+    let id = NetworkIdentity::from_transient_parts(
+        NetworkTransportKind::Wifi,
+        "net-42",
+        "HomeSecretSSID",
+    );
+    assert_eq!(id.0.len(), 16);
+    assert!(!id.0.contains("HomeSecretSSID"));
+}
+
+#[test]
+fn validate_amneziawg_obfuscation_constraints() {
+    // Valid AmneziaWG profile passes validation.
+    let valid_awg = AmneziaWgConfig {
+        jc: 4,
+        jmin: 40,
+        jmax: 70,
+        s1: 30,
+        s2: 45,
+        s3: 0,
+        s4: 0,
+        h1: 101_010,
+        h1_max: None,
+        h2: 202_020,
+        h2_max: None,
+        h3: 303_030,
+        h3_max: None,
+        h4: 404_040,
+        h4_max: None,
+        i1: None,
+        i2: None,
+        i3: None,
+        i4: None,
+        i5: None,
+    };
+    let mut profile = ProfileConfig::default();
+    let mut wg = sample_wg_node("awg1");
+    if let NodeKind::WireGuard(ref mut inner) = wg.kind {
+        inner.obfuscation = Some(valid_awg.clone());
+    }
+    profile.nodes.push(wg);
+    assert!(validate_profile(&profile, "org.bootfi.android").valid);
+
+    let assert_invalid = |bad: AmneziaWgConfig| {
+        let mut p = ProfileConfig::default();
+        let mut node = sample_wg_node("awg_bad");
+        if let NodeKind::WireGuard(ref mut inner) = node.kind {
+            inner.obfuscation = Some(bad);
+        }
+        p.nodes.push(node);
+        let rep = validate_profile(&p, "org.bootfi.android");
+        assert!(!rep.valid, "expected invalid report");
+        assert!(rep
+            .errors
+            .iter()
+            .any(|e| e.code == ValidationCode::InvalidObfuscation));
+    };
+
+    assert_invalid(AmneziaWgConfig {
+        jc: 129,
+        ..valid_awg.clone()
+    });
+    assert_invalid(AmneziaWgConfig {
+        jmin: 80,
+        jmax: 40,
+        ..valid_awg.clone()
+    });
+    assert_invalid(AmneziaWgConfig {
+        jmax: 1281,
+        ..valid_awg.clone()
+    });
+    assert_invalid(AmneziaWgConfig {
+        jc: 2,
+        jmin: 0,
+        jmax: 0,
+        ..valid_awg.clone()
+    });
+    assert_invalid(AmneziaWgConfig {
+        s1: 1133,
+        ..valid_awg.clone()
+    });
+    assert_invalid(AmneziaWgConfig {
+        s2: 1189,
+        ..valid_awg.clone()
+    });
+    assert_invalid(AmneziaWgConfig {
+        s1: 20,
+        s2: 76,
+        ..valid_awg.clone()
+    });
+    assert_invalid(AmneziaWgConfig {
+        h1: 0,
+        ..valid_awg.clone()
+    });
+    assert_invalid(AmneziaWgConfig {
+        h4: valid_awg.h2,
+        ..valid_awg
+    });
+}
+
+#[test]
+fn validate_local_compat_mss_sni_map_and_telegram_dc_ips() -> Result<(), serde_json::Error> {
+    let mut profile = ProfileConfig {
+        nodes: vec![
+            NodeConfig {
+                id: "lc".to_string(),
+                name: "Local Compat".to_string(),
+                enabled: true,
+                priority: 10,
+                kind: NodeKind::LocalCompat(LocalCompatProfile {
+                    desync_mode: TcpDesyncMode::RawMultiSplit,
+                    tcp_mss: Some(88),
+                    sni_strategy_map: BTreeMap::from([
+                        ("youtube".to_string(), TcpDesyncMode::MssSplit),
+                        ("discord.com".to_string(), TcpDesyncMode::RawSplit),
+                    ]),
+                    telegram_dc_ips: BTreeMap::from([(2u8, "149.154.167.220".to_string())]),
+                    ..Default::default()
+                }),
+            },
+            NodeConfig::direct_default(),
+        ],
+        ..Default::default()
+    };
+    assert!(validate_profile(&profile, "org.bootfi.android").valid);
+
+    let json = serde_json::to_string(&profile)?;
+    let parsed: ProfileConfig = serde_json::from_str(&json)?;
+    assert_eq!(parsed, profile);
+
+    for extra_mode in [
+        TcpDesyncMode::Split1OobSni,
+        TcpDesyncMode::OobPos1,
+        TcpDesyncMode::FakeTtlTlsRec,
+        TcpDesyncMode::FakeTtlOob,
+        TcpDesyncMode::Split1DisorderSni,
+        TcpDesyncMode::Disorder1TlsRecSni,
+        TcpDesyncMode::HostFakeSplit,
+        TcpDesyncMode::FakeTtl3TlsRecOob,
+        TcpDesyncMode::MultiDisorderSni,
+        TcpDesyncMode::WinClampMssDisorder,
+        TcpDesyncMode::EarlyTwo,
+        TcpDesyncMode::EarlyFour,
+        TcpDesyncMode::EarlyName,
+        TcpDesyncMode::EarlyTwoPaced,
+        TcpDesyncMode::EarlyFourPaced,
+        TcpDesyncMode::EarlyNamePaced,
+        TcpDesyncMode::EarlyTwoHold,
+        TcpDesyncMode::EarlyNameHold,
+        TcpDesyncMode::TlsRecMicro16,
+        TcpDesyncMode::TlsRecMicroSniOob,
+        TcpDesyncMode::DisorderSniHold,
+        TcpDesyncMode::FakeTtlEarlyName,
+    ] {
+        let m_json = serde_json::to_string(&extra_mode)?;
+        let m_parsed: TcpDesyncMode = serde_json::from_str(&m_json)?;
+        assert_eq!(m_parsed, extra_mode);
+    }
+
+    let lock_state = LockLayerState {
+        whitelist_blocked: true,
+        whitelist_bypass: Some("cf_clean_edge:172.67.0.1:2053".to_string()),
+        tspu_blocked: true,
+        tspu_kind: Some("tls_sni".to_string()),
+        tspu_bypass: Some("early_name_hold".to_string()),
+        target_site_blocked: true,
+        target_site_kind: Some("geo_block".to_string()),
+        target_site_bypass: Some("wss_relay:relay-1".to_string()),
+        unlocked: true,
+    };
+    assert!(lock_state.all_three_layers());
+    assert!(lock_state.is_multi_layer());
+    assert_eq!(
+        lock_state.active_layers(),
+        vec![LockLayer::Whitelist, LockLayer::Tspu, LockLayer::TargetSite]
+    );
+    let ls_json = serde_json::to_string(&lock_state)?;
+    let ls_parsed: LockLayerState = serde_json::from_str(&ls_json)?;
+    assert_eq!(ls_parsed, lock_state);
+
+    let legacy_resolved =
+        r#"{"method":"user_proxy","root_cause":"both_path_and_service","proxy_node_id":"p1"}"#;
+    let parsed_legacy: ResolvedDomainStrategy = serde_json::from_str(legacy_resolved)?;
+    assert!(parsed_legacy.active_layers.is_empty());
+    assert_eq!(parsed_legacy.outer_desync_mode, None);
+    assert_eq!(parsed_legacy.edge_ip_override, None);
+    assert_eq!(parsed_legacy.edge_port_override, None);
+
+    if let NodeKind::LocalCompat(ref mut lc) = profile.nodes[0].kind {
+        lc.tcp_mss = Some(40);
+    }
+    let bad_mss = validate_profile(&profile, "org.bootfi.android");
+    assert!(!bad_mss.valid);
+    assert!(bad_mss
+        .errors
+        .iter()
+        .any(|e| e.code == ValidationCode::InvalidMtu));
+
+    if let NodeKind::LocalCompat(ref mut lc) = profile.nodes[0].kind {
+        lc.tcp_mss = Some(120);
+        lc.telegram_dc_ips.insert(6, "149.154.167.220".to_string());
+    }
+    let bad_dc = validate_profile(&profile, "org.bootfi.android");
+    assert!(!bad_dc.valid);
+    assert!(bad_dc
+        .errors
+        .iter()
+        .any(|e| e.code == ValidationCode::InvalidAddress));
+
+    if let NodeKind::LocalCompat(ref mut lc) = profile.nodes[0].kind {
+        lc.telegram_dc_ips.clear();
+        lc.telegram_dc_ips.insert(2, "not-an-ip".to_string());
+    }
+    assert!(!validate_profile(&profile, "org.bootfi.android").valid);
+
+    let mut relay_prof = ProfileConfig {
+        nodes: vec![
+            NodeConfig {
+                id: "lc_relay".to_string(),
+                name: "Local Relay".to_string(),
+                enabled: true,
+                priority: 10,
+                kind: NodeKind::LocalCompat(LocalCompatProfile {
+                    telegram_ws_relay_url: Some(
+                        "https://tg-relay.example.workers.dev/apiws".to_string(),
+                    ),
+                    ..Default::default()
+                }),
+            },
+            NodeConfig::direct_default(),
+        ],
+        ..Default::default()
+    };
+    assert!(validate_profile(&relay_prof, "org.bootfi.android").valid);
+    let rjson = serde_json::to_string(&relay_prof)?;
+    let rparsed: ProfileConfig = serde_json::from_str(&rjson)?;
+    assert_eq!(rparsed, relay_prof);
+
+    if let NodeKind::LocalCompat(ref mut lc) = relay_prof.nodes[0].kind {
+        lc.telegram_ws_relay_url = Some("ftp://bad host:99999".to_string());
+    }
+    assert!(!validate_profile(&relay_prof, "org.bootfi.android").valid);
+    Ok(())
+}
+
+#[test]
+fn validate_rejects_unsupported_schema_version() {
+    let v1 = ProfileConfig::default();
+    assert!(validate_profile(&v1, "org.bootfi.android").valid);
+
+    for bad_ver in [0u32, 99u32] {
+        let prof = ProfileConfig {
+            schema_version: bad_ver,
+            ..Default::default()
+        };
+        let rep = validate_profile(&prof, "org.bootfi.android");
+        assert!(!rep.valid, "schema_version={bad_ver} must fail");
+        assert!(rep
+            .errors
+            .iter()
+            .any(|e| e.code == ValidationCode::UnsupportedSchemaVersion));
+    }
+}
+
+#[test]
+fn smart_dns_catalog_contains_all_18_providers_and_roundtrips() -> Result<(), serde_json::Error> {
+    let catalog = default_smart_dns_catalog();
+    assert_eq!(catalog.len(), 18);
+    let hosts: BTreeSet<&str> = catalog.iter().map(|p| p.host.as_str()).collect();
+    for expected in [
+        "dns.dns-ai.ru",
+        "dns.dagami.ru",
+        "dns.magicdns.ru",
+        "dns.zapret.moe",
+        "dns.bezmezhau.com",
+        "eu.geohide.ru",
+        "dns.geohide.ru",
+        "dns.malw.link",
+        "5u35p8m9i7.cloudflare-gateway.com",
+        "dns.astracat.ru",
+        "dot.dns.astracat.ru",
+        "dns.astracat.network",
+        "dns.mafioznik.xyz",
+        "dns2.mafioznik.xyz",
+        "d.webshiftvpn.ru",
+        "dns.wlrus.cfd",
+        "free.shecan.ir",
+        "pro.shecan.ir",
+    ] {
+        assert!(
+            hosts.contains(expected),
+            "missing Smart DNS host {expected}"
+        );
+    }
+    let dot_entry = catalog.iter().find(|p| p.host == "dot.dns.astracat.ru");
+    assert!(dot_entry.is_some_and(|p| p.protocol == SmartDnsProtocol::Dot && p.port == 853));
+
+    let prof = ProfileConfig {
+        rule_precedence: RulePrecedenceMode::DomainProfilesFirst,
+        smart_dns_catalog: catalog,
+        domain_profiles: vec![DomainProfileConfig {
+            id: "pack_ai".to_string(),
+            name: "AI Services".to_string(),
+            description: "AI".to_string(),
+            enabled: true,
+            builtin: true,
+            strategy_chain: vec![DomainStrategyMethod::Direct, DomainStrategyMethod::SmartDns],
+            rules: vec![DomainServiceRule {
+                id: "chatgpt".to_string(),
+                label: "ChatGPT".to_string(),
+                enabled: true,
+                domains: vec!["chatgpt.com".to_string(), "openai.com".to_string()],
+                cidrs: Vec::new(),
+                action: DomainRouteAction::Auto,
+                dns_policy: DomainDnsPolicy::Auto,
+                block_quic_443: false,
+                udp_voice_compat: false,
+                telegram_ws_bridge: false,
+                probes: vec![DomainProbeSpec {
+                    host: "api.openai.com".to_string(),
+                    port: 443,
+                    http_path: "/v1/models".to_string(),
+                    ok_http_statuses: vec![401],
+                    geo_block_markers: vec!["unsupported_country".to_string()],
+                    check_geo_block: true,
+                    check_body_20kb: false,
+                    check_quic: false,
+                    check_ws_upgrade: false,
+                    is_tls: true,
+                }],
+                resolved_binding: None,
+                resolved_by_host: Default::default(),
+            }],
+        }],
+        ..Default::default()
+    };
+
+    assert!(validate_profile(&prof, "org.bootfi.android").valid);
+    let json = serde_json::to_string(&prof)?;
+    let decoded: ProfileConfig = serde_json::from_str(&json)?;
+    assert_eq!(decoded, prof);
+    Ok(())
+}
+
+#[test]
+fn validate_wss_relay_and_domain_rule_references() {
+    let mut prof = ProfileConfig::default();
+    prof.nodes.push(NodeConfig {
+        id: "cloud_run".to_string(),
+        name: "Cloud Run Relay".to_string(),
+        enabled: true,
+        priority: 15,
+        kind: NodeKind::WssRelay(WssRelayConfig {
+            url: "wss://relay-xyz.a.run.app/tunnel".to_string(),
+            backup_urls: Vec::new(),
+            sni_override: None,
+            auth_token_ref: Some("relay_tok".to_string()),
+            desync_mode: TcpDesyncMode::Auto,
+            allow_ipv6: false,
+        }),
+    });
+    assert!(validate_profile(&prof, "org.bootfi.android").valid);
+
+    if let NodeKind::WssRelay(ref mut wr) = prof.nodes[1].kind {
+        wr.url = "http://insecure.example.com".to_string();
+    }
+    let bad_url = validate_profile(&prof, "org.bootfi.android");
+    assert!(!bad_url.valid);
+    assert!(bad_url
+        .errors
+        .iter()
+        .any(|e| e.code == ValidationCode::InvalidAddress));
+
+    if let NodeKind::WssRelay(ref mut wr) = prof.nodes[1].kind {
+        wr.url = "https://relay-xyz.a.run.app/tunnel".to_string();
+    }
+    prof.domain_profiles.push(DomainProfileConfig {
+        id: "custom_1".to_string(),
+        name: "Custom".to_string(),
+        description: String::new(),
+        enabled: true,
+        builtin: false,
+        strategy_chain: Vec::new(),
+        rules: vec![DomainServiceRule {
+            id: "r1".to_string(),
+            label: "R1".to_string(),
+            enabled: true,
+            domains: vec!["example.com".to_string()],
+            cidrs: vec!["not-a-cidr".to_string()],
+            action: DomainRouteAction::Node {
+                node_id: "missing_node".to_string(),
+            },
+            dns_policy: DomainDnsPolicy::Auto,
+            block_quic_443: false,
+            udp_voice_compat: false,
+            telegram_ws_bridge: false,
+            probes: Vec::new(),
+            resolved_binding: None,
+            resolved_by_host: Default::default(),
+        }],
+    });
+    let bad_dp = validate_profile(&prof, "org.bootfi.android");
+    assert!(!bad_dp.valid);
+    assert!(bad_dp
+        .errors
+        .iter()
+        .any(|e| e.code == ValidationCode::InvalidAddress));
+    assert!(bad_dp
+        .errors
+        .iter()
+        .any(|e| e.code == ValidationCode::MissingNodeReference));
+}

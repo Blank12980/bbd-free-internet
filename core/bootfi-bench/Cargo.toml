@@ -12,9 +12,14 @@ workspace = true
 [dependencies]
 base64.workspace = true
 bootfi-model = { path = "../bootfi-model" }
+bootfi-plugin-api = { path = "../bootfi-plugin-api" }
+bootfi-plugin-host = { path = "../bootfi-plugin-host" }
+bootfi-plugin-sdk = { path = "../bootfi-plugin-sdk" }
 bootfi-policy = { path = "../bootfi-policy" }
 bootfi-transport = { path = "../bootfi-transport", features = ["test-loopback"] }
-bootfi-engine = { path = "../bootfi-engine" }
+bootfi-engine = { path = "../bootfi-engine", features = ["test-loopback"] }
+xor-obfs-plugin = { path = "../../examples/plugins/xor-obfs-plugin" }
+smart-route-plugin = { path = "../../examples/plugins/smart-route-plugin" }
 boringtun.workspace = true
 parking_lot.workspace = true
 serde.workspace = true

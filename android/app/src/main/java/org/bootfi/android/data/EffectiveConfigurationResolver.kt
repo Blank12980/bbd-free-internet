@@ -101,15 +101,7 @@ object EffectiveConfigurationResolver {
             val isMessengers = node.id.contains("messengers", ignoreCase = true)
             val keepNodeAutoForDirect = (nodeCat != null && isCategoryConfirmedDirect(nodeCat, validOverlay)) ||
                 (isMessengers && isolateMessengers)
-            val nextSniMap = when {
-                validOverlay.categoryModes.isNotEmpty() -> {
-                    val userOnly = compat.sniStrategyMap.filterKeys { k ->
-                        k.lowercase() !in setOf("youtube", "telegram", "discord", "whatsapp")
-                    }
-                    userOnly + validOverlay.categoryModes
-                }
-                else -> compat.sniStrategyMap
-            }
+            val nextSniMap = mergeSniStrategyMap(compat.sniStrategyMap, validOverlay.categoryModes)
             node.copy(
                 kind = compat.copy(
                     desyncMode = if (keepNodeAutoForDirect) TcpDesyncMode.AUTO else validOverlay.desyncMode,
@@ -208,15 +200,7 @@ object EffectiveConfigurationResolver {
             val isMessengers = node.id.contains("messengers", ignoreCase = true)
             val keepNodeAutoForDirect = (nodeCat != null && isCategoryConfirmedDirect(nodeCat, overlay)) ||
                 (isMessengers && isolateMessengers)
-            val nextSniMap = when {
-                overlay.categoryModes.isNotEmpty() -> {
-                    val userOnly = compat.sniStrategyMap.filterKeys { k ->
-                        k.lowercase() !in setOf("youtube", "telegram", "discord", "whatsapp")
-                    }
-                    userOnly + overlay.categoryModes
-                }
-                else -> compat.sniStrategyMap
-            }
+            val nextSniMap = mergeSniStrategyMap(compat.sniStrategyMap, overlay.categoryModes)
             node.copy(
                 kind = compat.copy(
                     desyncMode = if (keepNodeAutoForDirect) TcpDesyncMode.AUTO else overlay.desyncMode,
@@ -241,5 +225,13 @@ object EffectiveConfigurationResolver {
             userProfile.domainProfiles
         }
         return userProfile.copy(nodes = updatedNodes, domainProfiles = updatedDomainProfiles)
+    }
+
+    internal fun mergeSniStrategyMap(
+        existing: Map<String, TcpDesyncMode>,
+        overlayModes: Map<String, TcpDesyncMode>,
+    ): Map<String, TcpDesyncMode> {
+        if (overlayModes.isEmpty()) return existing
+        return existing + overlayModes
     }
 }

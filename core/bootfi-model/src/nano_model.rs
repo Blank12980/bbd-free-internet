@@ -30,7 +30,7 @@ pub const NANO_STRATEGY_CATALOG: [(&str, &str); NANO_STRATEGY_SLOTS] = [
     ("geneva_composite", "v1:1125301606200112110200100100130001"),
     ("winclamp_mss_disorder", "v1:1124301606311600100100130001"),
     ("midstream_chunk_cap", "v1:1412000833080a301600"),
-    ("sni_padding_split", "v1:1122236000100200"),
+    ("sni_micro_ladder", "v1:1121120308"),
     ("http_host_micro_split", "v1:1202220f02100400"),
     ("quic_block_fallback", "v1:1501400000"),
     ("quic_crypto_frag_fake", "v1:1502412320421001"),

@@ -187,9 +187,17 @@ pub struct H3UdpTunnel {
     send: h3::client::SendRequest<h3_quinn::OpenStreams, bytes::Bytes>,
     stream: h3::client::RequestStream<h3_quinn::BidiStream<bytes::Bytes>, bytes::Bytes>,
     _endpoint: quinn::Endpoint,
-    _conn: quinn::Connection,
+    conn: quinn::Connection,
+    driver_task: tokio::task::JoinHandle<()>,
     incoming: BytesMut,
     timeout: Duration,
+}
+
+impl Drop for H3UdpTunnel {
+    fn drop(&mut self) {
+        self.conn.close(0u32.into(), b"masque_drop");
+        self.driver_task.abort();
+    }
 }
 
 impl H3UdpTunnel {
@@ -312,7 +320,7 @@ pub async fn connect_udp_h3(
     .await
     .map_err(|_| TransportError::Timeout("MASQUE H3 init timed out".into()))?
     .map_err(|e| TransportError::Protocol(format!("MASQUE H3 init failed: {e}")))?;
-    tokio::spawn(async move {
+    let driver_task = tokio::spawn(async move {
         let _ = std::future::poll_fn(|cx| driver.poll_close(cx)).await;
     });
 
@@ -357,7 +365,8 @@ pub async fn connect_udp_h3(
         send: send_req,
         stream,
         _endpoint: ep,
-        _conn: conn,
+        conn,
+        driver_task,
         incoming: BytesMut::with_capacity(1024),
         timeout,
     })
@@ -468,6 +477,43 @@ mod tests {
         ] {
             assert!(validate_upgrade(bad.as_bytes()).is_err());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn validate_sni_auth_header_and_auth_error_statuses() -> Result<(), Box<dyn std::error::Error>>
+    {
+        assert_eq!(validate_sni("proxy.example")?, "proxy.example");
+        assert_eq!(validate_sni("2001:db8::1")?, "[2001:db8::1]");
+        assert!(validate_sni("").is_err());
+        assert!(validate_sni("bad/host").is_err());
+
+        let req = request(
+            "2001:db8::1",
+            443,
+            "192.0.2.1:53".parse()?,
+            Some(("u", "p")),
+        )?;
+        assert!(req.contains("Proxy-Authorization: Basic dTpw\r\n"));
+        assert!(req.contains("Host: [2001:db8::1]:443\r\n"));
+        assert!(request("proxy.example", 0, "192.0.2.1:53".parse()?, None).is_err());
+        assert!(request("proxy.example", 443, "192.0.2.1:0".parse()?, None).is_err());
+
+        assert!(matches!(
+            validate_upgrade(OK.replace("101", "407").as_bytes()),
+            Err(TransportError::Auth(_))
+        ));
+        assert!(matches!(
+            validate_upgrade(OK.replace("101", "401").as_bytes()),
+            Err(TransportError::Auth(_))
+        ));
+        assert!(matches!(
+            validate_upgrade(OK.replace("101", "501").as_bytes()),
+            Err(TransportError::UdpUnsupported)
+        ));
+        assert!(validate_upgrade(OK.replace("Connection: Upgrade\r\n", "").as_bytes()).is_err());
+        assert!(validate_upgrade(b"HTTP/1.0 101 Switching Protocols\r\n\r\n").is_err());
+        assert!(validate_upgrade(&[0xff, 0xfe]).is_err());
         Ok(())
     }
 }

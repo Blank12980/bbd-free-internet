@@ -591,4 +591,58 @@ mod tests {
             assert_eq!(obs.ttl_source, bootfi_model::TelemetryTtlSource::UdpCmsg);
         }
     }
+
+    #[tokio::test]
+    async fn protected_tcp_udp_and_quinn_endpoint_work_on_loopback() {
+        let protector = NoopProtector;
+        let listener = match TcpListener::bind("127.0.0.1:0").await {
+            Ok(l) => l,
+            Err(e) => panic!("bind: {e}"),
+        };
+        let Ok(addr) = listener.local_addr() else {
+            panic!("addr");
+        };
+        let srv = tokio::spawn(async move {
+            let _ = listener.accept().await;
+        });
+        let client = connect_tcp_protected_with_opts(
+            addr,
+            Duration::from_secs(2),
+            &protector,
+            true,
+            Some(1200),
+            None,
+        )
+        .await;
+        assert!(client.is_ok());
+        if let Ok(stream) = client {
+            let _ = read_tcp_info(&stream);
+        }
+        let _ = srv.await;
+
+        let Ok(bind_addr) = "127.0.0.1:0".parse::<SocketAddr>() else {
+            panic!("parse");
+        };
+        let Ok(tokio_udp) = bind_udp_protected(bind_addr, &protector) else {
+            panic!("bind_udp_protected");
+        };
+        assert!(tokio_udp.local_addr().is_ok());
+        let Ok(std_udp) = bind_std_udp_protected(bind_addr, &protector) else {
+            panic!("bind_std_udp_protected");
+        };
+        assert!(std_udp.local_addr().is_ok());
+        let Ok(q_cfg) = crate::build_quic_client_config(
+            &[b"h3"],
+            None,
+            false,
+            &crate::tls::TlsClientProfile::default(),
+        ) else {
+            panic!("quic cfg");
+        };
+        let Ok(ep) = create_protected_quinn_endpoint(bind_addr, q_cfg, &protector) else {
+            panic!("create_protected_quinn_endpoint");
+        };
+        assert!(ep.local_addr().is_ok());
+        ep.close(0u32.into(), b"done");
+    }
 }

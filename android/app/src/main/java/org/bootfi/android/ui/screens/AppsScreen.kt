@@ -672,15 +672,19 @@ private fun AppRuleSheetContent(
                     modifier = Modifier.weight(1f),
                     singleLine = true,
                 )
+                val trimmedDoh = customDoh.trim()
+                val validCustomDoh = runCatching {
+                    val uri = java.net.URI(trimmedDoh)
+                    uri.scheme.equals("https", ignoreCase = true) && !uri.host.isNullOrBlank()
+                }.getOrDefault(false)
                 BootfiTonalButton(
                     text = stringResource(R.string.action_save),
                     onClick = {
-                        val trimmed = customDoh.trim()
-                        if (trimmed.startsWith("https://", ignoreCase = true)) {
-                            onSetDnsOverride(DnsConfig.DoH(url = "https://" + trimmed.substring(8)))
+                        if (validCustomDoh) {
+                            onSetDnsOverride(DnsConfig.DoH(url = "https://" + trimmedDoh.substring(8)))
                         }
                     },
-                    enabled = customDoh.trim().startsWith("https://", ignoreCase = true),
+                    enabled = validCustomDoh,
                     compact = true,
                 )
             }

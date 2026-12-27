@@ -253,6 +253,9 @@ fn reassemble_crypto_frames(plaintext: &[u8]) -> Option<Vec<u8>> {
                 if end > MAX_CRYPTO_REASM_BYTES || plaintext.len().checked_sub(pos)? < len {
                     return None;
                 }
+                if fragments.len() >= 64 {
+                    return None;
+                }
                 fragments.push((offset, &plaintext[pos..pos + len]));
                 pos += len;
                 if end > max_end {
@@ -355,7 +358,7 @@ fn extract_sni_from_tls_handshake(hs: &[u8]) -> Option<String> {
                 }
                 if name_type == 0x00 && name_len > 0 && name_len <= 253 {
                     let raw = std::str::from_utf8(&hs[sp..sp + name_len]).ok()?;
-                    let cleaned = raw.trim().trim_end_matches('.').to_ascii_lowercase();
+                    let cleaned = raw.trim_end_matches('.').to_ascii_lowercase();
                     if !cleaned.is_empty()
                         && rustls_pki_types::DnsName::try_from(cleaned.as_str()).is_ok()
                     {

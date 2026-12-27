@@ -19,15 +19,25 @@ interface NativeCallbacks {
     fun onEngineEvent(eventJson: String)
 }
 
+internal fun loadNativeEngineLibrary(loader: (String) -> Unit = System::loadLibrary) {
+    loader("bootfi_jni")
+}
+
 /**
  * Thin JNI wrapper around `libbootfi_jni.so`.
  */
 object NativeEngine {
     init {
-        System.loadLibrary("bootfi_jni")
+        loadNativeEngineLibrary()
     }
 
     external fun nativeValidateConfig(configJson: String, ownPackage: String): String
+
+    external fun nativeValidateConfigWithTrustedPlugins(
+        configJson: String,
+        ownPackage: String,
+        trustedPluginIdsJson: String,
+    ): String
 
     external fun nativePreviewRoute(sessionId: Long, requestJson: String): String
 
@@ -82,4 +92,63 @@ object NativeEngine {
         signatureHex: String,
         pubkeyHex: String,
     ): Boolean
+
+    external fun nativeVerifySignedBootstrapV2(
+        domain: String,
+        payloadUtf8: String,
+        signatureHex: String,
+        pubkeyHex: String,
+        nowMs: Long,
+        lastSeq: Long,
+    ): Long
+
+    external fun nativeStartSessionWithPlugins(
+        tunFd: Int,
+        configJson: String,
+        secretsJson: String,
+        pluginsJson: String,
+        ownPackage: String,
+        callbacks: NativeCallbacks,
+    ): String
+
+    external fun nativeUpdatePolicyWithPlugins(
+        sessionId: Long,
+        configJson: String,
+        secretsJson: String,
+        pluginsJson: String,
+        ownPackage: String,
+    ): String
+
+    external fun nativeProbeNodeWithPlugins(
+        nodeJson: String,
+        secretsJson: String,
+        pluginsJson: String,
+        callbacks: NativeCallbacks,
+    ): String
+
+    external fun nativeRunDiagnosticsWithPlugins(
+        requestJson: String,
+        secretsJson: String,
+        pluginsJson: String,
+        callbacks: NativeCallbacks,
+    ): String
+
+    external fun nativeInspectPluginBundle(
+        bundleJson: String,
+        trustPolicyJson: String,
+    ): String
+
+    external fun nativeProbePlugin(
+        pluginId: String,
+        configJson: String,
+        secretsJson: String,
+        pluginsJson: String,
+        callbacks: NativeCallbacks,
+    ): String
+
+    external fun nativeParseSubscriptionWithPlugins(
+        rawContent: String,
+        sourceUrl: String,
+        pluginsJson: String,
+    ): String
 }

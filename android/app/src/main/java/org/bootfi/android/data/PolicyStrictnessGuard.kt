@@ -142,23 +142,33 @@ object PolicyStrictnessGuard {
                 continue
             }
             val candRulesById = candProf.rules.associateBy { it.id }
-            for (baseDr in baseBlockRules) {
+            for (baseDr in baseProf.rules.filter { it.enabled }) {
                 val candDr = candRulesById[baseDr.id]
-                val narrowed = candDr != null && (
-                    !baseDr.domains.all { d -> candDr.domains.contains(d) } ||
-                        !baseDr.cidrs.all { c -> candDr.cidrs.contains(c) }
-                    )
-                if (candDr == null || !candDr.enabled || candDr.action !is DomainRouteAction.Block || narrowed) {
+                if (baseDr.action is DomainRouteAction.Block) {
+                    val narrowed = candDr != null && (
+                        !baseDr.domains.all { d -> candDr.domains.contains(d) } ||
+                            !baseDr.cidrs.all { c -> candDr.cidrs.contains(c) }
+                        )
+                    if (candDr == null || !candDr.enabled || candDr.action !is DomainRouteAction.Block || narrowed) {
+                        out += ProfileDifferenceItem(
+                            section = "domain_profiles",
+                            fieldKey = "domain.${baseDr.id}",
+                            currentValue = "Block",
+                            candidateValue = when {
+                                candDr == null -> "Deleted"
+                                !candDr.enabled -> "Disabled"
+                                candDr.action !is DomainRouteAction.Block -> describeDomainAction(candDr.action)
+                                else -> "Narrowed"
+                            },
+                            affectsPrivacy = true,
+                        )
+                    }
+                } else if (candDr != null && candDr.enabled && domainActionRank(candDr.action) < domainActionRank(baseDr.action)) {
                     out += ProfileDifferenceItem(
                         section = "domain_profiles",
                         fieldKey = "domain.${baseDr.id}",
-                        currentValue = "Block",
-                        candidateValue = when {
-                            candDr == null -> "Deleted"
-                            !candDr.enabled -> "Disabled"
-                            candDr.action !is DomainRouteAction.Block -> describeDomainAction(candDr.action)
-                            else -> "Narrowed"
-                        },
+                        currentValue = describeDomainAction(baseDr.action),
+                        candidateValue = describeDomainAction(candDr.action),
                         affectsPrivacy = true,
                     )
                 }
@@ -211,6 +221,35 @@ object PolicyStrictnessGuard {
                     candidateValue = "true",
                     affectsPrivacy = true,
                 )
+            }
+            if (baseNode != null && baseEnabled) {
+                val baseVless = baseNode.kind as? NodeKind.Vless
+                val candVless = candNode.kind as? NodeKind.Vless
+                if (baseVless != null && candVless != null) {
+                    if (baseVless.tls && !candVless.tls) {
+                        out += ProfileDifferenceItem("nodes", "nodes.${candNode.id}.tls", "true", "false", true)
+                    }
+                    if (!baseVless.realityPublicKeyB64.isNullOrBlank() && candVless.realityPublicKeyB64.isNullOrBlank()) {
+                        out += ProfileDifferenceItem("nodes", "nodes.${candNode.id}.reality_public_key_b64", "pinned", "none", true)
+                    }
+                }
+                val baseHy2 = baseNode.kind as? NodeKind.Hysteria2
+                val candHy2 = candNode.kind as? NodeKind.Hysteria2
+                if (baseHy2 != null && candHy2 != null &&
+                    !baseHy2.pinSha256Hex.isNullOrBlank() && candHy2.pinSha256Hex.isNullOrBlank()
+                ) {
+                    out += ProfileDifferenceItem("nodes", "nodes.${candNode.id}.pin_sha256_hex", "pinned", "none", true)
+                }
+                val basePlug = baseNode.kind as? NodeKind.Plugin
+                val candPlug = candNode.kind as? NodeKind.Plugin
+                if (basePlug != null && candPlug != null && basePlug.isEncryptedTunnel && !candPlug.isEncryptedTunnel) {
+                    out += ProfileDifferenceItem("nodes", "nodes.${candNode.id}.is_encrypted_tunnel", "true", "false", true)
+                }
+                val baseRemoteDns = nodeRemoteDns(baseNode.kind)
+                val candRemoteDns = nodeRemoteDns(candNode.kind)
+                if (baseRemoteDns && !candRemoteDns) {
+                    out += ProfileDifferenceItem("nodes", "nodes.${candNode.id}.remote_dns", "true", "false", true)
+                }
             }
         }
 
@@ -302,8 +341,34 @@ object PolicyStrictnessGuard {
                 else -> ""
             }
             if (baseTarget != candTarget) return true
+            val baseBackup = when (baseline) {
+                is DnsConfig.DoH -> baseline.backupDoh.map { it.url }
+                is DnsConfig.DoT -> baseline.backupDoh.map { it.url }
+                else -> emptyList()
+            }
+            val candBackup = when (candidate) {
+                is DnsConfig.DoH -> candidate.backupDoh.map { it.url }
+                is DnsConfig.DoT -> candidate.backupDoh.map { it.url }
+                else -> emptyList()
+            }
+            if (baseBackup.toSet() != candBackup.toSet()) return true
         }
         return false
+    }
+
+    private fun domainActionRank(action: DomainRouteAction): Int = when (action) {
+        DomainRouteAction.Direct -> 0
+        is DomainRouteAction.DpiDesync -> 1
+        DomainRouteAction.Auto -> 2
+        is DomainRouteAction.SmartDns -> 2
+        is DomainRouteAction.Node -> 3
+        DomainRouteAction.Block -> 4
+    }
+
+    private fun nodeRemoteDns(kind: NodeKind): Boolean = when (kind) {
+        is NodeKind.Socks5 -> kind.remoteDns
+        is NodeKind.Plugin -> kind.remoteDns
+        else -> false
     }
 
     private fun describeScope(scope: ScopeConfig): String = when (scope) {

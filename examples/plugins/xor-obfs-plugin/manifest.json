@@ -1,0 +1,78 @@
+{
+  "format": "bootfi.plugin/v1",
+  "abi_version": 1,
+  "id": "org.bootfi.example.xor-obfs",
+  "name": "XOR Obfuscator Example",
+  "version": "1.0.0",
+  "author": "BootFI",
+  "description": "Reference stream/packet obfuscator and TCP transport plugin",
+  "license": "Apache-2.0",
+  "capabilities": [
+    "stream_transform",
+    "packet_filter",
+    "transport_tcp",
+    "diagnostic_probe",
+    "net_tcp",
+    "crypto_random",
+    "log"
+  ],
+  "hooks": [
+    "stream_transform",
+    "packet_filter",
+    "transport_tcp",
+    "diagnostic_probe"
+  ],
+  "config_schema": [
+    {
+      "key": "key_byte",
+      "label": "XOR key byte (1-255)",
+      "description": "Byte mask applied when no secret override is configured",
+      "field_type": "integer",
+      "required": false,
+      "default_value": "90"
+    },
+    {
+      "key": "upstream_host",
+      "label": "Upstream host",
+      "description": "Relay host used when attached as a TransportTcp node",
+      "field_type": "host_port",
+      "required": false
+    },
+    {
+      "key": "upstream_port",
+      "label": "Upstream port",
+      "description": "TCP port of the upstream relay",
+      "field_type": "integer",
+      "required": false,
+      "default_value": "443"
+    },
+    {
+      "key": "obfs_key",
+      "label": "Shared obfuscation key",
+      "description": "Optional Keystore secret overriding key_byte",
+      "field_type": "secret_ref",
+      "required": false
+    },
+    {
+      "key": "packet_pad_bytes",
+      "label": "Packet padding bytes (0-64)",
+      "description": "Extra random bytes appended to framed packets",
+      "field_type": "integer",
+      "required": false,
+      "default_value": "0"
+    }
+  ],
+  "network_scope": {
+    "allowed_hosts": ["*"],
+    "allowed_ports": [],
+    "allow_ipv6": false
+  },
+  "limits": {
+    "max_memory_bytes": 4194304,
+    "fuel_per_call": 2000000,
+    "call_timeout_ms": 5000,
+    "max_concurrent_sockets": 8
+  },
+  "min_core_version": "1.6.2",
+  "wasm_sha256_hex": ""
+}

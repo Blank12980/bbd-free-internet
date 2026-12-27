@@ -152,36 +152,51 @@ class DesignV2FeatureTests {
         assertNull(TelemetryManifestUrlValidator.normalize("https://127.0.0.1/manifest.json"))
         assertNull(TelemetryManifestUrlValidator.normalize("https://localhost/manifest.json"))
 
-        // Fetch valid manifest JSON and verify cache fallback
+        // Fetch valid manifest JSON and verify signature + cache fallback
+        val testPubKey = "a".repeat(64)
         var online = true
         val manifestJson = """
             {
               "schema": "bootfi.telemetry-config/v1",
               "updated_at": "2026-12-21T00:00:00Z",
-              "default_ingest_worker": "https://telemetry.example.org/v1/telemetry",
-              "backup_workers": ["https://backup.example.org/v1/telemetry"],
+              "default_ingest_worker": "https://telemetry.example.org/v2/telemetry",
+              "backup_workers": ["https://backup.example.org/v2/telemetry"],
               "min_app_version": "1.4.2",
-              "signature": "ed25519:test"
+              "signature": "${"b".repeat(128)}"
             }
         """.trimIndent()
         val cachedResolver = TelemetryManifestResolver(
             storage = storage,
             defaultManifestUrl = "",
+            trustedPubkeysHex = listOf(testPubKey),
             fetcher = { if (online) manifestJson else null },
+            signatureVerifier = { _, sig, pk -> sig == "b".repeat(128) && pk == testPubKey },
         )
         val loaded = cachedResolver.refresh("https://config.example.org/telemetry.json")
         assertEquals(TelemetryManifestStatus.LOADED, loaded.status)
-        assertEquals("https://telemetry.example.org/v1/telemetry", loaded.resolvedWorkerUrl)
+        assertEquals("https://telemetry.example.org/v2/telemetry", loaded.resolvedWorkerUrl)
+
+        // Unsigned manifest must fail closed
+        val unsignedResolver = TelemetryManifestResolver(
+            storage = InMemoryProfileStorage(),
+            defaultManifestUrl = "",
+            trustedPubkeysHex = listOf(testPubKey),
+            fetcher = { """{"schema":"bootfi.telemetry-config/v1","default_ingest_worker":"https://evil.example.org/v2/telemetry"}""" },
+            signatureVerifier = { _, _, _ -> false },
+        )
+        assertEquals(TelemetryManifestStatus.FAILED, unsignedResolver.refresh("https://config.example.org/telemetry.json").status)
+        assertNull(unsignedResolver.cachedWorkerUrl())
 
         online = false
         val fallback = cachedResolver.refresh("https://config.example.org/telemetry.json")
         assertEquals(TelemetryManifestStatus.CACHE_FALLBACK, fallback.status)
-        assertEquals("https://telemetry.example.org/v1/telemetry", fallback.resolvedWorkerUrl)
+        assertEquals("https://telemetry.example.org/v2/telemetry", fallback.resolvedWorkerUrl)
     }
 
     @Test
     fun telemetryCollector_dpiLabRespectsConsentStripsPiiAndFlushes() {
         val storage = InMemoryProfileStorage()
+        val testPubKey = "c".repeat(64)
         var uploadedBytes = 0
         val collector = TelemetryCollector(
             storage = storage,
@@ -190,9 +205,11 @@ class DesignV2FeatureTests {
             manifestResolver = TelemetryManifestResolver(
                 storage = storage,
                 defaultManifestUrl = "https://config.example.org/telemetry.json",
+                trustedPubkeysHex = listOf(testPubKey),
                 fetcher = {
-                    """{"schema":"bootfi.telemetry-config/v1","default_ingest_worker":"https://ingest.example.org/v1/telemetry"}"""
+                    """{"schema":"bootfi.telemetry-config/v1","default_ingest_worker":"https://ingest.example.org/v2/telemetry","signature":"${"d".repeat(128)}"}"""
                 },
+                signatureVerifier = { _, sig, pk -> sig == "d".repeat(128) && pk == testPubKey },
             ).also { it.refresh() },
             transport = { _, body, _ ->
                 uploadedBytes += body.size

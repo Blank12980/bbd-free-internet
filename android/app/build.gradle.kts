@@ -28,8 +28,14 @@ android {
                 ?: System.getenv("TELEMETRY_MANIFEST_URL")
                 ?: "https://raw.githubusercontent.com/Blank12980/bbd-free-internet/main/docs/telemetry-config.json"
             ).replace("\"", "")
+        val telemetryManifestPubkeys = (
+            providers.gradleProperty("TELEMETRY_MANIFEST_PUBKEYS").orNull
+                ?: System.getenv("TELEMETRY_MANIFEST_PUBKEYS")
+                ?: ""
+            ).replace("\"", "")
         buildConfigField("String", "TELEMETRY_ENDPOINT", "\"$telemetryEndpoint\"")
         buildConfigField("String", "TELEMETRY_MANIFEST_URL", "\"$telemetryManifestUrl\"")
+        buildConfigField("String", "TELEMETRY_MANIFEST_PUBKEYS", "\"$telemetryManifestPubkeys\"")
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         ndk {
             abiFilters += listOf("arm64-v8a", "x86_64", "armeabi-v7a")
@@ -100,6 +106,16 @@ android {
         compose = true
         buildConfig = true
     }
+    testOptions {
+        unitTests {
+            isIncludeAndroidResources = true
+            all {
+                it.maxHeapSize = "1536m"
+                it.maxParallelForks = 1
+                it.forkEvery = 12
+            }
+        }
+    }
     packaging {
         jniLibs {
             useLegacyPackaging = false
@@ -142,6 +158,11 @@ dependencies {
     implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.7.3")
 
     testImplementation("junit:junit:4.13.2")
+    testImplementation("org.robolectric:robolectric:4.14.1")
+    testImplementation("androidx.test:core-ktx:1.6.1")
+    testImplementation("androidx.test.ext:junit:1.2.1")
+    testImplementation(platform("androidx.compose:compose-bom:2024.10.01"))
+    testImplementation("androidx.compose.ui:ui-test-junit4")
     androidTestImplementation("androidx.test.ext:junit:1.3.0")
     androidTestImplementation("androidx.test.espresso:espresso-core:3.7.0")
     androidTestImplementation(platform("androidx.compose:compose-bom:2024.10.01"))

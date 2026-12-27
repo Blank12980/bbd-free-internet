@@ -383,4 +383,113 @@ mod tests {
             assert!(sa.port() > 0);
         }
     }
+
+    #[test]
+    fn split_endpoint_debug_redaction_and_invalid_json_branches() {
+        assert_eq!(
+            split_endpoint("162.159.192.1:2408"),
+            ("162.159.192.1".to_string(), 2408)
+        );
+        assert_eq!(
+            split_endpoint("[2606:4700:110::1]:1701"),
+            ("2606:4700:110::1".to_string(), 1701)
+        );
+        assert_eq!(split_endpoint("engage.cloudflareclient.com").1, 2408);
+
+        let reg = WarpRegistration {
+            private_key_b64: "SUPER_SECRET_PRIV_KEY".to_string(),
+            peer_public_key_b64: "PUB".to_string(),
+            client_id_b64: "AQID".to_string(),
+            local_ipv4: "172.16.0.2/32".to_string(),
+            local_ipv6: "2606:4700:110::2/128".to_string(),
+            endpoint_host: "162.159.192.1".to_string(),
+            endpoint_port: 2408,
+        };
+        let dbg = format!("{reg:?}");
+        assert!(!dbg.contains("SUPER_SECRET_PRIV_KEY"));
+        assert!(dbg.contains("<redacted>"));
+
+        assert!(parse_warp_registration_json("k", b"{bad").is_err());
+        assert!(parse_warp_registration_json(
+            "k",
+            br#"{"config":{"peers":[],"interface":{"addresses":{}}}}"#
+        )
+        .is_err());
+
+        // CIDR preservation and fallback defaults
+        let minimal = br#"{"config":{"peers":[{"public_key":"PK"}],"interface":{"addresses":{"v4":"172.16.0.9/32","v6":"2606:4700::9/128"}}}}"#;
+        let Ok(parsed) = parse_warp_registration_json("k", minimal) else {
+            panic!("minimal parse failed");
+        };
+        assert_eq!(parsed.local_ipv4, "172.16.0.9/32");
+        assert_eq!(parsed.local_ipv6, "2606:4700::9/128");
+        assert_eq!(parsed.endpoint_port, 2408);
+    }
+
+    #[tokio::test]
+    async fn probe_warp_node_handles_missing_creds_and_loopback_udp_timeout() {
+        let tls = TlsClientProfile::default();
+        let noop = crate::socket::NoopProtector;
+        let missing_cfg = bootfi_model::WarpConfig {
+            mode: bootfi_model::WarpMode::WireGuardAwg,
+            endpoint_host: "127.0.0.1".to_string(),
+            endpoint_port: 2408,
+            private_key_ref: None,
+            peer_public_key_b64: None,
+            client_id_b64: None,
+            local_ipv4: None,
+            local_ipv6: None,
+            mtu: 1280,
+            obfuscation: None,
+            chain_node_id: None,
+            allow_ipv6: false,
+            udp_enabled: true,
+        };
+        assert!(
+            probe_warp_node(&missing_cfg, None, &tls, Duration::from_millis(100), &noop)
+                .await
+                .is_err()
+        );
+
+        let wg_cfg = bootfi_model::WarpConfig {
+            mode: bootfi_model::WarpMode::WireGuardAwg,
+            endpoint_host: "127.0.0.1".to_string(),
+            endpoint_port: 1,
+            private_key_ref: Some("pk".to_string()),
+            peer_public_key_b64: Some("bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo=".to_string()),
+            client_id_b64: Some("AQID".to_string()),
+            local_ipv4: Some("172.16.0.2/32".to_string()),
+            local_ipv6: None,
+            mtu: 1280,
+            obfuscation: None,
+            chain_node_id: None,
+            allow_ipv6: false,
+            udp_enabled: true,
+        };
+        assert!(
+            probe_warp_node(&wg_cfg, None, &tls, Duration::from_millis(100), &noop)
+                .await
+                .is_err()
+        );
+        let udp_sock = match tokio::net::UdpSocket::bind("127.0.0.1:0").await {
+            Ok(s) => s,
+            Err(e) => panic!("bind udp: {e}"),
+        };
+        let port = match udp_sock.local_addr() {
+            Ok(a) => a.port(),
+            Err(e) => panic!("addr: {e}"),
+        };
+        let mut wg_loop = wg_cfg;
+        wg_loop.endpoint_port = port;
+        let priv_b64 = base64::engine::general_purpose::STANDARD.encode([0x42u8; 32]);
+        assert!(probe_warp_node(
+            &wg_loop,
+            Some(&priv_b64),
+            &tls,
+            Duration::from_millis(120),
+            &noop
+        )
+        .await
+        .is_err());
+    }
 }

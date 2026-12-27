@@ -1,6 +1,7 @@
 use crate::{
-    describe_domain_effective_dns_with_binding, evaluate_policy, resolve_precedence_for_flow,
-    FlowContext, PolicyDecision, PrecedenceWinner, RouteEngine, RouteQuery,
+    apply_plugin_policy_advisory, describe_domain_effective_dns_with_binding, evaluate_policy,
+    resolve_precedence_for_flow, FlowContext, PolicyDecision, PrecedenceWinner, RouteEngine,
+    RouteQuery,
 };
 use bootfi_model::{
     AppOwner, CaptivePortalPolicy, DecisionAction, DecisionReason, DnsConfig, DomainRouteAction,
@@ -32,6 +33,8 @@ fn reason_code(reason: DecisionReason) -> &'static str {
         DecisionReason::TlsCertError => "tls_cert_error",
         DecisionReason::BlackholeDetected => "blackhole_detected",
         DecisionReason::ResourceLimitExceeded => "resource_limit_exceeded",
+        DecisionReason::PluginBlocked => "plugin_blocked",
+        DecisionReason::PluginRoutePreferred => "plugin_route_preferred",
     }
 }
 
@@ -142,6 +145,27 @@ pub fn preview_route_with_engine(
     policy_version: PolicyVersion,
     network: &NetworkState,
     from_live_session: bool,
+) -> PreviewRouteResponse {
+    preview_route_with_engine_and_advisories(
+        req,
+        profile,
+        route_engine,
+        policy_version,
+        network,
+        from_live_session,
+        &[],
+    )
+}
+
+/// Evaluates `PreviewRouteRequest` with optional live `PolicyHook` plugin advisories.
+pub fn preview_route_with_engine_and_advisories(
+    req: &PreviewRouteRequest,
+    profile: &ProfileConfig,
+    route_engine: &RouteEngine,
+    policy_version: PolicyVersion,
+    network: &NetworkState,
+    from_live_session: bool,
+    plugin_advisories: &[bootfi_plugin_api::PluginPolicyResponse],
 ) -> PreviewRouteResponse {
     if req.preview_schema_version != SUPPORTED_PREVIEW_SCHEMA_VERSION {
         return PreviewRouteResponse {
@@ -327,16 +351,34 @@ pub fn preview_route_with_engine(
                         Some(node_id.clone()),
                         "domain_node_selected".to_string(),
                     ),
-                    DomainRouteAction::Direct => (
-                        "allow".to_string(),
-                        Some("direct".to_string()),
-                        "domain_direct".to_string(),
-                    ),
-                    DomainRouteAction::DpiDesync { .. } => (
-                        "allow".to_string(),
-                        Some("local_compat".to_string()),
-                        "domain_dpi_desync".to_string(),
-                    ),
+                    DomainRouteAction::Direct => {
+                        let direct_id = profile
+                            .nodes
+                            .iter()
+                            .filter(|n| n.enabled && matches!(n.kind, NodeKind::Direct))
+                            .min_by_key(|n| n.priority)
+                            .map(|n| n.id.clone())
+                            .unwrap_or_else(|| "direct".to_string());
+                        (
+                            "allow".to_string(),
+                            Some(direct_id),
+                            "domain_direct".to_string(),
+                        )
+                    }
+                    DomainRouteAction::DpiDesync { .. } => {
+                        let compat_id = profile
+                            .nodes
+                            .iter()
+                            .filter(|n| n.enabled && matches!(n.kind, NodeKind::LocalCompat(_)))
+                            .min_by_key(|n| n.priority)
+                            .map(|n| n.id.clone())
+                            .unwrap_or_else(|| "local_compat".to_string());
+                        (
+                            "allow".to_string(),
+                            Some(compat_id),
+                            "domain_dpi_desync".to_string(),
+                        )
+                    }
                     DomainRouteAction::SmartDns { .. } => (
                         "allow".to_string(),
                         Some("smart_dns".to_string()),
@@ -398,6 +440,7 @@ pub fn preview_route_with_engine(
                     from_live_session,
                     req.now_ms,
                     limitations,
+                    plugin_advisories,
                 );
                 base.effective_dns = Some(dns_label);
                 base.precedence_winner = Some("app_rule".to_string());
@@ -441,6 +484,7 @@ pub fn preview_route_with_engine(
         from_live_session,
         req.now_ms,
         limitations,
+        plugin_advisories,
     );
     resp.effective_dns = Some(format_dns_label(&profile.dns));
     resp.precedence_winner = Some("default_rule".to_string());
@@ -470,8 +514,24 @@ fn preview_from_policy(
     from_live_session: bool,
     now_ms: u64,
     mut limitations: Vec<String>,
+    plugin_advisories: &[bootfi_plugin_api::PluginPolicyResponse],
 ) -> PreviewRouteResponse {
-    let pol = evaluate_policy(profile, flow, owner, network, ctx, now_ms);
+    let mut pol = evaluate_policy(profile, flow, owner, network, ctx, now_ms);
+    if !plugin_advisories.is_empty() {
+        for adv in plugin_advisories {
+            let (next_pol, _hint) = apply_plugin_policy_advisory(pol, adv);
+            pol = next_pol;
+            if matches!(pol, PolicyDecision::Block { .. }) {
+                break;
+            }
+        }
+    } else if profile.plugins.iter().any(|p| {
+        p.enabled
+            && p.enabled_hooks
+                .contains(&bootfi_plugin_api::PluginHookKind::PolicyHook)
+    }) {
+        limitations.push("policy_hook_plugins_not_evaluated".to_string());
+    }
 
     match pol {
         PolicyDecision::Block { reason } => PreviewRouteResponse {

@@ -64,6 +64,7 @@ import org.bootfi.android.ui.theme.BootfiMonoStyle
 import org.bootfi.android.ui.theme.BootfiThemeMode
 import org.bootfi.android.ui.theme.DEFAULT_ACCENT_HEX
 import org.bootfi.android.ui.theme.LocalBootfiColors
+import java.util.Locale
 
 private fun parseHexInput(raw: String, allowShort: Boolean = true): String? {
     val clean = raw.trim().removePrefix("#")
@@ -85,8 +86,6 @@ fun AppearanceModalSheet(
     themeMode: BootfiThemeMode,
     accentHex: String,
     calendar: CalendarContext = SeasonalCalendarResolver.resolve(),
-    reducedMotion: Boolean = false,
-    slowMotion: Boolean = false,
     onOpenCalendar: () -> Unit = {},
     onSelectTheme: (BootfiThemeMode) -> Unit,
     onSelectAccent: (String) -> Unit,
@@ -151,12 +150,31 @@ fun AppearanceModalSheet(
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
 
-            ThemePreviewCanvas(
-                wcagRatio = ratio,
-                reducedMotion = reducedMotion,
-                slowMotion = slowMotion,
-                modifier = Modifier.fillMaxWidth().height(156.dp),
-            )
+            BootfiCompactCard(contentPadding = 12.dp) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                        Text(
+                            text = String.format(Locale.US, "WCAG %s · %.1f:1", tier, ratio),
+                            style = BootfiMonoStyle.copy(fontWeight = FontWeight.Bold),
+                            color = colors.fg,
+                        )
+                        Text(
+                            text = if (isRussian) "Контраст акцента на всех 5 поверхностях" else "Accent contrast across all 5 surfaces",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = colors.fgMuted,
+                        )
+                    }
+                    InlineStatusTag(
+                        text = tier,
+                        tone = if (ratio >= 4.5) SemanticTone.PROTECTED else SemanticTone.WARNING,
+                        mono = true,
+                    )
+                }
+            }
 
             // Read-only automatic seasonal theme status
             BootfiCompactCard(contentPadding = 12.dp) {

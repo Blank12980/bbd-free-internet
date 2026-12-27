@@ -276,6 +276,7 @@ object DiagnosticReportBuilder {
         is NodeKind.XhttpRelay -> "xhttp_relay"
         is NodeKind.XdriveRelay -> "xdrive_relay"
         is NodeKind.WasmTransport -> "wasm_transport"
+        is NodeKind.Plugin -> "plugin"
         is NodeKind.ProxyPool -> "proxy_pool"
         is NodeKind.DnsTunnel -> "dns_tunnel"
     }
@@ -313,7 +314,7 @@ object DiagnosticReportBuilder {
         val out = linkedSetOf<String>()
         for (c in explicitCodes) {
             val tok = sanitizeToken(c)
-            if (tok != "unknown") out += tok
+            if (tok in ALLOWLISTED_ERROR_TOKENS) out += tok
         }
         if (!lastError.isNullOrBlank()) {
             val lower = lastError.lowercase()

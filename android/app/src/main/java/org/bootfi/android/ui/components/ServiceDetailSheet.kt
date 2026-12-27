@@ -30,11 +30,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableFloatStateOf
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -64,16 +60,6 @@ private val WarningBadgeStatuses = setOf(
     "denied",
     "mitm",
     "offline",
-)
-
-private val SimulatorModes = listOf(
-    "auto" to "AUTO",
-    "direct" to "DIRECT",
-    "split" to "SPLIT",
-    "disorder" to "DISORDER",
-    "fake_ttl" to "FAKE TTL",
-    "multisplit" to "MULTISPLIT",
-    "oob" to "OOB",
 )
 
 @Composable
@@ -141,23 +127,6 @@ fun ServiceDetailSheet(
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val isRussian = isRussianLocale()
     val measurer = rememberSharedTextMeasurer()
-
-    var simPaused by remember { mutableStateOf(false) }
-    var simSpeed by remember { mutableFloatStateOf(1f) }
-    var simMode by remember(configuredRouteLabel, configuredMode) {
-        val raw = (configuredRouteLabel ?: configuredMode.name).lowercase()
-        mutableStateOf(
-            when {
-                raw.contains("oob") -> "oob"
-                raw.contains("multisplit") || raw.contains("micro") -> "multisplit"
-                raw.contains("disorder") -> "disorder"
-                raw.contains("fake") || raw.contains("ttl") -> "fake_ttl"
-                raw.contains("split") -> "split"
-                raw == "direct" -> "direct"
-                else -> "auto"
-            },
-        )
-    }
 
     val availability = remember(badge, lastReport) {
         ServiceAvailabilityCalculator.compute(badge, lastReport)
@@ -258,56 +227,6 @@ fun ServiceDetailSheet(
                     tone = if (l3Ok) SemanticTone.PROTECTED else SemanticTone.NEUTRAL,
                     mono = true,
                 )
-            }
-
-            // Interactive DPI Packet Simulator
-            BootfiCompactCard(contentPadding = 12.dp) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text(
-                        text = if (isRussian) "Интерактивный симулятор DPI" else "Interactive DPI Simulator",
-                        style = MaterialTheme.typography.titleSmall,
-                        color = colors.fg,
-                    )
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        QuietChip(
-                            label = if (simPaused) (if (isRussian) "Пуск" else "Play") else (if (isRussian) "Пауза" else "Pause"),
-                            selected = simPaused,
-                            onClick = { simPaused = !simPaused },
-                        )
-                        QuietChip(
-                            label = if (simSpeed < 0.8f) "0.4×" else "1×",
-                            selected = simSpeed < 0.8f,
-                            onClick = { simSpeed = if (simSpeed < 0.8f) 1f else 0.4f },
-                        )
-                    }
-                }
-                DpiPacketCanvas(
-                    strategyLabel = simMode,
-                    splitPos = when (simMode) {
-                        "multisplit" -> 2
-                        "oob" -> 3
-                        else -> 4
-                    },
-                    fakeTtl = if (simMode == "fake_ttl") 5 else 6,
-                    isBlockedDirect = simMode == "direct",
-                    paused = simPaused,
-                    speedFactor = simSpeed,
-                    reducedMotion = reducedMotion,
-                    slowMotion = slowMotion,
-                    modifier = Modifier.fillMaxWidth().height(230.dp),
-                )
-                FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    SimulatorModes.forEach { (id, lbl) ->
-                        QuietChip(label = lbl, selected = simMode == id) { simMode = id }
-                    }
-                }
             }
 
             // QUIC v1 / v2 diagnostic probes (only when present in report)

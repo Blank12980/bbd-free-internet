@@ -1,12 +1,17 @@
 [workspace]
 resolver = "2"
 members = [
+    "core/bootfi-plugin-api",
+    "core/bootfi-plugin-sdk",
     "core/bootfi-model",
+    "core/bootfi-plugin-host",
     "core/bootfi-policy",
     "core/bootfi-transport",
     "core/bootfi-engine",
     "core/bootfi-jni",
     "core/bootfi-bench",
+    "examples/plugins/xor-obfs-plugin",
+    "examples/plugins/smart-route-plugin",
 ]
 
 [workspace.package]

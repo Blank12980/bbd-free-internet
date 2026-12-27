@@ -122,16 +122,24 @@ internal data class CachedTelemetryManifestRecord(
     val manifestUrl: String = "",
     val manifest: TelemetryManifestDto = TelemetryManifestDto(),
     val fetchedAtMs: Long = 0L,
+    val signatureVerified: Boolean = false,
 )
 
 /**
  * Resolves the default anonymous telemetry ingest CF Worker URL from an external public
  * manifest JSON file (`bootfi.telemetry-config/v1`) so the worker URL is never hardcoded.
+ * Manifests MUST pass detached Ed25519 signature verification against pinned public keys.
  */
 class TelemetryManifestResolver(
     private val storage: ProfileStorage,
     private val defaultManifestUrl: String = "",
     private val fetcher: TelemetryManifestFetcher = HttpTelemetryManifestFetcher,
+    private val trustedPubkeysHex: List<String> = emptyList(),
+    private val signatureVerifier: (payloadUtf8: String, signatureHex: String, pubkeyHex: String) -> Boolean = { payload, sig, pk ->
+        runCatching {
+            org.bootfi.android.nativebridge.NativeEngine.nativeVerifySignedBootstrap(payload, sig, pk)
+        }.getOrDefault(false)
+    },
 ) {
     private val lock = Any()
 
@@ -140,13 +148,14 @@ class TelemetryManifestResolver(
 
     fun cachedWorkerUrl(): String? = synchronized(lock) {
         val rec = loadCache() ?: return null
+        if (!rec.signatureVerified) return null
         TelemetryEndpointValidator.normalize(rec.manifest.defaultIngestWorker)
     }
 
     fun currentState(overrideManifestUrl: String = ""): TelemetryManifestState = synchronized(lock) {
         val url = resolveManifestUrl(overrideManifestUrl)
         val cached = loadCache()
-        if (cached != null && TelemetryEndpointValidator.normalize(cached.manifest.defaultIngestWorker) != null) {
+        if (cached != null && cached.signatureVerified && TelemetryEndpointValidator.normalize(cached.manifest.defaultIngestWorker) != null) {
             return TelemetryManifestState(
                 status = if (url.isEmpty()) TelemetryManifestStatus.CACHE_FALLBACK else TelemetryManifestStatus.LOADED,
                 manifestUrl = url.ifEmpty { cached.manifestUrl },
@@ -184,7 +193,7 @@ class TelemetryManifestResolver(
         val body = fetcher.fetchJson(validUrl)
         if (body.isNullOrBlank()) {
             val fallback = synchronized(lock) { loadCache() }
-            if (fallback != null && TelemetryEndpointValidator.normalize(fallback.manifest.defaultIngestWorker) != null) {
+            if (fallback != null && fallback.signatureVerified && TelemetryEndpointValidator.normalize(fallback.manifest.defaultIngestWorker) != null) {
                 return TelemetryManifestState(
                     status = TelemetryManifestStatus.CACHE_FALLBACK,
                     manifestUrl = validUrl,
@@ -225,12 +234,20 @@ class TelemetryManifestResolver(
             defaultIngestWorker = normalizedWorker,
             backupWorkers = cleanBackups,
         )
+        if (!verifyManifestSignature(cleanDto)) {
+            return TelemetryManifestState(
+                status = TelemetryManifestStatus.FAILED,
+                manifestUrl = validUrl,
+                error = "invalid_manifest_signature",
+            )
+        }
         synchronized(lock) {
             saveCache(
                 CachedTelemetryManifestRecord(
                     manifestUrl = validUrl,
                     manifest = cleanDto,
                     fetchedAtMs = nowMs,
+                    signatureVerified = true,
                 ),
             )
         }
@@ -258,21 +275,28 @@ class TelemetryManifestResolver(
         storage.putString(KEY_TELEMETRY_MANIFEST_CACHE_V1, BootfiJson.encodeToString(record))
     }
 
-    private fun prettyPreview(dto: TelemetryManifestDto): String {
-        val backups = dto.backupWorkers.joinToString(", ") { "\"$it\"" }
-        return """
-{
-  "schema": "${dto.schema}",
-  "updated_at": "${dto.updatedAt}",
-  "default_ingest_worker": "${dto.defaultIngestWorker}",
-  "backup_workers": [$backups],
-  "min_app_version": "${dto.minAppVersion}",
-  "signature": "${dto.signature}"
-}
-        """.trimIndent()
+    private fun verifyManifestSignature(dto: TelemetryManifestDto): Boolean {
+        val sigHex = dto.signature.trim().removePrefix("ed25519:").trim()
+        if (sigHex.length != 128 || !sigHex.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }) {
+            return false
+        }
+        val keys = trustedPubkeysHex.map { it.trim() }.filter { it.length == 64 }
+        if (keys.isEmpty()) return false
+        val canonicalPayload = buildCanonicalManifestPayload(dto)
+        return keys.any { pk -> runCatching { signatureVerifier(canonicalPayload, sigHex, pk) }.getOrDefault(false) }
     }
+
+    private fun prettyPreview(dto: TelemetryManifestDto): String = BootfiPrettyJson.encodeToString(dto)
 
     companion object {
         const val KEY_TELEMETRY_MANIFEST_CACHE_V1 = "telemetry_manifest_cache_v1"
+
+        fun buildCanonicalManifestPayload(dto: TelemetryManifestDto): String = listOf(
+            dto.schema,
+            dto.updatedAt,
+            dto.defaultIngestWorker,
+            dto.backupWorkers.joinToString(","),
+            dto.minAppVersion,
+        ).joinToString("\n")
     }
 }

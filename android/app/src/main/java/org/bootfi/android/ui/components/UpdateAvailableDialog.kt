@@ -182,16 +182,13 @@ fun UpdateAvailableDialog(
                     )
                 }
 
-                UpdateShaMatrixCanvas(
-                    progress = state.updateProgress?.fraction ?: if (state.updateCachedApkReady) 1f else 0f,
-                    verified = state.updateCachedApkReady,
-                    verifying = state.updateStatus == UpdateStatus.VERIFYING,
-                    versionLabel = info.latestTag,
-                    shaHex = state.updateCachedSha256,
-                    reducedMotion = reducedMotion,
-                    slowMotion = slowMotion,
-                    modifier = Modifier.fillMaxWidth().height(188.dp),
-                )
+                if (state.updateCachedApkReady && !state.updateCachedSha256.isNullOrBlank()) {
+                    InlineStatusTag(
+                        text = "SHA-256 ✓ ${state.updateCachedSha256.take(12)}…",
+                        tone = SemanticTone.PROTECTED,
+                        mono = true,
+                    )
+                }
 
                 if (state.updateDownloading) {
                     val prog = state.updateProgress

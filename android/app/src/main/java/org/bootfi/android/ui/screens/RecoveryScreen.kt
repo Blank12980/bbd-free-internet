@@ -39,10 +39,8 @@ import org.bootfi.android.model.ProfileLoadResult
 import org.bootfi.android.model.ScopeConfig
 import org.bootfi.android.ui.components.BootfiCompactCard
 import org.bootfi.android.ui.components.BootfiElevatedCard
-import org.bootfi.android.ui.components.BootfiExpressiveLoader
 import org.bootfi.android.ui.components.BootfiLogo
 import org.bootfi.android.ui.components.InlineStatusTag
-import org.bootfi.android.ui.components.LoaderVisualMode
 import org.bootfi.android.ui.components.QuietAlertStrip
 import org.bootfi.android.ui.components.QuietRow
 import org.bootfi.android.ui.components.QuietSectionHeader
@@ -59,8 +57,6 @@ fun RecoveryScreen(
     onRestoreCandidate: (ProfileConfig) -> Unit,
     onCreateFresh: () -> Unit,
     onLeaveVpnOff: () -> Unit,
-    reducedMotion: Boolean = false,
-    slowMotion: Boolean = false,
     modifier: Modifier = Modifier,
 ) {
     val colors = LocalBootfiColors.current
@@ -115,15 +111,6 @@ fun RecoveryScreen(
                     mono = true,
                 )
             }
-
-            BootfiExpressiveLoader(
-                mode = LoaderVisualMode.RECOVERING,
-                progressPct = -1,
-                label = if (isRussian) "Восстановление" else "Recovery",
-                reducedMotion = reducedMotion,
-                slowMotion = slowMotion,
-                modifier = Modifier.fillMaxWidth().height(158.dp),
-            )
 
             Text(
                 text = title,

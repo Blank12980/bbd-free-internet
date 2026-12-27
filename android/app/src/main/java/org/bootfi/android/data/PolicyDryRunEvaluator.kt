@@ -380,10 +380,11 @@ object PolicyDryRunEvaluator {
                     detail = "$packageName (${protocol.name}, ${rule.quality.name.lowercase()}) → локальная совместимость.",
                 )
             } else {
+                val isProtected = isProtectedTunnelKind(pinned.kind)
                 DryRunResult(
-                    tone = DryRunVerdictTone.PROTECTED,
+                    tone = if (isProtected) DryRunVerdictTone.PROTECTED else DryRunVerdictTone.DIRECT,
                     title = "ALLOW → ${pinned.name}",
-                    code = "AllowedViaPinnedNode",
+                    code = if (isProtected) "AllowedViaPinnedNode" else "AllowedViaUnencryptedNode",
                     detail = "$packageName (${protocol.name}, ${rule.quality.name.lowercase()}) через закреплённый узел.",
                 )
             }
@@ -466,6 +467,7 @@ object PolicyDryRunEvaluator {
             val h = kind.peerPubkeyHex?.trim().orEmpty()
             h.length == 64 && h.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }
         }
+        is NodeKind.Plugin -> kind.isEncryptedTunnel
         else -> false
     }
 }

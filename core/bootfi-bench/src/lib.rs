@@ -589,6 +589,8 @@ pub async fn start_bench_session(
         connect_addr_map,
         pcap_capture_enabled: true,
         pcap_redact_payload: false,
+        plugin_registry: Arc::new(bootfi_plugin_host::PluginRegistry::new()),
+        plugin_runtime_spec: None,
     };
 
     let handle = BootfiSession::start(

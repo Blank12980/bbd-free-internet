@@ -6,17 +6,23 @@ license.workspace = true
 rust-version.workspace = true
 publish = false
 
+[features]
+test-loopback = ["bootfi-transport/test-loopback"]
+
 [lints]
 workspace = true
 
 [dependencies]
 bootfi-model = { path = "../bootfi-model" }
+bootfi-plugin-api = { path = "../bootfi-plugin-api" }
+bootfi-plugin-host = { path = "../bootfi-plugin-host" }
 bootfi-policy = { path = "../bootfi-policy" }
 bootfi-transport = { path = "../bootfi-transport" }
 bytes.workspace = true
 ipnet.workspace = true
 parking_lot.workspace = true
 rand.workspace = true
+serde_json.workspace = true
 smoltcp.workspace = true
 thiserror.workspace = true
 tokio.workspace = true

@@ -20,6 +20,7 @@ internal class DiagnosticSession {
         request: AvailabilityDiagRequestDto,
         secrets: String,
         callbacks: NativeCallbacks,
+        pluginsJson: String? = null,
         current: () -> Boolean,
     ): String {
         fun stopped(reason: String) = BootfiJson.encodeToString(AvailabilityDiagReportDto(mode = request.mode, error = reason))
@@ -35,14 +36,35 @@ internal class DiagnosticSession {
             if (!current()) return stopped("cancelled")
             val selected = ProbeLimits.shared.select(request, null, SystemClock.elapsedRealtime())
                 ?: return stopped("no_selected_targets")
-            synchronized(ownership) { active = this }
-            if (!current()) return stopped("cancelled")
+            val cancelledBeforeRun = synchronized(ownership) {
+                if (!current()) {
+                    true
+                } else {
+                    active = this
+                    false
+                }
+            }
+            if (cancelledBeforeRun) return stopped("cancelled")
             val raw = try {
-                NativeEngine.nativeRunDiagnosticsWithSecrets(BootfiJson.encodeToString(selected), secrets, callbacks)
+                if (!pluginsJson.isNullOrBlank()) {
+                    NativeEngine.nativeRunDiagnosticsWithPlugins(
+                        BootfiJson.encodeToString(selected),
+                        secrets,
+                        pluginsJson,
+                        callbacks,
+                    )
+                } else {
+                    NativeEngine.nativeRunDiagnosticsWithSecrets(
+                        BootfiJson.encodeToString(selected),
+                        secrets,
+                        callbacks,
+                    )
+                }
             } finally {
                 synchronized(ownership) { active = null }
             }
-            val report = BootfiJson.decodeFromString<AvailabilityDiagReportDto>(raw)
+            val report = runCatching { BootfiJson.decodeFromString<AvailabilityDiagReportDto>(raw) }
+                .getOrNull() ?: return stopped("invalid_report")
             ProbeLimits.shared.observe(report, SystemClock.elapsedRealtime(), System.currentTimeMillis())
             return raw
         } finally {

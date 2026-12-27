@@ -27,7 +27,7 @@ STRATEGY_CATALOG = [
     (7,  "geneva_composite",       "v1:1125301606200112110200100100130001"),
     (8,  "winclamp_mss_disorder",  "v1:1124301606311600100100130001"),
     (9,  "midstream_chunk_cap",    "v1:1412000833080a301600"),
-    (10, "sni_padding_split",      "v1:1122236000100200"),
+    (10, "sni_padding_split",      "v1:1121120308"),
     (11, "http_host_micro_split",  "v1:1202220f02100400"),
     (12, "quic_block_fallback",    "v1:1501400000"),
     (13, "quic_crypto_frag_fake",  "v1:1502412320421001"),
@@ -298,6 +298,27 @@ def main():
             loss.backward()
             opt_n.step()
 
+    X_val = torch.from_numpy(X[val_mask])
+    y_rc_val = torch.from_numpy(y_rc[val_mask])
+    y_pr_val = torch.from_numpy(y_probe[val_mask])
+    y_st_val = torch.from_numpy(y_strat[val_mask])
+
+    def evaluate_model(model):
+        model.eval()
+        with torch.no_grad():
+            l_rc, l_pr, l_st = model(X_val)
+            val_loss = float(
+                F.cross_entropy(l_rc, y_rc_val)
+                + 0.7 * F.cross_entropy(l_pr, y_pr_val)
+                + 1.2 * F.binary_cross_entropy_with_logits(l_st, y_st_val)
+            )
+            rc_acc = float((l_rc.argmax(dim=1) == y_rc_val).float().mean())
+            pr_acc = float((l_pr.argmax(dim=1) == y_pr_val).float().mean())
+            return {"val_loss": round(val_loss, 5), "rc_acc": round(rc_acc, 5), "probe_acc": round(pr_acc, 5)}
+
+    base_metrics = evaluate_model(base)
+    nano_metrics = evaluate_model(nano)
+
     layers = {}
     total_bytes = 0
     for name, layer in [("fc1", nano.fc1), ("fc2", nano.fc2), ("out", nano.out)]:
@@ -313,8 +334,17 @@ def main():
 
     torch.save(base.state_dict(), os.path.join(args.out_dir, "bootfi_base_v0_1.pt"))
     with open(os.path.join(args.out_dir, "bootfi_nano_v0_1.json"), "w") as f:
-        json.dump({"model_version": "nano-v0.1-sim2real", "total_bytes": int(total_bytes), "layers": layers}, f)
-    print(f"Done in {time.time() - t0:.2f}s | nano_bytes={total_bytes}")
+        json.dump(
+            {
+                "model_version": "nano-v0.1-sim2real",
+                "total_bytes": int(total_bytes),
+                "base_val": base_metrics,
+                "nano_val": nano_metrics,
+                "layers": layers,
+            },
+            f,
+        )
+    print(f"Done in {time.time() - t0:.2f}s | nano_bytes={total_bytes} | base_val={base_metrics} | nano_val={nano_metrics}")
 
 
 if __name__ == "__main__":

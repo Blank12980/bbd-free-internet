@@ -5,7 +5,7 @@ import android.content.Context
 import android.content.Intent
 import android.net.VpnService
 import android.os.SystemClock
-import org.bootfi.android.data.ProfileRepository
+import org.bootfi.android.data.BootfiSharedStores
 import org.bootfi.android.model.ProfileLoadResult
 
 /**
@@ -33,7 +33,7 @@ object BootAutostartPolicy {
 
 class BootfiBootReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent?) {
-        val repo = ProfileRepository(context)
+        val repo = BootfiSharedStores.profileRepository(context)
         val profileReady = repo.loadState() is ProfileLoadResult.Ready
         val alreadyActive = VpnLifecycleStateMachine.isRunningOrTransitioning(
             BootfiVpnService.globalState.value.runState,

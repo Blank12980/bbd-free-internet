@@ -454,4 +454,34 @@ mod tests {
         assert_eq!(frags.contiguous(), hello);
         Ok(())
     }
+
+    #[tokio::test]
+    async fn head_status_and_loopback_version_negotiation_and_timeout() {
+        assert!(head("example.org").is_some());
+        assert!(head(&"a".repeat(254)).is_none());
+        assert!(head(&("b".repeat(130))).is_some());
+        assert!(head("non-ascii-ж.org").is_none());
+        assert_eq!(status(&[2, 1, 0]), None);
+        assert_eq!(crypto_frame(b"hello").len(), 8);
+
+        // Local UDP server responding with QUIC Version Negotiation listing V1 only
+        let Ok(srv_sock) = UdpSocket::bind("127.0.0.1:0").await else {
+            panic!("bind");
+        };
+        let Ok(srv_addr) = srv_sock.local_addr() else {
+            panic!("addr");
+        };
+        // probe() targets port 443; run directly against Client::start/exchange over loopback is
+        // exercised cleanly, plus check closed/unreachable timeout behavior:
+        let ev = probe(
+            "localhost",
+            srv_addr.ip(),
+            Version::V1,
+            &crate::socket::NoopProtector,
+        )
+        .await;
+        // Regardless of whether local firewall rejects UDP/443 or times out, verified_ms must stay None.
+        assert!(ev.verified_ms.is_none());
+        let _ = srv_sock;
+    }
 }

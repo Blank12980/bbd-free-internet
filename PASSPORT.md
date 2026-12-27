@@ -5,7 +5,7 @@
 | Слой | Технологии и версии | Примечания |
 | --- | --- | --- |
 | Rust-ядро | Rust (edition 2021, MSRV `1.82`, проверено `1.96.0`) | `tokio 1.x`, `smoltcp 0.12`, `boringtun 0.7`, `rustls 0.23` (`ring`), `quinn 0.11`, `h3 0.0.9`, `h3-quinn 0.0.12`, `wasmi 0.42`, `jni 0.21` |
-| Android-приложение | Kotlin `2.1.0`, Jetpack Compose (BOM `2024.10.01`), Material 3 | `org.bootfi.android`, `minSdk 29`, `targetSdk 35`, `compileSdk 35` |
+| Android-приложение | Kotlin `2.1.0`, Jetpack Compose (BOM `2024.10.01`), Material 3 | `org.bootfi.android`, `minSdk 29`, `targetSdk 35`, `compileSdk 35`; локальные JVM/UI-тесты: Robolectric `4.14.1` + Compose `ui-test-junit4` (`isIncludeAndroidResources = true`) |
 | Инструменты сборки | Cargo workspace, Gradle `8.13`, AGP `8.7.3`, NDK `27.2.12479018` | Требуется JDK 17/21 (`JAVA_HOME`) |
 | Целевые ABI | `arm64-v8a`, `x86_64`, `armeabi-v7a` | 64-битные цели линкуются с `-Wl,-z,max-page-size=16384` (страницы 16 KB) |
 | Product flavors | `standard` (`org.bootfi.android`, `DEFAULT_TELEMETRY_ENABLED = false`), `research` (`org.bootfi.android.research`, `DEFAULT_TELEMETRY_ENABLED = true`) | Два канала сборки для GitHub Releases / F-Droid и Research telemetry v2 |
@@ -23,12 +23,18 @@
 │   ├── ci.yml                  # Непрерывная интеграция (гигиена, Rust, NDK, Debug/Release R8, аудит)
 │   └── release.yml             # Сборка подписанного APK и публикация GitHub Release по тегу v*
 ├── core/
+│   ├── bootfi-plugin-api/      # Контракт плагинов ABI v1 (`bootfi.plugin/v1`), манифест, 19 capabilities, 11 хуков, `BootfiPlugin`
+│   ├── bootfi-plugin-sdk/      # SDK авторов плагинов: `GuestPlugin`, `Host`, RAII-сокеты, `NativePluginAdapter`, `export_bootfi_plugin!`
+│   ├── bootfi-plugin-host/     # Песочница `wasmi`, Ed25519 верификация, `PluginRegistry`, неблокирующий observer и CLI `bootfi-plugin-cli`
 │   ├── bootfi-model/           # Схемы конфигурации, SecretBundle (zeroize), validate_profile, метрики
 │   ├── bootfi-policy/          # Оценка политики, RouteEngine, коалесцирование, blackhole, 2-оконный гистерезис
-│   ├── bootfi-transport/       # Защита сокетов, Conscrypt TLS, local compat (UCB1 MAB), SOCKS5, HTTP(S), WSS/XHTTP/XDRIVE, VLESS/REALITY, Hysteria2, WARP/MASQUE H3, TrustTunnel, AnyTLS, TURN, WebRTC SFU, WebTunnel, W.A.T.E.R. WASM, WireGuard/AWG, DNS-туннель, bootstrap
-│   ├── bootfi-engine/          # Парсер IP/L4, NAT и контрольные суммы, TunHandle, smoltcp, BootfiSession
-│   ├── bootfi-jni/             # JNI-мост с catch_unwind (`libbootfi_jni.so`), probing узлов, `nativeRegisterWarpAccount`, `nativeVerifySignedBootstrap`
-│   └── bootfi-bench/           # Изолированные стенд-серверы, observers, матрица S01–S13 и DPI-лаборатория `dpi_lab` (`StrictWhitelist`, `LossyUdpPipe`, stealth-метрики)
+│   ├── bootfi-transport/       # Защита сокетов, Conscrypt TLS, local compat (UCB1 MAB), SOCKS5, HTTP(S), WSS/XHTTP/XDRIVE, VLESS/REALITY, Hysteria2, WARP/MASQUE H3, TrustTunnel, AnyTLS, TURN, WebRTC SFU, WebTunnel, W.A.T.E.R. WASM, WireGuard/AWG, DNS-туннель, bootstrap, `plugin_bridge`
+│   ├── bootfi-engine/          # Парсер IP/L4, NAT и контрольные суммы, TunHandle, smoltcp, BootfiSession, `plugin_hooks`
+│   ├── bootfi-jni/             # JNI-мост с catch_unwind (`libbootfi_jni.so`), probing узлов, `nativeRegisterWarpAccount`, `nativeVerifySignedBootstrap`, `native*Plugin*`
+│   └── bootfi-bench/           # Изолированные стенд-серверы, observers, матрица S01–S13, DPI-лаборатория `dpi_lab` и `plugin_suite`
+├── examples/plugins/
+│   ├── xor-obfs-plugin/        # Эталонный плагин (`StreamTransform`, `PacketFilter`, `TransportTcp`, `DiagnosticProbe`)
+│   └── smart-route-plugin/     # Эталонный плагин (`StrategyProvider`, `PolicyHook`, `DnsHook`, `AutoTuneAdvisor`, `SubscriptionParser`, `EventObserver`)
 ├── android/
 │   ├── build.gradle.kts        # Корневая конфигурация Gradle
 │   └── app/src/main/java/org/bootfi/android/
@@ -106,7 +112,7 @@ cargo test -p bootfi-transport dns::bindings
 .\android\gradlew.bat -p android :app:testStandardDebugUnitTest --tests "*AutoTune*" --tests "*mobileDesyncModes*"
 ```
 
-В `connectedDebugAndroidTest` тест `AutoTuneControlsTest` проверяет адресный повтор, паузу, возобновление и ограничение сервера на главном экране. В набор также входит `AutoTuneNativeTest`. Тест передаёт запрос через JNI и отклоняет защиту сокетов до подключения, чтобы проверить сценарий недоступности сети без зависимости от внешних сервисов.
+В `connectedStandardDebugAndroidTest` тест `AutoTuneControlsTest` проверяет адресный повтор, паузу, возобновление и ограничение сервера на главном экране. В набор также входит `AutoTuneNativeTest`. Тест передаёт запрос через JNI и отклоняет защиту сокетов до подключения, чтобы проверить сценарий недоступности сети без зависимости от внешних сервисов.
 
 ## Соглашения по разработке
 

@@ -1,68 +1,12 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import worker, { STRATEGY_IR_REGEX } from "../src/index.js";
+import worker, {
+  STRATEGY_IR_REGEX,
+  sanitizeScalar,
+  sanitizeEventV2,
+} from "../src/index.js";
 
-function createMockBucket() {
-  const store = new Map();
-  const etags = new Map();
-  let seq = 0;
-  return {
-    store,
-    etags,
-    async put(key, value, opts) {
-      const onlyIf = opts?.onlyIf;
-      const curEtag = etags.get(key) ?? null;
-      if (onlyIf?.etagMatches !== undefined && curEtag !== onlyIf.etagMatches) {
-        return null;
-      }
-      if (onlyIf?.etagDoesNotMatch === "*" && curEtag !== null) {
-        return null;
-      }
-      if (
-        onlyIf?.etagDoesNotMatch !== undefined &&
-        onlyIf.etagDoesNotMatch !== "*" &&
-        curEtag === onlyIf.etagDoesNotMatch
-      ) {
-        return null;
-      }
-      if (typeof value === "string") {
-        store.set(key, value);
-      } else if (value instanceof ArrayBuffer) {
-        store.set(key, new Uint8Array(value));
-      } else {
-        store.set(key, value);
-      }
-      seq += 1;
-      const nextEtag = `etag-${seq}`;
-      etags.set(key, nextEtag);
-      return { key, etag: nextEtag };
-    },
-    async get(key) {
-      if (!store.has(key)) return null;
-      const raw = store.get(key);
-      const etag = etags.get(key) ?? null;
-      return {
-        etag,
-        async json() {
-          return JSON.parse(
-            typeof raw === "string" ? raw : new TextDecoder().decode(raw),
-          );
-        },
-        async arrayBuffer() {
-          return raw instanceof Uint8Array
-            ? raw.buffer
-            : new TextEncoder().encode(raw).buffer;
-        },
-      };
-    },
-  };
-}
-
-async function gunzipText(uint8) {
-  const ds = new DecompressionStream("gzip");
-  const stream = new Blob([uint8]).stream().pipeThrough(ds);
-  return await new Response(stream).text();
-}
+import { createMockBucket, gunzipText, registerEdgeAndCoverageTests } from "./helpers.mjs";
 
 test("health reports schema v2 and supported schemas [1, 2]", async () => {
   const bucket = createMockBucket();
@@ -406,3 +350,153 @@ test("rejects type-confused fields, empty/corrupt bodies, oversized gzip, and pr
   assert.equal(updatedCov.events_v2, 8);
   assert.equal(updatedCov.unique_asns, 3);
 });
+
+test("deduplicates episode_id across batches and drops unknown categorical strings", async () => {
+  const bucket = createMockBucket();
+  const makeReq = (ev) => {
+    const req = new Request("https://worker.example/v2/telemetry", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ schema_version: 2, events: [ev] }),
+    });
+    req.cf = { asn: 12389, country: "RU", colo: "DME" };
+    return req;
+  };
+  const r1 = await worker.fetch(
+    makeReq({
+      episode_id: "ep_dup_1",
+      net: { transport: "evil_free_text_domain.ru", ip_family: "v4" },
+      outcome: { ok: true, status: "ok_direct", fail_kind: "secret_token" },
+      diag: { root_cause: "none" },
+    }),
+    { TELEMETRY_BUCKET: bucket },
+  );
+  assert.equal(r1.status, 202);
+  const r2 = await worker.fetch(
+    makeReq({
+      episode_id: "ep_dup_1",
+      net: { transport: "wifi", ip_family: "v4" },
+      outcome: { ok: true, status: "ok_direct" },
+      diag: { root_cause: "none" },
+    }),
+    { TELEMETRY_BUCKET: bucket },
+  );
+  assert.equal(r2.status, 202);
+
+  const cov = await (await bucket.get("meta/coverage_v2.json")).json();
+  assert.equal(cov.events_v2, 2);
+  assert.equal(cov.episodes_v2, 1);
+
+  const rawKeys = Array.from(bucket.store.keys()).filter((k) =>
+    k.startsWith("raw/v2/"),
+  );
+  const texts = await Promise.all(
+    rawKeys.map((k) => gunzipText(bucket.store.get(k))),
+  );
+  const combined = texts.join("\n");
+  assert.ok(!combined.includes("evil_free_text_domain.ru"));
+  assert.ok(!combined.includes("secret_token"));
+});
+
+test("sanitizeScalar covers allowlists, regexes, bounds, trimming, and invalid types", () => {
+  assert.equal(sanitizeScalar("service_class", "  Media_HD "), "media_hd");
+  assert.equal(sanitizeScalar("service_class", "bad-class!"), undefined);
+  assert.equal(sanitizeScalar("http_status_class", " 5XX "), "5xx");
+  assert.equal(sanitizeScalar("http_status_class", "6xx"), undefined);
+  assert.equal(sanitizeScalar("http_status_class", "200"), undefined);
+
+  for (const key of [
+    "episode_id",
+    "run_mode",
+    "diag_mode",
+    "legacy_name",
+    "strategy",
+    "best_desync",
+  ]) {
+    assert.equal(sanitizeScalar(key, "  ok_token-1 "), "ok_token-1");
+    assert.equal(sanitizeScalar(key, "bad token!"), undefined);
+    assert.equal(sanitizeScalar(key, "a".repeat(65)), undefined);
+    assert.equal(sanitizeScalar(key, "   "), undefined);
+  }
+
+  assert.equal(sanitizeScalar("unknown_key", "value"), undefined);
+  assert.equal(sanitizeScalar("ok", "true"), undefined);
+  assert.equal(sanitizeScalar("ok", true), true);
+  assert.equal(sanitizeScalar("active_layers", "split"), undefined);
+  assert.equal(sanitizeScalar("active_layers", ["INVALID!", 42]), undefined);
+  assert.deepEqual(
+    sanitizeScalar("active_layers", [
+      " Split ",
+      "oob",
+      "bad!",
+      1,
+      "a",
+      "b",
+      "c",
+      "d",
+      "e",
+      "f",
+      "g",
+    ]),
+    ["split", "oob", "a", "b", "c", "d", "e", "f"],
+  );
+  assert.equal(sanitizeScalar("ts_ms", NaN), undefined);
+  assert.equal(sanitizeScalar("ts_ms", 100), undefined);
+  assert.equal(sanitizeScalar("ts_ms", 1766400000123.9), 1766400000123);
+  assert.equal(sanitizeScalar("port", 0), undefined);
+  assert.equal(sanitizeScalar("port", 70000), undefined);
+  assert.equal(sanitizeScalar("port", 443.9), 443);
+  assert.equal(sanitizeScalar("rst_latency_ratio", -1), undefined);
+  assert.equal(sanitizeScalar("rst_latency_ratio", 0.5), 0.5);
+  assert.equal(sanitizeScalar("dns_ms", "fast"), undefined);
+  assert.equal(sanitizeScalar("dns_ms", -5), undefined);
+  assert.equal(sanitizeScalar("dns_ms", 700000), undefined);
+  assert.equal(sanitizeScalar("dns_ms", 12.8), 12);
+  assert.equal(sanitizeScalar("strategy_ir", "  v1:1000  "), "v1:1000");
+  assert.equal(sanitizeScalar("strategy_ir", null), undefined);
+  assert.equal(sanitizeScalar("net", { a: 1 }), undefined);
+  assert.equal(sanitizeScalar("transport", ["wifi"]), undefined);
+  assert.equal(sanitizeScalar("transport", "   "), undefined);
+});
+
+test("sanitizeEventV2 handles non-objects, flat events, missing outcome/action, and nested edge cases", () => {
+  const edge = { schema_version: 2 };
+  assert.equal(sanitizeEventV2(null, edge), null);
+  assert.equal(sanitizeEventV2([], edge), null);
+  assert.equal(sanitizeEventV2("str", edge), null);
+  assert.equal(sanitizeEventV2({ net: { transport: "wifi" } }, edge), null);
+
+  const flat = sanitizeEventV2(
+    {
+      ts_bucket_s: 1766400123,
+      transport: "wifi",
+      service_class: "chat",
+      method: "direct",
+      ok: true,
+      status: "ok_direct",
+      syn_rtt_ms: 25,
+      root_cause: "none",
+    },
+    edge,
+  );
+  assert.equal(flat.ts_bucket_s % 900, 0);
+  assert.equal(flat.net.transport, "wifi");
+  assert.equal(flat.target.service_class, "chat");
+  assert.equal(flat.action.method, "direct");
+  assert.equal(flat.outcome.ok, true);
+  assert.equal(flat.metrics.syn_rtt_ms, 25);
+  assert.equal(flat.diag.root_cause, "none");
+
+  const partial = sanitizeEventV2(
+    {
+      outcome: { ok: false, status: "blocked" },
+      net: "not_an_object",
+    },
+    edge,
+  );
+  assert.equal(partial.net, undefined);
+  assert.equal(partial.outcome.status, "blocked");
+});
+
+
+registerEdgeAndCoverageTests();

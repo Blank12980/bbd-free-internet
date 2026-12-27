@@ -27,6 +27,9 @@ object BootfiSharedStores {
     @Volatile
     private var telemetryInstance: TelemetryCollector? = null
 
+    @Volatile
+    private var pluginRepoInstance: PluginRepository? = null
+
     fun profileRepository(context: Context): ProfileRepository =
         repoInstance ?: synchronized(this) {
             repoInstance ?: ProfileRepository(context.applicationContext).also {
@@ -60,6 +63,10 @@ object BootfiSharedStores {
             telemetryManifestInstance ?: TelemetryManifestResolver(
                 storage = profileRepository(context).exposeStorage(),
                 defaultManifestUrl = BuildConfig.TELEMETRY_MANIFEST_URL,
+                trustedPubkeysHex = BuildConfig.TELEMETRY_MANIFEST_PUBKEYS
+                    .split(',', ';', ' ')
+                    .map { it.trim() }
+                    .filter { it.isNotEmpty() },
             ).also {
                 telemetryManifestInstance = it
             }
@@ -77,4 +84,28 @@ object BootfiSharedStores {
                 telemetryInstance = it
             }
         }
+
+    fun pluginRepository(context: Context): PluginRepository =
+        pluginRepoInstance ?: synchronized(this) {
+            pluginRepoInstance ?: PluginRepository(
+                pluginsDir = java.io.File(context.applicationContext.filesDir, "bootfi_plugins"),
+                storage = profileRepository(context).exposeStorage(),
+            ).also {
+                pluginRepoInstance = it
+            }
+        }
+
+    internal fun resetForTests() = synchronized(this) {
+        repoInstance = null
+        secretStoreInstance = null
+        knowledgeInstance = null
+        historyInstance = null
+        telemetryManifestInstance = null
+        telemetryInstance = null
+        pluginRepoInstance = null
+    }
+
+    internal fun installTestSecretStore(store: SecretStore) = synchronized(this) {
+        secretStoreInstance = store
+    }
 }
