@@ -35,10 +35,11 @@ powershell -ExecutionPolicy Bypass -File scripts\build-native-android.ps1
 2. `cargo clippy --workspace --all-targets -- -D warnings`
 3. `cargo test --workspace` и `cargo run -p bootfi-bench`
 4. `node --test workers\telemetry-ingest\test\ingest.test.mjs`
-5. `.\android\gradlew.bat -p android testStandardDebugUnitTest testResearchDebugUnitTest lintStandardDebug lintResearchDebug assembleStandardDebug assembleStandardRelease assembleResearchRelease`
-6. `python scripts\audit-apk.py --release android\app\build\outputs\apk\standard\release\app-standard-release.apk` (и `--unsigned-release` для неподписанной проверки в CI) — проверяет все 3 ABI, несжатый `STORED` и 16 KB выравнивание ZIP/ELF сегментов `PT_LOAD` (`0x4000`), отсутствие `.debug_*` секций, отсутствие дублей и ключей/секретов в APK, а также наличие подписи (без жёсткого лимита размера APK).
-7. `apksigner verify --verbose android\app\build\outputs\apk\standard\release\app-standard-release.apk`
-8. `python scripts\check-repo-hygiene.py` — чистота индекса Git.
+5. `python -B -m unittest discover -s scripts/tests -p "test_*.py" -v`
+6. `.\android\gradlew.bat -p android testStandardDebugUnitTest testResearchDebugUnitTest lintStandardDebug lintResearchDebug assembleStandardDebug assembleStandardRelease assembleResearchRelease`
+7. `python scripts\audit-apk.py --release android\app\build\outputs\apk\standard\release\app-standard-release.apk` (и `--unsigned-release` для неподписанной проверки в CI) — проверяет все 3 ABI, несжатый `STORED` и 16 KB выравнивание ZIP/ELF сегментов `PT_LOAD` (`0x4000`), отсутствие `.debug_*` секций, отсутствие дублей и ключей/секретов в APK, а также наличие подписи (без жёсткого лимита размера APK).
+8. `apksigner verify --verbose android\app\build\outputs\apk\standard\release\app-standard-release.apk`
+9. `python scripts\check-repo-hygiene.py` — чистота индекса Git.
 
 ## Автоматический выпуск релизов и обновления в приложении
 
@@ -49,14 +50,30 @@ powershell -ExecutionPolicy Bypass -File scripts\build-native-android.ps1
 - Встроенный модуль [GitHubUpdater.kt](android/app/src/main/java/org/bootfi/android/data/GitHubUpdater.kt) обращается к GitHub Releases API репозитория `Blank12980/bbd-free-internet` строго по HTTPS с белым списком хостов GitHub (`<= 5` проверяемых редиректов, лимиты размера JSON/checksums/APK), поддерживает кооперативную отмену и явные состояния `UpdateStatus`, проверяет `SHA-256` по `SHA256SUMS.txt` и совместимость `packageName` / `versionCode >= installed` / SHA-256 подписи APK (`ApkSignatureComparator`) до передачи в системный установщик через `FileProvider`.
 - **Локальные согласия по умолчанию:** фоновая проверка релизов GitHub (`autoCheckUpdates = true`) и шифрованный резервный DoH (`DnsFallbackMode.BALANCED`) включены по умолчанию и управляются/отзываются независимо через `PrivacyCenterScreen` (`privacy_consents_v1`); фоновые DPI-пробы, внешний посредник CF Proxy, долгосрочная память сетей и анонимная телеметрия требуют отдельного opt-in.
 
-## Конфигурация анонимной телеметрии (без хардкода)
+## Конфигурация анонимной телеметрии и подпись манифеста (без хардкода)
 
 - Сборка APK **не содержит** захардкоженного URL Cloudflare Worker телеметрии по умолчанию (`BuildConfig.TELEMETRY_ENDPOINT = ""`).
-- По умолчанию `BuildConfig.TELEMETRY_MANIFEST_URL` указывает на публичный манифест в репозитории: `https://raw.githubusercontent.com/Blank12980/bbd-free-internet/main/docs/telemetry-config.json` (файл [docs/telemetry-config.json](docs/telemetry-config.json), схема `bootfi.telemetry-config/v1`). Манифест запрашивается только при включённом пользователем согласии на телеметрию (или явном обновлении в `DPI_LAB`) и кэшируется `TelemetryManifestResolver` (лимит `32 KiB`, без редиректов).
-- Опционально при сборке можно переопределить:
+- По умолчанию `BuildConfig.TELEMETRY_MANIFEST_URL` указывает на публичный манифест в репозитории: `https://raw.githubusercontent.com/Blank12980/bbd-free-internet/main/docs/telemetry-config.json` (файл [docs/telemetry-config.json](docs/telemetry-config.json), схема `bootfi.telemetry-config/v1`). Манифест запрашивается только при включённом пользователем согласии на телеметрию (или явном обновлении в `DPI_LAB`), кэшируется `TelemetryManifestResolver` (лимит `32 KiB`, без редиректов) и обязательно проверяется по **Ed25519**-подписи (`ed25519:<128 hex>`) против `BuildConfig.TELEMETRY_MANIFEST_PUBKEYS`.
+- **Генерация ключа, подпись и проверка манифеста (`bootfi-plugin-cli`):**
+  ```powershell
+  cargo run -p bootfi-plugin-host --bin bootfi-plugin-cli -- keygen dev/keys/telemetry-manifest-ed25519
+  cargo run -p bootfi-plugin-host --bin bootfi-plugin-cli -- sign-manifest dev/keys/telemetry-manifest-ed25519.pkcs8 docs/telemetry-config.json
+  cargo run -p bootfi-plugin-host --bin bootfi-plugin-cli -- verify-manifest docs/telemetry-config.json <pub_hex_64>
+  ```
+  Приватный ключ `dev/keys/telemetry-manifest-ed25519.pkcs8` **никогда не коммитится в Git** (храните резервную копию вне репозитория). Публичный ключ проекта по умолчанию закреплён в `android/app/build.gradle.kts` (`fcca47efb1d7ba0322e07032beed1f632dfe4cb9096bd985b73b823913eb9dc3`).
+- Опционально при сборке / в GitHub Actions можно переопределить:
   - `TELEMETRY_MANIFEST_URL` — альтернативный HTTPS URL публичного JSON-манифеста схемы `bootfi.telemetry-config/v1` (`default_ingest_worker`, `backup_workers`, `updated_at`, `min_app_version`, `signature`).
+  - `TELEMETRY_MANIFEST_PUBKEYS` — CSV-список 64-hex Ed25519 публичных ключей (GitHub variable `vars.TELEMETRY_MANIFEST_PUBKEYS`; при пустом значении используется встроенный ключ из `build.gradle.kts`).
   - `TELEMETRY_ENDPOINT` — прямой override HTTPS ingest URL (используется, только если не заданы пользовательский URL и манифест).
 - Пользователь также может указать собственный URL манифеста или личный Cloudflare Worker (`CF Worker → R2`) в секции `DPI_LAB` (`Система → Сеть`) или в `Центре приватности`. При отзыве согласия очередь событий очищается немедленно.
+
+### Развёртывание Cloudflare Worker телеметрии (ручной шаг)
+
+- В `workers/telemetry-ingest/` добавлены защита от злоупотреблений (`INGEST_RATE_LIMITER`, заголовок `X-BootFI-PoW` v1 с `POW_REQUIRED = "true"` / `POW_MIN_BITS = "14"`, детекция спама и дрейфа меток времени) и SQLite Durable Object **`TelemetryAggregatorDO`** (атомарный `/guard` анти-реплея/квот, агрегация `v2` и отложенный сброс `meta/coverage_v2.json` по `alarm()`).
+- Для запуска в production требуется ручной деплой через Wrangler (из корня `workers/telemetry-ingest/` с миграцией `v1` SQLite DO); локальный релиз `v1.7.0` **не** деплоит воркер автоматически:
+  ```powershell
+  npx wrangler deploy --config workers/telemetry-ingest/wrangler.toml
+  ```
 
 ## Откат и восстановление
 
