@@ -105,7 +105,16 @@ pub(super) async fn probe_doh_endpoint(
     let resp = if use_desync {
         let compat = doh_desync_compat();
         resolve_dns_doh_desync(
-            addr, ep.host, ep.path, &query, &tls, &compat, timeout, protector,
+            crate::dns::DohDesyncQuery {
+                server: addr,
+                host_header: ep.host,
+                path: ep.path,
+                query: &query,
+                tls_profile: &tls,
+                compat: &compat,
+                timeout,
+            },
+            protector,
         )
         .await
         .ok()?

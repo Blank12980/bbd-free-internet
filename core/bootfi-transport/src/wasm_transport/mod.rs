@@ -9,6 +9,7 @@ mod tests;
 
 pub use connect::{
     connect_wasm_transport_with_arc, connect_wasm_transport_with_options, probe_wasm_transport,
+    WasmTransportConnectReq,
 };
 pub use stream::{WasmStreamTransform, WasmTransportStream};
 pub use verify::{

@@ -71,20 +71,22 @@ pub(super) async fn run_stage3_wave1(
                 let cancel_c = Arc::clone(cancel);
                 wave1_set.spawn(async move {
                     let wres = run_target_strategy_wave(
-                        spec_c,
-                        primary_ip,
-                        ws_eps,
-                        port_ov,
-                        ws_path_c,
-                        ws_hdr_c,
-                        &wave1_filtered,
-                        2,
-                        wave1_rem,
-                        tls_timeout,
-                        compat_c,
-                        sem_c,
+                        super::wave::StrategyWaveReq {
+                            spec: spec_c,
+                            primary_ip,
+                            ws_endpoints: ws_eps,
+                            port_override: port_ov,
+                            ws_request_path: ws_path_c,
+                            ws_target_hdr: ws_hdr_c,
+                            wave: &wave1_filtered,
+                            max_wins_needed: 2,
+                            wave_budget: wave1_rem,
+                            tls_timeout,
+                            compat: compat_c,
+                            sem: sem_c,
+                            cancel: cancel_c,
+                        },
                         prot_c,
-                        cancel_c,
                     )
                     .await;
                     (idx, wres)

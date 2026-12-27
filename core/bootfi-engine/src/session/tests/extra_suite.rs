@@ -11,6 +11,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use super::super::caches::*;
+use super::super::dns_plan::NodeDnsResolveArgs;
 use super::super::dns_resolve_node::*;
 use super::super::external_dial::*;
 use super::super::types::*;
@@ -403,43 +404,43 @@ async fn connect_external_and_resolve_dns_cover_all_node_kinds_on_loopback() {
         };
         let _ = tokio::time::timeout(
             Duration::from_millis(600),
-            connect_external_or_direct(
+            connect_external_or_direct(ExternalDialArgs {
                 node,
-                &target,
-                IpFamily::V4,
-                false,
-                &secrets,
-                &[],
-                Duration::from_millis(250),
-                p_use,
-                Some("example.com"),
-                &gfe_cache,
-                &stacked,
-                1,
-            ),
+                target: &target,
+                eff_family: IpFamily::V4,
+                has_ipv6: false,
+                secrets: &secrets,
+                extra_roots: &[],
+                attempt_timeout: Duration::from_millis(250),
+                protector: p_use,
+                gfe_domain_hint: Some("example.com"),
+                gfe_cache: &gfe_cache,
+                stacked: &stacked,
+                ngen: 1,
+            }),
         )
         .await;
 
         let _ = tokio::time::timeout(
             Duration::from_millis(600),
-            resolve_dns_over_node_checked_with_plugins(
+            resolve_dns_over_node_checked_with_plugins(NodeDnsResolveArgs {
                 node,
-                &dns_cfg,
-                &dns_q,
-                closed_sa,
-                &secrets,
-                Duration::from_millis(250),
-                &[],
-                1,
-                1,
-                &doh_cache,
-                &pool_caches,
-                &reg,
-                &epoch,
-                1,
-                false,
-                Arc::clone(p_use),
-            ),
+                dns_cfg: &dns_cfg,
+                query: &dns_q,
+                fallback_dns: closed_sa,
+                secrets: &secrets,
+                timeout: Duration::from_millis(250),
+                extra_roots: &[],
+                net_gen: 1,
+                policy_ver: 1,
+                doh_cache: &doh_cache,
+                pool_caches: &pool_caches,
+                plugin_registry: &reg,
+                live_epoch: &epoch,
+                expected_epoch: 1,
+                allow_ipv6: false,
+                protector: Arc::clone(p_use),
+            }),
         )
         .await;
     }

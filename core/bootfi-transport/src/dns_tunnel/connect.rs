@@ -142,17 +142,17 @@ pub async fn connect_dns_tunnel(
         TransportError::Protocol("DNS tunnel init failed across all resolvers".to_string());
     for (ep_i, (resolver_sa, doh_host, doh_path)) in resolved_endpoints.iter().enumerate() {
         let init_tx_id: u16 = rand::random();
-        let init_q = match build_dns_tunnel_query_for_type(
-            init_tx_id,
-            &cfg.domain,
-            &sid,
-            Some(&eph_pub),
-            1,
-            &init_sealed,
-            cfg.max_label_bytes,
-            cfg.max_qname_bytes,
-            cfg.record_type,
-        ) {
+        let init_q = match build_dns_tunnel_query_for_type(DnsTunnelQuerySpec {
+            tx_id: init_tx_id,
+            zone: &cfg.domain,
+            sid: &sid,
+            client_pub: Some(&eph_pub),
+            seq: 1,
+            sealed: &init_sealed,
+            max_label_bytes: cfg.max_label_bytes,
+            max_qname_bytes: cfg.max_qname_bytes,
+            record_type: cfg.record_type,
+        }) {
             Ok(q) => q,
             Err(e) => {
                 last_init_err = e;
@@ -160,13 +160,15 @@ pub async fn connect_dns_tunnel(
             }
         };
         let init_resp = match send_dns_query(
-            cfg,
-            *resolver_sa,
-            doh_host,
-            doh_path,
-            &init_q,
-            tls_profile,
-            timeout,
+            SendDnsQueryReq {
+                cfg,
+                resolver_sa: *resolver_sa,
+                doh_host,
+                doh_path,
+                query: &init_q,
+                tls: tls_profile,
+                timeout,
+            },
             protector.as_ref(),
         )
         .await
@@ -281,17 +283,17 @@ pub async fn connect_dns_tunnel(
                             closed = true;
                             break;
                         };
-                        let Ok(q) = build_dns_tunnel_query_for_type(
+                        let Ok(q) = build_dns_tunnel_query_for_type(DnsTunnelQuerySpec {
                             tx_id,
-                            &cfg_c.domain,
-                            &sid,
-                            None,
-                            u64::from(rseq),
-                            &sealed,
-                            cfg_c.max_label_bytes,
-                            cfg_c.max_qname_bytes,
-                            cfg_c.record_type,
-                        ) else {
+                            zone: &cfg_c.domain,
+                            sid: &sid,
+                            client_pub: None,
+                            seq: u64::from(rseq),
+                            sealed: &sealed,
+                            max_label_bytes: cfg_c.max_label_bytes,
+                            max_qname_bytes: cfg_c.max_qname_bytes,
+                            record_type: cfg_c.record_type,
+                        }) else {
                             fatal_err = Some((
                                 io::ErrorKind::InvalidData,
                                 "DNS tunnel retransmit query build failed".to_string(),
@@ -302,13 +304,15 @@ pub async fn connect_dns_tunnel(
                         let (cur_sa, ref cur_h, ref cur_p) =
                             resolved_endpoints[ep_idx % resolved_endpoints.len()];
                         if let Ok(resp) = send_dns_query(
-                            &cfg_c,
-                            cur_sa,
-                            cur_h,
-                            cur_p,
-                            &q,
-                            &tls_c,
-                            timeout,
+                            SendDnsQueryReq {
+                                cfg: &cfg_c,
+                                resolver_sa: cur_sa,
+                                doh_host: cur_h,
+                                doh_path: cur_p,
+                                query: &q,
+                                tls: &tls_c,
+                                timeout,
+                            },
                             protector.as_ref(),
                         )
                         .await
@@ -382,17 +386,17 @@ pub async fn connect_dns_tunnel(
                     closed = true;
                     break;
                 };
-                let Ok(q) = build_dns_tunnel_query_for_type(
+                let Ok(q) = build_dns_tunnel_query_for_type(DnsTunnelQuerySpec {
                     tx_id,
-                    &cfg_c.domain,
-                    &sid,
-                    None,
-                    frame_seq,
-                    &sealed,
-                    cfg_c.max_label_bytes,
-                    cfg_c.max_qname_bytes,
-                    cfg_c.record_type,
-                ) else {
+                    zone: &cfg_c.domain,
+                    sid: &sid,
+                    client_pub: None,
+                    seq: frame_seq,
+                    sealed: &sealed,
+                    max_label_bytes: cfg_c.max_label_bytes,
+                    max_qname_bytes: cfg_c.max_qname_bytes,
+                    record_type: cfg_c.record_type,
+                }) else {
                     fatal_err = Some((
                         io::ErrorKind::InvalidData,
                         "DNS tunnel query build failed".to_string(),
@@ -408,13 +412,15 @@ pub async fn connect_dns_tunnel(
                 let (cur_sa, ref cur_h, ref cur_p) =
                     resolved_endpoints[ep_idx % resolved_endpoints.len()];
                 match send_dns_query(
-                    &cfg_c,
-                    cur_sa,
-                    cur_h,
-                    cur_p,
-                    &q,
-                    &tls_c,
-                    timeout,
+                    SendDnsQueryReq {
+                        cfg: &cfg_c,
+                        resolver_sa: cur_sa,
+                        doh_host: cur_h,
+                        doh_path: cur_p,
+                        query: &q,
+                        tls: &tls_c,
+                        timeout,
+                    },
                     protector.as_ref(),
                 )
                 .await
@@ -502,27 +508,29 @@ pub async fn connect_dns_tunnel(
                         if let Ok(sealed) =
                             seal_dns_tunnel_frame(&up_key, 1, up_seq, FRAME_FLAG_FIN, &[])
                         {
-                            if let Ok(q) = build_dns_tunnel_query_for_type(
+                            if let Ok(q) = build_dns_tunnel_query_for_type(DnsTunnelQuerySpec {
                                 tx_id,
-                                &cfg_c.domain,
-                                &sid,
-                                None,
-                                up_seq,
-                                &sealed,
-                                cfg_c.max_label_bytes,
-                                cfg_c.max_qname_bytes,
-                                cfg_c.record_type,
-                            ) {
+                                zone: &cfg_c.domain,
+                                sid: &sid,
+                                client_pub: None,
+                                seq: up_seq,
+                                sealed: &sealed,
+                                max_label_bytes: cfg_c.max_label_bytes,
+                                max_qname_bytes: cfg_c.max_qname_bytes,
+                                record_type: cfg_c.record_type,
+                            }) {
                                 let (cur_sa, ref cur_h, ref cur_p) =
                                     resolved_endpoints[ep_idx % resolved_endpoints.len()];
                                 let _ = send_dns_query(
-                                    &cfg_c,
-                                    cur_sa,
-                                    cur_h,
-                                    cur_p,
-                                    &q,
-                                    &tls_c,
-                                    timeout,
+                                    SendDnsQueryReq {
+                                        cfg: &cfg_c,
+                                        resolver_sa: cur_sa,
+                                        doh_host: cur_h,
+                                        doh_path: cur_p,
+                                        query: &q,
+                                        tls: &tls_c,
+                                        timeout,
+                                    },
                                     protector.as_ref(),
                                 )
                                 .await;
@@ -541,17 +549,17 @@ pub async fn connect_dns_tunnel(
             let Ok(sealed) = seal_dns_tunnel_frame(&up_key, 1, up_seq, FRAME_FLAG_POLL, &[]) else {
                 break;
             };
-            let Ok(q) = build_dns_tunnel_query_for_type(
+            let Ok(q) = build_dns_tunnel_query_for_type(DnsTunnelQuerySpec {
                 tx_id,
-                &cfg_c.domain,
-                &sid,
-                None,
-                up_seq,
-                &sealed,
-                cfg_c.max_label_bytes,
-                cfg_c.max_qname_bytes,
-                cfg_c.record_type,
-            ) else {
+                zone: &cfg_c.domain,
+                sid: &sid,
+                client_pub: None,
+                seq: up_seq,
+                sealed: &sealed,
+                max_label_bytes: cfg_c.max_label_bytes,
+                max_qname_bytes: cfg_c.max_qname_bytes,
+                record_type: cfg_c.record_type,
+            }) else {
                 break;
             };
             if use_arq {
@@ -562,13 +570,15 @@ pub async fn connect_dns_tunnel(
             let (cur_sa, ref cur_h, ref cur_p) =
                 resolved_endpoints[ep_idx % resolved_endpoints.len()];
             match send_dns_query(
-                &cfg_c,
-                cur_sa,
-                cur_h,
-                cur_p,
-                &q,
-                &tls_c,
-                timeout,
+                SendDnsQueryReq {
+                    cfg: &cfg_c,
+                    resolver_sa: cur_sa,
+                    doh_host: cur_h,
+                    doh_path: cur_p,
+                    query: &q,
+                    tls: &tls_c,
+                    timeout,
+                },
                 protector.as_ref(),
             )
             .await

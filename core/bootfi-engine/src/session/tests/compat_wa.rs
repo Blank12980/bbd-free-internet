@@ -14,6 +14,7 @@ use tokio::sync::mpsc;
 
 use super::super::health_and_policy::*;
 use super::super::tcp_compat_flow::*;
+use super::super::tcp_compat_tg_wa::InitialCompatArgs;
 use super::super::types::*;
 
 use bootfi_transport::NoopProtector;
@@ -55,15 +56,17 @@ async fn gfe_fallback_connects_to_cached_ip_for_youtubei_and_skips_non_gfe_hosts
     let closed_sa = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), closed_port);
     for host in ["rr1---sn-test.googlevideo.com", "example.com"] {
         let res = connect_tcp_with_fallbacks_inner(
-            closed_sa,
-            Duration::from_millis(150),
-            &prot,
-            None,
-            None,
-            false,
-            Some(host),
-            &gfe_cache,
-            1,
+            TcpFallbackDialOpts {
+                dst_sa: closed_sa,
+                attempt_timeout: Duration::from_millis(150),
+                protector: &prot,
+                tcp_mss: None,
+                tcp_window_clamp: None,
+                is_tg_dc: false,
+                sni_host: Some(host),
+                gfe_cache: &gfe_cache,
+                ngen: 1,
+            },
             closed_port,
         )
         .await;
@@ -73,15 +76,17 @@ async fn gfe_fallback_connects_to_cached_ip_for_youtubei_and_skips_non_gfe_hosts
     // Eligible host on reachable address connects normally without touching GFE fallback.
     let accept_task = tokio::spawn(async move { listener.accept().await });
     let _stream = connect_tcp_with_fallbacks_inner(
-        SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), local_port),
-        Duration::from_millis(300),
-        &prot,
-        None,
-        None,
-        false,
-        Some("youtubei.googleapis.com"),
-        &gfe_cache,
-        1,
+        TcpFallbackDialOpts {
+            dst_sa: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), local_port),
+            attempt_timeout: Duration::from_millis(300),
+            protector: &prot,
+            tcp_mss: None,
+            tcp_window_clamp: None,
+            is_tg_dc: false,
+            sni_host: Some("youtubei.googleapis.com"),
+            gfe_cache: &gfe_cache,
+            ngen: 1,
+        },
         local_port,
     )
     .await?;
@@ -133,15 +138,17 @@ async fn wa_vip_fallback_connects_to_cached_ip_for_mmg_and_skips_chat_and_region
         "media.fhel3-1.fna.whatsapp.net",
     ] {
         let res = connect_tcp_with_fallbacks_inner(
-            closed_sa,
-            Duration::from_millis(150),
-            &prot,
-            None,
-            None,
-            false,
-            Some(host),
-            &vip_failover,
-            1,
+            TcpFallbackDialOpts {
+                dst_sa: closed_sa,
+                attempt_timeout: Duration::from_millis(150),
+                protector: &prot,
+                tcp_mss: None,
+                tcp_window_clamp: None,
+                is_tg_dc: false,
+                sni_host: Some(host),
+                gfe_cache: &vip_failover,
+                ngen: 1,
+            },
             closed_port,
         )
         .await;
@@ -150,15 +157,17 @@ async fn wa_vip_fallback_connects_to_cached_ip_for_mmg_and_skips_chat_and_region
 
     let accept_task = tokio::spawn(async move { listener.accept().await });
     let _stream = connect_tcp_with_fallbacks_inner(
-        SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), local_port),
-        Duration::from_millis(300),
-        &prot,
-        None,
-        None,
-        false,
-        Some("mmg.whatsapp.net"),
-        &vip_failover,
-        1,
+        TcpFallbackDialOpts {
+            dst_sa: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), local_port),
+            attempt_timeout: Duration::from_millis(300),
+            protector: &prot,
+            tcp_mss: None,
+            tcp_window_clamp: None,
+            is_tg_dc: false,
+            sni_host: Some("mmg.whatsapp.net"),
+            gfe_cache: &vip_failover,
+            ngen: 1,
+        },
         local_port,
     )
     .await?;
@@ -223,13 +232,15 @@ fn service_runtime_health_tracks_stalls_and_fallbacks_without_wiping_failures() 
     // WITHOUT incrementing success_count or wiping consecutive_failures.
     apply_service_health_update(
         &mut health,
-        "whatsapp",
-        Some("split1_disorder_sni".to_string()),
-        Some("raw_oob".to_string()),
-        20_000,
-        false,
-        true,
-        None,
+        ServiceHealthUpdateInput {
+            service_category: "whatsapp",
+            strategy_name: Some("split1_disorder_sni".to_string()),
+            failed_explicit_strategy: Some("raw_oob".to_string()),
+            down_bytes: 20_000,
+            midstream_stall: false,
+            used_fallback: true,
+            failure: None,
+        },
     );
     let wa = health.get("whatsapp").cloned().unwrap_or_default();
     assert_eq!(wa.fallback_count, 1);
@@ -240,13 +251,15 @@ fn service_runtime_health_tracks_stalls_and_fallbacks_without_wiping_failures() 
     // Mid-stream 16KB stall increments failure_count, stall_count, and consecutive_failures.
     apply_service_health_update(
         &mut health,
-        "whatsapp",
-        Some("raw_oob".to_string()),
-        Some("raw_oob".to_string()),
-        16_384,
-        true,
-        false,
-        Some(FailureClass::BlackholeZeroDownstream),
+        ServiceHealthUpdateInput {
+            service_category: "whatsapp",
+            strategy_name: Some("raw_oob".to_string()),
+            failed_explicit_strategy: Some("raw_oob".to_string()),
+            down_bytes: 16_384,
+            midstream_stall: true,
+            used_fallback: false,
+            failure: Some(FailureClass::BlackholeZeroDownstream),
+        },
     );
     let wa2 = health.get("whatsapp").cloned().unwrap_or_default();
     assert_eq!(wa2.failure_count, 1);
@@ -257,13 +270,15 @@ fn service_runtime_health_tracks_stalls_and_fallbacks_without_wiping_failures() 
     // Clean YouTube success does NOT touch WhatsApp and updates YouTube cleanly.
     apply_service_health_update(
         &mut health,
-        "youtube",
-        Some("raw_split".to_string()),
-        None,
-        64_000,
-        false,
-        false,
-        None,
+        ServiceHealthUpdateInput {
+            service_category: "youtube",
+            strategy_name: Some("raw_split".to_string()),
+            failed_explicit_strategy: None,
+            down_bytes: 64_000,
+            midstream_stall: false,
+            used_fallback: false,
+            failure: None,
+        },
     );
     let yt = health.get("youtube").cloned().unwrap_or_default();
     assert_eq!(yt.success_count, 1);
@@ -281,66 +296,87 @@ fn service_health_events_throttle_repeated_failures_and_emit_recovery_immediatel
         consecutive_failures: 1,
         ..Default::default()
     };
-    assert!(!should_emit_service_health_event(
-        0, &h, false, false, 0, true, None, 1_000
-    ));
+    assert!(!should_emit_service_health_event(ServiceHealthEmitCheck {
+        previous_consecutive: 0,
+        current: &h,
+        midstream_stall: false,
+        used_fallback: false,
+        down_bytes: 0,
+        failure_present: true,
+        last_emit_ms: None,
+        now_ms: 1_000,
+    }));
 
     h.consecutive_failures = 2;
-    assert!(should_emit_service_health_event(
-        1, &h, false, false, 0, true, None, 2_000
-    ));
+    assert!(should_emit_service_health_event(ServiceHealthEmitCheck {
+        previous_consecutive: 1,
+        current: &h,
+        midstream_stall: false,
+        used_fallback: false,
+        down_bytes: 0,
+        failure_present: true,
+        last_emit_ms: None,
+        now_ms: 2_000,
+    }));
 
     h.consecutive_failures = 3;
-    assert!(!should_emit_service_health_event(
-        2,
-        &h,
-        false,
-        false,
-        0,
-        true,
-        Some(2_000),
-        6_999
-    ));
-    assert!(should_emit_service_health_event(
-        2,
-        &h,
-        false,
-        false,
-        0,
-        true,
-        Some(2_000),
-        7_000
-    ));
+    assert!(!should_emit_service_health_event(ServiceHealthEmitCheck {
+        previous_consecutive: 2,
+        current: &h,
+        midstream_stall: false,
+        used_fallback: false,
+        down_bytes: 0,
+        failure_present: true,
+        last_emit_ms: Some(2_000),
+        now_ms: 6_999,
+    }));
+    assert!(should_emit_service_health_event(ServiceHealthEmitCheck {
+        previous_consecutive: 2,
+        current: &h,
+        midstream_stall: false,
+        used_fallback: false,
+        down_bytes: 0,
+        failure_present: true,
+        last_emit_ms: Some(2_000),
+        now_ms: 7_000,
+    }));
 
     h.consecutive_failures = 0;
-    assert!(should_emit_service_health_event(
-        3,
-        &h,
-        false,
-        false,
-        1_024,
-        false,
-        Some(7_000),
-        7_100
-    ));
+    assert!(should_emit_service_health_event(ServiceHealthEmitCheck {
+        previous_consecutive: 3,
+        current: &h,
+        midstream_stall: false,
+        used_fallback: false,
+        down_bytes: 1_024,
+        failure_present: false,
+        last_emit_ms: Some(7_000),
+        now_ms: 7_100,
+    }));
 
     let reserve = ServiceRuntimeHealth {
         fallback_success_count: 1,
         ..Default::default()
     };
-    assert!(should_emit_service_health_event(
-        0, &reserve, false, true, 512, false, None, 10_000
-    ));
-    assert!(!should_emit_service_health_event(
-        0,
-        &reserve,
-        false,
-        true,
-        512,
-        false,
-        Some(10_000),
-        12_000
-    ));
+    assert!(should_emit_service_health_event(ServiceHealthEmitCheck {
+        previous_consecutive: 0,
+        current: &reserve,
+        midstream_stall: false,
+        used_fallback: true,
+        down_bytes: 512,
+        failure_present: false,
+        last_emit_ms: None,
+        now_ms: 10_000,
+    }));
+    assert!(!should_emit_service_health_event(ServiceHealthEmitCheck {
+        previous_consecutive: 0,
+        current: &reserve,
+        midstream_stall: false,
+        used_fallback: true,
+        down_bytes: 512,
+        failure_present: false,
+        last_emit_ms: Some(10_000),
+        now_ms: 12_000,
+    }));
 }
 
 #[test]
@@ -369,37 +405,37 @@ async fn whatsapp_noise_bypasses_oob_ttl_and_mss_clamping() -> Result<(), Box<dy
         fake_ttl: 3,
         ..LocalCompatProfile::default()
     };
-    let client = continue_local_compat_tcp_with_initial(
-        NodeConfig {
+    let client = continue_local_compat_tcp_with_initial(InitialCompatArgs {
+        node: NodeConfig {
             kind: NodeKind::LocalCompat(compat.clone()),
             ..NodeConfig::direct_default()
         },
         compat,
-        IpFamily::V4,
-        addr,
-        Some("com.whatsapp".into()),
-        Some("whatsapp".into()),
-        Some("g.whatsapp.net".into()),
-        false,
-        QualityProfile::Voice,
-        Duration::from_secs(1),
-        Instant::now(),
-        wa_frame.len() as u64,
-        false,
-        wa_frame,
-        &[],
-        Arc::new(NoopProtector),
-        Arc::default(),
-        Arc::default(),
-        Arc::default(),
-        up_rx,
-        down_tx,
-        Arc::default(),
+        eff_family: IpFamily::V4,
+        dst_sa: addr,
+        app_pkg: Some("com.whatsapp".into()),
+        domain_rule_id: Some("whatsapp".into()),
+        resolved_domain: Some("g.whatsapp.net".into()),
+        prefer_direct: false,
+        quality: QualityProfile::Voice,
+        attempt_timeout: Duration::from_secs(1),
+        started: Instant::now(),
+        pre_up_bytes: wa_frame.len() as u64,
+        client_done: false,
+        initial: wa_frame,
+        extra_roots: Vec::new(),
+        protector: Arc::new(NoopProtector),
+        desync_cache: Arc::default(),
+        tg_ws_cache: Arc::default(),
+        gfe_cache: Arc::default(),
+        to_upstream_rx: up_rx,
+        from_upstream_tx: down_tx,
+        wake: Arc::default(),
         tel_tx,
-        1,
-        1,
-        1,
-    );
+        sid: 1,
+        ngen: 1,
+        pver: 1,
+    });
     let server = async {
         let (mut stream, _) = listener.accept().await?;
         let mut got = vec![0u8; expected.len()];
@@ -475,37 +511,37 @@ async fn whatsapp_split_ed_and_wa_noise_handshake_streams_without_deadlock(
         Ok::<_, std::io::Error>(())
     });
 
-    let client_task = tokio::spawn(continue_local_compat_tcp_with_initial(
-        NodeConfig {
+    let client_task = tokio::spawn(continue_local_compat_tcp_with_initial(InitialCompatArgs {
+        node: NodeConfig {
             kind: NodeKind::LocalCompat(compat.clone()),
             ..NodeConfig::direct_default()
         },
         compat,
-        IpFamily::V4,
-        addr,
-        Some("com.whatsapp".into()),
-        Some("whatsapp".into()),
-        Some("g.whatsapp.net".into()),
-        false,
-        QualityProfile::Voice,
-        Duration::from_secs(2),
-        Instant::now(),
-        part1.len() as u64,
-        false,
-        part1,
-        &[],
-        Arc::new(NoopProtector),
-        Arc::default(),
-        Arc::default(),
-        Arc::default(),
-        up_rx,
-        down_tx,
-        Arc::default(),
+        eff_family: IpFamily::V4,
+        dst_sa: addr,
+        app_pkg: Some("com.whatsapp".into()),
+        domain_rule_id: Some("whatsapp".into()),
+        resolved_domain: Some("g.whatsapp.net".into()),
+        prefer_direct: false,
+        quality: QualityProfile::Voice,
+        attempt_timeout: Duration::from_secs(2),
+        started: Instant::now(),
+        pre_up_bytes: part1.len() as u64,
+        client_done: false,
+        initial: part1,
+        extra_roots: Vec::new(),
+        protector: Arc::new(NoopProtector),
+        desync_cache: Arc::default(),
+        tg_ws_cache: Arc::default(),
+        gfe_cache: Arc::default(),
+        to_upstream_rx: up_rx,
+        from_upstream_tx: down_tx,
+        wake: Arc::default(),
         tel_tx,
-        1,
-        1,
-        1,
-    ));
+        sid: 1,
+        ngen: 1,
+        pver: 1,
+    }));
 
     tokio::time::sleep(Duration::from_millis(120)).await;
     up_tx.send(part2).await?;

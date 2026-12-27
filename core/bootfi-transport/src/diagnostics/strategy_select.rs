@@ -26,22 +26,39 @@ pub(super) struct StrategyAttemptOutcome {
     pub(super) strategy: DesyncStrategy,
 }
 
-#[allow(clippy::too_many_arguments)]
+pub(super) struct StrategyProbeReq {
+    pub(super) ip: IpAddr,
+    pub(super) port: u16,
+    pub(super) host: String,
+    pub(super) compat: LocalCompatProfile,
+    pub(super) strategy: DesyncStrategy,
+    pub(super) do_body_probe: bool,
+    pub(super) do_ws_upgrade: bool,
+    pub(super) l7_spec: Option<L7ProbeSpec>,
+    pub(super) ws_request_path: Option<String>,
+    pub(super) ws_target_hdr: Option<String>,
+    pub(super) timeout: Duration,
+    pub(super) sem: Arc<Semaphore>,
+}
+
 pub(super) async fn probe_single_strategy(
-    ip: IpAddr,
-    port: u16,
-    host: String,
-    compat: LocalCompatProfile,
-    strategy: DesyncStrategy,
-    do_body_probe: bool,
-    do_ws_upgrade: bool,
-    l7_spec: Option<L7ProbeSpec>,
-    ws_request_path: Option<String>,
-    ws_target_hdr: Option<String>,
-    timeout: Duration,
-    sem: Arc<Semaphore>,
+    req: StrategyProbeReq,
     protector: SharedProtector,
 ) -> StrategyAttemptOutcome {
+    let StrategyProbeReq {
+        ip,
+        port,
+        host,
+        compat,
+        strategy,
+        do_body_probe,
+        do_ws_upgrade,
+        l7_spec,
+        ws_request_path,
+        ws_target_hdr,
+        timeout,
+        sem,
+    } = req;
     let sname = strategy_name(strategy).to_string();
     let _permit = sem.acquire().await.ok();
     let started = Instant::now();

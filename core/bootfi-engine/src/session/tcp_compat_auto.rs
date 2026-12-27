@@ -142,17 +142,17 @@ pub(super) async fn run_auto_desync_mode(
             let mss = strat_opt.and_then(|s| strategy_tcp_mss(s, &compat));
             let win_clamp = strat_opt.and_then(strategy_tcp_window_clamp);
 
-            let mut s = match connect_tcp_with_fallbacks(
+            let mut s = match connect_tcp_with_fallbacks(TcpFallbackDialOpts {
                 dst_sa,
                 attempt_timeout,
-                &protector,
-                mss,
-                win_clamp,
+                protector: &protector,
+                tcp_mss: mss,
+                tcp_window_clamp: win_clamp,
                 is_tg_dc,
-                effective_host.as_deref(),
-                &gfe_cache,
+                sni_host: effective_host.as_deref(),
+                gfe_cache: &gfe_cache,
                 ngen,
-            )
+            })
             .await
             {
                 Ok(stream) => stream,
@@ -226,16 +226,18 @@ pub(super) async fn run_auto_desync_mode(
                         &mut to_upstream_rx,
                         &from_upstream_tx,
                         &wake,
-                        None,
-                        false,
-                        pre_up_bytes,
-                        0,
-                        pending_clamp,
-                        is_tls_hello,
-                        if is_tls_hello {
-                            TCP_READ_IDLE_TIMEOUT
-                        } else {
-                            TCP_CHAT_IDLE_TIMEOUT
+                        TcpPumpOpts {
+                            compat: None,
+                            first_write: false,
+                            initial_up: pre_up_bytes,
+                            initial_down: 0,
+                            restore_clamp_at_bytes: pending_clamp,
+                            enable_16k_stall_watchdog: is_tls_hello,
+                            idle_timeout: if is_tls_hello {
+                                TCP_READ_IDLE_TIMEOUT
+                            } else {
+                                TCP_CHAT_IDLE_TIMEOUT
+                            },
                         },
                         is_plain_http.then_some(&mut first_down_sample),
                     )
@@ -322,15 +324,17 @@ pub(super) async fn run_auto_desync_mode(
                     }
                 }
                 emit_service_health_update(
-                    (ngen, pver),
                     &tel_tx,
-                    svc_cat,
-                    strat_opt.map(|st| strategy_name(st).to_string()),
-                    None,
-                    total_down,
-                    midstream_stall,
-                    false,
-                    failure,
+                    EmitServiceHealthInput {
+                        epoch: (ngen, pver),
+                        service_category: svc_cat,
+                        strategy_name: strat_opt.map(|st| strategy_name(st).to_string()),
+                        failed_explicit_strategy: None,
+                        down_bytes: total_down,
+                        midstream_stall,
+                        used_fallback: false,
+                        failure,
+                    },
                 )
                 .await;
                 let _ = tel_tx
@@ -460,16 +464,18 @@ pub(super) async fn run_auto_desync_mode(
                         &mut to_upstream_rx,
                         &from_upstream_tx,
                         &wake,
-                        None,
-                        false,
-                        pre_up_bytes,
-                        n as u64,
-                        pending_clamp,
-                        is_tls_hello,
-                        if is_tls_hello {
-                            TCP_READ_IDLE_TIMEOUT
-                        } else {
-                            TCP_CHAT_IDLE_TIMEOUT
+                        TcpPumpOpts {
+                            compat: None,
+                            first_write: false,
+                            initial_up: pre_up_bytes,
+                            initial_down: n as u64,
+                            restore_clamp_at_bytes: pending_clamp,
+                            enable_16k_stall_watchdog: is_tls_hello,
+                            idle_timeout: if is_tls_hello {
+                                TCP_READ_IDLE_TIMEOUT
+                            } else {
+                                TCP_CHAT_IDLE_TIMEOUT
+                            },
                         },
                     )
                     .await;
@@ -523,15 +529,17 @@ pub(super) async fn run_auto_desync_mode(
                         }
                     }
                     emit_service_health_update(
-                        (ngen, pver),
                         &tel_tx,
-                        svc_cat,
-                        strat_opt.map(|st| strategy_name(st).to_string()),
-                        None,
-                        total_down,
-                        midstream_stall,
-                        prefer_direct && attempt > 0,
-                        failure,
+                        EmitServiceHealthInput {
+                            epoch: (ngen, pver),
+                            service_category: svc_cat,
+                            strategy_name: strat_opt.map(|st| strategy_name(st).to_string()),
+                            failed_explicit_strategy: None,
+                            down_bytes: total_down,
+                            midstream_stall,
+                            used_fallback: prefer_direct && attempt > 0,
+                            failure,
+                        },
                     )
                     .await;
                     let _ = tel_tx
@@ -639,15 +647,17 @@ pub(super) async fn run_auto_desync_mode(
         let _ = from_upstream_tx.send(Vec::new()).await;
         wake.notify_one();
         emit_service_health_update(
-            (ngen, pver),
             &tel_tx,
-            svc_cat,
-            None,
-            None,
-            0,
-            false,
-            false,
-            last_failure,
+            EmitServiceHealthInput {
+                epoch: (ngen, pver),
+                service_category: svc_cat,
+                strategy_name: None,
+                failed_explicit_strategy: None,
+                down_bytes: 0,
+                midstream_stall: false,
+                used_fallback: false,
+                failure: last_failure,
+            },
         )
         .await;
         let _ = tel_tx

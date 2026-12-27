@@ -253,19 +253,33 @@ pub fn build_edgetunnel_worker_url(base_url: &str, entry: &ProxyPoolEntry) -> St
     format!("{with_slash}{sep}proxyip={}", entry.as_host_port())
 }
 
+/// Input parameters for `fetch_proxy_pool`.
+pub struct ProxyPoolFetchReq<'a> {
+    pub source_url: &'a str,
+    pub default_port: u16,
+    pub max_entries: usize,
+    pub sni_override: Option<&'a str>,
+    pub auth_token: Option<&'a str>,
+    pub desync_mode: TcpDesyncMode,
+    pub allow_ipv6: bool,
+    pub timeout: Duration,
+}
+
 /// Fetches and validates a remote proxy/ProxyIP pool list over HTTPS (or literal loopback HTTP in tests).
-#[allow(clippy::too_many_arguments)]
 pub async fn fetch_proxy_pool(
-    source_url: &str,
-    default_port: u16,
-    max_entries: usize,
-    sni_override: Option<&str>,
-    auth_token: Option<&str>,
-    desync_mode: TcpDesyncMode,
-    allow_ipv6: bool,
-    timeout: Duration,
+    req: ProxyPoolFetchReq<'_>,
     protector: &dyn SocketProtector,
 ) -> Result<Vec<ProxyPoolEntry>, TransportError> {
+    let ProxyPoolFetchReq {
+        source_url,
+        default_port,
+        max_entries,
+        sni_override,
+        auth_token,
+        desync_mode,
+        allow_ipv6,
+        timeout,
+    } = req;
     let parsed = parse_xhttp_relay_url(source_url)?;
     let (addrs, _, _) = resolve_relay_candidates(
         &parsed.host,
@@ -311,15 +325,17 @@ pub async fn fetch_proxy_pool(
     let mut last_err = TransportError::Protocol("proxy pool source unreachable".to_string());
     for (addr, _, _) in addrs.into_iter().take(4) {
         let mut stream = match dial_relay_stream(
-            addr,
-            parsed.use_tls,
-            sni,
-            &tls,
-            &LocalCompatProfile::default(),
-            desync_mode,
-            None,
-            true,
-            timeout,
+            crate::wss_relay::DialRelayStreamReq {
+                addr,
+                use_tls: parsed.use_tls,
+                sni,
+                tls_profile: &tls,
+                compat: &LocalCompatProfile::default(),
+                desync_mode,
+                outer_desync_override: None,
+                allow_outer_desync_cascade: true,
+                timeout,
+            },
             protector,
         )
         .await

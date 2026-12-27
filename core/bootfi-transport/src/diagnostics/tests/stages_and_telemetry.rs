@@ -223,24 +223,26 @@ fn iter2_tls_record_split_disabled_filters_all_tlsrec_strategies_in_wave_and_cac
         Err(e) => panic!("runtime init failed: {e}"),
     };
     let wres = rt.block_on(run_target_strategy_wave(
-        spec,
-        Some(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1))),
-        Vec::new(),
-        Some(1),
-        None,
-        None,
-        &[
-            DesyncStrategy::WinClampMssDisorder,
-            DesyncStrategy::TlsRecMicro16,
-            DesyncStrategy::Disorder1TlsRecSni,
-        ],
-        1,
-        Duration::from_millis(500),
-        Duration::from_millis(300),
-        req.compat_profile.clone(),
-        Arc::new(Semaphore::new(2)),
+        super::super::wave::StrategyWaveReq {
+            spec,
+            primary_ip: Some(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1))),
+            ws_endpoints: Vec::new(),
+            port_override: Some(1),
+            ws_request_path: None,
+            ws_target_hdr: None,
+            wave: &[
+                DesyncStrategy::WinClampMssDisorder,
+                DesyncStrategy::TlsRecMicro16,
+                DesyncStrategy::Disorder1TlsRecSni,
+            ],
+            max_wins_needed: 1,
+            wave_budget: Duration::from_millis(500),
+            tls_timeout: Duration::from_millis(300),
+            compat: req.compat_profile.clone(),
+            sem: Arc::new(Semaphore::new(2)),
+            cancel: Arc::new(AtomicBool::new(false)),
+        },
         Arc::new(crate::NoopProtector),
-        Arc::new(AtomicBool::new(false)),
     ));
     assert!(wres.results.is_empty());
 }

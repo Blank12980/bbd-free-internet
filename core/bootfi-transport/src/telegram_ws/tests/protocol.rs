@@ -310,14 +310,16 @@ async fn plain_ws_relay_upgrade_and_binary_frame_work_over_loopback() -> io::Res
     };
     let compat = LocalCompatProfile::default();
     let (mut ws, gw_ip, _) = TelegramWsStream::connect_relay_endpoint(
-        &relay,
-        "kws2.web.telegram.org",
-        &compat,
-        &TlsClientProfile::default(),
-        Duration::from_millis(1500),
+        crate::telegram_ws::stream_connect::TelegramRelayEndpointReq {
+            relay: &relay,
+            target_domain: "kws2.web.telegram.org",
+            compat: &compat,
+            tls_profile: &TlsClientProfile::default(),
+            timeout: Duration::from_millis(1500),
+            use_desync: false,
+            preferred: None,
+        },
         &crate::socket::NoopProtector,
-        false,
-        None,
     )
     .await
     .map_err(|e| io::Error::other(e.to_string()))?;

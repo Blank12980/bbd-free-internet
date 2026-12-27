@@ -383,15 +383,17 @@ pub(super) async fn probe_compat_service(
     let ip = reachable_ip.unwrap_or(ips[0]);
 
     let first_res = probe_compat_service_on_ip(
-        service,
-        host,
-        ip,
-        probe_port,
-        check_body,
-        effective_mode,
-        used_gfe_fallback,
-        used_wa_vip_fallback,
-        compat,
+        CompatServiceIpProbe {
+            service,
+            host,
+            ip,
+            port: probe_port,
+            check_body,
+            effective_mode,
+            used_gfe_fallback,
+            used_wa_vip_fallback,
+            compat,
+        },
         &tls_profile,
         &protector,
     )
@@ -439,15 +441,17 @@ pub(super) async fn probe_compat_service(
     }
     if let Some(cand_ip) = alt_ip {
         if let Ok(check) = probe_compat_service_on_ip(
-            service,
-            host,
-            cand_ip,
-            alt_port,
-            check_body,
-            effective_mode,
-            false,
-            alt_used_wa_vip,
-            compat,
+            CompatServiceIpProbe {
+                service,
+                host,
+                ip: cand_ip,
+                port: alt_port,
+                check_body,
+                effective_mode,
+                used_gfe_fallback: false,
+                used_wa_vip_fallback: alt_used_wa_vip,
+                compat,
+            },
             &tls_profile,
             &protector,
         )

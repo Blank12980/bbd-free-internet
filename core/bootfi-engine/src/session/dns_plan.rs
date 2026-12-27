@@ -311,13 +311,15 @@ pub(super) async fn try_single_doh_endpoint(
             if !is_conn_refused {
                 let desync_timeout = timeout.min(Duration::from_millis(1000));
                 match resolve_dns_doh_desync(
-                    target.addr,
-                    target.host,
-                    target.path,
-                    query,
-                    tls,
-                    local_compat,
-                    desync_timeout,
+                    bootfi_transport::DohDesyncQuery {
+                        server: target.addr,
+                        host_header: target.host,
+                        path: target.path,
+                        query,
+                        tls_profile: tls,
+                        compat: local_compat,
+                        timeout: desync_timeout,
+                    },
                     protector,
                 )
                 .await
@@ -347,45 +349,31 @@ pub(super) fn dns_transport_label(cfg: &DnsConfig) -> (&'static str, String) {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+pub(super) struct NodeDnsResolveArgs<'a> {
+    pub(super) node: &'a NodeConfig,
+    pub(super) dns_cfg: &'a DnsConfig,
+    pub(super) query: &'a [u8],
+    pub(super) fallback_dns: SocketAddr,
+    pub(super) secrets: &'a SecretBundle,
+    pub(super) timeout: Duration,
+    pub(super) extra_roots: &'a [Vec<u8>],
+    pub(super) net_gen: NetworkGeneration,
+    pub(super) policy_ver: PolicyVersion,
+    pub(super) doh_cache: &'a DohWinnerCache,
+    pub(super) pool_caches:
+        &'a Arc<Mutex<HashMap<NodeId, Arc<bootfi_transport::ProxyIpPoolCache>>>>,
+    pub(super) plugin_registry: &'a Arc<bootfi_plugin_host::PluginRegistry>,
+    pub(super) live_epoch: &'a AtomicU64,
+    pub(super) expected_epoch: u64,
+    pub(super) allow_ipv6: bool,
+    pub(super) protector: SharedProtector,
+}
+
 pub(super) async fn resolve_dns_for_plan(
-    node: &NodeConfig,
-    dns_cfg: &DnsConfig,
     _plan: &DnsOverridePlan,
-    query: &[u8],
-    fallback_dns: SocketAddr,
-    secrets: &SecretBundle,
-    timeout: Duration,
-    extra_roots: &[Vec<u8>],
-    net_gen: NetworkGeneration,
-    policy_ver: PolicyVersion,
-    doh_cache: &DohWinnerCache,
-    pool_caches: &Arc<Mutex<HashMap<NodeId, Arc<bootfi_transport::ProxyIpPoolCache>>>>,
-    plugin_registry: &Arc<bootfi_plugin_host::PluginRegistry>,
-    live_epoch: &AtomicU64,
-    expected_epoch: u64,
-    allow_ipv6: bool,
-    protector: SharedProtector,
+    args: NodeDnsResolveArgs<'_>,
 ) -> DnsResolutionOutcome {
-    resolve_dns_over_node_checked_with_plugins(
-        node,
-        dns_cfg,
-        query,
-        fallback_dns,
-        secrets,
-        timeout,
-        extra_roots,
-        net_gen,
-        policy_ver,
-        doh_cache,
-        pool_caches,
-        plugin_registry,
-        live_epoch,
-        expected_epoch,
-        allow_ipv6,
-        protector,
-    )
-    .await
+    resolve_dns_over_node_checked_with_plugins(args).await
 }
 
 pub(super) fn find_preferred_addresses<'a>(
@@ -445,21 +433,36 @@ pub(super) fn prioritize_dns_response(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) fn finalize_dns_reply(
-    query: &[u8],
-    qname: &str,
-    outcome: DnsResolutionOutcome,
-    cache_key: DnsCacheKey,
-    cache: &IsolatedDnsCache,
-    domain_ip_cache: &DomainIpCache,
-    status_slot: &Mutex<Option<DnsRuntimeStatus>>,
-    live_epoch: &AtomicU64,
-    expected_epoch: u64,
-    policy_version: PolicyVersion,
-    block_rebinding: bool,
-    now_ms: u64,
-) -> (Vec<u8>, bool) {
+pub(super) struct FinalizeDnsReplyArgs<'a> {
+    pub(super) query: &'a [u8],
+    pub(super) qname: &'a str,
+    pub(super) outcome: DnsResolutionOutcome,
+    pub(super) cache_key: DnsCacheKey,
+    pub(super) cache: &'a IsolatedDnsCache,
+    pub(super) domain_ip_cache: &'a DomainIpCache,
+    pub(super) status_slot: &'a Mutex<Option<DnsRuntimeStatus>>,
+    pub(super) live_epoch: &'a AtomicU64,
+    pub(super) expected_epoch: u64,
+    pub(super) policy_version: PolicyVersion,
+    pub(super) block_rebinding: bool,
+    pub(super) now_ms: u64,
+}
+
+pub(super) fn finalize_dns_reply(args: FinalizeDnsReplyArgs<'_>) -> (Vec<u8>, bool) {
+    let FinalizeDnsReplyArgs {
+        query,
+        qname,
+        outcome,
+        cache_key,
+        cache,
+        domain_ip_cache,
+        status_slot,
+        live_epoch,
+        expected_epoch,
+        policy_version,
+        block_rebinding,
+        now_ms,
+    } = args;
     let context_still_valid = live_epoch.load(Ordering::Acquire) == expected_epoch;
     match outcome.result {
         Ok(resp) => {

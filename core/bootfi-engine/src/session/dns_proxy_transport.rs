@@ -166,13 +166,19 @@ impl ProxyDnsTransport<'_> {
                     ProxyTarget::SocketAddr(sa) => {
                         let owned = sa.ip().to_string();
                         let ws = connect_wss_tcp_relay(
-                            cfg,
-                            &owned,
-                            sa.port(),
-                            *token,
-                            relay_tls,
-                            compat,
-                            timeout,
+                            bootfi_transport::WssRelayConnectReq {
+                                cfg,
+                                target_host: &owned,
+                                target_port: sa.port(),
+                                auth_token: *token,
+                                tls_profile: relay_tls,
+                                compat,
+                                edge_override: None,
+                                outer_desync_override: None,
+                                allow_cf_edge_discovery: true,
+                                allow_outer_desync_cascade: false,
+                                timeout,
+                            },
                             protector,
                         )
                         .await?;
@@ -180,7 +186,20 @@ impl ProxyDnsTransport<'_> {
                     }
                 };
                 let ws = connect_wss_tcp_relay(
-                    cfg, t_host, t_port, *token, relay_tls, compat, timeout, protector,
+                    bootfi_transport::WssRelayConnectReq {
+                        cfg,
+                        target_host: t_host,
+                        target_port: t_port,
+                        auth_token: *token,
+                        tls_profile: relay_tls,
+                        compat,
+                        edge_override: None,
+                        outer_desync_override: None,
+                        allow_cf_edge_discovery: true,
+                        allow_outer_desync_cascade: false,
+                        timeout,
+                    },
+                    protector,
                 )
                 .await?;
                 Ok(Box::new(ws))
@@ -197,13 +216,19 @@ impl ProxyDnsTransport<'_> {
                     ProxyTarget::SocketAddr(sa) => {
                         let owned = sa.ip().to_string();
                         let s = bootfi_transport::connect_xhttp_relay(
-                            cfg,
-                            &owned,
-                            sa.port(),
-                            *token,
-                            relay_tls,
-                            compat,
-                            timeout,
+                            bootfi_transport::XhttpRelayConnectReq {
+                                cfg,
+                                target_host: &owned,
+                                target_port: sa.port(),
+                                auth_token: *token,
+                                tls_profile: relay_tls,
+                                compat,
+                                edge_override: None,
+                                outer_desync_override: None,
+                                allow_cf_edge_discovery: true,
+                                allow_outer_desync_cascade: false,
+                                timeout,
+                            },
                             Arc::clone(protector),
                         )
                         .await?;
@@ -211,13 +236,19 @@ impl ProxyDnsTransport<'_> {
                     }
                 };
                 let s = bootfi_transport::connect_xhttp_relay(
-                    cfg,
-                    t_host,
-                    t_port,
-                    *token,
-                    relay_tls,
-                    compat,
-                    timeout,
+                    bootfi_transport::XhttpRelayConnectReq {
+                        cfg,
+                        target_host: t_host,
+                        target_port: t_port,
+                        auth_token: *token,
+                        tls_profile: relay_tls,
+                        compat,
+                        edge_override: None,
+                        outer_desync_override: None,
+                        allow_cf_edge_discovery: true,
+                        allow_outer_desync_cascade: false,
+                        timeout,
+                    },
                     Arc::clone(protector),
                 )
                 .await?;
@@ -231,14 +262,16 @@ impl ProxyDnsTransport<'_> {
                 protector,
             } => {
                 let (s, _) = bootfi_transport::connect_vless_stream(
-                    cfg,
-                    uuid,
-                    bootfi_transport::VlessCmd::Tcp,
-                    target,
-                    None,
-                    compat,
-                    relay_tls,
-                    timeout,
+                    bootfi_transport::VlessStreamConnectReq {
+                        cfg,
+                        uuid_str: uuid,
+                        cmd: bootfi_transport::VlessCmd::Tcp,
+                        target,
+                        edge_override: None,
+                        compat,
+                        tls_profile: relay_tls,
+                        timeout,
+                    },
                     Arc::clone(protector),
                 )
                 .await?;
@@ -297,18 +330,20 @@ impl ProxyDnsTransport<'_> {
                     ProxyTarget::SocketAddr(sa) => (sa.ip().to_string(), sa.port()),
                 };
                 let (s, _) = bootfi_transport::connect_xdrive_relay_with_secrets(
-                    cfg,
-                    &t_host,
-                    t_port,
-                    *token,
-                    *s3_secret,
-                    relay_tls,
-                    compat,
-                    None,
-                    None,
-                    true,
-                    true,
-                    timeout,
+                    bootfi_transport::XdriveRelayConnectReq {
+                        cfg,
+                        target_host: &t_host,
+                        target_port: t_port,
+                        auth_token: *token,
+                        s3_secret_key: *s3_secret,
+                        tls_profile: relay_tls,
+                        compat,
+                        edge_override: None,
+                        outer_desync_override: None,
+                        allow_cf_edge_discovery: true,
+                        allow_outer_desync_cascade: true,
+                        timeout,
+                    },
                     Arc::clone(protector),
                 )
                 .await?;
@@ -326,17 +361,19 @@ impl ProxyDnsTransport<'_> {
                     ProxyTarget::SocketAddr(sa) => (sa.ip().to_string(), sa.port()),
                 };
                 let (s, _) = bootfi_transport::connect_wasm_transport_with_arc(
-                    cfg,
-                    &t_host,
-                    t_port,
-                    *token,
-                    relay_tls,
-                    compat,
-                    None,
-                    None,
-                    true,
-                    true,
-                    timeout,
+                    bootfi_transport::WasmTransportConnectReq {
+                        cfg,
+                        target_host: &t_host,
+                        target_port: t_port,
+                        auth_token: *token,
+                        tls_profile: relay_tls,
+                        compat,
+                        edge_override: None,
+                        outer_desync_override: None,
+                        allow_cf_edge_discovery: true,
+                        allow_outer_desync_cascade: true,
+                        timeout,
+                    },
                     Arc::clone(protector),
                 )
                 .await?;
@@ -365,16 +402,18 @@ impl ProxyDnsTransport<'_> {
                     };
                 let (s, _) = bootfi_transport::connect_proxy_pool_cached_with_secrets(
                     cache.as_ref(),
-                    cfg,
-                    &t_host,
-                    t_port,
-                    *source_token,
-                    *vless_uuid,
-                    relay_tls,
-                    compat,
-                    None,
-                    None,
-                    timeout,
+                    bootfi_transport::ProxyPoolConnectReq {
+                        cfg,
+                        target_host: &t_host,
+                        target_port: t_port,
+                        source_auth_token: *source_token,
+                        vless_uuid: *vless_uuid,
+                        tls_profile: relay_tls,
+                        compat,
+                        edge_override: None,
+                        outer_desync_override: None,
+                        timeout,
+                    },
                     Arc::clone(protector),
                 )
                 .await?;
@@ -413,7 +452,16 @@ impl ProxyDnsTransport<'_> {
                     ProxyTarget::SocketAddr(sa) => (sa.ip().to_string(), sa.port()),
                 };
                 let s = bootfi_transport::connect_webrtc_sfu(
-                    cfg, *token, &t_host, t_port, relay_tls, compat, timeout, protector,
+                    bootfi_transport::WebRtcSfuConnectReq {
+                        cfg,
+                        token: *token,
+                        target_host: &t_host,
+                        target_port: t_port,
+                        tls_profile: relay_tls,
+                        compat,
+                        timeout,
+                    },
+                    protector,
                 )
                 .await?;
                 Ok(Box::new(s))

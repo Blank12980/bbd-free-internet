@@ -74,20 +74,22 @@ pub(super) async fn run_stage4_wave2(
                 let cancel_c = Arc::clone(cancel);
                 wave2_set.spawn(async move {
                     let wres = run_target_strategy_wave(
-                        spec_c,
-                        primary_ip,
-                        ws_eps,
-                        port_ov,
-                        ws_path_c,
-                        ws_hdr_c,
-                        &wave2_list,
-                        1,
-                        wave2_budget,
-                        tls_timeout,
-                        compat_c,
-                        sem_c,
+                        super::wave::StrategyWaveReq {
+                            spec: spec_c,
+                            primary_ip,
+                            ws_endpoints: ws_eps,
+                            port_override: port_ov,
+                            ws_request_path: ws_path_c,
+                            ws_target_hdr: ws_hdr_c,
+                            wave: &wave2_list,
+                            max_wins_needed: 1,
+                            wave_budget: wave2_budget,
+                            tls_timeout,
+                            compat: compat_c,
+                            sem: sem_c,
+                            cancel: cancel_c,
+                        },
                         prot_c,
-                        cancel_c,
                     )
                     .await;
                     (idx, wres)
@@ -423,20 +425,22 @@ pub(super) async fn run_stage4_wave2(
                 continue;
             }
             let wres = run_target_strategy_wave(
-                spec.clone(),
-                Some(alt_ip),
-                Vec::new(),
-                cand_port_override.or(out.port_override),
-                None,
-                None,
-                &wave1_filtered,
-                1,
-                rem.min(Duration::from_millis(3500)),
-                tls_timeout.min(rem),
-                req.compat_profile.clone(),
-                Arc::clone(sem),
+                super::wave::StrategyWaveReq {
+                    spec: spec.clone(),
+                    primary_ip: Some(alt_ip),
+                    ws_endpoints: Vec::new(),
+                    port_override: cand_port_override.or(out.port_override),
+                    ws_request_path: None,
+                    ws_target_hdr: None,
+                    wave: &wave1_filtered,
+                    max_wins_needed: 1,
+                    wave_budget: rem.min(Duration::from_millis(3500)),
+                    tls_timeout: tls_timeout.min(rem),
+                    compat: req.compat_profile.clone(),
+                    sem: Arc::clone(sem),
+                    cancel: Arc::clone(cancel),
+                },
                 Arc::clone(protector),
-                Arc::clone(cancel),
             )
             .await;
             let alt_best = pick_best_from_results_with_penalty(
@@ -522,33 +526,37 @@ pub(super) async fn run_stage4_wave2(
                     continue;
                 }
                 if let Some(mut relay_out) = probe_telegram_ws_relay_direct(
-                    spec,
-                    relay_url,
-                    working_doh,
-                    &req.compat_profile,
-                    Duration::from_millis(1200),
-                    Duration::from_millis(1600),
-                    tls_timeout,
+                    super::telegram_probe::TgWsRelayProbeReq {
+                        spec,
+                        relay_raw: relay_url,
+                        doh_list: working_doh,
+                        compat: &req.compat_profile,
+                        dns_timeout: Duration::from_millis(1200),
+                        tcp_timeout: Duration::from_millis(1600),
+                        tls_timeout,
+                    },
                     Arc::clone(protector),
                 )
                 .await
                 {
                     if relay_out.needs_desync && !relay_out.ws_endpoints.is_empty() {
                         let wres = run_target_strategy_wave(
-                            spec.clone(),
-                            relay_out.resolved_ip,
-                            relay_out.ws_endpoints.clone(),
-                            relay_out.port_override,
-                            relay_out.ws_request_path.clone(),
-                            relay_out.ws_target_hdr.clone(),
-                            &WAVE1_STRATEGIES,
-                            1,
-                            Duration::from_millis(2600),
-                            tls_timeout,
-                            req.compat_profile.clone(),
-                            Arc::clone(sem),
+                            super::wave::StrategyWaveReq {
+                                spec: spec.clone(),
+                                primary_ip: relay_out.resolved_ip,
+                                ws_endpoints: relay_out.ws_endpoints.clone(),
+                                port_override: relay_out.port_override,
+                                ws_request_path: relay_out.ws_request_path.clone(),
+                                ws_target_hdr: relay_out.ws_target_hdr.clone(),
+                                wave: &WAVE1_STRATEGIES,
+                                max_wins_needed: 1,
+                                wave_budget: Duration::from_millis(2600),
+                                tls_timeout,
+                                compat: req.compat_profile.clone(),
+                                sem: Arc::clone(sem),
+                                cancel: Arc::clone(cancel),
+                            },
                             Arc::clone(protector),
-                            Arc::clone(cancel),
                         )
                         .await;
                         relay_out.report.strategies.extend(wres.results);

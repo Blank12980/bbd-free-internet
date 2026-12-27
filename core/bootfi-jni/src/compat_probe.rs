@@ -242,17 +242,27 @@ pub(super) async fn test_single_compat_service_attempt(
     Ok(started.elapsed().as_millis() as u32)
 }
 
-#[allow(clippy::too_many_arguments)]
+pub(super) struct CompatWaveTarget<'a> {
+    pub(super) ip: IpAddr,
+    pub(super) port: u16,
+    pub(super) host: &'a str,
+    pub(super) compat: &'a LocalCompatProfile,
+    pub(super) check_body: bool,
+}
+
 pub(super) async fn run_compat_strategy_wave(
-    ip: IpAddr,
-    port: u16,
-    host: &str,
-    compat: &LocalCompatProfile,
-    check_body: bool,
+    target: CompatWaveTarget<'_>,
     wave: &[DesyncStrategy],
     tls_profile: &TlsClientProfile,
     protector: &SharedProtector,
 ) -> Result<(DesyncStrategy, u32), String> {
+    let CompatWaveTarget {
+        ip,
+        port,
+        host,
+        compat,
+        check_body,
+    } = target;
     let mut set = tokio::task::JoinSet::new();
     for &strat in wave {
         let host_c = host.to_string();
@@ -325,20 +335,34 @@ pub(super) async fn race_tcp_443(
     None
 }
 
-#[allow(clippy::too_many_arguments)]
+pub(super) struct CompatServiceIpProbe<'a> {
+    pub(super) service: &'a str,
+    pub(super) host: &'a str,
+    pub(super) ip: IpAddr,
+    pub(super) port: u16,
+    pub(super) check_body: bool,
+    pub(super) effective_mode: TcpDesyncMode,
+    pub(super) used_gfe_fallback: bool,
+    pub(super) used_wa_vip_fallback: bool,
+    pub(super) compat: &'a LocalCompatProfile,
+}
+
 pub(super) async fn probe_compat_service_on_ip(
-    service: &str,
-    host: &str,
-    ip: IpAddr,
-    port: u16,
-    check_body: bool,
-    effective_mode: TcpDesyncMode,
-    used_gfe_fallback: bool,
-    used_wa_vip_fallback: bool,
-    compat: &LocalCompatProfile,
+    req: CompatServiceIpProbe<'_>,
     tls_profile: &TlsClientProfile,
     protector: &SharedProtector,
 ) -> Result<NodeServiceCheck, String> {
+    let CompatServiceIpProbe {
+        service,
+        host,
+        ip,
+        port,
+        check_body,
+        effective_mode,
+        used_gfe_fallback,
+        used_wa_vip_fallback,
+        compat,
+    } = req;
     if effective_mode == TcpDesyncMode::Auto {
         if let Ok(rtt) = test_single_compat_service_attempt(
             CompatServiceProbeTarget {
@@ -380,11 +404,13 @@ pub(super) async fn probe_compat_service_on_ip(
         }
 
         if let Ok((strat, rtt)) = run_compat_strategy_wave(
-            ip,
-            port,
-            host,
-            compat,
-            check_body,
+            CompatWaveTarget {
+                ip,
+                port,
+                host,
+                compat,
+                check_body,
+            },
             &WAVE1_STRATEGIES,
             tls_profile,
             protector,
@@ -402,11 +428,13 @@ pub(super) async fn probe_compat_service_on_ip(
         }
 
         run_compat_strategy_wave(
-            ip,
-            port,
-            host,
-            compat,
-            check_body,
+            CompatWaveTarget {
+                ip,
+                port,
+                host,
+                compat,
+                check_body,
+            },
             &WAVE2_STRATEGIES,
             tls_profile,
             protector,

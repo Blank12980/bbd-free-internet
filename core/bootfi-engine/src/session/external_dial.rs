@@ -16,35 +16,52 @@ use super::health_and_policy::*;
 use super::tcp_compat_flow::*;
 use super::types::*;
 
-#[allow(clippy::too_many_arguments)]
+pub(super) struct ExternalDialArgs<'a> {
+    pub(super) node: &'a NodeConfig,
+    pub(super) target: &'a ProxyTarget,
+    pub(super) eff_family: IpFamily,
+    pub(super) has_ipv6: bool,
+    pub(super) secrets: &'a SecretBundle,
+    pub(super) extra_roots: &'a [Vec<u8>],
+    pub(super) attempt_timeout: Duration,
+    pub(super) protector: &'a SharedProtector,
+    pub(super) gfe_domain_hint: Option<&'a str>,
+    pub(super) gfe_cache: &'a RuntimeVipFailover,
+    pub(super) stacked: &'a StackedBindingOverrides,
+    pub(super) ngen: NetworkGeneration,
+}
+
 pub(super) async fn connect_external_or_direct(
-    node: &NodeConfig,
-    target: &ProxyTarget,
-    eff_family: IpFamily,
-    has_ipv6: bool,
-    secrets: &SecretBundle,
-    extra_roots: &[Vec<u8>],
-    attempt_timeout: Duration,
-    protector: &SharedProtector,
-    gfe_domain_hint: Option<&str>,
-    gfe_cache: &RuntimeVipFailover,
-    stacked: &StackedBindingOverrides,
-    ngen: NetworkGeneration,
+    args: ExternalDialArgs<'_>,
 ) -> Result<Box<dyn AsyncReadWriteUnpin>, TransportError> {
+    let ExternalDialArgs {
+        node,
+        target,
+        eff_family,
+        has_ipv6,
+        secrets,
+        extra_roots,
+        attempt_timeout,
+        protector,
+        gfe_domain_hint,
+        gfe_cache,
+        stacked,
+        ngen,
+    } = args;
     match &node.kind {
         NodeKind::Direct | NodeKind::LocalCompat(_) => match target {
             ProxyTarget::SocketAddr(sa) => {
-                let s = connect_tcp_with_fallbacks(
-                    *sa,
+                let s = connect_tcp_with_fallbacks(TcpFallbackDialOpts {
+                    dst_sa: *sa,
                     attempt_timeout,
                     protector,
-                    None,
-                    None,
-                    is_telegram_dc_ip(sa.ip()),
-                    gfe_domain_hint,
+                    tcp_mss: None,
+                    tcp_window_clamp: None,
+                    is_tg_dc: is_telegram_dc_ip(sa.ip()),
+                    sni_host: gfe_domain_hint,
                     gfe_cache,
                     ngen,
-                )
+                })
                 .await?;
                 Ok(Box::new(s))
             }
@@ -52,26 +69,28 @@ pub(super) async fn connect_external_or_direct(
                 let sa = resolve_host_port(
                     host,
                     *port,
-                    eff_family == IpFamily::V6,
-                    false,
-                    false,
-                    false,
+                    ResolveHostOpts {
+                        allow_ipv6: eff_family == IpFamily::V6,
+                        prefer_ipv4: false,
+                        allow_os_fallback: false,
+                        allow_private_literal: false,
+                    },
                     attempt_timeout,
                     protector.as_ref(),
                 )
                 .await
                 .ok_or_else(TransportError::node_unavailable_stub)?;
-                let s = connect_tcp_with_fallbacks(
-                    sa,
+                let s = connect_tcp_with_fallbacks(TcpFallbackDialOpts {
+                    dst_sa: sa,
                     attempt_timeout,
                     protector,
-                    None,
-                    None,
-                    is_telegram_dc_ip(sa.ip()),
-                    Some(host.as_str()),
+                    tcp_mss: None,
+                    tcp_window_clamp: None,
+                    is_tg_dc: is_telegram_dc_ip(sa.ip()),
+                    sni_host: Some(host.as_str()),
                     gfe_cache,
                     ngen,
-                )
+                })
                 .await?;
                 Ok(Box::new(s))
             }
@@ -82,10 +101,12 @@ pub(super) async fn connect_external_or_direct(
                 _ => resolve_host_port(
                     &s5.host,
                     s5.port,
-                    s5.allow_ipv6 && has_ipv6,
-                    false,
-                    false,
-                    true,
+                    ResolveHostOpts {
+                        allow_ipv6: s5.allow_ipv6 && has_ipv6,
+                        prefer_ipv4: false,
+                        allow_os_fallback: false,
+                        allow_private_literal: true,
+                    },
                     attempt_timeout,
                     protector.as_ref(),
                 )
@@ -112,10 +133,12 @@ pub(super) async fn connect_external_or_direct(
                 _ => resolve_host_port(
                     &hp.host,
                     hp.port,
-                    hp.allow_ipv6 && has_ipv6,
-                    false,
-                    false,
-                    true,
+                    ResolveHostOpts {
+                        allow_ipv6: hp.allow_ipv6 && has_ipv6,
+                        prefer_ipv4: false,
+                        allow_os_fallback: false,
+                        allow_private_literal: true,
+                    },
                     attempt_timeout,
                     protector.as_ref(),
                 )
@@ -159,10 +182,12 @@ pub(super) async fn connect_external_or_direct(
                 _ => resolve_host_port(
                     &hsp.host,
                     hsp.port,
-                    hsp.allow_ipv6 && has_ipv6,
-                    false,
-                    false,
-                    true,
+                    ResolveHostOpts {
+                        allow_ipv6: hsp.allow_ipv6 && has_ipv6,
+                        prefer_ipv4: false,
+                        allow_os_fallback: false,
+                        allow_private_literal: true,
+                    },
                     attempt_timeout,
                     protector.as_ref(),
                 )
@@ -191,14 +216,16 @@ pub(super) async fn connect_external_or_direct(
                     ..LocalCompatProfile::default()
                 };
                 match https_connect_with_desync(
-                    proxy_sa,
-                    sni,
-                    target,
-                    auth_pair,
-                    &tls,
-                    &compat,
-                    strat,
-                    attempt_timeout,
+                    bootfi_transport::HttpsDesyncConnectReq {
+                        proxy_addr: proxy_sa,
+                        sni_host: sni,
+                        target,
+                        auth: auth_pair,
+                        tls_profile: &tls,
+                        compat: &compat,
+                        strategy: strat,
+                        timeout: attempt_timeout,
+                    },
                     protector.as_ref(),
                 )
                 .await
@@ -214,14 +241,16 @@ pub(super) async fn connect_external_or_direct(
                             ..TlsClientProfile::default()
                         };
                         let s = https_connect_with_desync(
-                            proxy_sa,
-                            sni,
-                            target,
-                            auth_pair,
-                            &fallback_tls,
-                            &compat,
-                            strat,
-                            attempt_timeout,
+                            bootfi_transport::HttpsDesyncConnectReq {
+                                proxy_addr: proxy_sa,
+                                sni_host: sni,
+                                target,
+                                auth: auth_pair,
+                                tls_profile: &fallback_tls,
+                                compat: &compat,
+                                strategy: strat,
+                                timeout: attempt_timeout,
+                            },
                             protector.as_ref(),
                         )
                         .await?;
@@ -292,17 +321,19 @@ pub(super) async fn connect_external_or_direct(
                 ProxyTarget::SocketAddr(sa) => (sa.ip().to_string(), sa.port()),
             };
             let (s, _meta) = connect_wss_tcp_relay_with_options(
-                wr,
-                &t_host,
-                t_port,
-                token,
-                &tls,
-                &compat,
-                stacked.edge_override,
-                outer_strat,
-                true,
-                true,
-                attempt_timeout,
+                bootfi_transport::WssRelayConnectReq {
+                    cfg: wr,
+                    target_host: &t_host,
+                    target_port: t_port,
+                    auth_token: token,
+                    tls_profile: &tls,
+                    compat: &compat,
+                    edge_override: stacked.edge_override,
+                    outer_desync_override: outer_strat,
+                    allow_cf_edge_discovery: true,
+                    allow_outer_desync_cascade: true,
+                    timeout: attempt_timeout,
+                },
                 protector.as_ref(),
             )
             .await?;
@@ -334,17 +365,19 @@ pub(super) async fn connect_external_or_direct(
                 ProxyTarget::SocketAddr(sa) => (sa.ip().to_string(), sa.port()),
             };
             let (s, _meta) = bootfi_transport::connect_xhttp_relay_with_options(
-                xr,
-                &t_host,
-                t_port,
-                token,
-                &tls,
-                &compat,
-                stacked.edge_override,
-                outer_strat,
-                true,
-                true,
-                attempt_timeout,
+                bootfi_transport::XhttpRelayConnectReq {
+                    cfg: xr,
+                    target_host: &t_host,
+                    target_port: t_port,
+                    auth_token: token,
+                    tls_profile: &tls,
+                    compat: &compat,
+                    edge_override: stacked.edge_override,
+                    outer_desync_override: outer_strat,
+                    allow_cf_edge_discovery: true,
+                    allow_outer_desync_cascade: true,
+                    timeout: attempt_timeout,
+                },
                 Arc::clone(protector),
             )
             .await?;
@@ -376,21 +409,24 @@ pub(super) async fn connect_external_or_direct(
                 ProxyTarget::SocketAddr(sa) => (sa.ip().to_string(), sa.port()),
             };
             let (s, _meta) = bootfi_transport::connect_xdrive_relay_with_secrets(
-                xd,
-                &t_host,
-                t_port,
-                token,
-                xd.s3_secret_key_ref
-                    .as_deref()
-                    .and_then(|r| secrets.get(r))
-                    .map(|v| v.expose()),
-                &tls,
-                &compat,
-                stacked.edge_override,
-                outer_strat,
-                true,
-                true,
-                attempt_timeout,
+                bootfi_transport::XdriveRelayConnectReq {
+                    cfg: xd,
+                    target_host: &t_host,
+                    target_port: t_port,
+                    auth_token: token,
+                    s3_secret_key: xd
+                        .s3_secret_key_ref
+                        .as_deref()
+                        .and_then(|r| secrets.get(r))
+                        .map(|v| v.expose()),
+                    tls_profile: &tls,
+                    compat: &compat,
+                    edge_override: stacked.edge_override,
+                    outer_desync_override: outer_strat,
+                    allow_cf_edge_discovery: true,
+                    allow_outer_desync_cascade: true,
+                    timeout: attempt_timeout,
+                },
                 Arc::clone(protector),
             )
             .await?;
@@ -422,17 +458,19 @@ pub(super) async fn connect_external_or_direct(
                 ProxyTarget::SocketAddr(sa) => (sa.ip().to_string(), sa.port()),
             };
             let (s, _meta) = bootfi_transport::connect_wasm_transport_with_arc(
-                wt,
-                &t_host,
-                t_port,
-                token,
-                &tls,
-                &compat,
-                stacked.edge_override,
-                outer_strat,
-                true,
-                true,
-                attempt_timeout,
+                bootfi_transport::WasmTransportConnectReq {
+                    cfg: wt,
+                    target_host: &t_host,
+                    target_port: t_port,
+                    auth_token: token,
+                    tls_profile: &tls,
+                    compat: &compat,
+                    edge_override: stacked.edge_override,
+                    outer_desync_override: outer_strat,
+                    allow_cf_edge_discovery: true,
+                    allow_outer_desync_cascade: true,
+                    timeout: attempt_timeout,
+                },
                 Arc::clone(protector),
             )
             .await?;
@@ -477,16 +515,18 @@ pub(super) async fn connect_external_or_direct(
             };
             let (s, _meta) = bootfi_transport::connect_proxy_pool_cached_with_secrets(
                 pool_cache.as_ref(),
-                pp,
-                &t_host,
-                t_port,
-                token,
-                vless_uuid,
-                &tls,
-                &compat,
-                stacked.edge_override,
-                outer_strat,
-                attempt_timeout,
+                bootfi_transport::ProxyPoolConnectReq {
+                    cfg: pp,
+                    target_host: &t_host,
+                    target_port: t_port,
+                    source_auth_token: token,
+                    vless_uuid,
+                    tls_profile: &tls,
+                    compat: &compat,
+                    edge_override: stacked.edge_override,
+                    outer_desync_override: outer_strat,
+                    timeout: attempt_timeout,
+                },
                 Arc::clone(protector),
             )
             .await?;
@@ -537,14 +577,16 @@ pub(super) async fn connect_external_or_direct(
                 ..LocalCompatProfile::default()
             };
             let (s, _meta) = bootfi_transport::connect_vless_stream(
-                v,
-                uuid,
-                bootfi_transport::VlessCmd::Tcp,
-                target,
-                stacked.edge_override,
-                &compat,
-                &tls,
-                attempt_timeout,
+                bootfi_transport::VlessStreamConnectReq {
+                    cfg: v,
+                    uuid_str: uuid,
+                    cmd: bootfi_transport::VlessCmd::Tcp,
+                    target,
+                    edge_override: stacked.edge_override,
+                    compat: &compat,
+                    tls_profile: &tls,
+                    timeout: attempt_timeout,
+                },
                 Arc::clone(protector),
             )
             .await?;
@@ -637,13 +679,15 @@ pub(super) async fn connect_external_or_direct(
                 ProxyTarget::SocketAddr(sa) => {
                     let h = sa.ip().to_string();
                     let s = bootfi_transport::connect_webrtc_sfu(
-                        sfu,
-                        tok,
-                        &h,
-                        sa.port(),
-                        &tls,
-                        &compat,
-                        attempt_timeout,
+                        bootfi_transport::WebRtcSfuConnectReq {
+                            cfg: sfu,
+                            token: tok,
+                            target_host: &h,
+                            target_port: sa.port(),
+                            tls_profile: &tls,
+                            compat: &compat,
+                            timeout: attempt_timeout,
+                        },
                         protector.as_ref(),
                     )
                     .await?;
@@ -651,13 +695,15 @@ pub(super) async fn connect_external_or_direct(
                 }
             };
             let s = bootfi_transport::connect_webrtc_sfu(
-                sfu,
-                tok,
-                t_host,
-                t_port,
-                &tls,
-                &compat,
-                attempt_timeout,
+                bootfi_transport::WebRtcSfuConnectReq {
+                    cfg: sfu,
+                    token: tok,
+                    target_host: t_host,
+                    target_port: t_port,
+                    tls_profile: &tls,
+                    compat: &compat,
+                    timeout: attempt_timeout,
+                },
                 protector.as_ref(),
             )
             .await?;

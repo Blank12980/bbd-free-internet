@@ -17,7 +17,9 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: python scripts/check-repo-hygiene.py
+      - run: python -B scripts/check-repo-hygiene.py
+      - name: Python scripts unit tests
+        run: python -B -m unittest discover -s scripts/tests -p "test_*.py" -v
       - uses: actions/setup-node@v4
         with:
           node-version: "20"

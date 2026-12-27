@@ -1,14 +1,7 @@
-use bootfi_model::{
-    is_private_or_lan_ip, DnsConfig, LocalCompatProfile, NetworkGeneration, NodeConfig, NodeId,
-    NodeKind, PolicyVersion, SecretBundle,
-};
-use bootfi_transport::{ProxyAuth, SharedProtector, TlsClientProfile, TransportError};
-use parking_lot::Mutex;
-use std::collections::HashMap;
+use bootfi_model::{is_private_or_lan_ip, LocalCompatProfile, NodeKind};
+use bootfi_transport::{ProxyAuth, TlsClientProfile, TransportError};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
-use std::time::Duration;
 
 use super::caches::*;
 use super::dns_plan::*;
@@ -17,26 +10,20 @@ use super::dns_proxy_transport::*;
 use super::dns_resolve_direct::*;
 use super::health_and_policy::*;
 
-#[allow(clippy::too_many_arguments)]
 #[cfg(test)]
 pub(super) async fn resolve_dns_over_node_checked(
-    node: &NodeConfig,
-    dns_cfg: &DnsConfig,
-    query: &[u8],
-    fallback_dns: SocketAddr,
-    secrets: &SecretBundle,
-    timeout: Duration,
-    extra_roots: &[Vec<u8>],
-    net_gen: NetworkGeneration,
-    policy_ver: PolicyVersion,
-    doh_cache: &DohWinnerCache,
-    pool_caches: &Arc<Mutex<HashMap<NodeId, Arc<bootfi_transport::ProxyIpPoolCache>>>>,
-    live_epoch: &AtomicU64,
-    expected_epoch: u64,
-    protector: SharedProtector,
+    mut args: NodeDnsResolveArgs<'_>,
 ) -> DnsResolutionOutcome {
     let empty_registry = Arc::new(bootfi_plugin_host::PluginRegistry::new());
-    resolve_dns_over_node_checked_with_plugins(
+    args.plugin_registry = &empty_registry;
+    args.allow_ipv6 = true;
+    resolve_dns_over_node_checked_with_plugins(args).await
+}
+
+pub(super) async fn resolve_dns_over_node_checked_with_plugins(
+    args: NodeDnsResolveArgs<'_>,
+) -> DnsResolutionOutcome {
+    let NodeDnsResolveArgs {
         node,
         dns_cfg,
         query,
@@ -48,34 +35,12 @@ pub(super) async fn resolve_dns_over_node_checked(
         policy_ver,
         doh_cache,
         pool_caches,
-        &empty_registry,
+        plugin_registry,
         live_epoch,
         expected_epoch,
-        true,
+        allow_ipv6,
         protector,
-    )
-    .await
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(super) async fn resolve_dns_over_node_checked_with_plugins(
-    node: &NodeConfig,
-    dns_cfg: &DnsConfig,
-    query: &[u8],
-    fallback_dns: SocketAddr,
-    secrets: &SecretBundle,
-    timeout: Duration,
-    extra_roots: &[Vec<u8>],
-    net_gen: NetworkGeneration,
-    policy_ver: PolicyVersion,
-    doh_cache: &DohWinnerCache,
-    pool_caches: &Arc<Mutex<HashMap<NodeId, Arc<bootfi_transport::ProxyIpPoolCache>>>>,
-    plugin_registry: &Arc<bootfi_plugin_host::PluginRegistry>,
-    live_epoch: &AtomicU64,
-    expected_epoch: u64,
-    allow_ipv6: bool,
-    protector: SharedProtector,
-) -> DnsResolutionOutcome {
+    } = args;
     let tls = TlsClientProfile {
         classical_curves_only: false,
         extra_roots_pem: extra_roots.to_vec(),
@@ -113,10 +78,12 @@ pub(super) async fn resolve_dns_over_node_checked_with_plugins(
             let proxy_sa = match resolve_host_port(
                 &s5.host,
                 s5.port,
-                s5.allow_ipv6,
-                false,
-                !is_strict_dns_config(dns_cfg),
-                true,
+                ResolveHostOpts {
+                    allow_ipv6: s5.allow_ipv6,
+                    prefer_ipv4: false,
+                    allow_os_fallback: !is_strict_dns_config(dns_cfg),
+                    allow_private_literal: true,
+                },
                 timeout,
                 prot_ref,
             )
@@ -150,13 +117,15 @@ pub(super) async fn resolve_dns_over_node_checked_with_plugins(
                     udp_associate: s5.udp_associate,
                     remote_dns: s5.remote_dns,
                 },
-                dns_cfg,
-                query,
-                fallback_dns,
-                &tls,
-                timeout,
-                live_epoch,
-                expected_epoch,
+                ProxyDnsQuery {
+                    dns_cfg,
+                    query,
+                    fallback_dns,
+                    inner_tls: &tls,
+                    timeout,
+                    live_epoch,
+                    expected_epoch,
+                },
                 prot_ref,
             )
             .await
@@ -165,10 +134,12 @@ pub(super) async fn resolve_dns_over_node_checked_with_plugins(
             let proxy_sa = match resolve_host_port(
                 &hp.host,
                 hp.port,
-                hp.allow_ipv6,
-                false,
-                !is_strict_dns_config(dns_cfg),
-                true,
+                ResolveHostOpts {
+                    allow_ipv6: hp.allow_ipv6,
+                    prefer_ipv4: false,
+                    allow_os_fallback: !is_strict_dns_config(dns_cfg),
+                    allow_private_literal: true,
+                },
                 timeout,
                 prot_ref,
             )
@@ -201,13 +172,15 @@ pub(super) async fn resolve_dns_over_node_checked_with_plugins(
                     https_sni: None,
                     auth,
                 },
-                dns_cfg,
-                query,
-                fallback_dns,
-                &tls,
-                timeout,
-                live_epoch,
-                expected_epoch,
+                ProxyDnsQuery {
+                    dns_cfg,
+                    query,
+                    fallback_dns,
+                    inner_tls: &tls,
+                    timeout,
+                    live_epoch,
+                    expected_epoch,
+                },
                 prot_ref,
             )
             .await
@@ -216,10 +189,12 @@ pub(super) async fn resolve_dns_over_node_checked_with_plugins(
             let proxy_sa = match resolve_host_port(
                 &hsp.host,
                 hsp.port,
-                hsp.allow_ipv6,
-                false,
-                !is_strict_dns_config(dns_cfg),
-                true,
+                ResolveHostOpts {
+                    allow_ipv6: hsp.allow_ipv6,
+                    prefer_ipv4: false,
+                    allow_os_fallback: !is_strict_dns_config(dns_cfg),
+                    allow_private_literal: true,
+                },
                 timeout,
                 prot_ref,
             )
@@ -254,13 +229,15 @@ pub(super) async fn resolve_dns_over_node_checked_with_plugins(
                     https_sni: Some((sni, &tls)),
                     auth,
                 },
-                dns_cfg,
-                query,
-                fallback_dns,
-                &tls,
-                timeout,
-                live_epoch,
-                expected_epoch,
+                ProxyDnsQuery {
+                    dns_cfg,
+                    query,
+                    fallback_dns,
+                    inner_tls: &tls,
+                    timeout,
+                    live_epoch,
+                    expected_epoch,
+                },
                 prot_ref,
             )
             .await
@@ -289,13 +266,15 @@ pub(super) async fn resolve_dns_over_node_checked_with_plugins(
                     relay_tls: &tls,
                     compat,
                 },
-                dns_cfg,
-                query,
-                fallback_dns,
-                &tls,
-                timeout,
-                live_epoch,
-                expected_epoch,
+                ProxyDnsQuery {
+                    dns_cfg,
+                    query,
+                    fallback_dns,
+                    inner_tls: &tls,
+                    timeout,
+                    live_epoch,
+                    expected_epoch,
+                },
                 prot_ref,
             )
             .await
@@ -318,13 +297,15 @@ pub(super) async fn resolve_dns_over_node_checked_with_plugins(
                     compat,
                     protector: Arc::clone(&protector),
                 },
-                dns_cfg,
-                query,
-                fallback_dns,
-                &tls,
-                timeout,
-                live_epoch,
-                expected_epoch,
+                ProxyDnsQuery {
+                    dns_cfg,
+                    query,
+                    fallback_dns,
+                    inner_tls: &tls,
+                    timeout,
+                    live_epoch,
+                    expected_epoch,
+                },
                 prot_ref,
             )
             .await
@@ -351,13 +332,15 @@ pub(super) async fn resolve_dns_over_node_checked_with_plugins(
                     compat,
                     protector: Arc::clone(&protector),
                 },
-                dns_cfg,
-                query,
-                fallback_dns,
-                &tls,
-                timeout,
-                live_epoch,
-                expected_epoch,
+                ProxyDnsQuery {
+                    dns_cfg,
+                    query,
+                    fallback_dns,
+                    inner_tls: &tls,
+                    timeout,
+                    live_epoch,
+                    expected_epoch,
+                },
                 prot_ref,
             )
             .await
@@ -384,13 +367,15 @@ pub(super) async fn resolve_dns_over_node_checked_with_plugins(
                     salamander_password: sal,
                     relay_tls: &tls,
                 },
-                dns_cfg,
-                query,
-                fallback_dns,
-                &tls,
-                timeout,
-                live_epoch,
-                expected_epoch,
+                ProxyDnsQuery {
+                    dns_cfg,
+                    query,
+                    fallback_dns,
+                    inner_tls: &tls,
+                    timeout,
+                    live_epoch,
+                    expected_epoch,
+                },
                 prot_ref,
             )
             .await
@@ -407,13 +392,15 @@ pub(super) async fn resolve_dns_over_node_checked_with_plugins(
                     password: pw,
                     relay_tls: &tls,
                 },
-                dns_cfg,
-                query,
-                fallback_dns,
-                &tls,
-                timeout,
-                live_epoch,
-                expected_epoch,
+                ProxyDnsQuery {
+                    dns_cfg,
+                    query,
+                    fallback_dns,
+                    inner_tls: &tls,
+                    timeout,
+                    live_epoch,
+                    expected_epoch,
+                },
                 prot_ref,
             )
             .await
@@ -434,13 +421,15 @@ pub(super) async fn resolve_dns_over_node_checked_with_plugins(
                     password: pw,
                     relay_tls: &tls,
                 },
-                dns_cfg,
-                query,
-                fallback_dns,
-                &tls,
-                timeout,
-                live_epoch,
-                expected_epoch,
+                ProxyDnsQuery {
+                    dns_cfg,
+                    query,
+                    fallback_dns,
+                    inner_tls: &tls,
+                    timeout,
+                    live_epoch,
+                    expected_epoch,
+                },
                 prot_ref,
             )
             .await
@@ -469,13 +458,15 @@ pub(super) async fn resolve_dns_over_node_checked_with_plugins(
                     compat,
                     protector: Arc::clone(&protector),
                 },
-                dns_cfg,
-                query,
-                fallback_dns,
-                &tls,
-                timeout,
-                live_epoch,
-                expected_epoch,
+                ProxyDnsQuery {
+                    dns_cfg,
+                    query,
+                    fallback_dns,
+                    inner_tls: &tls,
+                    timeout,
+                    live_epoch,
+                    expected_epoch,
+                },
                 prot_ref,
             )
             .await
@@ -498,13 +489,15 @@ pub(super) async fn resolve_dns_over_node_checked_with_plugins(
                     compat,
                     protector: Arc::clone(&protector),
                 },
-                dns_cfg,
-                query,
-                fallback_dns,
-                &tls,
-                timeout,
-                live_epoch,
-                expected_epoch,
+                ProxyDnsQuery {
+                    dns_cfg,
+                    query,
+                    fallback_dns,
+                    inner_tls: &tls,
+                    timeout,
+                    live_epoch,
+                    expected_epoch,
+                },
                 prot_ref,
             )
             .await
@@ -535,13 +528,15 @@ pub(super) async fn resolve_dns_over_node_checked_with_plugins(
                     compat,
                     protector: Arc::clone(&protector),
                 },
-                dns_cfg,
-                query,
-                fallback_dns,
-                &tls,
-                timeout,
-                live_epoch,
-                expected_epoch,
+                ProxyDnsQuery {
+                    dns_cfg,
+                    query,
+                    fallback_dns,
+                    inner_tls: &tls,
+                    timeout,
+                    live_epoch,
+                    expected_epoch,
+                },
                 prot_ref,
             )
             .await
@@ -558,13 +553,15 @@ pub(super) async fn resolve_dns_over_node_checked_with_plugins(
                     compat,
                     protector: Arc::clone(&protector),
                 },
-                dns_cfg,
-                query,
-                fallback_dns,
-                &tls,
-                timeout,
-                live_epoch,
-                expected_epoch,
+                ProxyDnsQuery {
+                    dns_cfg,
+                    query,
+                    fallback_dns,
+                    inner_tls: &tls,
+                    timeout,
+                    live_epoch,
+                    expected_epoch,
+                },
                 prot_ref,
             )
             .await
@@ -583,13 +580,15 @@ pub(super) async fn resolve_dns_over_node_checked_with_plugins(
                     relay_tls: &tls,
                     compat,
                 },
-                dns_cfg,
-                query,
-                fallback_dns,
-                &tls,
-                timeout,
-                live_epoch,
-                expected_epoch,
+                ProxyDnsQuery {
+                    dns_cfg,
+                    query,
+                    fallback_dns,
+                    inner_tls: &tls,
+                    timeout,
+                    live_epoch,
+                    expected_epoch,
+                },
                 prot_ref,
             )
             .await
@@ -641,13 +640,15 @@ pub(super) async fn resolve_dns_over_node_checked_with_plugins(
                     secrets,
                     registry: Arc::clone(plugin_registry),
                 },
-                dns_cfg,
-                query,
-                fallback_dns,
-                &tls,
-                timeout,
-                live_epoch,
-                expected_epoch,
+                ProxyDnsQuery {
+                    dns_cfg,
+                    query,
+                    fallback_dns,
+                    inner_tls: &tls,
+                    timeout,
+                    live_epoch,
+                    expected_epoch,
+                },
                 prot_ref,
             )
             .await

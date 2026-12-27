@@ -244,64 +244,49 @@ pub async fn probe_proxy_pool_urltest(
     ranked
 }
 
+/// Input parameters for `ProxyPool` connect calls.
+pub struct ProxyPoolConnectReq<'a> {
+    pub cfg: &'a ProxyPoolConfig,
+    pub target_host: &'a str,
+    pub target_port: u16,
+    pub source_auth_token: Option<&'a str>,
+    pub vless_uuid: Option<&'a str>,
+    pub tls_profile: &'a TlsClientProfile,
+    pub compat: &'a LocalCompatProfile,
+    pub edge_override: Option<SocketAddr>,
+    pub outer_desync_override: Option<crate::local_compat::DesyncStrategy>,
+    pub timeout: Duration,
+}
+
 /// Connects through a `ProxyPoolConfig`, reusing cached entries until stale and ranking by health.
-#[allow(clippy::too_many_arguments)]
 pub async fn connect_proxy_pool_cached_with_options(
     cache: &ProxyIpPoolCache,
-    cfg: &ProxyPoolConfig,
-    target_host: &str,
-    target_port: u16,
-    auth_token: Option<&str>,
-    tls_profile: &TlsClientProfile,
-    compat: &LocalCompatProfile,
-    edge_override: Option<SocketAddr>,
-    outer_desync_override: Option<crate::local_compat::DesyncStrategy>,
-    timeout: Duration,
+    mut req: ProxyPoolConnectReq<'_>,
     protector: std::sync::Arc<dyn SocketProtector>,
 ) -> Result<(BoxedAsyncStream, RelayConnectMeta), TransportError> {
-    connect_proxy_pool_cached_with_secrets(
-        cache,
-        cfg,
-        target_host,
-        target_port,
-        auth_token,
-        None,
-        tls_profile,
-        compat,
-        edge_override,
-        outer_desync_override,
-        timeout,
-        protector,
-    )
-    .await
+    req.vless_uuid = None;
+    connect_proxy_pool_cached_with_secrets(cache, req, protector).await
 }
 
 /// Same as `connect_proxy_pool_cached_with_options` with distinct `source_auth_token` and `vless_uuid`.
-#[allow(clippy::too_many_arguments)]
 pub async fn connect_proxy_pool_cached_with_secrets(
     cache: &ProxyIpPoolCache,
-    cfg: &ProxyPoolConfig,
-    target_host: &str,
-    target_port: u16,
-    source_auth_token: Option<&str>,
-    vless_uuid: Option<&str>,
-    tls_profile: &TlsClientProfile,
-    compat: &LocalCompatProfile,
-    edge_override: Option<SocketAddr>,
-    outer_desync_override: Option<crate::local_compat::DesyncStrategy>,
-    timeout: Duration,
+    req: ProxyPoolConnectReq<'_>,
     protector: std::sync::Arc<dyn SocketProtector>,
 ) -> Result<(BoxedAsyncStream, RelayConnectMeta), TransportError> {
+    let cfg = req.cfg;
     if cache.is_stale(cfg.refresh_interval_secs) {
         let fetched = fetch_proxy_pool(
-            &cfg.source_url,
-            443,
-            cfg.max_entries as usize,
-            cfg.sni_override.as_deref(),
-            source_auth_token,
-            cfg.desync_mode,
-            cfg.allow_ipv6,
-            timeout,
+            crate::proxy_pool::ProxyPoolFetchReq {
+                source_url: &cfg.source_url,
+                default_port: 443,
+                max_entries: cfg.max_entries as usize,
+                sni_override: cfg.sni_override.as_deref(),
+                auth_token: req.source_auth_token,
+                desync_mode: cfg.desync_mode,
+                allow_ipv6: cfg.allow_ipv6,
+                timeout: req.timeout,
+            },
             protector.as_ref(),
         )
         .await?;
@@ -313,84 +298,51 @@ pub async fn connect_proxy_pool_cached_with_secrets(
             "ProxyPool cache has no valid entries".to_string(),
         ));
     }
-    connect_proxy_pool_entries_with_options(
-        Some(cache),
-        &candidates,
-        cfg,
-        target_host,
-        target_port,
-        source_auth_token,
-        vless_uuid,
-        tls_profile,
-        compat,
-        edge_override,
-        outer_desync_override,
-        timeout,
-        protector,
-    )
-    .await
+    connect_proxy_pool_entries_with_options(Some(cache), &candidates, req, protector).await
 }
 
 /// Connects through a `ProxyPoolConfig` by rotating across fetched `ProxyIP` / `EdgeTunnel` / HTTP entries.
-#[allow(clippy::too_many_arguments)]
 pub async fn connect_proxy_pool_with_options(
-    cfg: &ProxyPoolConfig,
-    target_host: &str,
-    target_port: u16,
-    auth_token: Option<&str>,
-    tls_profile: &TlsClientProfile,
-    compat: &LocalCompatProfile,
-    edge_override: Option<SocketAddr>,
-    outer_desync_override: Option<crate::local_compat::DesyncStrategy>,
-    timeout: Duration,
+    mut req: ProxyPoolConnectReq<'_>,
     protector: std::sync::Arc<dyn SocketProtector>,
 ) -> Result<(BoxedAsyncStream, RelayConnectMeta), TransportError> {
+    let cfg = req.cfg;
     let entries = fetch_proxy_pool(
-        &cfg.source_url,
-        443,
-        cfg.max_entries as usize,
-        cfg.sni_override.as_deref(),
-        auth_token,
-        cfg.desync_mode,
-        cfg.allow_ipv6,
-        timeout,
+        crate::proxy_pool::ProxyPoolFetchReq {
+            source_url: &cfg.source_url,
+            default_port: 443,
+            max_entries: cfg.max_entries as usize,
+            sni_override: cfg.sni_override.as_deref(),
+            auth_token: req.source_auth_token,
+            desync_mode: cfg.desync_mode,
+            allow_ipv6: cfg.allow_ipv6,
+            timeout: req.timeout,
+        },
         protector.as_ref(),
     )
     .await?;
-    connect_proxy_pool_entries_with_options(
-        None,
-        &entries,
+    req.vless_uuid = None;
+    connect_proxy_pool_entries_with_options(None, &entries, req, protector).await
+}
+
+pub(super) async fn connect_proxy_pool_entries_with_options(
+    cache: Option<&ProxyIpPoolCache>,
+    entries: &[ProxyPoolEntry],
+    req: ProxyPoolConnectReq<'_>,
+    protector: std::sync::Arc<dyn SocketProtector>,
+) -> Result<(BoxedAsyncStream, RelayConnectMeta), TransportError> {
+    let ProxyPoolConnectReq {
         cfg,
         target_host,
         target_port,
-        auth_token,
-        None,
+        source_auth_token: worker_auth_token,
+        vless_uuid: vless_uuid_opt,
         tls_profile,
         compat,
         edge_override,
         outer_desync_override,
         timeout,
-        protector,
-    )
-    .await
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(super) async fn connect_proxy_pool_entries_with_options(
-    cache: Option<&ProxyIpPoolCache>,
-    entries: &[ProxyPoolEntry],
-    cfg: &ProxyPoolConfig,
-    target_host: &str,
-    target_port: u16,
-    worker_auth_token: Option<&str>,
-    vless_uuid_opt: Option<&str>,
-    tls_profile: &TlsClientProfile,
-    compat: &LocalCompatProfile,
-    edge_override: Option<SocketAddr>,
-    outer_desync_override: Option<crate::local_compat::DesyncStrategy>,
-    timeout: Duration,
-    protector: std::sync::Arc<dyn SocketProtector>,
-) -> Result<(BoxedAsyncStream, RelayConnectMeta), TransportError> {
+    } = req;
     let mut last_err = TransportError::Protocol("ProxyPool entries unreachable".to_string());
     for entry in entries.iter().take(4) {
         let started = Instant::now();
@@ -461,14 +413,16 @@ pub(super) async fn connect_proxy_pool_entries_with_options(
                 // For EdgeTunnel, `entry` is the exit `?proxyip=`, not the Cloudflare edge.
                 let edge = edge_override;
                 match crate::vless::connect_vless_stream(
-                    &vcfg,
-                    uuid_str,
-                    crate::vless::VlessCmd::Tcp,
-                    &target,
-                    edge,
-                    compat,
-                    tls_profile,
-                    timeout,
+                    crate::vless::VlessStreamConnectReq {
+                        cfg: &vcfg,
+                        uuid_str,
+                        cmd: crate::vless::VlessCmd::Tcp,
+                        target: &target,
+                        edge_override: edge,
+                        compat,
+                        tls_profile,
+                        timeout,
+                    },
                     std::sync::Arc::clone(&protector),
                 )
                 .await
@@ -518,17 +472,19 @@ pub(super) async fn connect_proxy_pool_entries_with_options(
                     allow_ipv6: cfg.allow_ipv6,
                 };
                 match connect_wss_tcp_relay_with_options(
-                    &relay_cfg,
-                    target_host,
-                    target_port,
-                    worker_auth_token,
-                    tls_profile,
-                    compat,
-                    edge,
-                    outer_desync_override,
-                    true,
-                    true,
-                    timeout,
+                    crate::wss_relay::WssRelayConnectReq {
+                        cfg: &relay_cfg,
+                        target_host,
+                        target_port,
+                        auth_token: worker_auth_token,
+                        tls_profile,
+                        compat,
+                        edge_override: edge,
+                        outer_desync_override,
+                        allow_cf_edge_discovery: true,
+                        allow_outer_desync_cascade: true,
+                        timeout,
+                    },
                     protector.as_ref(),
                 )
                 .await
@@ -645,14 +601,16 @@ pub async fn probe_proxy_pool_with_secrets(
 ) -> Result<u32, TransportError> {
     let started = Instant::now();
     let entries = fetch_proxy_pool(
-        &cfg.source_url,
-        443,
-        cfg.max_entries as usize,
-        cfg.sni_override.as_deref(),
-        source_auth_token,
-        cfg.desync_mode,
-        cfg.allow_ipv6,
-        timeout,
+        crate::proxy_pool::ProxyPoolFetchReq {
+            source_url: &cfg.source_url,
+            default_port: 443,
+            max_entries: cfg.max_entries as usize,
+            sni_override: cfg.sni_override.as_deref(),
+            auth_token: source_auth_token,
+            desync_mode: cfg.desync_mode,
+            allow_ipv6: cfg.allow_ipv6,
+            timeout,
+        },
         protector,
     )
     .await?;

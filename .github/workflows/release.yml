@@ -28,7 +28,10 @@ jobs:
           python-version: "3.12"
 
       - name: Check repository hygiene
-        run: python scripts/check-repo-hygiene.py
+        run: python -B scripts/check-repo-hygiene.py
+
+      - name: Python scripts unit tests
+        run: python -B -m unittest discover -s scripts/tests -p "test_*.py" -v
 
       - uses: actions/setup-node@v4
         with:
@@ -117,6 +120,7 @@ jobs:
           KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          TELEMETRY_MANIFEST_PUBKEYS: ${{ vars.TELEMETRY_MANIFEST_PUBKEYS || '' }}
         run: |
           chmod +x android/gradlew
           ./android/gradlew -p android --max-workers=2 testStandardDebugUnitTest lintStandardDebug assembleStandardRelease

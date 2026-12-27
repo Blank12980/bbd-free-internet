@@ -13,18 +13,30 @@ use super::dns_plan::*;
 use super::dns_proxy_transport::*;
 use super::health_and_policy::*;
 
-#[allow(clippy::too_many_arguments)]
+pub(super) struct ProxyDnsQuery<'a> {
+    pub(super) dns_cfg: &'a DnsConfig,
+    pub(super) query: &'a [u8],
+    pub(super) fallback_dns: SocketAddr,
+    pub(super) inner_tls: &'a TlsClientProfile,
+    pub(super) timeout: Duration,
+    pub(super) live_epoch: &'a AtomicU64,
+    pub(super) expected_epoch: u64,
+}
+
 pub(super) async fn resolve_dns_plan_via_proxy(
     transport: ProxyDnsTransport<'_>,
-    dns_cfg: &DnsConfig,
-    query: &[u8],
-    fallback_dns: SocketAddr,
-    inner_tls: &TlsClientProfile,
-    timeout: Duration,
-    live_epoch: &AtomicU64,
-    expected_epoch: u64,
+    req: ProxyDnsQuery<'_>,
     protector: &dyn bootfi_transport::SocketProtector,
 ) -> DnsResolutionOutcome {
+    let ProxyDnsQuery {
+        dns_cfg,
+        query,
+        fallback_dns,
+        inner_tls,
+        timeout,
+        live_epoch,
+        expected_epoch,
+    } = req;
     let (default_transport, default_label) = dns_transport_label(dns_cfg);
     let plan = build_dns_attempt_plan(dns_cfg, fallback_dns, true);
     let per_try_timeout = timeout.min(Duration::from_millis(2500));
@@ -339,10 +351,12 @@ pub(super) async fn dns_proxy_target(
     let sa = resolve_host_port(
         host,
         port,
-        true,
-        false,
-        allow_system_bootstrap,
-        false,
+        ResolveHostOpts {
+            allow_ipv6: true,
+            prefer_ipv4: false,
+            allow_os_fallback: allow_system_bootstrap,
+            allow_private_literal: false,
+        },
         timeout,
         protector,
     )

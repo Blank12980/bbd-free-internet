@@ -12,20 +12,33 @@ use std::time::{Duration, Instant};
 use super::cf_pool::*;
 use super::cf_probe::*;
 use super::gateway_cache::*;
-use super::stream::TelegramWsStream;
+use super::stream::{TelegramWsConnectReq, TelegramWsStream};
 use super::ws_protocol::*;
 
+pub(super) struct TelegramSingleHostReq<'a> {
+    pub(super) target: SocketAddr,
+    pub(super) domain: &'a str,
+    pub(super) compat: &'a LocalCompatProfile,
+    pub(super) tls_profile: &'a TlsClientProfile,
+    pub(super) timeout: Duration,
+    pub(super) use_desync: bool,
+    pub(super) preferred_strategy: Option<Option<DesyncStrategy>>,
+}
+
+pub(super) struct TelegramRelayEndpointReq<'a> {
+    pub(super) relay: &'a TelegramWsRelayEndpoint,
+    pub(super) target_domain: &'a str,
+    pub(super) compat: &'a LocalCompatProfile,
+    pub(super) tls_profile: &'a TlsClientProfile,
+    pub(super) timeout: Duration,
+    pub(super) use_desync: bool,
+    pub(super) preferred: Option<(IpAddr, Option<DesyncStrategy>)>,
+}
+
 impl TelegramWsStream {
-    #[allow(clippy::too_many_arguments)]
     pub(super) async fn connect_single_host(
-        target: SocketAddr,
-        domain: &str,
-        compat: &LocalCompatProfile,
-        tls_profile: &TlsClientProfile,
-        timeout: Duration,
+        req: TelegramSingleHostReq<'_>,
         protector: &dyn SocketProtector,
-        use_desync: bool,
-        preferred_strategy: Option<Option<DesyncStrategy>>,
     ) -> Result<
         (
             crate::TlsStream<MaybeDesyncStream>,
@@ -34,6 +47,15 @@ impl TelegramWsStream {
         ),
         TransportError,
     > {
+        let TelegramSingleHostReq {
+            target,
+            domain,
+            compat,
+            tls_profile,
+            timeout,
+            use_desync,
+            preferred_strategy,
+        } = req;
         let mut last_err = TransportError::Protocol("Telegram WS connection failed".to_string());
         let candidates = ws_desync_candidates(compat, preferred_strategy, use_desync);
         let per_try = timeout
@@ -88,19 +110,21 @@ impl TelegramWsStream {
         Err(last_err)
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub async fn connect_with_winner(
-        dst_ip: IpAddr,
-        dc_id: u8,
-        is_media: bool,
-        compat: &LocalCompatProfile,
-        tls_profile: &TlsClientProfile,
-        timeout: Duration,
+        req: TelegramWsConnectReq<'_>,
         protector: &dyn SocketProtector,
-        use_desync: bool,
-        skip_direct: bool,
-        preferred: Option<WsRouteWinner>,
     ) -> Result<(Self, WsRouteWinner, bool), TransportError> {
+        let TelegramWsConnectReq {
+            dst_ip,
+            dc_id,
+            is_media,
+            compat,
+            tls_profile,
+            timeout,
+            use_desync,
+            skip_direct,
+            preferred,
+        } = req;
         let mut ws_tls = tls_profile.clone();
         ws_tls.alpn_http11 = true;
         let mut last_err = TransportError::Protocol("Telegram WS connection failed".to_string());
@@ -173,14 +197,16 @@ impl TelegramWsStream {
                     tried_custom_relay = true;
                     let domains = Self::candidate_domains(dc_id, is_media);
                     if let Ok((ws, ip, used_strat)) = Self::connect_relay_endpoint(
-                        &relay,
-                        &domains[0],
-                        compat,
-                        &ws_tls,
-                        timeout,
+                        TelegramRelayEndpointReq {
+                            relay: &relay,
+                            target_domain: &domains[0],
+                            compat,
+                            tls_profile: &ws_tls,
+                            timeout,
+                            use_desync,
+                            preferred: Some((*relay_ip, *strategy)),
+                        },
                         protector,
-                        use_desync,
-                        Some((*relay_ip, *strategy)),
                     )
                     .await
                     {
@@ -284,8 +310,16 @@ impl TelegramWsStream {
                     let target = SocketAddr::new(gw_ip, 443);
                     for domain in &domains {
                         match Self::connect_single_host(
-                            target, domain, compat, &ws_tls, timeout, protector, use_desync,
-                            pref_strat,
+                            TelegramSingleHostReq {
+                                target,
+                                domain,
+                                compat,
+                                tls_profile: &ws_tls,
+                                timeout,
+                                use_desync,
+                                preferred_strategy: pref_strat,
+                            },
+                            protector,
                         )
                         .await
                         {
@@ -306,14 +340,16 @@ impl TelegramWsStream {
                             }
                             Ok((_, WsUpgradeOutcome::RedirectHost(redir_host), used_strat)) => {
                                 match Self::connect_single_host(
-                                    target,
-                                    &redir_host,
-                                    compat,
-                                    &ws_tls,
-                                    timeout,
+                                    TelegramSingleHostReq {
+                                        target,
+                                        domain: &redir_host,
+                                        compat,
+                                        tls_profile: &ws_tls,
+                                        timeout,
+                                        use_desync,
+                                        preferred_strategy: Some(used_strat),
+                                    },
                                     protector,
-                                    use_desync,
-                                    Some(used_strat),
                                 )
                                 .await
                                 {
@@ -370,14 +406,16 @@ impl TelegramWsStream {
                     _ => None,
                 };
                 match Self::connect_relay_endpoint(
-                    &relay,
-                    &domains[0],
-                    compat,
-                    &ws_tls,
-                    timeout,
+                    TelegramRelayEndpointReq {
+                        relay: &relay,
+                        target_domain: &domains[0],
+                        compat,
+                        tls_profile: &ws_tls,
+                        timeout,
+                        use_desync,
+                        preferred: relay_pref,
+                    },
                     protector,
-                    use_desync,
-                    relay_pref,
                 )
                 .await
                 {
@@ -413,17 +451,19 @@ impl TelegramWsStream {
         Err(last_err)
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) async fn connect_relay_endpoint(
-        relay: &TelegramWsRelayEndpoint,
-        target_domain: &str,
-        compat: &LocalCompatProfile,
-        tls_profile: &TlsClientProfile,
-        timeout: Duration,
+        req: TelegramRelayEndpointReq<'_>,
         protector: &dyn SocketProtector,
-        use_desync: bool,
-        preferred: Option<(IpAddr, Option<DesyncStrategy>)>,
     ) -> Result<(Self, IpAddr, Option<DesyncStrategy>), TransportError> {
+        let TelegramRelayEndpointReq {
+            relay,
+            target_domain,
+            compat,
+            tls_profile,
+            timeout,
+            use_desync,
+            preferred,
+        } = req;
         let mut relay_ips = Vec::with_capacity(8);
         if let Some((pref_ip, _)) = preferred {
             if !bootfi_model::is_private_or_lan_ip(pref_ip)

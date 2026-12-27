@@ -163,13 +163,19 @@ async fn xhttp_asymmetric_packet_up_enforces_chunk_cap_and_streams_chunked_downl
         h2_header_fragmentation: false,
     };
     let mut tunnel = match connect_xhttp_relay(
-        &cfg,
-        "example.com",
-        443,
-        Some("tok"),
-        &TlsClientProfile::default(),
-        &LocalCompatProfile::default(),
-        Duration::from_secs(3),
+        XhttpRelayConnectReq {
+            cfg: &cfg,
+            target_host: "example.com",
+            target_port: 443,
+            auth_token: Some("tok"),
+            tls_profile: &TlsClientProfile::default(),
+            compat: &LocalCompatProfile::default(),
+            edge_override: None,
+            outer_desync_override: None,
+            allow_cf_edge_discovery: true,
+            allow_outer_desync_cascade: false,
+            timeout: Duration::from_secs(3),
+        },
         Arc::new(NoopProtector),
     )
     .await
@@ -234,13 +240,19 @@ async fn xhttp_rejects_401_with_auth_error() {
         h2_header_fragmentation: false,
     };
     let res = connect_xhttp_relay(
-        &cfg,
-        "example.com",
-        443,
-        Some("bad"),
-        &TlsClientProfile::default(),
-        &LocalCompatProfile::default(),
-        Duration::from_secs(2),
+        XhttpRelayConnectReq {
+            cfg: &cfg,
+            target_host: "example.com",
+            target_port: 443,
+            auth_token: Some("bad"),
+            tls_profile: &TlsClientProfile::default(),
+            compat: &LocalCompatProfile::default(),
+            edge_override: None,
+            outer_desync_override: None,
+            allow_cf_edge_discovery: true,
+            allow_outer_desync_cascade: false,
+            timeout: Duration::from_secs(2),
+        },
         Arc::new(NoopProtector),
     )
     .await;
@@ -313,13 +325,19 @@ async fn xhttp_captures_migrate_url_header() {
         h2_header_fragmentation: false,
     };
     let Ok(tunnel) = connect_xhttp_relay(
-        &cfg,
-        "example.com",
-        443,
-        None,
-        &TlsClientProfile::default(),
-        &LocalCompatProfile::default(),
-        Duration::from_secs(2),
+        XhttpRelayConnectReq {
+            cfg: &cfg,
+            target_host: "example.com",
+            target_port: 443,
+            auth_token: None,
+            tls_profile: &TlsClientProfile::default(),
+            compat: &LocalCompatProfile::default(),
+            edge_override: None,
+            outer_desync_override: None,
+            allow_cf_edge_discovery: true,
+            allow_outer_desync_cascade: false,
+            timeout: Duration::from_secs(2),
+        },
         Arc::new(NoopProtector),
     )
     .await

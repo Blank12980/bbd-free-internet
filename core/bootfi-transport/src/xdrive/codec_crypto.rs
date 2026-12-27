@@ -32,20 +32,33 @@ pub struct XdriveFrame {
     pub payload: Vec<u8>,
 }
 
+/// Input bundle for `sign_s3_sigv4_headers`.
+pub struct S3SigV4SignReq<'a> {
+    pub method: &'a str,
+    pub host: &'a str,
+    pub canonical_uri: &'a str,
+    pub canonical_query: &'a str,
+    pub payload: &'a [u8],
+    pub region: &'a str,
+    pub access_key_id: &'a str,
+    pub secret_access_key: &'a str,
+    pub amz_date: &'a str,
+}
+
 /// Pure-Rust AWS Signature Version 4 (SigV4) signer using `ring::hmac::HMAC_SHA256` + `sha2::Sha256`.
 /// Returns `(x-amz-content-sha256, x-amz-date, authorization)`.
-#[allow(clippy::too_many_arguments)]
-pub fn sign_s3_sigv4_headers(
-    method: &str,
-    host: &str,
-    canonical_uri: &str,
-    canonical_query: &str,
-    payload: &[u8],
-    region: &str,
-    access_key_id: &str,
-    secret_access_key: &str,
-    amz_date: &str,
-) -> (String, String, String) {
+pub fn sign_s3_sigv4_headers(req: S3SigV4SignReq<'_>) -> (String, String, String) {
+    let S3SigV4SignReq {
+        method,
+        host,
+        canonical_uri,
+        canonical_query,
+        payload,
+        region,
+        access_key_id,
+        secret_access_key,
+        amz_date,
+    } = req;
     use ring::hmac;
     use sha2::{Digest, Sha256};
 

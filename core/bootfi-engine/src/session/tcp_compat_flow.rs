@@ -1,21 +1,16 @@
-use bootfi_model::{
-    is_private_or_lan_ip, FailureClass, IpFamily, LocalCompatProfile, NetworkGeneration,
-    NodeConfig, PolicyVersion, ProfileConfig, QualityProfile, SessionId, TcpDesyncMode,
-    TransportProto,
-};
+use bootfi_model::{is_private_or_lan_ip, FailureClass, TcpDesyncMode, TransportProto};
 use bootfi_transport::{
     connect_tcp_protected, connect_tcp_protected_with_opts, extract_tls_sni_host,
     is_cloudflare_discord_eligible_host, is_google_gfe_eligible_host, is_whatsapp_chat_host,
     is_whatsapp_mmx_eligible_host, resolve_sni_override_mode, telegram_dc_mtproto_fallback_addrs,
     telegram_ip_to_dc, whatsapp_chat_fallback_addrs_with_family,
-    whatsapp_noise_handshake_incomplete, DesyncStrategyCache, SharedProtector, TelegramWsFailCache,
-    CLOUDFLARE_ALT_HTTPS_PORTS,
+    whatsapp_noise_handshake_incomplete, CLOUDFLARE_ALT_HTTPS_PORTS,
 };
 use std::net::SocketAddr;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::sync::{mpsc, Notify};
+use tokio::sync::mpsc;
 
 use super::health_and_policy::*;
 use super::pumps::*;
@@ -75,19 +70,17 @@ pub(super) async fn collect_whatsapp_noise_handshake_tail(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn connect_tcp_with_fallbacks(
-    dst_sa: SocketAddr,
-    attempt_timeout: Duration,
-    protector: &SharedProtector,
-    tcp_mss: Option<u16>,
-    tcp_window_clamp: Option<u32>,
-    is_tg_dc: bool,
-    sni_host: Option<&str>,
-    gfe_cache: &RuntimeVipFailover,
-    ngen: NetworkGeneration,
+    opts: TcpFallbackDialOpts<'_>,
 ) -> Result<tokio::net::TcpStream, bootfi_transport::TransportError> {
-    connect_tcp_with_fallbacks_inner(
+    connect_tcp_with_fallbacks_inner(opts, 443).await
+}
+
+pub(super) async fn connect_tcp_with_fallbacks_inner(
+    opts: TcpFallbackDialOpts<'_>,
+    gfe_trigger_port: u16,
+) -> Result<tokio::net::TcpStream, bootfi_transport::TransportError> {
+    let TcpFallbackDialOpts {
         dst_sa,
         attempt_timeout,
         protector,
@@ -97,24 +90,7 @@ pub(super) async fn connect_tcp_with_fallbacks(
         sni_host,
         gfe_cache,
         ngen,
-        443,
-    )
-    .await
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(super) async fn connect_tcp_with_fallbacks_inner(
-    dst_sa: SocketAddr,
-    attempt_timeout: Duration,
-    protector: &SharedProtector,
-    tcp_mss: Option<u16>,
-    tcp_window_clamp: Option<u32>,
-    is_tg_dc: bool,
-    sni_host: Option<&str>,
-    gfe_cache: &RuntimeVipFailover,
-    ngen: NetworkGeneration,
-    gfe_trigger_port: u16,
-) -> Result<tokio::net::TcpStream, bootfi_transport::TransportError> {
+    } = opts;
     let gfe_eligible =
         dst_sa.port() == gfe_trigger_port && sni_host.is_some_and(is_google_gfe_eligible_host);
     let wa_eligible = !gfe_eligible
@@ -217,16 +193,16 @@ pub(super) async fn connect_tcp_with_fallbacks_inner(
                 let allow_v6 = gfe_cache.allow_ipv6.load(Ordering::Relaxed);
                 if let Ok((stream, _gfe_ip)) = gfe_cache
                     .gfe
-                    .resolve_and_connect_with_family(
-                        ngen,
-                        dst_sa.ip(),
-                        gfe_trigger_port,
-                        allow_v6,
-                        attempt_timeout.min(Duration::from_millis(1800)),
-                        Arc::clone(protector),
+                    .resolve_and_connect_with_family(bootfi_transport::FallbackConnectReq {
+                        net_gen: ngen,
+                        blocked_ip: dst_sa.ip(),
+                        port: gfe_trigger_port,
+                        allow_ipv6: allow_v6,
+                        timeout: attempt_timeout.min(Duration::from_millis(1800)),
+                        protector: Arc::clone(protector),
                         tcp_mss,
                         tcp_window_clamp,
-                    )
+                    })
                     .await
                 {
                     return Ok(stream);
@@ -235,16 +211,16 @@ pub(super) async fn connect_tcp_with_fallbacks_inner(
                 let allow_v6 = gfe_cache.allow_ipv6.load(Ordering::Relaxed);
                 if let Ok((stream, _wa_ip)) = gfe_cache
                     .wa
-                    .resolve_and_connect_with_family(
-                        ngen,
-                        dst_sa.ip(),
-                        gfe_trigger_port,
-                        allow_v6,
-                        attempt_timeout.min(Duration::from_millis(1800)),
-                        Arc::clone(protector),
+                    .resolve_and_connect_with_family(bootfi_transport::FallbackConnectReq {
+                        net_gen: ngen,
+                        blocked_ip: dst_sa.ip(),
+                        port: gfe_trigger_port,
+                        allow_ipv6: allow_v6,
+                        timeout: attempt_timeout.min(Duration::from_millis(1800)),
+                        protector: Arc::clone(protector),
                         tcp_mss,
                         tcp_window_clamp,
-                    )
+                    })
                     .await
                 {
                     return Ok(stream);
@@ -344,30 +320,30 @@ pub(super) fn should_bypass_desync_for_whatsapp_chat(
             && svc_cat.is_some_and(|c| c.starts_with("whatsapp")))
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) async fn run_local_compat_tcp_flow(
-    node: NodeConfig,
-    compat: LocalCompatProfile,
-    eff_family: IpFamily,
-    dst_sa: SocketAddr,
-    app_pkg: Option<String>,
-    resolved_domain: Option<String>,
-    profile: Option<Arc<ProfileConfig>>,
-    quality: QualityProfile,
-    timeout: Duration,
-    extra_roots: &[Vec<u8>],
-    protector: SharedProtector,
-    desync_cache: Arc<DesyncStrategyCache>,
-    tg_ws_cache: Arc<TelegramWsFailCache>,
-    gfe_cache: Arc<RuntimeVipFailover>,
-    mut to_upstream_rx: mpsc::Receiver<Vec<u8>>,
-    from_upstream_tx: mpsc::Sender<Vec<u8>>,
-    wake: Arc<Notify>,
-    tel_tx: mpsc::Sender<TelemetryMsg>,
-    sid: SessionId,
-    ngen: NetworkGeneration,
-    pver: PolicyVersion,
-) {
+pub(super) async fn run_local_compat_tcp_flow(args: LocalCompatFlowArgs) {
+    let LocalCompatFlowArgs {
+        node,
+        compat,
+        eff_family,
+        dst_sa,
+        app_pkg,
+        resolved_domain,
+        profile,
+        quality,
+        timeout,
+        extra_roots,
+        protector,
+        desync_cache,
+        tg_ws_cache,
+        gfe_cache,
+        mut to_upstream_rx,
+        from_upstream_tx,
+        wake,
+        tel_tx,
+        sid,
+        ngen,
+        pver,
+    } = args;
     let attempt_timeout = timeout.min(Duration::from_secs(4));
     let started = Instant::now();
     let mut pre_up_bytes = 0u64;
@@ -432,13 +408,15 @@ pub(super) async fn run_local_compat_tcp_flow(
                         &mut to_upstream_rx,
                         &from_upstream_tx,
                         &wake,
-                        Some(&compat),
-                        true,
-                        0,
-                        0,
-                        None,
-                        false,
-                        TCP_CHAT_IDLE_TIMEOUT,
+                        TcpPumpOpts {
+                            compat: Some(&compat),
+                            first_write: true,
+                            initial_up: 0,
+                            initial_down: 0,
+                            restore_clamp_at_bytes: None,
+                            enable_16k_stall_watchdog: false,
+                            idle_timeout: TCP_CHAT_IDLE_TIMEOUT,
+                        },
                     )
                     .await;
                     let _ = tel_tx
@@ -509,13 +487,13 @@ pub(super) async fn run_local_compat_tcp_flow(
             &compat.sni_strategy_map,
         )
     });
-    continue_local_compat_tcp_with_initial(
+    continue_local_compat_tcp_with_initial(InitialCompatArgs {
         node,
         compat,
         eff_family,
         dst_sa,
         app_pkg,
-        None,
+        domain_rule_id: None,
         resolved_domain,
         prefer_direct,
         quality,
@@ -536,70 +514,13 @@ pub(super) async fn run_local_compat_tcp_flow(
         sid,
         ngen,
         pver,
-    )
+    })
     .await;
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) async fn continue_local_compat_tcp_with_initial(
-    node: NodeConfig,
-    compat: LocalCompatProfile,
-    eff_family: IpFamily,
-    dst_sa: SocketAddr,
-    app_pkg: Option<String>,
-    domain_rule_id: Option<String>,
-    resolved_domain: Option<String>,
-    prefer_direct: bool,
-    quality: QualityProfile,
-    attempt_timeout: Duration,
-    started: Instant,
-    pre_up_bytes: u64,
-    client_done: bool,
-    initial: Vec<u8>,
-    extra_roots: &[Vec<u8>],
-    protector: SharedProtector,
-    desync_cache: Arc<DesyncStrategyCache>,
-    tg_ws_cache: Arc<TelegramWsFailCache>,
-    gfe_cache: Arc<RuntimeVipFailover>,
-    to_upstream_rx: mpsc::Receiver<Vec<u8>>,
-    from_upstream_tx: mpsc::Sender<Vec<u8>>,
-    wake: Arc<Notify>,
-    tel_tx: mpsc::Sender<TelemetryMsg>,
-    sid: SessionId,
-    ngen: NetworkGeneration,
-    pver: PolicyVersion,
-) {
-    let app_pkg_ref = app_pkg.clone();
-    let Some(mut st) = try_tg_connectivity_or_wa(InitialCompatArgs {
-        node,
-        compat,
-        eff_family,
-        dst_sa,
-        app_pkg,
-        domain_rule_id,
-        resolved_domain,
-        prefer_direct,
-        quality,
-        attempt_timeout,
-        started,
-        pre_up_bytes,
-        client_done,
-        initial,
-        extra_roots: extra_roots.to_vec(),
-        protector,
-        desync_cache,
-        tg_ws_cache,
-        gfe_cache,
-        to_upstream_rx,
-        from_upstream_tx,
-        wake,
-        tel_tx,
-        sid,
-        ngen,
-        pver,
-    })
-    .await
-    else {
+pub(super) async fn continue_local_compat_tcp_with_initial(args: InitialCompatArgs) {
+    let app_pkg_ref = args.app_pkg.clone();
+    let Some(mut st) = try_tg_connectivity_or_wa(args).await else {
         return;
     };
     let cache_key = st.effective_host.as_deref().or(st.svc_cat).or(st.sni_group);
@@ -646,15 +567,17 @@ pub(super) async fn continue_local_compat_tcp_with_initial(
         if !plugin_atts.is_empty() {
             if let Some(plugin_dec) = crate::plugin_hooks::request_plugin_strategy_ir(
                 &st.gfe_cache.plugin_registry,
-                &plugin_atts,
-                st.effective_host.as_deref(),
-                st.dst_sa,
-                TransportProto::Tcp,
-                inband_proto,
-                0,
-                app_pkg_ref.as_deref(),
-                None,
-                None,
+                crate::plugin_hooks::PluginStrategyInput {
+                    attachments: &plugin_atts,
+                    host: st.effective_host.as_deref(),
+                    dst_sa: st.dst_sa,
+                    proto: TransportProto::Tcp,
+                    ir_proto: inband_proto,
+                    attempt_index: 0,
+                    app_package: app_pkg_ref.as_deref(),
+                    network_transport: None,
+                    last_failure: None,
+                },
             )
             .await
             {
@@ -701,13 +624,15 @@ pub(super) async fn continue_local_compat_tcp_with_initial(
                                 &mut st.to_upstream_rx,
                                 &st.from_upstream_tx,
                                 &st.wake,
-                                Some(&st.compat),
-                                false,
-                                st.pre_up_bytes,
-                                0,
-                                None,
-                                false,
-                                TCP_READ_IDLE_TIMEOUT,
+                                TcpPumpOpts {
+                                    compat: Some(&st.compat),
+                                    first_write: false,
+                                    initial_up: st.pre_up_bytes,
+                                    initial_down: 0,
+                                    restore_clamp_at_bytes: None,
+                                    enable_16k_stall_watchdog: false,
+                                    idle_timeout: TCP_READ_IDLE_TIMEOUT,
+                                },
                             )
                             .await;
                             if down_b == 0 && failure.is_some() {

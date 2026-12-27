@@ -145,16 +145,18 @@ pub(super) async fn try_tg_connectivity_or_wa(args: InitialCompatArgs) -> Option
                 let preferred = tg_ws_cache.preferred_winner(ngen, mtproto.dc_id, mtproto.is_media);
                 if let Ok((mut ws, winner, direct_tcp_blocked)) =
                     TelegramWsStream::connect_with_winner(
-                        dst_sa.ip(),
-                        mtproto.dc_id,
-                        mtproto.is_media,
-                        &compat,
-                        &tls_profile,
-                        attempt_timeout,
+                        bootfi_transport::TelegramWsConnectReq {
+                            dst_ip: dst_sa.ip(),
+                            dc_id: mtproto.dc_id,
+                            is_media: mtproto.is_media,
+                            compat: &compat,
+                            tls_profile: &tls_profile,
+                            timeout: attempt_timeout,
+                            use_desync: true,
+                            skip_direct,
+                            preferred,
+                        },
                         protector.as_ref(),
-                        true,
-                        skip_direct,
-                        preferred,
                     )
                     .await
                 {
@@ -213,18 +215,22 @@ pub(super) async fn try_tg_connectivity_or_wa(args: InitialCompatArgs) -> Option
                             }
                         }
                         emit_service_health_update(
-                            (ngen, pver),
                             &tel_tx,
-                            Some(bootfi_transport::service_role::telegram_role(
-                                mtproto.dc_id,
-                                mtproto.is_media,
-                            )),
-                            Some(winner_label),
-                            None,
-                            ws_down,
-                            ws_down == 0 && ws_fail.is_some(),
-                            false,
-                            ws_fail,
+                            EmitServiceHealthInput {
+                                epoch: (ngen, pver),
+                                service_category: Some(
+                                    bootfi_transport::service_role::telegram_role(
+                                        mtproto.dc_id,
+                                        mtproto.is_media,
+                                    ),
+                                ),
+                                strategy_name: Some(winner_label),
+                                failed_explicit_strategy: None,
+                                down_bytes: ws_down,
+                                midstream_stall: ws_down == 0 && ws_fail.is_some(),
+                                used_fallback: false,
+                                failure: ws_fail,
+                            },
                         )
                         .await;
                         let _ = tel_tx
@@ -254,37 +260,41 @@ pub(super) async fn try_tg_connectivity_or_wa(args: InitialCompatArgs) -> Option
                         );
                     }
                     emit_service_health_update(
-                        (ngen, pver),
                         &tel_tx,
-                        Some(bootfi_transport::service_role::telegram_role(
-                            mtproto.dc_id,
-                            mtproto.is_media,
-                        )),
-                        Some(winner_label),
-                        None,
-                        0,
-                        false,
-                        false,
-                        Some(FailureClass::Network),
+                        EmitServiceHealthInput {
+                            epoch: (ngen, pver),
+                            service_category: Some(bootfi_transport::service_role::telegram_role(
+                                mtproto.dc_id,
+                                mtproto.is_media,
+                            )),
+                            strategy_name: Some(winner_label),
+                            failed_explicit_strategy: None,
+                            down_bytes: 0,
+                            midstream_stall: false,
+                            used_fallback: false,
+                            failure: Some(FailureClass::Network),
+                        },
                     )
                     .await;
                 } else {
                     emit_service_health_update(
-                        (ngen, pver),
                         &tel_tx,
-                        Some(bootfi_transport::service_role::telegram_role(
-                            mtproto.dc_id,
-                            mtproto.is_media,
-                        )),
-                        compat
-                            .sni_strategy_map
-                            .get("telegram")
-                            .map(|m| strategy_name(resolve_strategy(*m, None)).to_string()),
-                        None,
-                        0,
-                        false,
-                        false,
-                        Some(FailureClass::NodeUnavailable),
+                        EmitServiceHealthInput {
+                            epoch: (ngen, pver),
+                            service_category: Some(bootfi_transport::service_role::telegram_role(
+                                mtproto.dc_id,
+                                mtproto.is_media,
+                            )),
+                            strategy_name: compat
+                                .sni_strategy_map
+                                .get("telegram")
+                                .map(|m| strategy_name(resolve_strategy(*m, None)).to_string()),
+                            failed_explicit_strategy: None,
+                            down_bytes: 0,
+                            midstream_stall: false,
+                            used_fallback: false,
+                            failure: Some(FailureClass::NodeUnavailable),
+                        },
                     )
                     .await;
                 }
@@ -349,13 +359,15 @@ pub(super) async fn try_tg_connectivity_or_wa(args: InitialCompatArgs) -> Option
                     &mut to_upstream_rx,
                     &from_upstream_tx,
                     &wake,
-                    None,
-                    false,
-                    pre_up_bytes,
-                    0,
-                    None,
-                    false,
-                    TCP_READ_IDLE_TIMEOUT,
+                    TcpPumpOpts {
+                        compat: None,
+                        first_write: false,
+                        initial_up: pre_up_bytes,
+                        initial_down: 0,
+                        restore_clamp_at_bytes: None,
+                        enable_16k_stall_watchdog: false,
+                        idle_timeout: TCP_READ_IDLE_TIMEOUT,
+                    },
                 )
                 .await;
                 let _ = tel_tx
@@ -629,28 +641,32 @@ pub(super) async fn try_tg_connectivity_or_wa(args: InitialCompatArgs) -> Option
                 &mut to_upstream_rx,
                 &from_upstream_tx,
                 &wake,
-                None,
-                false,
-                pre_up_bytes,
-                initial_down,
-                None,
-                false,
-                TCP_CHAT_IDLE_TIMEOUT,
+                TcpPumpOpts {
+                    compat: None,
+                    first_write: false,
+                    initial_up: pre_up_bytes,
+                    initial_down,
+                    restore_clamp_at_bytes: None,
+                    enable_16k_stall_watchdog: false,
+                    idle_timeout: TCP_CHAT_IDLE_TIMEOUT,
+                },
             )
             .await;
             let eff_failure = failure.or_else(|| {
                 (total_down == 0 && !client_done).then_some(FailureClass::BlackholeZeroDownstream)
             });
             emit_service_health_update(
-                (ngen, pver),
                 &tel_tx,
-                svc_cat,
-                Some("direct".to_string()),
-                None,
-                total_down,
-                false,
-                false,
-                eff_failure,
+                EmitServiceHealthInput {
+                    epoch: (ngen, pver),
+                    service_category: svc_cat,
+                    strategy_name: Some("direct".to_string()),
+                    failed_explicit_strategy: None,
+                    down_bytes: total_down,
+                    midstream_stall: false,
+                    used_fallback: false,
+                    failure: eff_failure,
+                },
             )
             .await;
             let _ = tel_tx
@@ -674,15 +690,17 @@ pub(super) async fn try_tg_connectivity_or_wa(args: InitialCompatArgs) -> Option
             let _ = from_upstream_tx.send(Vec::new()).await;
             wake.notify_one();
             emit_service_health_update(
-                (ngen, pver),
                 &tel_tx,
-                svc_cat,
-                Some("direct".to_string()),
-                None,
-                0,
-                false,
-                false,
-                Some(last_wa_fail),
+                EmitServiceHealthInput {
+                    epoch: (ngen, pver),
+                    service_category: svc_cat,
+                    strategy_name: Some("direct".to_string()),
+                    failed_explicit_strategy: None,
+                    down_bytes: 0,
+                    midstream_stall: false,
+                    used_fallback: false,
+                    failure: Some(last_wa_fail),
+                },
             )
             .await;
             let _ = tel_tx

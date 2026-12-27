@@ -288,18 +288,31 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for WebRtcSfuStream<S> {
     }
 }
 
+/// Options for `connect_webrtc_sfu`.
+pub struct WebRtcSfuConnectReq<'a> {
+    pub cfg: &'a WebRtcSfuConfig,
+    pub token: Option<&'a str>,
+    pub target_host: &'a str,
+    pub target_port: u16,
+    pub tls_profile: &'a TlsClientProfile,
+    pub compat: &'a LocalCompatProfile,
+    pub timeout: Duration,
+}
+
 /// Connects to a WebRTC SFU signaling WebSocket and optionally performs X25519 E2E key agreement.
-#[allow(clippy::too_many_arguments)]
 pub async fn connect_webrtc_sfu(
-    cfg: &WebRtcSfuConfig,
-    token: Option<&str>,
-    target_host: &str,
-    target_port: u16,
-    tls_profile: &TlsClientProfile,
-    compat: &LocalCompatProfile,
-    timeout: Duration,
+    req: WebRtcSfuConnectReq<'_>,
     protector: &dyn SocketProtector,
 ) -> Result<WebRtcSfuStream<BoxedAsyncStream>, TransportError> {
+    let WebRtcSfuConnectReq {
+        cfg,
+        token,
+        target_host,
+        target_port,
+        tls_profile,
+        compat,
+        timeout,
+    } = req;
     let wss_cfg = WssRelayConfig {
         url: cfg.signaling_url.clone(),
         backup_urls: Vec::new(),
@@ -309,13 +322,19 @@ pub async fn connect_webrtc_sfu(
         allow_ipv6: cfg.allow_ipv6,
     };
     let mut ws = connect_wss_tcp_relay(
-        &wss_cfg,
-        target_host,
-        target_port,
-        token,
-        tls_profile,
-        compat,
-        timeout,
+        crate::wss_relay::WssRelayConnectReq {
+            cfg: &wss_cfg,
+            target_host,
+            target_port,
+            auth_token: token,
+            tls_profile,
+            compat,
+            edge_override: None,
+            outer_desync_override: None,
+            allow_cf_edge_discovery: true,
+            allow_outer_desync_cascade: false,
+            timeout,
+        },
         protector,
     )
     .await?;
@@ -381,13 +400,15 @@ pub async fn probe_webrtc_sfu(
 ) -> Result<u32, TransportError> {
     let started = Instant::now();
     let _ = connect_webrtc_sfu(
-        cfg,
-        token,
-        "example.com",
-        443,
-        tls_profile,
-        &LocalCompatProfile::default(),
-        timeout,
+        WebRtcSfuConnectReq {
+            cfg,
+            token,
+            target_host: "example.com",
+            target_port: 443,
+            tls_profile,
+            compat: &LocalCompatProfile::default(),
+            timeout,
+        },
         protector,
     )
     .await?;

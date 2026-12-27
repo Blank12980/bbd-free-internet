@@ -14,8 +14,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, Notify};
 
+use super::external_dial::ExternalDialArgs;
 use super::pumps::*;
 use super::tcp_compat_flow::*;
+use super::tcp_compat_tg_wa::InitialCompatArgs;
 use super::types::*;
 
 pub(super) struct DomainExecArgs<'a> {
@@ -149,31 +151,33 @@ pub(super) async fn execute_domain_profile_match(args: DomainExecArgs<'_>) {
                     )
                 })
                 .unwrap_or(dst_sa);
-            if let Err(fc) = send_initial_and_pump_node(
-                &direct_node,
-                &ProxyTarget::SocketAddr(direct_dst),
-                default_family,
-                has_ipv6,
-                &initial,
+            if let Err(fc) = send_initial_and_pump_node(InitialPumpNodeArgs {
+                dial: ExternalDialArgs {
+                    node: &direct_node,
+                    target: &ProxyTarget::SocketAddr(direct_dst),
+                    eff_family: default_family,
+                    has_ipv6,
+                    secrets: &secrets,
+                    extra_roots: &extra_roots,
+                    attempt_timeout,
+                    protector: &protector,
+                    gfe_domain_hint: extracted_domain.as_deref(),
+                    gfe_cache: &gfe_cache,
+                    stacked: &stacked,
+                    ngen,
+                },
+                initial: &initial,
                 client_done,
                 pre_up_bytes,
                 started,
-                &secrets,
-                &extra_roots,
-                attempt_timeout,
-                &protector,
-                extracted_domain.as_deref(),
-                &gfe_cache,
-                &stacked,
-                &mut to_upstream_rx,
-                &from_upstream_tx,
-                &wake,
-                &tel_tx,
+                to_upstream_rx: &mut to_upstream_rx,
+                from_upstream_tx: &from_upstream_tx,
+                wake: &wake,
+                tel_tx: &tel_tx,
                 sid,
-                ngen,
                 pver,
                 quality,
-            )
+            })
             .await
             {
                 let _ = from_upstream_tx.send(Vec::new()).await;
@@ -339,22 +343,22 @@ pub(super) async fn execute_domain_profile_match(args: DomainExecArgs<'_>) {
         }
         if let Some(bound_node) = profile.nodes.iter().find(|n| n.id == nid && n.enabled) {
             if let NodeKind::LocalCompat(ref c) = bound_node.kind {
-                continue_local_compat_tcp_with_initial(
-                    bound_node.clone(),
-                    c.clone(),
-                    default_family,
-                    effective_dst_sa,
-                    owner_pkg,
+                continue_local_compat_tcp_with_initial(InitialCompatArgs {
+                    node: bound_node.clone(),
+                    compat: c.clone(),
+                    eff_family: default_family,
+                    dst_sa: effective_dst_sa,
+                    app_pkg: owner_pkg,
                     domain_rule_id,
-                    extracted_domain.clone(),
-                    verified_local,
+                    resolved_domain: extracted_domain.clone(),
+                    prefer_direct: verified_local,
                     quality,
                     attempt_timeout,
                     started,
                     pre_up_bytes,
                     client_done,
                     initial,
-                    &extra_roots,
+                    extra_roots,
                     protector,
                     desync_cache,
                     tg_ws_cache,
@@ -366,7 +370,7 @@ pub(super) async fn execute_domain_profile_match(args: DomainExecArgs<'_>) {
                     sid,
                     ngen,
                     pver,
-                )
+                })
                 .await;
                 return;
             }
@@ -387,31 +391,33 @@ pub(super) async fn execute_domain_profile_match(args: DomainExecArgs<'_>) {
                 }
                 _ => ProxyTarget::SocketAddr(dst_sa),
             };
-            if let Err(fc) = send_initial_and_pump_node(
-                bound_node,
-                &proxy_target,
-                default_family,
-                has_ipv6,
-                &initial,
+            if let Err(fc) = send_initial_and_pump_node(InitialPumpNodeArgs {
+                dial: ExternalDialArgs {
+                    node: bound_node,
+                    target: &proxy_target,
+                    eff_family: default_family,
+                    has_ipv6,
+                    secrets: &secrets,
+                    extra_roots: &extra_roots,
+                    attempt_timeout,
+                    protector: &protector,
+                    gfe_domain_hint: extracted_domain.as_deref(),
+                    gfe_cache: &gfe_cache,
+                    stacked: &stacked,
+                    ngen,
+                },
+                initial: &initial,
                 client_done,
                 pre_up_bytes,
                 started,
-                &secrets,
-                &extra_roots,
-                attempt_timeout,
-                &protector,
-                extracted_domain.as_deref(),
-                &gfe_cache,
-                &stacked,
-                &mut to_upstream_rx,
-                &from_upstream_tx,
-                &wake,
-                &tel_tx,
+                to_upstream_rx: &mut to_upstream_rx,
+                from_upstream_tx: &from_upstream_tx,
+                wake: &wake,
+                tel_tx: &tel_tx,
                 sid,
-                ngen,
                 pver,
                 quality,
-            )
+            })
             .await
             {
                 let _ = from_upstream_tx.send(Vec::new()).await;
@@ -446,22 +452,22 @@ pub(super) async fn execute_domain_profile_match(args: DomainExecArgs<'_>) {
 
     // B) Domain rule requested DPI Desync or Telegram WS
     if let Some(c) = compat_override {
-        continue_local_compat_tcp_with_initial(
-            default_node,
-            c,
-            default_family,
-            effective_dst_sa,
-            owner_pkg,
+        continue_local_compat_tcp_with_initial(InitialCompatArgs {
+            node: default_node,
+            compat: c,
+            eff_family: default_family,
+            dst_sa: effective_dst_sa,
+            app_pkg: owner_pkg,
             domain_rule_id,
-            extracted_domain.clone(),
-            verified_local,
+            resolved_domain: extracted_domain.clone(),
+            prefer_direct: verified_local,
             quality,
             attempt_timeout,
             started,
             pre_up_bytes,
             client_done,
             initial,
-            &extra_roots,
+            extra_roots,
             protector,
             desync_cache,
             tg_ws_cache,
@@ -473,7 +479,7 @@ pub(super) async fn execute_domain_profile_match(args: DomainExecArgs<'_>) {
             sid,
             ngen,
             pver,
-        )
+        })
         .await;
     }
 }

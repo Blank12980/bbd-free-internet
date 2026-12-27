@@ -78,15 +78,17 @@ async fn compat_probe_wave_auth_edges_and_reject_protector_cover_jni_prober() {
 
     // probe_compat_service_on_ip (Auto and explicit RawSplit) + run_compat_strategy_wave + query_doh_endpoints_concurrently
     assert!(probe_compat_service_on_ip(
-        "YouTube",
-        "www.youtube.com",
-        loop_ip,
-        closed_port,
-        true,
-        TcpDesyncMode::Auto,
-        false,
-        false,
-        &compat,
+        CompatServiceIpProbe {
+            service: "YouTube",
+            host: "www.youtube.com",
+            ip: loop_ip,
+            port: closed_port,
+            check_body: true,
+            effective_mode: TcpDesyncMode::Auto,
+            used_gfe_fallback: false,
+            used_wa_vip_fallback: false,
+            compat: &compat,
+        },
         &tls,
         &noop,
     )
@@ -94,15 +96,17 @@ async fn compat_probe_wave_auth_edges_and_reject_protector_cover_jni_prober() {
     .is_err());
 
     assert!(probe_compat_service_on_ip(
-        "Discord GW",
-        "gateway.discord.gg",
-        loop_ip,
-        closed_port,
-        false,
-        TcpDesyncMode::RawSplit,
-        true,
-        false,
-        &compat,
+        CompatServiceIpProbe {
+            service: "Discord GW",
+            host: "gateway.discord.gg",
+            ip: loop_ip,
+            port: closed_port,
+            check_body: false,
+            effective_mode: TcpDesyncMode::RawSplit,
+            used_gfe_fallback: true,
+            used_wa_vip_fallback: false,
+            compat: &compat,
+        },
         &tls,
         &noop,
     )
@@ -110,15 +114,17 @@ async fn compat_probe_wave_auth_edges_and_reject_protector_cover_jni_prober() {
     .is_err());
 
     assert!(probe_compat_service_on_ip(
-        "WhatsApp Media",
-        "mmg.whatsapp.net",
-        loop_ip,
-        closed_port,
-        false,
-        TcpDesyncMode::RawSplit,
-        false,
-        true,
-        &compat,
+        CompatServiceIpProbe {
+            service: "WhatsApp Media",
+            host: "mmg.whatsapp.net",
+            ip: loop_ip,
+            port: closed_port,
+            check_body: false,
+            effective_mode: TcpDesyncMode::RawSplit,
+            used_gfe_fallback: false,
+            used_wa_vip_fallback: true,
+            compat: &compat,
+        },
         &tls,
         &reject,
     )
@@ -126,11 +132,13 @@ async fn compat_probe_wave_auth_edges_and_reject_protector_cover_jni_prober() {
     .is_err());
 
     assert!(run_compat_strategy_wave(
-        loop_ip,
-        closed_port,
-        "www.youtube.com",
-        &compat,
-        true,
+        CompatWaveTarget {
+            ip: loop_ip,
+            port: closed_port,
+            host: "www.youtube.com",
+            compat: &compat,
+            check_body: true,
+        },
         &WAVE1_STRATEGIES[..2],
         &tls,
         &reject,

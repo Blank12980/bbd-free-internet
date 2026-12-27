@@ -231,10 +231,12 @@ pub(super) async fn run_udp_nat_tunnels(ctx: &mut UdpNatSpawnCtx<'_>) {
                         let ep = resolve_host_port(
                             &w.endpoint_host,
                             w.endpoint_port,
-                            w.allow_ipv6 && has_ipv6,
-                            false,
-                            allow_os_dns,
-                            false,
+                            ResolveHostOpts {
+                                allow_ipv6: w.allow_ipv6 && has_ipv6,
+                                prefer_ipv4: false,
+                                allow_os_fallback: allow_os_dns,
+                                allow_private_literal: false,
+                            },
                             timeout,
                             protector.as_ref(),
                         )
@@ -356,7 +358,16 @@ pub(super) async fn run_udp_nat_tunnels(ctx: &mut UdpNatSpawnCtx<'_>) {
         NodeKind::HttpsProxy(proxy) if proxy.connect_udp => {
             let result = async {
                         let address = resolve_host_port(
-                            &proxy.host, proxy.port, proxy.allow_ipv6 && has_ipv6, false, allow_os_dns, true, timeout, protector.as_ref(),
+                            &proxy.host,
+                            proxy.port,
+                            ResolveHostOpts {
+                                allow_ipv6: proxy.allow_ipv6 && has_ipv6,
+                                prefer_ipv4: false,
+                                allow_os_fallback: allow_os_dns,
+                                allow_private_literal: true,
+                            },
+                            timeout,
+                            protector.as_ref(),
                         ).await.ok_or_else(|| TransportError::Protocol("MASQUE proxy unavailable".into()))?;
                         let password = match proxy.password_ref.as_deref() {
                             Some(reference) => secrets.get(reference)
@@ -407,10 +418,12 @@ pub(super) async fn run_udp_nat_tunnels(ctx: &mut UdpNatSpawnCtx<'_>) {
             let Some(proxy_sa) = resolve_host_port(
                 &s5.host,
                 s5.port,
-                s5.allow_ipv6 && has_ipv6,
-                false,
-                allow_os_dns,
-                true,
+                ResolveHostOpts {
+                    allow_ipv6: s5.allow_ipv6 && has_ipv6,
+                    prefer_ipv4: false,
+                    allow_os_fallback: allow_os_dns,
+                    allow_private_literal: true,
+                },
                 timeout,
                 protector.as_ref(),
             )

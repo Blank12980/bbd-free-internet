@@ -134,19 +134,33 @@ pub struct SmartDnsWin {
     pub rtt_ms: u32,
 }
 
+/// Input bundle for `probe_target_via_smart_dns`.
+pub struct SmartDnsProbeReq<'a> {
+    pub candidates: &'a [ActiveSmartDns],
+    pub bootstrap_doh: &'a [(SocketAddr, &'a str, &'a str)],
+    pub host: &'a str,
+    pub port: u16,
+    pub l7_spec: &'a L7ProbeSpec,
+    pub desync_hint: Option<DesyncStrategy>,
+    pub compat: &'a LocalCompatProfile,
+    pub timeout: Duration,
+}
+
 /// Phase B: End-to-end L7 verification of top Smart DNS candidates for a target, returning up to 2 winners (#1 + backup).
-#[allow(clippy::too_many_arguments)]
 pub async fn probe_target_via_smart_dns(
-    candidates: &[ActiveSmartDns],
-    bootstrap_doh: &[(SocketAddr, &str, &str)],
-    host: &str,
-    port: u16,
-    l7_spec: &L7ProbeSpec,
-    desync_hint: Option<DesyncStrategy>,
-    compat: &LocalCompatProfile,
-    timeout: Duration,
+    req: SmartDnsProbeReq<'_>,
     protector: SharedProtector,
 ) -> Vec<SmartDnsWin> {
+    let SmartDnsProbeReq {
+        candidates,
+        bootstrap_doh,
+        host,
+        port,
+        l7_spec,
+        desync_hint,
+        compat,
+        timeout,
+    } = req;
     let tls = TlsClientProfile::default();
     let prioritized: Vec<&ActiveSmartDns> = candidates
         .iter()

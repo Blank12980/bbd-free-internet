@@ -22,6 +22,7 @@ use super::super::dns_plan::*;
 use super::super::dns_resolve_node::*;
 use super::super::health_and_policy::*;
 use super::super::tcp_compat_flow::*;
+use super::super::tcp_compat_tg_wa::InitialCompatArgs;
 use super::super::types::*;
 
 use crate::ip_parse::{build_ipv4_udp_packet, build_ipv6_udp_packet};
@@ -325,22 +326,25 @@ async fn proxy_dns_cascades_across_dot_to_backup_and_socks5_balanced_blocks_sys_
         backup_doh: Vec::new(),
         allow_plain_udp_fallback: true,
     };
-    let s5_out = resolve_dns_over_node_checked(
-        &s5_node,
-        &balanced_doh,
-        &query,
-        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 53),
-        &SecretBundle::default(),
-        Duration::from_millis(600),
-        &[],
-        1,
-        1,
-        &doh_cache,
-        &Arc::new(Mutex::new(HashMap::new())),
-        &epoch,
-        1,
-        Arc::clone(&prot),
-    )
+    let empty_plugins = Arc::new(bootfi_plugin_host::PluginRegistry::new());
+    let s5_out = resolve_dns_over_node_checked(NodeDnsResolveArgs {
+        node: &s5_node,
+        dns_cfg: &balanced_doh,
+        query: &query,
+        fallback_dns: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 53),
+        secrets: &SecretBundle::default(),
+        timeout: Duration::from_millis(600),
+        extra_roots: &[],
+        net_gen: 1,
+        policy_ver: 1,
+        doh_cache: &doh_cache,
+        pool_caches: &Arc::new(Mutex::new(HashMap::new())),
+        plugin_registry: &empty_plugins,
+        live_epoch: &epoch,
+        expected_epoch: 1,
+        allow_ipv6: true,
+        protector: Arc::clone(&prot),
+    })
     .await;
     assert!(matches!(
         s5_out.result,
@@ -421,22 +425,24 @@ async fn proxy_dns_cascades_across_dot_to_backup_and_socks5_balanced_blocks_sys_
         }],
         allow_plain_udp_fallback: true,
     };
-    let http_out = resolve_dns_over_node_checked(
-        &http_node,
-        &dot_max_cfg,
-        &query,
-        SocketAddr::new(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 53)), 53),
-        &SecretBundle::default(),
-        Duration::from_secs(2),
-        &[],
-        1,
-        1,
-        &doh_cache,
-        &Arc::new(Mutex::new(HashMap::new())),
-        &epoch,
-        1,
-        Arc::clone(&prot),
-    )
+    let http_out = resolve_dns_over_node_checked(NodeDnsResolveArgs {
+        node: &http_node,
+        dns_cfg: &dot_max_cfg,
+        query: &query,
+        fallback_dns: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 53)), 53),
+        secrets: &SecretBundle::default(),
+        timeout: Duration::from_secs(2),
+        extra_roots: &[],
+        net_gen: 1,
+        policy_ver: 1,
+        doh_cache: &doh_cache,
+        pool_caches: &Arc::new(Mutex::new(HashMap::new())),
+        plugin_registry: &empty_plugins,
+        live_epoch: &epoch,
+        expected_epoch: 1,
+        allow_ipv6: true,
+        protector: Arc::clone(&prot),
+    })
     .await;
     assert!(http_out.result.is_ok());
     assert!(http_out.using_fallback);
@@ -462,37 +468,37 @@ async fn verified_plain_route_keeps_fallback_and_role_telemetry(
     let (tx, mut downstream) = mpsc::channel(4);
     let (events, mut messages) = mpsc::channel(4);
     let compat = LocalCompatProfile::default();
-    let client = continue_local_compat_tcp_with_initial(
-        NodeConfig {
+    let client = continue_local_compat_tcp_with_initial(InitialCompatArgs {
+        node: NodeConfig {
             kind: NodeKind::LocalCompat(compat.clone()),
             ..NodeConfig::direct_default()
         },
         compat,
-        IpFamily::V4,
-        addr,
-        None,
-        Some("youtube".into()),
-        None,
-        true,
-        QualityProfile::Video,
-        Duration::from_secs(1),
-        Instant::now(),
-        hello.len() as u64,
-        false,
-        hello,
-        &[],
-        Arc::new(NoopProtector),
-        Arc::default(),
-        Arc::default(),
-        Arc::default(),
-        rx,
-        tx,
-        Arc::default(),
-        events,
-        1,
-        2,
-        3,
-    );
+        eff_family: IpFamily::V4,
+        dst_sa: addr,
+        app_pkg: None,
+        domain_rule_id: Some("youtube".into()),
+        resolved_domain: None,
+        prefer_direct: true,
+        quality: QualityProfile::Video,
+        attempt_timeout: Duration::from_secs(1),
+        started: Instant::now(),
+        pre_up_bytes: hello.len() as u64,
+        client_done: false,
+        initial: hello,
+        extra_roots: Vec::new(),
+        protector: Arc::new(NoopProtector),
+        desync_cache: Arc::default(),
+        tg_ws_cache: Arc::default(),
+        gfe_cache: Arc::default(),
+        to_upstream_rx: rx,
+        from_upstream_tx: tx,
+        wake: Arc::default(),
+        tel_tx: events,
+        sid: 1,
+        ngen: 2,
+        pver: 3,
+    });
     let server = async {
         let (mut stream, _) = listener.accept().await?;
         let mut first = vec![0; original.len()];

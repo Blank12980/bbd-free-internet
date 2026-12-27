@@ -16,6 +16,7 @@ use super::health_and_policy::*;
 use super::pumps::*;
 use super::state::*;
 use super::tcp_compat_flow::*;
+use super::tcp_compat_tg_wa::InitialCompatArgs;
 use super::tcp_domain_exec::*;
 use super::types::*;
 
@@ -206,20 +207,20 @@ impl SessionState {
                         _ => {}
                     }
                     // Server-speaks-first protocol: connect straight via default primary node.
-                    match connect_external_or_direct(
-                        &default_node,
-                        &ProxyTarget::SocketAddr(dst_sa),
-                        default_family,
+                    match connect_external_or_direct(ExternalDialArgs {
+                        node: &default_node,
+                        target: &ProxyTarget::SocketAddr(dst_sa),
+                        eff_family: default_family,
                         has_ipv6,
-                        &secrets,
-                        &extra_roots,
+                        secrets: &secrets,
+                        extra_roots: &extra_roots,
                         attempt_timeout,
-                        &protector,
-                        cached_domain.as_deref(),
-                        &gfe_cache,
-                        &StackedBindingOverrides::default(),
+                        protector: &protector,
+                        gfe_domain_hint: cached_domain.as_deref(),
+                        gfe_cache: &gfe_cache,
+                        stacked: &StackedBindingOverrides::default(),
                         ngen,
-                    )
+                    })
                     .await
                     {
                         Ok(mut s) => {
@@ -374,22 +375,22 @@ impl SessionState {
                     extracted_domain.as_deref(),
                     &compat.sni_strategy_map,
                 );
-                continue_local_compat_tcp_with_initial(
-                    default_node,
+                continue_local_compat_tcp_with_initial(InitialCompatArgs {
+                    node: default_node,
                     compat,
-                    default_family,
+                    eff_family: default_family,
                     dst_sa,
-                    owner_pkg,
-                    None,
-                    extracted_domain.clone(),
-                    base_direct_ok,
+                    app_pkg: owner_pkg,
+                    domain_rule_id: None,
+                    resolved_domain: extracted_domain.clone(),
+                    prefer_direct: base_direct_ok,
                     quality,
                     attempt_timeout,
                     started,
                     pre_up_bytes,
                     client_done,
                     initial,
-                    &extra_roots,
+                    extra_roots,
                     protector,
                     desync_cache,
                     tg_ws_cache,
@@ -401,7 +402,7 @@ impl SessionState {
                     sid,
                     ngen,
                     pver,
-                )
+                })
                 .await;
                 return;
             }
@@ -429,31 +430,33 @@ impl SessionState {
                     }
                     _ => ProxyTarget::SocketAddr(dst_sa),
                 };
-                match send_initial_and_pump_node(
-                    cand,
-                    &tgt,
-                    *eff_fam,
-                    has_ipv6,
-                    &initial,
+                match send_initial_and_pump_node(InitialPumpNodeArgs {
+                    dial: ExternalDialArgs {
+                        node: cand,
+                        target: &tgt,
+                        eff_family: *eff_fam,
+                        has_ipv6,
+                        secrets: &secrets,
+                        extra_roots: &extra_roots,
+                        attempt_timeout,
+                        protector: &protector,
+                        gfe_domain_hint: extracted_domain.as_deref(),
+                        gfe_cache: &gfe_cache,
+                        stacked: &StackedBindingOverrides::default(),
+                        ngen,
+                    },
+                    initial: &initial,
                     client_done,
                     pre_up_bytes,
                     started,
-                    &secrets,
-                    &extra_roots,
-                    attempt_timeout,
-                    &protector,
-                    extracted_domain.as_deref(),
-                    &gfe_cache,
-                    &StackedBindingOverrides::default(),
-                    &mut to_upstream_rx,
-                    &from_upstream_tx,
-                    &wake,
-                    &tel_tx,
+                    to_upstream_rx: &mut to_upstream_rx,
+                    from_upstream_tx: &from_upstream_tx,
+                    wake: &wake,
+                    tel_tx: &tel_tx,
                     sid,
-                    ngen,
                     pver,
                     quality,
-                )
+                })
                 .await
                 {
                     Ok(()) => return,

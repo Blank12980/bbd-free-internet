@@ -74,13 +74,15 @@ pub(super) async fn resolve_dns_direct_or_compat(args: DirectDnsArgs<'_>) -> Dns
         if let Some(cached) = doh_cache.get(net_gen, policy_ver, node_cache_key, dns_fp) {
             let cached_res = if cached.use_desync {
                 resolve_dns_doh_desync(
-                    cached.addr,
-                    &cached.host,
-                    &cached.path,
-                    query,
-                    tls,
-                    &local_compat,
-                    per_try_timeout,
+                    bootfi_transport::DohDesyncQuery {
+                        server: cached.addr,
+                        host_header: &cached.host,
+                        path: &cached.path,
+                        query,
+                        tls_profile: tls,
+                        compat: &local_compat,
+                        timeout: per_try_timeout,
+                    },
                     prot_ref,
                 )
                 .await
@@ -194,13 +196,15 @@ pub(super) async fn resolve_dns_direct_or_compat(args: DirectDnsArgs<'_>) -> Dns
                 allow_system_bootstrap,
             } => {
                 let addrs = resolve_bootstrap_candidates(
-                    &host,
-                    port,
-                    &bootstrap_ips,
-                    allow_ipv6,
-                    prefer_v4,
-                    per_try_timeout,
-                    allow_system_bootstrap,
+                    BootstrapResolveReq {
+                        host: &host,
+                        port,
+                        bootstrap_ips: &bootstrap_ips,
+                        allow_ipv6,
+                        prefer_ipv4: prefer_v4,
+                        timeout: per_try_timeout,
+                        allow_system_bootstrap,
+                    },
                     prot_ref,
                 )
                 .await;
@@ -281,13 +285,15 @@ pub(super) async fn resolve_dns_direct_or_compat(args: DirectDnsArgs<'_>) -> Dns
                 allow_system_bootstrap,
             } => {
                 let candidates = resolve_bootstrap_candidates(
-                    &host,
-                    port,
-                    &bootstrap_ips,
-                    allow_ipv6,
-                    prefer_v4,
-                    per_try_timeout,
-                    allow_system_bootstrap,
+                    BootstrapResolveReq {
+                        host: &host,
+                        port,
+                        bootstrap_ips: &bootstrap_ips,
+                        allow_ipv6,
+                        prefer_ipv4: prefer_v4,
+                        timeout: per_try_timeout,
+                        allow_system_bootstrap,
+                    },
                     prot_ref,
                 )
                 .await;
@@ -428,13 +434,15 @@ pub(super) async fn resolve_dns_direct_or_compat(args: DirectDnsArgs<'_>) -> Dns
             } = bstep
             {
                 let addrs = resolve_bootstrap_candidates(
-                    &host,
-                    port,
-                    &bootstrap_ips,
-                    allow_ipv6,
-                    prefer_v4,
-                    per_try_timeout,
-                    allow_system_bootstrap,
+                    BootstrapResolveReq {
+                        host: &host,
+                        port,
+                        bootstrap_ips: &bootstrap_ips,
+                        allow_ipv6,
+                        prefer_ipv4: prefer_v4,
+                        timeout: per_try_timeout,
+                        allow_system_bootstrap,
+                    },
                     prot_ref,
                 )
                 .await;

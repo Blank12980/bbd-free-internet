@@ -66,10 +66,12 @@ pub(super) async fn dial_upstream_conn(
             match resolve_host_port(
                 &s5.host,
                 s5.port,
-                s5.allow_ipv6 && has_ipv6,
-                false,
-                allow_os_dns,
-                true,
+                ResolveHostOpts {
+                    allow_ipv6: s5.allow_ipv6 && has_ipv6,
+                    prefer_ipv4: false,
+                    allow_os_fallback: allow_os_dns,
+                    allow_private_literal: true,
+                },
                 attempt_timeout,
                 protector.as_ref(),
             )
@@ -97,10 +99,12 @@ pub(super) async fn dial_upstream_conn(
             match resolve_host_port(
                 &hp.host,
                 hp.port,
-                hp.allow_ipv6 && has_ipv6,
-                false,
-                allow_os_dns,
-                true,
+                ResolveHostOpts {
+                    allow_ipv6: hp.allow_ipv6 && has_ipv6,
+                    prefer_ipv4: false,
+                    allow_os_fallback: allow_os_dns,
+                    allow_private_literal: true,
+                },
                 attempt_timeout,
                 protector.as_ref(),
             )
@@ -128,10 +132,12 @@ pub(super) async fn dial_upstream_conn(
             match resolve_host_port(
                 &hsp.host,
                 hsp.port,
-                hsp.allow_ipv6 && has_ipv6,
-                false,
-                allow_os_dns,
-                true,
+                ResolveHostOpts {
+                    allow_ipv6: hsp.allow_ipv6 && has_ipv6,
+                    prefer_ipv4: false,
+                    allow_os_fallback: allow_os_dns,
+                    allow_private_literal: true,
+                },
                 attempt_timeout,
                 protector.as_ref(),
             )
@@ -211,13 +217,19 @@ pub(super) async fn dial_upstream_conn(
                 ..LocalCompatProfile::default()
             };
             connect_wss_tcp_relay(
-                wr,
-                &dst_sa.ip().to_string(),
-                dst_sa.port(),
-                token,
-                &tls,
-                &compat,
-                attempt_timeout,
+                bootfi_transport::WssRelayConnectReq {
+                    cfg: wr,
+                    target_host: &dst_sa.ip().to_string(),
+                    target_port: dst_sa.port(),
+                    auth_token: token,
+                    tls_profile: &tls,
+                    compat: &compat,
+                    edge_override: None,
+                    outer_desync_override: None,
+                    allow_cf_edge_discovery: true,
+                    allow_outer_desync_cascade: false,
+                    timeout: attempt_timeout,
+                },
                 protector.as_ref(),
             )
             .await
@@ -239,13 +251,19 @@ pub(super) async fn dial_upstream_conn(
                 ..LocalCompatProfile::default()
             };
             bootfi_transport::connect_xhttp_relay(
-                xr,
-                &dst_sa.ip().to_string(),
-                dst_sa.port(),
-                token,
-                &tls,
-                &compat,
-                attempt_timeout,
+                bootfi_transport::XhttpRelayConnectReq {
+                    cfg: xr,
+                    target_host: &dst_sa.ip().to_string(),
+                    target_port: dst_sa.port(),
+                    auth_token: token,
+                    tls_profile: &tls,
+                    compat: &compat,
+                    edge_override: None,
+                    outer_desync_override: None,
+                    allow_cf_edge_discovery: true,
+                    allow_outer_desync_cascade: false,
+                    timeout: attempt_timeout,
+                },
                 Arc::clone(protector),
             )
             .await
@@ -272,18 +290,20 @@ pub(super) async fn dial_upstream_conn(
                 ..LocalCompatProfile::default()
             };
             bootfi_transport::connect_xdrive_relay_with_secrets(
-                xd,
-                &dst_sa.ip().to_string(),
-                dst_sa.port(),
-                token,
-                s3_secret,
-                &tls,
-                &compat,
-                None,
-                None,
-                true,
-                true,
-                attempt_timeout,
+                bootfi_transport::XdriveRelayConnectReq {
+                    cfg: xd,
+                    target_host: &dst_sa.ip().to_string(),
+                    target_port: dst_sa.port(),
+                    auth_token: token,
+                    s3_secret_key: s3_secret,
+                    tls_profile: &tls,
+                    compat: &compat,
+                    edge_override: None,
+                    outer_desync_override: None,
+                    allow_cf_edge_discovery: true,
+                    allow_outer_desync_cascade: true,
+                    timeout: attempt_timeout,
+                },
                 Arc::clone(protector),
             )
             .await
@@ -305,17 +325,19 @@ pub(super) async fn dial_upstream_conn(
                 ..LocalCompatProfile::default()
             };
             bootfi_transport::connect_wasm_transport_with_arc(
-                wt,
-                &dst_sa.ip().to_string(),
-                dst_sa.port(),
-                token,
-                &tls,
-                &compat,
-                None,
-                None,
-                true,
-                true,
-                attempt_timeout,
+                bootfi_transport::WasmTransportConnectReq {
+                    cfg: wt,
+                    target_host: &dst_sa.ip().to_string(),
+                    target_port: dst_sa.port(),
+                    auth_token: token,
+                    tls_profile: &tls,
+                    compat: &compat,
+                    edge_override: None,
+                    outer_desync_override: None,
+                    allow_cf_edge_discovery: true,
+                    allow_outer_desync_cascade: true,
+                    timeout: attempt_timeout,
+                },
                 Arc::clone(protector),
             )
             .await
@@ -350,16 +372,18 @@ pub(super) async fn dial_upstream_conn(
             };
             bootfi_transport::connect_proxy_pool_cached_with_secrets(
                 pool_cache.as_ref(),
-                pp,
-                &dst_sa.ip().to_string(),
-                dst_sa.port(),
-                token,
-                vless_uuid,
-                &tls,
-                &compat,
-                None,
-                None,
-                attempt_timeout,
+                bootfi_transport::ProxyPoolConnectReq {
+                    cfg: pp,
+                    target_host: &dst_sa.ip().to_string(),
+                    target_port: dst_sa.port(),
+                    source_auth_token: token,
+                    vless_uuid,
+                    tls_profile: &tls,
+                    compat: &compat,
+                    edge_override: None,
+                    outer_desync_override: None,
+                    timeout: attempt_timeout,
+                },
                 Arc::clone(protector),
             )
             .await
@@ -400,14 +424,16 @@ pub(super) async fn dial_upstream_conn(
                 };
                 let target = ProxyTarget::SocketAddr(dst_sa);
                 bootfi_transport::connect_vless_stream(
-                    v,
-                    uuid_str,
-                    bootfi_transport::VlessCmd::Tcp,
-                    &target,
-                    None,
-                    &compat,
-                    &tls,
-                    attempt_timeout,
+                    bootfi_transport::VlessStreamConnectReq {
+                        cfg: v,
+                        uuid_str,
+                        cmd: bootfi_transport::VlessCmd::Tcp,
+                        target: &target,
+                        edge_override: None,
+                        compat: &compat,
+                        tls_profile: &tls,
+                        timeout: attempt_timeout,
+                    },
                     Arc::clone(protector),
                 )
                 .await
@@ -507,13 +533,15 @@ pub(super) async fn dial_upstream_conn(
             let compat = LocalCompatProfile::default();
             let h = dst_sa.ip().to_string();
             bootfi_transport::connect_webrtc_sfu(
-                sfu,
-                tok,
-                &h,
-                dst_sa.port(),
-                &tls,
-                &compat,
-                attempt_timeout,
+                bootfi_transport::WebRtcSfuConnectReq {
+                    cfg: sfu,
+                    token: tok,
+                    target_host: &h,
+                    target_port: dst_sa.port(),
+                    tls_profile: &tls,
+                    compat: &compat,
+                    timeout: attempt_timeout,
+                },
                 protector.as_ref(),
             )
             .await

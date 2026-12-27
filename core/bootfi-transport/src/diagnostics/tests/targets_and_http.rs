@@ -355,13 +355,15 @@ async fn loopback_non_tls_and_http80_probes_succeed_offline() -> std::io::Result
     };
     let sem = Arc::new(Semaphore::new(4));
     let out = probe_target_direct_stage(
-        DynTargetSpec::from(spec),
-        AvailabilityDiagMode::Quick,
-        true,
-        Vec::new(),
-        LocalCompatProfile::default(),
-        BTreeMap::new(),
-        sem,
+        super::super::direct_stage::DirectStageProbeReq {
+            spec: DynTargetSpec::from(spec),
+            mode: AvailabilityDiagMode::Quick,
+            base_internet_ok: true,
+            doh_list: Vec::new(),
+            compat: LocalCompatProfile::default(),
+            penalized: BTreeMap::new(),
+            sem,
+        },
         protector,
     )
     .await;

@@ -454,45 +454,46 @@ impl GoogleGfeFallbackCache {
         }
         resolved
     }
+}
 
+/// Connects to a cached or freshly discovered reachable GFE/VIP endpoint.
+#[derive(Clone)]
+pub struct FallbackConnectReq {
+    pub net_gen: u64,
+    pub blocked_ip: IpAddr,
+    pub port: u16,
+    pub allow_ipv6: bool,
+    pub timeout: Duration,
+    pub protector: SharedProtector,
+    pub tcp_mss: Option<u16>,
+    pub tcp_window_clamp: Option<u32>,
+}
+
+impl GoogleGfeFallbackCache {
     /// Connects to a cached or freshly discovered reachable GFE IP avoiding `blocked_ip`'s prefix.
-    #[allow(clippy::too_many_arguments)]
     pub async fn resolve_and_connect(
         &self,
-        net_gen: u64,
-        blocked_ip: IpAddr,
-        port: u16,
-        timeout: Duration,
-        protector: SharedProtector,
-        tcp_mss: Option<u16>,
-        tcp_window_clamp: Option<u32>,
+        mut req: FallbackConnectReq,
     ) -> Result<(TcpStream, IpAddr), TransportError> {
-        self.resolve_and_connect_with_family(
+        req.allow_ipv6 = true;
+        self.resolve_and_connect_with_family(req).await
+    }
+
+    /// Connects to a cached or freshly discovered reachable GFE IP honoring `allow_ipv6`.
+    pub async fn resolve_and_connect_with_family(
+        &self,
+        req: FallbackConnectReq,
+    ) -> Result<(TcpStream, IpAddr), TransportError> {
+        let FallbackConnectReq {
             net_gen,
             blocked_ip,
             port,
-            true,
+            allow_ipv6,
             timeout,
             protector,
             tcp_mss,
             tcp_window_clamp,
-        )
-        .await
-    }
-
-    /// Connects to a cached or freshly discovered reachable GFE IP honoring `allow_ipv6`.
-    #[allow(clippy::too_many_arguments)]
-    pub async fn resolve_and_connect_with_family(
-        &self,
-        net_gen: u64,
-        blocked_ip: IpAddr,
-        port: u16,
-        allow_ipv6: bool,
-        timeout: Duration,
-        protector: SharedProtector,
-        tcp_mss: Option<u16>,
-        tcp_window_clamp: Option<u32>,
-    ) -> Result<(TcpStream, IpAddr), TransportError> {
+        } = req;
         if let Some(cached) = self.cached_ip(net_gen, blocked_ip) {
             if allow_ipv6 || cached.is_ipv4() {
                 match connect_tcp_protected_with_opts(
@@ -653,15 +654,16 @@ mod tests {
         let accept_task = tokio::spawn(async move { listener.accept().await });
         let protector: SharedProtector = Arc::new(NoopProtector);
         let (stream, connected_ip) = cache
-            .resolve_and_connect(
-                7,
-                blocked_vip,
-                local_port,
-                Duration::from_millis(1000),
+            .resolve_and_connect(FallbackConnectReq {
+                net_gen: 7,
+                blocked_ip: blocked_vip,
+                port: local_port,
+                allow_ipv6: true,
+                timeout: Duration::from_millis(1000),
                 protector,
-                None,
-                None,
-            )
+                tcp_mss: None,
+                tcp_window_clamp: None,
+            })
             .await?;
         assert_eq!(connected_ip, IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)));
         drop(stream);

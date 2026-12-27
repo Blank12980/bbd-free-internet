@@ -114,14 +114,16 @@ async fn vless_tcp_and_udp_stream_roundtrip_over_loopback() {
         port: 80,
     };
     let (mut s, _) = match connect_vless_stream(
-        &cfg,
-        uuid,
-        VlessCmd::Tcp,
-        &target,
-        None,
-        &LocalCompatProfile::default(),
-        &TlsClientProfile::default(),
-        Duration::from_secs(2),
+        VlessStreamConnectReq {
+            cfg: &cfg,
+            uuid_str: uuid,
+            cmd: VlessCmd::Tcp,
+            target: &target,
+            edge_override: None,
+            compat: &LocalCompatProfile::default(),
+            tls_profile: &TlsClientProfile::default(),
+            timeout: Duration::from_secs(2),
+        },
         Arc::new(NoopProtector),
     )
     .await

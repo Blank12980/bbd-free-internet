@@ -21,23 +21,42 @@ use tokio::sync::mpsc;
 use super::codec_crypto::*;
 use super::stream::*;
 
+/// Input bundle for `connect_xdrive_relay_with_secrets`, `connect_xdrive_relay_with_options`,
+/// and `connect_xdrive_relay`.
+pub struct XdriveRelayConnectReq<'a> {
+    pub cfg: &'a XdriveRelayConfig,
+    pub target_host: &'a str,
+    pub target_port: u16,
+    pub auth_token: Option<&'a str>,
+    pub s3_secret_key: Option<&'a str>,
+    pub tls_profile: &'a TlsClientProfile,
+    pub compat: &'a LocalCompatProfile,
+    pub edge_override: Option<SocketAddr>,
+    pub outer_desync_override: Option<DesyncStrategy>,
+    pub allow_cf_edge_discovery: bool,
+    pub allow_outer_desync_cascade: bool,
+    pub timeout: Duration,
+}
+
 /// Connects to an `XDRIVE` ring-buffer object-store relay with optional S3 SigV4 secret key.
-#[allow(clippy::too_many_arguments)]
 pub async fn connect_xdrive_relay_with_secrets(
-    cfg: &XdriveRelayConfig,
-    target_host: &str,
-    target_port: u16,
-    auth_token: Option<&str>,
-    s3_secret_key: Option<&str>,
-    tls_profile: &TlsClientProfile,
-    compat: &LocalCompatProfile,
-    edge_override: Option<SocketAddr>,
-    outer_desync_override: Option<DesyncStrategy>,
-    allow_cf_edge_discovery: bool,
-    allow_outer_desync_cascade: bool,
-    timeout: Duration,
+    req: XdriveRelayConnectReq<'_>,
     protector: Arc<dyn SocketProtector>,
 ) -> Result<(XdriveTunnelStream, RelayConnectMeta), TransportError> {
+    let XdriveRelayConnectReq {
+        cfg,
+        target_host,
+        target_port,
+        auth_token,
+        s3_secret_key,
+        tls_profile,
+        compat,
+        edge_override,
+        outer_desync_override,
+        allow_cf_edge_discovery,
+        allow_outer_desync_cascade,
+        timeout,
+    } = req;
     let slot_count = u64::from(cfg.slot_count.clamp(2, 32));
     let max_chunk = (cfg.max_chunk_bytes as usize).clamp(1024, 32_768);
     let base_poll_ms = u64::from(cfg.poll_interval_ms.clamp(50, 5000));
@@ -185,15 +204,17 @@ pub async fn connect_xdrive_relay_with_secrets(
             match xdrive_http_request(
                 &dl_dial,
                 &mut conn_cache,
-                "GET",
-                &parsed,
-                &req_target,
-                &dl_sid,
-                &dl_target_hdr,
-                &dl_auth_hdr,
-                dl_s3.as_ref(),
-                &[],
-                max_chunk + XDRIVE_HEADER_LEN + 48,
+                XdriveHttpReq {
+                    method: "GET",
+                    parsed: &parsed,
+                    req_target: &req_target,
+                    sid: &dl_sid,
+                    target_hdr: &dl_target_hdr,
+                    auth_hdr: &dl_auth_hdr,
+                    s3_ctx: dl_s3.as_ref(),
+                    body: &[],
+                    max_resp_bytes: max_chunk + XDRIVE_HEADER_LEN + 48,
+                },
             )
             .await
             {
@@ -239,15 +260,17 @@ pub async fn connect_xdrive_relay_with_secrets(
                             let _ = xdrive_http_request(
                                 &dl_dial,
                                 &mut conn_cache,
-                                "DELETE",
-                                &dparsed,
-                                &dtarget,
-                                &dl_sid,
-                                &dl_target_hdr,
-                                &dl_auth_hdr,
-                                dl_s3.as_ref(),
-                                &[],
-                                4096,
+                                XdriveHttpReq {
+                                    method: "DELETE",
+                                    parsed: &dparsed,
+                                    req_target: &dtarget,
+                                    sid: &dl_sid,
+                                    target_hdr: &dl_target_hdr,
+                                    auth_hdr: &dl_auth_hdr,
+                                    s3_ctx: dl_s3.as_ref(),
+                                    body: &[],
+                                    max_resp_bytes: 4096,
+                                },
                             )
                             .await;
                         }
@@ -318,15 +341,17 @@ pub async fn connect_xdrive_relay_with_secrets(
                         match xdrive_http_request(
                             &dial,
                             &mut conn_cache,
-                            "PUT",
-                            &parsed,
-                            &req_target,
-                            &sid,
-                            &target_hdr,
-                            &auth_hdr,
-                            ul_s3.as_ref(),
-                            &frame,
-                            4096,
+                            XdriveHttpReq {
+                                method: "PUT",
+                                parsed: &parsed,
+                                req_target: &req_target,
+                                sid: &sid,
+                                target_hdr: &target_hdr,
+                                auth_hdr: &auth_hdr,
+                                s3_ctx: ul_s3.as_ref(),
+                                body: &frame,
+                                max_resp_bytes: 4096,
+                            },
                         )
                         .await
                         {
@@ -389,15 +414,17 @@ pub async fn connect_xdrive_relay_with_secrets(
                                 xdrive_http_request(
                                     &dial,
                                     &mut conn_cache,
-                                    "PUT",
-                                    &parsed,
-                                    &req_target,
-                                    &sid,
-                                    &target_hdr,
-                                    &auth_hdr,
-                                    ul_s3.as_ref(),
-                                    &fin_frame,
-                                    4096,
+                                    XdriveHttpReq {
+                                        method: "PUT",
+                                        parsed: &parsed,
+                                        req_target: &req_target,
+                                        sid: &sid,
+                                        target_hdr: &target_hdr,
+                                        auth_hdr: &auth_hdr,
+                                        s3_ctx: ul_s3.as_ref(),
+                                        body: &fin_frame,
+                                        max_resp_bytes: 4096,
+                                    },
                                 )
                                 .await
                                 .and_then(|(status, _)| {
@@ -439,62 +466,26 @@ pub async fn connect_xdrive_relay_with_secrets(
 
 /// Connects to an `XDRIVE` ring-buffer object-store relay and validates initial reachability
 /// against slot `0` with optional Layer 1 clean-edge override and Layer 2 outer desync.
-#[allow(clippy::too_many_arguments)]
 pub async fn connect_xdrive_relay_with_options(
-    cfg: &XdriveRelayConfig,
-    target_host: &str,
-    target_port: u16,
-    auth_token: Option<&str>,
-    tls_profile: &TlsClientProfile,
-    compat: &LocalCompatProfile,
-    edge_override: Option<SocketAddr>,
-    outer_desync_override: Option<DesyncStrategy>,
-    allow_cf_edge_discovery: bool,
-    allow_outer_desync_cascade: bool,
-    timeout: Duration,
+    mut req: XdriveRelayConnectReq<'_>,
     protector: Arc<dyn SocketProtector>,
 ) -> Result<(XdriveTunnelStream, RelayConnectMeta), TransportError> {
-    connect_xdrive_relay_with_secrets(
-        cfg,
-        target_host,
-        target_port,
-        auth_token,
-        None,
-        tls_profile,
-        compat,
-        edge_override,
-        outer_desync_override,
-        allow_cf_edge_discovery,
-        allow_outer_desync_cascade,
-        timeout,
-        protector,
-    )
-    .await
+    req.s3_secret_key = None;
+    connect_xdrive_relay_with_secrets(req, protector).await
 }
 
-#[allow(clippy::too_many_arguments)]
 pub async fn connect_xdrive_relay(
-    cfg: &XdriveRelayConfig,
-    target_host: &str,
-    target_port: u16,
-    auth_token: Option<&str>,
-    tls_profile: &TlsClientProfile,
-    compat: &LocalCompatProfile,
-    timeout: Duration,
+    req: XdriveRelayConnectReq<'_>,
     protector: Arc<dyn SocketProtector>,
 ) -> Result<XdriveTunnelStream, TransportError> {
     connect_xdrive_relay_with_options(
-        cfg,
-        target_host,
-        target_port,
-        auth_token,
-        tls_profile,
-        compat,
-        None,
-        None,
-        true,
-        false,
-        timeout,
+        XdriveRelayConnectReq {
+            edge_override: None,
+            outer_desync_override: None,
+            allow_cf_edge_discovery: true,
+            allow_outer_desync_cascade: false,
+            ..req
+        },
         protector,
     )
     .await
@@ -589,15 +580,17 @@ pub async fn probe_xdrive_relay_with_secrets(
     let (status, _) = xdrive_http_request(
         &dial,
         &mut conn,
-        "GET",
-        &parsed,
-        &req_target,
-        &sid,
-        "example.com:443",
-        &format_auth_header(auth_token)?,
-        s3_ctx.as_ref(),
-        &[],
-        4096,
+        XdriveHttpReq {
+            method: "GET",
+            parsed: &parsed,
+            req_target: &req_target,
+            sid: &sid,
+            target_hdr: "example.com:443",
+            auth_hdr: &format_auth_header(auth_token)?,
+            s3_ctx: s3_ctx.as_ref(),
+            body: &[],
+            max_resp_bytes: 4096,
+        },
     )
     .await?;
     if !matches!(status, 200 | 204 | 404) {

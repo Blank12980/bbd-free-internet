@@ -208,19 +208,34 @@ pub fn compute_rst_latency_ratio(
     Some((fail as f32) / (syn as f32))
 }
 
+/// Evidence inputs passed to `classify_root_cause_v2`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct RootCauseEvidenceV2<'a> {
+    pub dns_hijacked: bool,
+    pub direct_failed: bool,
+    pub desync_succeeded_same_tuple: bool,
+    pub diff_outcome: TelemetryDiffOutcome,
+    pub rst_latency_ratio: Option<f32>,
+    pub fail_kind: Option<&'a str>,
+    pub bytes_recv: Option<u64>,
+    pub is_quic: bool,
+}
+
 /// Resolves `TelemetryRootCauseV2` and its provenance (`TelemetryLabelSource`, confidence)
 /// using counterfactual desync evidence, differential probes, and fast-RST ratios.
-#[allow(clippy::too_many_arguments)]
 pub fn classify_root_cause_v2(
-    dns_hijacked: bool,
-    direct_failed: bool,
-    desync_succeeded_same_tuple: bool,
-    diff_outcome: TelemetryDiffOutcome,
-    rst_latency_ratio: Option<f32>,
-    fail_kind: Option<&str>,
-    bytes_recv: Option<u64>,
-    is_quic: bool,
+    evidence: RootCauseEvidenceV2<'_>,
 ) -> (TelemetryRootCauseV2, TelemetryLabelSource, f32) {
+    let RootCauseEvidenceV2 {
+        dns_hijacked,
+        direct_failed,
+        desync_succeeded_same_tuple,
+        diff_outcome,
+        rst_latency_ratio,
+        fail_kind,
+        bytes_recv,
+        is_quic,
+    } = evidence;
     if dns_hijacked {
         return (
             TelemetryRootCauseV2::DnsPoisoned,
@@ -335,16 +350,13 @@ mod tests {
 
     #[test]
     fn counterfactual_eliminates_inconclusive_root_cause() {
-        let (rc, src, conf) = classify_root_cause_v2(
-            false,
-            true,
-            true,
-            TelemetryDiffOutcome::None,
-            Some(0.28),
-            Some("conn_reset"),
-            None,
-            false,
-        );
+        let (rc, src, conf) = classify_root_cause_v2(RootCauseEvidenceV2 {
+            direct_failed: true,
+            desync_succeeded_same_tuple: true,
+            rst_latency_ratio: Some(0.28),
+            fail_kind: Some("conn_reset"),
+            ..RootCauseEvidenceV2::default()
+        });
         assert_eq!(rc, TelemetryRootCauseV2::TspuSniRst);
         assert_eq!(src, TelemetryLabelSource::DesyncCounterfactual);
         assert!(conf > 0.9);
@@ -352,53 +364,38 @@ mod tests {
 
     #[test]
     fn healthy_direct_and_invalid_ratios_never_misclassify() {
-        let (rc, _src, _conf) = classify_root_cause_v2(
-            false,
-            false,
-            false,
-            TelemetryDiffOutcome::DomesticOkForeignBlocked,
-            Some(0.1),
-            Some("conn_reset"),
-            Some(16_384),
-            false,
-        );
+        let (rc, _src, _conf) = classify_root_cause_v2(RootCauseEvidenceV2 {
+            diff_outcome: TelemetryDiffOutcome::DomesticOkForeignBlocked,
+            rst_latency_ratio: Some(0.1),
+            fail_kind: Some("conn_reset"),
+            bytes_recv: Some(16_384),
+            ..RootCauseEvidenceV2::default()
+        });
         assert_eq!(rc, TelemetryRootCauseV2::None);
         assert_eq!(compute_rst_latency_ratio(Some(0), Some(0)), None);
 
-        let (rc_nan, _, _) = classify_root_cause_v2(
-            false,
-            true,
-            false,
-            TelemetryDiffOutcome::None,
-            Some(f32::NAN),
-            Some("conn_reset"),
-            None,
-            false,
-        );
+        let (rc_nan, _, _) = classify_root_cause_v2(RootCauseEvidenceV2 {
+            direct_failed: true,
+            rst_latency_ratio: Some(f32::NAN),
+            fail_kind: Some("conn_reset"),
+            ..RootCauseEvidenceV2::default()
+        });
         assert_eq!(rc_nan, TelemetryRootCauseV2::Inconclusive);
 
-        let (rc_neg, _, _) = classify_root_cause_v2(
-            false,
-            true,
-            false,
-            TelemetryDiffOutcome::None,
-            Some(-1.0),
-            Some("conn_reset"),
-            None,
-            false,
-        );
+        let (rc_neg, _, _) = classify_root_cause_v2(RootCauseEvidenceV2 {
+            direct_failed: true,
+            rst_latency_ratio: Some(-1.0),
+            fail_kind: Some("conn_reset"),
+            ..RootCauseEvidenceV2::default()
+        });
         assert_eq!(rc_neg, TelemetryRootCauseV2::Inconclusive);
 
-        let (rc_quic, _, _) = classify_root_cause_v2(
-            false,
-            true,
-            false,
-            TelemetryDiffOutcome::None,
-            None,
-            Some("timeout"),
-            None,
-            true,
-        );
+        let (rc_quic, _, _) = classify_root_cause_v2(RootCauseEvidenceV2 {
+            direct_failed: true,
+            fail_kind: Some("timeout"),
+            is_quic: true,
+            ..RootCauseEvidenceV2::default()
+        });
         assert_eq!(rc_quic, TelemetryRootCauseV2::TspuQuicDrop);
 
         let mid_json = serde_json::to_string(&TelemetryRootCauseV2::TspuMidstream16k);

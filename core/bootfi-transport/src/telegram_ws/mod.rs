@@ -29,7 +29,7 @@ pub use mtproto::{
     verify_mtproto_over_tcp, verify_mtproto_over_ws, MtprotoAbridgedSplitter, MtprotoInitInfo,
     MtprotoProbePayload,
 };
-pub use stream::TelegramWsStream;
+pub use stream::{TelegramWsConnectReq, TelegramWsStream};
 pub use ws_probe::{
     probe_telegram_ws_e2e_over_stream, probe_telegram_ws_upgrade,
     probe_telegram_ws_upgrade_with_path, ws_desync_candidates,

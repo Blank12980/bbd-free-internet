@@ -18,6 +18,19 @@ pub struct TelegramWsStream {
     pub(super) expecting_cont: bool,
 }
 
+/// Input bundle for `TelegramWsStream::connect` and `TelegramWsStream::connect_with_winner`.
+pub struct TelegramWsConnectReq<'a> {
+    pub dst_ip: IpAddr,
+    pub dc_id: u8,
+    pub is_media: bool,
+    pub compat: &'a LocalCompatProfile,
+    pub tls_profile: &'a TlsClientProfile,
+    pub timeout: Duration,
+    pub use_desync: bool,
+    pub skip_direct: bool,
+    pub preferred: Option<WsRouteWinner>,
+}
+
 impl TelegramWsStream {
     pub fn candidate_domains(dc_id: u8, is_media: bool) -> Vec<String> {
         let planet = match dc_id {
@@ -48,31 +61,15 @@ impl TelegramWsStream {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub async fn connect(
-        dst_ip: IpAddr,
-        dc_id: u8,
-        is_media: bool,
-        compat: &LocalCompatProfile,
-        tls_profile: &TlsClientProfile,
-        timeout: Duration,
+        mut req: TelegramWsConnectReq<'_>,
         protector: &dyn SocketProtector,
-        use_desync: bool,
     ) -> Result<Self, TransportError> {
-        Self::connect_with_winner(
-            dst_ip,
-            dc_id,
-            is_media,
-            compat,
-            tls_profile,
-            timeout,
-            protector,
-            use_desync,
-            false,
-            None,
-        )
-        .await
-        .map(|(ws, _, _)| ws)
+        req.skip_direct = false;
+        req.preferred = None;
+        Self::connect_with_winner(req, protector)
+            .await
+            .map(|(ws, _, _)| ws)
     }
 
     pub async fn perform_upgrade(

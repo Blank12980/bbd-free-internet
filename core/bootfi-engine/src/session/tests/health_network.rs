@@ -11,6 +11,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::mpsc;
 
 use super::super::tcp_compat_flow::*;
+use super::super::tcp_compat_tg_wa::InitialCompatArgs;
 use super::super::types::*;
 
 use bootfi_transport::NoopProtector;
@@ -101,37 +102,37 @@ async fn whatsapp_port443_binary_without_domain_cache_bypasses_oob_desync(
         ..LocalCompatProfile::default()
     };
 
-    let client = continue_local_compat_tcp_with_initial(
-        NodeConfig {
+    let client = continue_local_compat_tcp_with_initial(InitialCompatArgs {
+        node: NodeConfig {
             kind: NodeKind::LocalCompat(compat.clone()),
             ..NodeConfig::direct_default()
         },
         compat,
-        IpFamily::V4,
-        addr,
-        Some("com.whatsapp".into()),
-        None,
-        None,
-        false,
-        QualityProfile::Voice,
-        Duration::from_secs(1),
-        Instant::now(),
-        payload.len() as u64,
-        false,
-        payload,
-        &[],
-        Arc::new(NoopProtector),
-        Arc::default(),
-        Arc::default(),
-        Arc::default(),
-        up_rx,
-        down_tx,
-        Arc::default(),
+        eff_family: IpFamily::V4,
+        dst_sa: addr,
+        app_pkg: Some("com.whatsapp".into()),
+        domain_rule_id: None,
+        resolved_domain: None,
+        prefer_direct: false,
+        quality: QualityProfile::Voice,
+        attempt_timeout: Duration::from_secs(1),
+        started: Instant::now(),
+        pre_up_bytes: payload.len() as u64,
+        client_done: false,
+        initial: payload,
+        extra_roots: Vec::new(),
+        protector: Arc::new(NoopProtector),
+        desync_cache: Arc::default(),
+        tg_ws_cache: Arc::default(),
+        gfe_cache: Arc::default(),
+        to_upstream_rx: up_rx,
+        from_upstream_tx: down_tx,
+        wake: Arc::default(),
         tel_tx,
-        1,
-        1,
-        1,
-    );
+        sid: 1,
+        ngen: 1,
+        pver: 1,
+    });
     let server = async {
         let (mut stream, _) = listener.accept().await?;
         let mut got = vec![0u8; expected.len()];
@@ -190,37 +191,37 @@ async fn auto_mode_single_attempt_multi_write_non_tls_does_not_deadlock(
         Ok::<_, std::io::Error>(())
     });
 
-    let client_task = tokio::spawn(continue_local_compat_tcp_with_initial(
-        NodeConfig {
+    let client_task = tokio::spawn(continue_local_compat_tcp_with_initial(InitialCompatArgs {
+        node: NodeConfig {
             kind: NodeKind::LocalCompat(compat.clone()),
             ..NodeConfig::direct_default()
         },
         compat,
-        IpFamily::V4,
-        addr,
-        None,
-        None,
-        None,
-        false,
-        QualityProfile::Default,
-        Duration::from_secs(2),
-        Instant::now(),
-        part1.len() as u64,
-        false,
-        part1,
-        &[],
-        Arc::new(NoopProtector),
-        Arc::default(),
-        Arc::default(),
-        Arc::default(),
-        up_rx,
-        down_tx,
-        Arc::default(),
+        eff_family: IpFamily::V4,
+        dst_sa: addr,
+        app_pkg: None,
+        domain_rule_id: None,
+        resolved_domain: None,
+        prefer_direct: false,
+        quality: QualityProfile::Default,
+        attempt_timeout: Duration::from_secs(2),
+        started: Instant::now(),
+        pre_up_bytes: part1.len() as u64,
+        client_done: false,
+        initial: part1,
+        extra_roots: Vec::new(),
+        protector: Arc::new(NoopProtector),
+        desync_cache: Arc::default(),
+        tg_ws_cache: Arc::default(),
+        gfe_cache: Arc::default(),
+        to_upstream_rx: up_rx,
+        from_upstream_tx: down_tx,
+        wake: Arc::default(),
         tel_tx,
-        1,
-        1,
-        1,
-    ));
+        sid: 1,
+        ngen: 1,
+        pver: 1,
+    }));
 
     tokio::time::sleep(Duration::from_millis(80)).await;
     up_tx.send(part2).await?;
@@ -378,37 +379,37 @@ async fn connectivity_check_204_http_probe_bypasses_http_host_mix_and_oob(
         ..LocalCompatProfile::default()
     };
 
-    let client = continue_local_compat_tcp_with_initial(
-        NodeConfig {
+    let client = continue_local_compat_tcp_with_initial(InitialCompatArgs {
+        node: NodeConfig {
             kind: NodeKind::LocalCompat(compat.clone()),
             ..NodeConfig::direct_default()
         },
         compat,
-        IpFamily::V4,
-        addr,
-        None,
-        None,
-        None,
-        false,
-        QualityProfile::Default,
-        Duration::from_secs(2),
-        Instant::now(),
-        req.len() as u64,
-        false,
-        req,
-        &[],
-        Arc::new(NoopProtector),
-        Arc::default(),
-        Arc::default(),
-        Arc::default(),
-        up_rx,
-        down_tx,
-        Arc::default(),
+        eff_family: IpFamily::V4,
+        dst_sa: addr,
+        app_pkg: None,
+        domain_rule_id: None,
+        resolved_domain: None,
+        prefer_direct: false,
+        quality: QualityProfile::Default,
+        attempt_timeout: Duration::from_secs(2),
+        started: Instant::now(),
+        pre_up_bytes: req.len() as u64,
+        client_done: false,
+        initial: req,
+        extra_roots: Vec::new(),
+        protector: Arc::new(NoopProtector),
+        desync_cache: Arc::default(),
+        tg_ws_cache: Arc::default(),
+        gfe_cache: Arc::default(),
+        to_upstream_rx: up_rx,
+        from_upstream_tx: down_tx,
+        wake: Arc::default(),
         tel_tx,
-        1,
-        1,
-        1,
-    );
+        sid: 1,
+        ngen: 1,
+        pver: 1,
+    });
     let server = async {
         let (mut stream, _) = listener.accept().await?;
         let mut got = vec![0u8; expected.len()];

@@ -79,16 +79,17 @@ pub fn report_to_telemetry_v2_events(
             bootfi_model::TelemetryDiffOutcome::None
         };
         let bytes_recv = target.body_probe_kb.map(|kb| u64::from(kb) * 1024);
-        let (root_cause, label_source, label_confidence) = bootfi_model::classify_root_cause_v2(
-            target.dns_hijacked,
-            direct_failed,
-            desync_ok,
-            diff_outcome,
-            rst_ratio,
-            fail_kind,
-            bytes_recv,
-            is_quic,
-        );
+        let (root_cause, label_source, label_confidence) =
+            bootfi_model::classify_root_cause_v2(bootfi_model::RootCauseEvidenceV2 {
+                dns_hijacked: target.dns_hijacked,
+                direct_failed,
+                desync_succeeded_same_tuple: desync_ok,
+                diff_outcome,
+                rst_latency_ratio: rst_ratio,
+                fail_kind,
+                bytes_recv,
+                is_quic,
+            });
 
         let episode_seed = ts_bucket_s
             .wrapping_add((t_idx as u64).wrapping_mul(17))

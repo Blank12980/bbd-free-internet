@@ -62,25 +62,43 @@ pub(super) fn apply_winning_measurement(
     }
 }
 
+pub(super) struct StrategyWaveReq<'a> {
+    pub(super) spec: DynTargetSpec,
+    pub(super) primary_ip: Option<IpAddr>,
+    pub(super) ws_endpoints: Vec<(IpAddr, String)>,
+    pub(super) port_override: Option<u16>,
+    pub(super) ws_request_path: Option<String>,
+    pub(super) ws_target_hdr: Option<String>,
+    pub(super) wave: &'a [DesyncStrategy],
+    pub(super) max_wins_needed: usize,
+    pub(super) wave_budget: Duration,
+    pub(super) tls_timeout: Duration,
+    pub(super) compat: LocalCompatProfile,
+    pub(super) sem: Arc<Semaphore>,
+    pub(super) cancel: Arc<AtomicBool>,
+}
+
 /// Runs a single strategy wave (`WAVE1_STRATEGIES`, `WAVE2_STRATEGIES`, or Wave 0 hot winner)
 /// for one DPI-blocked target with early exit on win or when L7 proves `BothPathAndService`.
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn run_target_strategy_wave(
-    spec: DynTargetSpec,
-    primary_ip: Option<IpAddr>,
-    ws_endpoints: Vec<(IpAddr, String)>,
-    port_override: Option<u16>,
-    ws_request_path: Option<String>,
-    ws_target_hdr: Option<String>,
-    wave: &[DesyncStrategy],
-    max_wins_needed: usize,
-    wave_budget: Duration,
-    tls_timeout: Duration,
-    compat: LocalCompatProfile,
-    sem: Arc<Semaphore>,
+    req: StrategyWaveReq<'_>,
     protector: SharedProtector,
-    cancel: Arc<AtomicBool>,
 ) -> WaveExecutionResult {
+    let StrategyWaveReq {
+        spec,
+        primary_ip,
+        ws_endpoints,
+        port_override,
+        ws_request_path,
+        ws_target_hdr,
+        wave,
+        max_wins_needed,
+        wave_budget,
+        tls_timeout,
+        compat,
+        sem,
+        cancel,
+    } = req;
     let mut set = JoinSet::new();
     let endpoints: Vec<(IpAddr, String)> = if spec.check_ws_upgrade && !ws_endpoints.is_empty() {
         ws_endpoints.into_iter().take(3).collect()
@@ -116,18 +134,20 @@ pub(super) async fn run_target_strategy_wave(
             set.spawn(async move {
                 let _slot = local_slots.acquire().await;
                 let res = probe_single_strategy(
-                    ip_copy,
-                    target_port,
-                    host_copy.clone(),
-                    compat_copy,
-                    strat,
-                    do_body,
-                    do_ws,
-                    l7_c,
-                    ws_path_c,
-                    ws_hdr_c,
-                    tls_timeout,
-                    sem_copy,
+                    StrategyProbeReq {
+                        ip: ip_copy,
+                        port: target_port,
+                        host: host_copy.clone(),
+                        compat: compat_copy,
+                        strategy: strat,
+                        do_body_probe: do_body,
+                        do_ws_upgrade: do_ws,
+                        l7_spec: l7_c,
+                        ws_request_path: ws_path_c,
+                        ws_target_hdr: ws_hdr_c,
+                        timeout: tls_timeout,
+                        sem: sem_copy,
+                    },
                     prot_copy,
                 )
                 .await;

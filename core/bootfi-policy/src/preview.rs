@@ -427,10 +427,10 @@ pub fn preview_route_with_engine_and_advisories(
             PrecedenceWinner::AppRule { rule, .. } => {
                 let dns_label =
                     format_dns_label(rule.dns_override.as_ref().unwrap_or(&profile.dns));
-                let mut base = preview_from_policy(
+                let mut base = preview_from_policy(PolicyPreviewCtx {
                     profile,
-                    &owner,
-                    &flow,
+                    owner: &owner,
+                    flow: &flow,
                     ctx,
                     fam,
                     scope_status,
@@ -438,10 +438,10 @@ pub fn preview_route_with_engine_and_advisories(
                     policy_version,
                     network,
                     from_live_session,
-                    req.now_ms,
+                    now_ms: req.now_ms,
                     limitations,
                     plugin_advisories,
-                );
+                });
                 base.effective_dns = Some(dns_label);
                 base.precedence_winner = Some("app_rule".to_string());
                 return base;
@@ -471,10 +471,10 @@ pub fn preview_route_with_engine_and_advisories(
         }
     }
 
-    let mut resp = preview_from_policy(
+    let mut resp = preview_from_policy(PolicyPreviewCtx {
         profile,
-        &owner,
-        &flow,
+        owner: &owner,
+        flow: &flow,
         ctx,
         fam,
         scope_status,
@@ -482,10 +482,10 @@ pub fn preview_route_with_engine_and_advisories(
         policy_version,
         network,
         from_live_session,
-        req.now_ms,
+        now_ms: req.now_ms,
         limitations,
         plugin_advisories,
-    );
+    });
     resp.effective_dns = Some(format_dns_label(&profile.dns));
     resp.precedence_winner = Some("default_rule".to_string());
     resp
@@ -500,22 +500,38 @@ fn format_dns_label(dns: &DnsConfig) -> String {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn preview_from_policy(
-    profile: &ProfileConfig,
-    owner: &AppOwner,
-    flow: &FlowKey,
+struct PolicyPreviewCtx<'a> {
+    profile: &'a ProfileConfig,
+    owner: &'a AppOwner,
+    flow: &'a FlowKey,
     ctx: FlowContext,
     fam: IpFamily,
     scope_status: PreviewScopeStatus,
-    route_engine: &RouteEngine,
+    route_engine: &'a RouteEngine,
     policy_version: PolicyVersion,
-    network: &NetworkState,
+    network: &'a NetworkState,
     from_live_session: bool,
     now_ms: u64,
-    mut limitations: Vec<String>,
-    plugin_advisories: &[bootfi_plugin_api::PluginPolicyResponse],
-) -> PreviewRouteResponse {
+    limitations: Vec<String>,
+    plugin_advisories: &'a [bootfi_plugin_api::PluginPolicyResponse],
+}
+
+fn preview_from_policy(p: PolicyPreviewCtx<'_>) -> PreviewRouteResponse {
+    let PolicyPreviewCtx {
+        profile,
+        owner,
+        flow,
+        ctx,
+        fam,
+        scope_status,
+        route_engine,
+        policy_version,
+        network,
+        from_live_session,
+        now_ms,
+        mut limitations,
+        plugin_advisories,
+    } = p;
     let mut pol = evaluate_policy(profile, flow, owner, network, ctx, now_ms);
     if !plugin_advisories.is_empty() {
         for adv in plugin_advisories {

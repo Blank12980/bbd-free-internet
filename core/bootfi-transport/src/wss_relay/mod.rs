@@ -8,8 +8,11 @@ mod tests;
 pub use connect::{
     connect_wss_tcp_relay, connect_wss_tcp_relay_with_options, probe_wss_relay,
     resolve_public_host_protected, resolve_relay_addrs_with_policy, RelayConnectMeta,
+    WssRelayConnectReq,
 };
-pub(crate) use connect::{dial_relay_stream, resolve_relay_addrs, resolve_relay_candidates};
+pub(crate) use connect::{
+    dial_relay_stream, resolve_relay_addrs, resolve_relay_candidates, DialRelayStreamReq,
+};
 pub use stream::{AsyncIoStream, BoxedAsyncStream, WssTcpTunnelStream};
 pub use url_frame::{
     allow_test_loopback, build_wss_tunnel_request_path, build_wss_tunnel_request_path_with_query,

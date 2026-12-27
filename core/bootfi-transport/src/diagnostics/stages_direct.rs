@@ -54,13 +54,15 @@ pub(super) async fn run_stage2_direct(
         let mode = req.mode;
         direct_set.spawn(async move {
             let outcome = probe_target_direct_stage(
-                spec.clone(),
-                mode,
-                base_internet_ok,
-                doh_c,
-                compat_c,
-                penalized_c,
-                sem_c,
+                super::direct_stage::DirectStageProbeReq {
+                    spec: spec.clone(),
+                    mode,
+                    base_internet_ok,
+                    doh_list: doh_c,
+                    compat: compat_c,
+                    penalized: penalized_c,
+                    sem: sem_c,
+                },
                 prot_c,
             )
             .await;
@@ -296,18 +298,20 @@ pub(super) async fn run_stage2_direct(
                         match tokio::time::timeout(
                             ext_budget,
                             probe_target_via_external_node_layered(
-                                node,
-                                secrets,
-                                &doh_tuples,
-                                &req.compat_profile,
-                                &spec.host,
-                                spec.port,
-                                &l7,
-                                learned_outer_desync,
-                                node_edge_override,
-                                false,
-                                true,
-                                ext_budget,
+                                crate::diag_l7::ExternalNodeProbeReq {
+                                    node,
+                                    secrets,
+                                    bootstrap_doh: &doh_tuples,
+                                    compat: &req.compat_profile,
+                                    target_host: &spec.host,
+                                    target_port: spec.port,
+                                    l7_spec: &l7,
+                                    outer_desync_hint: learned_outer_desync,
+                                    edge_override: node_edge_override,
+                                    allow_outer_desync_cascade: false,
+                                    allow_cf_edge_discovery: true,
+                                    timeout: ext_budget,
+                                },
                                 Arc::clone(protector),
                             ),
                         )
@@ -544,20 +548,22 @@ pub(super) async fn run_stage2_direct(
                             .unwrap_or(req.compat_profile.desync_mode);
                         let single_strat = [resolve_strategy(mode_to_verify, None)];
                         let wres = run_target_strategy_wave(
-                            spec.clone(),
-                            verify_ip,
-                            out.ws_endpoints.clone(),
-                            verify_port,
-                            out.ws_request_path.clone(),
-                            out.ws_target_hdr.clone(),
-                            &single_strat,
-                            1,
-                            wave_rem.min(Duration::from_millis(2600)),
-                            tls_timeout.min(wave_rem),
-                            req.compat_profile.clone(),
-                            Arc::clone(sem),
+                            super::wave::StrategyWaveReq {
+                                spec: spec.clone(),
+                                primary_ip: verify_ip,
+                                ws_endpoints: out.ws_endpoints.clone(),
+                                port_override: verify_port,
+                                ws_request_path: out.ws_request_path.clone(),
+                                ws_target_hdr: out.ws_target_hdr.clone(),
+                                wave: &single_strat,
+                                max_wins_needed: 1,
+                                wave_budget: wave_rem.min(Duration::from_millis(2600)),
+                                tls_timeout: tls_timeout.min(wave_rem),
+                                compat: req.compat_profile.clone(),
+                                sem: Arc::clone(sem),
+                                cancel: Arc::clone(cancel),
+                            },
                             Arc::clone(protector),
-                            Arc::clone(cancel),
                         )
                         .await;
                         out.report.strategies.extend(wres.results);
@@ -615,13 +621,15 @@ pub(super) async fn run_stage2_direct(
                 {
                     if let Some(ref relay_url) = req.compat_profile.telegram_ws_relay_url {
                         if let Some(relay_out) = probe_telegram_ws_relay_direct(
-                            spec,
-                            relay_url,
-                            working_doh,
-                            &req.compat_profile,
-                            Duration::from_millis(1200),
-                            Duration::from_millis(1600),
-                            tls_timeout,
+                            super::telegram_probe::TgWsRelayProbeReq {
+                                spec,
+                                relay_raw: relay_url,
+                                doh_list: working_doh,
+                                compat: &req.compat_profile,
+                                dns_timeout: Duration::from_millis(1200),
+                                tcp_timeout: Duration::from_millis(1600),
+                                tls_timeout,
+                            },
                             Arc::clone(protector),
                         )
                         .await

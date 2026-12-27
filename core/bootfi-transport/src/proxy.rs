@@ -255,20 +255,34 @@ pub async fn https_connect(
     Ok(tls_stream)
 }
 
+/// Options for `https_connect_with_desync`.
+pub struct HttpsDesyncConnectReq<'a> {
+    pub proxy_addr: SocketAddr,
+    pub sni_host: &'a str,
+    pub target: &'a ProxyTarget,
+    pub auth: Option<(&'a str, &'a str)>,
+    pub tls_profile: &'a TlsClientProfile,
+    pub compat: &'a LocalCompatProfile,
+    pub strategy: DesyncStrategy,
+    pub timeout: Duration,
+}
+
 /// Opens a TLS-authenticated HTTPS CONNECT tunnel while applying non-root DPI desync framing
 /// to the **outer** TLS ClientHello toward the proxy server itself (Layer 2 under Layer 3).
-#[allow(clippy::too_many_arguments)]
 pub async fn https_connect_with_desync(
-    proxy_addr: SocketAddr,
-    sni_host: &str,
-    target: &ProxyTarget,
-    auth: Option<(&str, &str)>,
-    tls_profile: &TlsClientProfile,
-    compat: &LocalCompatProfile,
-    strategy: DesyncStrategy,
-    timeout: Duration,
+    req: HttpsDesyncConnectReq<'_>,
     protector: &dyn SocketProtector,
 ) -> Result<TlsStream<DesyncFirstWriteStream>, TransportError> {
+    let HttpsDesyncConnectReq {
+        proxy_addr,
+        sni_host,
+        target,
+        auth,
+        tls_profile,
+        compat,
+        strategy,
+        timeout,
+    } = req;
     let mss = strategy_tcp_mss(strategy, compat);
     let win_clamp = strategy_tcp_window_clamp(strategy);
     let tcp = connect_tcp_protected_with_opts(proxy_addr, timeout, protector, true, mss, win_clamp)

@@ -192,13 +192,19 @@ pub async fn run_behavioral_dpi_xhttp_trial(
     let mut err_detail: Option<String> = None;
 
     match connect_xhttp_relay(
-        &cfg,
-        "api.example.com",
-        443,
-        None,
-        &TlsClientProfile::default(),
-        &LocalCompatProfile::default(),
-        Duration::from_secs(2),
+        bootfi_transport::XhttpRelayConnectReq {
+            cfg: &cfg,
+            target_host: "api.example.com",
+            target_port: 443,
+            auth_token: None,
+            tls_profile: &TlsClientProfile::default(),
+            compat: &LocalCompatProfile::default(),
+            edge_override: None,
+            outer_desync_override: None,
+            allow_cf_edge_discovery: true,
+            allow_outer_desync_cascade: false,
+            timeout: Duration::from_secs(2),
+        },
         Arc::new(NoopProtector),
     )
     .await
@@ -362,13 +368,19 @@ pub async fn run_three_lock_gauntlet(
     };
     let mut inner_body = Vec::new();
     let res = connect_xhttp_relay(
-        &cfg,
-        "chatgpt.com",
-        443,
-        None,
-        &TlsClientProfile::default(),
-        &LocalCompatProfile::default(),
-        Duration::from_secs(2),
+        bootfi_transport::XhttpRelayConnectReq {
+            cfg: &cfg,
+            target_host: "chatgpt.com",
+            target_port: 443,
+            auth_token: None,
+            tls_profile: &TlsClientProfile::default(),
+            compat: &LocalCompatProfile::default(),
+            edge_override: None,
+            outer_desync_override: None,
+            allow_cf_edge_discovery: true,
+            allow_outer_desync_cascade: false,
+            timeout: Duration::from_secs(2),
+        },
         Arc::new(NoopProtector),
     )
     .await;
@@ -571,13 +583,20 @@ pub async fn run_xdrive_loopback_scorecard(
     let mut received = Vec::new();
     let mut ok = false;
     if let Ok(mut tunnel) = connect_xdrive_relay(
-        &cfg,
-        "example.com",
-        443,
-        None,
-        &TlsClientProfile::default(),
-        &LocalCompatProfile::default(),
-        Duration::from_secs(3),
+        bootfi_transport::XdriveRelayConnectReq {
+            cfg: &cfg,
+            target_host: "example.com",
+            target_port: 443,
+            auth_token: None,
+            s3_secret_key: None,
+            tls_profile: &TlsClientProfile::default(),
+            compat: &LocalCompatProfile::default(),
+            edge_override: None,
+            outer_desync_override: None,
+            allow_cf_edge_discovery: true,
+            allow_outer_desync_cascade: false,
+            timeout: Duration::from_secs(3),
+        },
         Arc::new(NoopProtector),
     )
     .await

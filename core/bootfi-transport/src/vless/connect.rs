@@ -85,29 +85,33 @@ pub(super) async fn dial_vless_carrier(
             p.alpn_http11 = !use_h2;
             p.alpn_h2 = use_h2;
             dial_relay_stream(
-                addr,
-                true,
-                sni,
-                &p,
-                compat,
-                cfg.desync_mode,
-                None,
-                true,
-                timeout,
+                crate::wss_relay::DialRelayStreamReq {
+                    addr,
+                    use_tls: true,
+                    sni,
+                    tls_profile: &p,
+                    compat,
+                    desync_mode: cfg.desync_mode,
+                    outer_desync_override: None,
+                    allow_outer_desync_cascade: true,
+                    timeout,
+                },
                 protector,
             )
             .await
         } else {
             dial_relay_stream(
-                addr,
-                false,
-                sni,
-                tls_profile,
-                compat,
-                cfg.desync_mode,
-                None,
-                true,
-                timeout,
+                crate::wss_relay::DialRelayStreamReq {
+                    addr,
+                    use_tls: false,
+                    sni,
+                    tls_profile,
+                    compat,
+                    desync_mode: cfg.desync_mode,
+                    outer_desync_override: None,
+                    allow_outer_desync_cascade: true,
+                    timeout,
+                },
                 protector,
             )
             .await
@@ -388,19 +392,33 @@ pub(super) async fn open_vless_xhttp_h2_stream(
     }))
 }
 
+/// Input bundle for `connect_vless_stream`.
+pub struct VlessStreamConnectReq<'a> {
+    pub cfg: &'a VlessConfig,
+    pub uuid_str: &'a str,
+    pub cmd: VlessCmd,
+    pub target: &'a ProxyTarget,
+    pub edge_override: Option<SocketAddr>,
+    pub compat: &'a LocalCompatProfile,
+    pub tls_profile: &'a TlsClientProfile,
+    pub timeout: Duration,
+}
+
 /// Connects a `VLESS` v0 TCP stream over `TCP`/`REALITY`, `WS` (EdgeTunnel), or `XHTTP` (`H2`/`packet-up`).
-#[allow(clippy::too_many_arguments)]
 pub async fn connect_vless_stream(
-    cfg: &VlessConfig,
-    uuid_str: &str,
-    cmd: VlessCmd,
-    target: &ProxyTarget,
-    edge_override: Option<SocketAddr>,
-    compat: &LocalCompatProfile,
-    tls_profile: &TlsClientProfile,
-    timeout: Duration,
+    req: VlessStreamConnectReq<'_>,
     protector: Arc<dyn SocketProtector>,
 ) -> Result<(VlessStream<BoxedAsyncStream>, RelayConnectMeta), TransportError> {
+    let VlessStreamConnectReq {
+        cfg,
+        uuid_str,
+        cmd,
+        target,
+        edge_override,
+        compat,
+        tls_profile,
+        timeout,
+    } = req;
     if let Some(flow) = cfg.flow.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         return Err(TransportError::InvalidConfig(format!(
             "VLESS flow '{flow}' is not supported; leave flow empty"
@@ -475,7 +493,6 @@ pub async fn connect_vless_stream(
 }
 
 /// Opens a `VlessUdpTunnel` for relaying UDP datagrams (e.g. Discord/WhatsApp voice or DNS).
-#[allow(clippy::too_many_arguments)]
 pub async fn connect_vless_udp(
     cfg: &VlessConfig,
     uuid_str: &str,
@@ -489,14 +506,16 @@ pub async fn connect_vless_udp(
         return Err(TransportError::UdpUnsupported);
     }
     let (stream, _) = connect_vless_stream(
-        cfg,
-        uuid_str,
-        VlessCmd::Udp,
-        target,
-        None,
-        compat,
-        tls_profile,
-        timeout,
+        VlessStreamConnectReq {
+            cfg,
+            uuid_str,
+            cmd: VlessCmd::Udp,
+            target,
+            edge_override: None,
+            compat,
+            tls_profile,
+            timeout,
+        },
         protector,
     )
     .await?;
@@ -520,14 +539,16 @@ pub async fn probe_vless(
         port: 443,
     };
     let (stream, _) = connect_vless_stream(
-        cfg,
-        uuid_str,
-        VlessCmd::Tcp,
-        &target,
-        None,
-        &LocalCompatProfile::default(),
-        tls_profile,
-        timeout,
+        VlessStreamConnectReq {
+            cfg,
+            uuid_str,
+            cmd: VlessCmd::Tcp,
+            target: &target,
+            edge_override: None,
+            compat: &LocalCompatProfile::default(),
+            tls_profile,
+            timeout,
+        },
         protector,
     )
     .await?;

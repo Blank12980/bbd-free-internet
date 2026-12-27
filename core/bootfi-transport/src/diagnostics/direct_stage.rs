@@ -23,17 +23,29 @@ use super::direct_stage_probes::{probe_connected_target_stage, ConnectedTargetCt
 use super::doh::*;
 use super::targets::*;
 
-#[allow(clippy::too_many_arguments)]
+pub(super) struct DirectStageProbeReq {
+    pub(super) spec: DynTargetSpec,
+    pub(super) mode: AvailabilityDiagMode,
+    pub(super) base_internet_ok: bool,
+    pub(super) doh_list: Vec<WorkingDoh>,
+    pub(super) compat: LocalCompatProfile,
+    pub(super) penalized: BTreeMap<String, Vec<String>>,
+    pub(super) sem: Arc<Semaphore>,
+}
+
 pub(super) async fn probe_target_direct_stage(
-    spec: DynTargetSpec,
-    mode: AvailabilityDiagMode,
-    base_internet_ok: bool,
-    doh_list: Vec<WorkingDoh>,
-    compat: LocalCompatProfile,
-    penalized: BTreeMap<String, Vec<String>>,
-    sem: Arc<Semaphore>,
+    req: DirectStageProbeReq,
     protector: SharedProtector,
 ) -> DirectStageOutcome {
+    let DirectStageProbeReq {
+        spec,
+        mode,
+        base_internet_ok,
+        doh_list,
+        compat,
+        penalized,
+        sem,
+    } = req;
     let dns_timeout = Duration::from_millis(if mode == AvailabilityDiagMode::Quick {
         1000
     } else {

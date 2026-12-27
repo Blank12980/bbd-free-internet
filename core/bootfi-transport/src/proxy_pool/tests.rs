@@ -56,14 +56,16 @@ async fn fetch_proxy_pool_over_loopback_filters_private_ips() {
         }
     });
     let entries = match fetch_proxy_pool(
-        &format!("http://{addr}/pool.txt"),
-        443,
-        16,
-        None,
-        None,
-        TcpDesyncMode::Auto,
-        false,
-        Duration::from_secs(2),
+        ProxyPoolFetchReq {
+            source_url: &format!("http://{addr}/pool.txt"),
+            default_port: 443,
+            max_entries: 16,
+            sni_override: None,
+            auth_token: None,
+            desync_mode: TcpDesyncMode::Auto,
+            allow_ipv6: false,
+            timeout: Duration::from_secs(2),
+        },
         &NoopProtector,
     )
     .await

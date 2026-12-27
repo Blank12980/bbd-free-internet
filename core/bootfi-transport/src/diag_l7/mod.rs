@@ -3,16 +3,18 @@ mod external_node;
 mod http_l7;
 mod smart_dns;
 
+pub use external_dial::ExternalNodeProbeReq;
 pub use external_node::{
-    probe_target_via_external_node, probe_target_via_external_node_layered, ExternalProbeError,
-    ExternalProbeSuccess,
+    probe_target_via_external_node, probe_target_via_external_node_layered,
+    ExternalNodeSimpleProbeReq, ExternalProbeError, ExternalProbeSuccess,
 };
 pub use http_l7::{
     build_l7_http_get_request, classify_l7_http_response, probe_tls_http_l7, L7ProbeOutcome,
     L7ProbeSpec,
 };
 pub use smart_dns::{
-    filter_working_smart_dns, probe_target_via_smart_dns, ActiveSmartDns, SmartDnsWin,
+    filter_working_smart_dns, probe_target_via_smart_dns, ActiveSmartDns, SmartDnsProbeReq,
+    SmartDnsWin,
 };
 
 use bootfi_model::TcpDesyncMode;

@@ -282,14 +282,16 @@ async fn policy_dns_strategy_packet_stream_and_event_hooks_behave_safely() {
     };
     let (d0, h0) = evaluate_plugin_policy_hooks(
         &empty,
-        &profile,
-        &AppOwner::Unknown,
-        Some("example.org"),
-        IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)),
-        443,
-        TransportProto::Tcp,
-        &NetworkState::default(),
-        allow.clone(),
+        PluginPolicyHookInput {
+            profile: &profile,
+            owner: &AppOwner::Unknown,
+            domain: Some("example.org"),
+            dst_ip: IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)),
+            dst_port: 443,
+            proto: TransportProto::Tcp,
+            network: &NetworkState::default(),
+            decision: allow.clone(),
+        },
     )
     .await;
     assert_eq!(d0, allow);
@@ -316,17 +318,19 @@ async fn policy_dns_strategy_packet_stream_and_event_hooks_behave_safely() {
     };
     let (db, _) = evaluate_plugin_policy_hooks(
         &reg,
-        &profile,
-        &AppOwner::Known {
-            uid: 1000,
-            package_name: "org.test".to_string(),
+        PluginPolicyHookInput {
+            profile: &profile,
+            owner: &AppOwner::Known {
+                uid: 1000,
+                package_name: "org.test".to_string(),
+            },
+            domain: Some("example.org"),
+            dst_ip: IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)),
+            dst_port: 443,
+            proto: TransportProto::Tcp,
+            network: &NetworkState::default(),
+            decision: block.clone(),
         },
-        Some("example.org"),
-        IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)),
-        443,
-        TransportProto::Tcp,
-        &NetworkState::default(),
-        block.clone(),
     )
     .await;
     assert_eq!(db, block);
@@ -334,14 +338,16 @@ async fn policy_dns_strategy_packet_stream_and_event_hooks_behave_safely() {
     // PreferNode reorders candidates
     let (dp, _) = evaluate_plugin_policy_hooks(
         &reg,
-        &profile,
-        &AppOwner::Unknown,
-        Some("example.org"),
-        IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)),
-        443,
-        TransportProto::Tcp,
-        &NetworkState::default(),
-        allow,
+        PluginPolicyHookInput {
+            profile: &profile,
+            owner: &AppOwner::Unknown,
+            domain: Some("example.org"),
+            dst_ip: IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)),
+            dst_port: 443,
+            proto: TransportProto::Tcp,
+            network: &NetworkState::default(),
+            decision: allow,
+        },
     )
     .await;
     assert!(matches!(
@@ -353,14 +359,16 @@ async fn policy_dns_strategy_packet_stream_and_event_hooks_behave_safely() {
     assert!(matches!(
         run_plugin_dns_resolve(
             &reg,
-            &atts,
-            &q,
-            "example.org",
-            1,
-            None,
-            None,
-            true,
-            false
+            PluginDnsResolveInput {
+                attachments: &atts,
+                query: &q,
+                qname: "example.org",
+                qtype: 1,
+                app_package: None,
+                network_transport: None,
+                block_rebinding: true,
+                is_strict_dns: false,
+            },
         )
         .await,
         PluginDnsPreResult::ReplyBytes(b) if b == pub_resp
@@ -383,20 +391,35 @@ async fn policy_dns_strategy_packet_stream_and_event_hooks_behave_safely() {
         PacketAction::Drop,
     )));
     assert!(matches!(
-        run_plugin_dns_resolve(&reg_rw, &atts, &q, "example.org", 1, None, None, true, true).await,
+        run_plugin_dns_resolve(
+            &reg_rw,
+            PluginDnsResolveInput {
+                attachments: &atts,
+                query: &q,
+                qname: "example.org",
+                qtype: 1,
+                app_package: None,
+                network_transport: None,
+                block_rebinding: true,
+                is_strict_dns: true,
+            },
+        )
+        .await,
         PluginDnsPreResult::Pass
     ));
     assert!(matches!(
         run_plugin_dns_resolve(
             &reg_rw,
-            &atts,
-            &q,
-            "example.org",
-            1,
-            None,
-            None,
-            true,
-            false
+            PluginDnsResolveInput {
+                attachments: &atts,
+                query: &q,
+                qname: "example.org",
+                qtype: 1,
+                app_package: None,
+                network_transport: None,
+                block_rebinding: true,
+                is_strict_dns: false,
+            },
         )
         .await,
         PluginDnsPreResult::RewriteDohUrl(u) if u == "https://1.1.1.1/dns-query"
@@ -408,29 +431,33 @@ async fn policy_dns_strategy_packet_stream_and_event_hooks_behave_safely() {
     // Strategy IR valid accepted, invalid dropped (returns None when no fallback fields)
     let ok_ir = request_plugin_strategy_ir(
         &reg,
-        &atts,
-        Some("example.org"),
-        SocketAddr::new(IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)), 443),
-        TransportProto::Tcp,
-        IrProtocolContext::Tls,
-        0,
-        None,
-        None,
-        None,
+        PluginStrategyInput {
+            attachments: &atts,
+            host: Some("example.org"),
+            dst_sa: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)), 443),
+            proto: TransportProto::Tcp,
+            ir_proto: IrProtocolContext::Tls,
+            attempt_index: 0,
+            app_package: None,
+            network_transport: None,
+            last_failure: None,
+        },
     )
     .await;
     assert!(ok_ir.and_then(|d| d.strategy_ir).is_some());
     assert!(request_plugin_strategy_ir(
         &reg_rw,
-        &atts,
-        Some("example.org"),
-        SocketAddr::new(IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)), 443),
-        TransportProto::Tcp,
-        IrProtocolContext::Tls,
-        0,
-        None,
-        None,
-        None,
+        PluginStrategyInput {
+            attachments: &atts,
+            host: Some("example.org"),
+            dst_sa: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)), 443),
+            proto: TransportProto::Tcp,
+            ir_proto: IrProtocolContext::Tls,
+            attempt_index: 0,
+            app_package: None,
+            network_transport: None,
+            last_failure: None,
+        },
     )
     .await
     .is_none());
@@ -466,7 +493,19 @@ async fn policy_dns_strategy_packet_stream_and_event_hooks_behave_safely() {
 
     // Stream wrapper & event emission
     let (c, _s) = tokio::io::duplex(64);
-    assert!(maybe_wrap_plugin_stream(c, &reg, &atts, 1, None, sa, "n1", None).is_some());
+    assert!(maybe_wrap_plugin_stream(
+        c,
+        &reg,
+        PluginStreamWrapInput {
+            attachments: &atts,
+            flow_id: 1,
+            host: None,
+            dst_sa: sa,
+            node_id: "n1",
+            app_package: None,
+        },
+    )
+    .is_some());
     let (tx, mut rx) = mpsc::channel(4);
     let ev = EngineEvent {
         timestamp_ms: 1,

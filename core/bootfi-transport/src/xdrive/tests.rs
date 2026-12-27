@@ -194,13 +194,20 @@ async fn xdrive_ring_buffer_echo_wraps_slots_and_deletes_consumed() {
         server_pubkey_hex: None,
     };
     let mut tunnel = match connect_xdrive_relay(
-        &cfg,
-        "example.com",
-        443,
-        None,
-        &TlsClientProfile::default(),
-        &LocalCompatProfile::default(),
-        Duration::from_secs(3),
+        XdriveRelayConnectReq {
+            cfg: &cfg,
+            target_host: "example.com",
+            target_port: 443,
+            auth_token: None,
+            s3_secret_key: None,
+            tls_profile: &TlsClientProfile::default(),
+            compat: &LocalCompatProfile::default(),
+            edge_override: None,
+            outer_desync_override: None,
+            allow_cf_edge_discovery: true,
+            allow_outer_desync_cascade: false,
+            timeout: Duration::from_secs(3),
+        },
         Arc::new(NoopProtector),
     )
     .await
@@ -235,28 +242,28 @@ async fn xdrive_ring_buffer_echo_wraps_slots_and_deletes_consumed() {
 
 #[test]
 fn xdrive_s3_sigv4_is_deterministic_and_e2e_aead_roundtrips() {
-    let (ph1, d1, auth1) = sign_s3_sigv4_headers(
-        "PUT",
-        "bucket.s3.us-east-1.amazonaws.com",
-        "/slot/0",
-        "",
-        b"hello-s3",
-        "us-east-1",
-        "AKIAIOSFODNN7EXAMPLE",
-        "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
-        "20261219T120000Z",
-    );
-    let (ph2, d2, auth2) = sign_s3_sigv4_headers(
-        "PUT",
-        "bucket.s3.us-east-1.amazonaws.com",
-        "/slot/0",
-        "",
-        b"hello-s3",
-        "us-east-1",
-        "AKIAIOSFODNN7EXAMPLE",
-        "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
-        "20261219T120000Z",
-    );
+    let (ph1, d1, auth1) = sign_s3_sigv4_headers(S3SigV4SignReq {
+        method: "PUT",
+        host: "bucket.s3.us-east-1.amazonaws.com",
+        canonical_uri: "/slot/0",
+        canonical_query: "",
+        payload: b"hello-s3",
+        region: "us-east-1",
+        access_key_id: "AKIAIOSFODNN7EXAMPLE",
+        secret_access_key: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+        amz_date: "20261219T120000Z",
+    });
+    let (ph2, d2, auth2) = sign_s3_sigv4_headers(S3SigV4SignReq {
+        method: "PUT",
+        host: "bucket.s3.us-east-1.amazonaws.com",
+        canonical_uri: "/slot/0",
+        canonical_query: "",
+        payload: b"hello-s3",
+        region: "us-east-1",
+        access_key_id: "AKIAIOSFODNN7EXAMPLE",
+        secret_access_key: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+        amz_date: "20261219T120000Z",
+    });
     assert_eq!(ph1, ph2);
     assert_eq!(d1, d2);
     assert_eq!(auth1, auth2);
@@ -324,17 +331,17 @@ fn xdrive_helpers_auth_amz_date_sigv4_query_and_errors() {
     assert!(decode_xdrive_frame(&encoded[..encoded.len() - 1], 1024).is_err());
 
     // SigV4 canonical query sorting & short amz_date path.
-    let (_, _, auth) = sign_s3_sigv4_headers(
-        "GET",
-        "b.s3.eu-central-1.amazonaws.com",
-        "/obj",
-        "z=1&a=hello%20world",
-        b"",
-        "eu-central-1",
-        "AKID",
-        "SECRET",
-        "20261219T000000Z",
-    );
+    let (_, _, auth) = sign_s3_sigv4_headers(S3SigV4SignReq {
+        method: "GET",
+        host: "b.s3.eu-central-1.amazonaws.com",
+        canonical_uri: "/obj",
+        canonical_query: "z=1&a=hello%20world",
+        payload: b"",
+        region: "eu-central-1",
+        access_key_id: "AKID",
+        secret_access_key: "SECRET",
+        amz_date: "20261219T000000Z",
+    });
     assert!(auth.contains("20261219/eu-central-1/s3/aws4_request"));
 
     assert_eq!(

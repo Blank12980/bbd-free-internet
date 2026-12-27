@@ -61,13 +61,15 @@ pub(super) async fn maybe_probe_ws_upgrade_stage(
             if base_internet_ok {
                 if let Some(ref relay_url) = compat.telegram_ws_relay_url {
                     if let Some(relay_outcome) = probe_telegram_ws_relay_direct(
-                        spec,
-                        relay_url,
-                        doh_list,
-                        compat,
-                        dns_timeout,
-                        tcp_timeout,
-                        tls_timeout,
+                        super::telegram_probe::TgWsRelayProbeReq {
+                            spec,
+                            relay_raw: relay_url,
+                            doh_list,
+                            compat,
+                            dns_timeout,
+                            tcp_timeout,
+                            tls_timeout,
+                        },
                         Arc::clone(protector),
                     )
                     .await

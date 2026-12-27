@@ -63,29 +63,29 @@ impl SessionState {
         tokio::spawn(async move {
             if let Some((first_node, eff_family)) = candidates.first().cloned() {
                 if let NodeKind::LocalCompat(compat) = first_node.kind.clone() {
-                    run_local_compat_tcp_flow(
-                        first_node,
+                    run_local_compat_tcp_flow(LocalCompatFlowArgs {
+                        node: first_node,
                         compat,
                         eff_family,
                         dst_sa,
                         app_pkg,
-                        cached_domain,
-                        Some(profile),
+                        resolved_domain: cached_domain,
+                        profile: Some(profile),
                         quality,
                         timeout,
-                        &extra_roots,
+                        extra_roots,
                         protector,
                         desync_cache,
                         tg_ws_cache,
                         gfe_cache,
                         to_upstream_rx,
                         from_upstream_tx,
-                        netstack_wake,
+                        wake: netstack_wake,
                         tel_tx,
                         sid,
                         ngen,
                         pver,
-                    )
+                    })
                     .await;
                     return;
                 }

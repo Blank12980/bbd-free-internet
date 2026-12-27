@@ -262,17 +262,29 @@ impl AsyncWrite for DnsTunnelStream {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+pub(super) struct SendDnsQueryReq<'a> {
+    pub(super) cfg: &'a DnsTunnelConfig,
+    pub(super) resolver_sa: SocketAddr,
+    pub(super) doh_host: &'a str,
+    pub(super) doh_path: &'a str,
+    pub(super) query: &'a [u8],
+    pub(super) tls: &'a TlsClientProfile,
+    pub(super) timeout: Duration,
+}
+
 pub(super) async fn send_dns_query(
-    cfg: &DnsTunnelConfig,
-    resolver_sa: SocketAddr,
-    doh_host: &str,
-    doh_path: &str,
-    query: &[u8],
-    tls: &TlsClientProfile,
-    timeout: Duration,
+    req: SendDnsQueryReq<'_>,
     protector: &dyn SocketProtector,
 ) -> Result<Vec<u8>, TransportError> {
+    let SendDnsQueryReq {
+        cfg,
+        resolver_sa,
+        doh_host,
+        doh_path,
+        query,
+        tls,
+        timeout,
+    } = req;
     match cfg.transport {
         DnsTunnelTransport::Udp => resolve_dns_udp(resolver_sa, query, timeout, protector).await,
         DnsTunnelTransport::Tcp => {

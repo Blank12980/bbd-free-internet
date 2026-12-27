@@ -144,7 +144,6 @@ impl TelegramWsStream {
             .unwrap_or_else(|| TransportError::Protocol("CF proxy TLS failed".to_string())))
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) async fn connect_cf_proxy_pool(
         dc_id: u8,
         compat: &LocalCompatProfile,

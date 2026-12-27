@@ -21,24 +21,41 @@ use super::stream::*;
 use super::verify::*;
 use super::water_host::*;
 
+/// Input bundle for `connect_wasm_transport_with_arc` and `connect_wasm_transport_with_options`.
+pub struct WasmTransportConnectReq<'a> {
+    pub cfg: &'a WasmTransportConfig,
+    pub target_host: &'a str,
+    pub target_port: u16,
+    pub auth_token: Option<&'a str>,
+    pub tls_profile: &'a TlsClientProfile,
+    pub compat: &'a LocalCompatProfile,
+    pub edge_override: Option<SocketAddr>,
+    pub outer_desync_override: Option<crate::local_compat::DesyncStrategy>,
+    pub allow_cf_edge_discovery: bool,
+    pub allow_outer_desync_cascade: bool,
+    pub timeout: Duration,
+}
+
 /// Same as `connect_wasm_transport_with_options`, accepting an `Arc<dyn SocketProtector>`
 /// so `WasmAbiMode::WaterV1` runs as a persistent streaming duplex session (compiling WASM,
 /// verifying Ed25519, and resolving DNS once per connection instead of per chunk).
-#[allow(clippy::too_many_arguments)]
 pub async fn connect_wasm_transport_with_arc(
-    cfg: &WasmTransportConfig,
-    target_host: &str,
-    target_port: u16,
-    auth_token: Option<&str>,
-    tls_profile: &TlsClientProfile,
-    compat: &LocalCompatProfile,
-    edge_override: Option<SocketAddr>,
-    outer_desync_override: Option<crate::local_compat::DesyncStrategy>,
-    allow_cf_edge_discovery: bool,
-    allow_outer_desync_cascade: bool,
-    timeout: Duration,
+    req: WasmTransportConnectReq<'_>,
     protector: Arc<dyn SocketProtector>,
 ) -> Result<(WasmTransportStream<BoxedAsyncStream>, RelayConnectMeta), TransportError> {
+    let WasmTransportConnectReq {
+        cfg,
+        target_host,
+        target_port,
+        auth_token,
+        tls_profile,
+        compat,
+        edge_override,
+        outer_desync_override,
+        allow_cf_edge_discovery,
+        allow_outer_desync_cascade,
+        timeout,
+    } = req;
     if cfg.abi_mode == WasmAbiMode::WaterV1 {
         let verified = verify_signed_wasm_module(cfg)?;
         let (use_tls, host, port) = parse_water_upstream_inner(&cfg.upstream_url, false)?;
@@ -76,127 +93,118 @@ pub async fn connect_wasm_transport_with_arc(
         let fuel_cap = cfg.fuel_per_call.clamp(10_000, 50_000_000);
         let (out_tx, mut out_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(32);
         let (in_tx, mut in_rx) = tokio::sync::mpsc::channel::<io::Result<Vec<u8>>>(32);
-        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<Result<(), TransportError>>();
         let prot_c = Arc::clone(&protector);
         let sni_c = host.clone();
+        let rt_handle = tokio::runtime::Handle::current();
 
-        tokio::task::spawn_blocking(move || {
-            let mem_limit = (max_mem as usize).clamp(MIN_LINEAR_MEMORY_BYTES, 16 * 1024 * 1024);
-            let mut wasm_cfg = WasmConfig::default();
-            wasm_cfg.consume_fuel(true);
-            wasm_cfg.wasm_multi_memory(false);
-            let engine = Engine::new(&wasm_cfg);
-            let module = match Module::new(&engine, &verified.wasm_bytes) {
-                Ok(m) => m,
-                Err(e) => {
-                    let _ = ready_tx.send(Err(TransportError::InvalidConfig(format!(
-                        "WASM compile failed: {e}"
-                    ))));
-                    return;
+        let (mut store, memory, send_fn, recv_fn, exchange_fn) =
+            tokio::task::spawn_blocking(move || -> Result<_, TransportError> {
+                let mem_limit = (max_mem as usize).clamp(MIN_LINEAR_MEMORY_BYTES, 16 * 1024 * 1024);
+                let mut wasm_cfg = WasmConfig::default();
+                wasm_cfg.consume_fuel(true);
+                wasm_cfg.wasm_multi_memory(false);
+                let engine = Engine::new(&wasm_cfg);
+                let module = Module::new(&engine, &verified.wasm_bytes)
+                    .map_err(|e| TransportError::InvalidConfig(format!("WASM compile failed: {e}")))?;
+                validate_water_v1_imports(&module)?;
+                let limits = StoreLimitsBuilder::new()
+                    .memory_size(mem_limit)
+                    .memories(1)
+                    .tables(2)
+                    .table_elements(4096)
+                    .instances(1)
+                    .build();
+                let state = WaterV1HostState {
+                    limits,
+                    upstream_addrs: addrs,
+                    upstream_use_tls: use_tls,
+                    upstream_sni: sni_c,
+                    tls_config,
+                    protector: prot_c,
+                    rt_handle,
+                    timeout,
+                    deadline: Instant::now() + timeout,
+                    stream: None,
+                    block_on_io: false,
+                    rng: SystemRandom::new(),
+                };
+                let mut store = Store::new(&engine, state);
+                store.limiter(|s| &mut s.limits);
+                store
+                    .set_fuel(fuel_cap)
+                    .map_err(|e| TransportError::Protocol(format!("WASM set_fuel failed: {e}")))?;
+                let mut linker: Linker<WaterV1HostState> = Linker::new(&engine);
+                register_water_v1_imports(&mut linker)?;
+                let instance = linker
+                    .instantiate(&mut store, &module)
+                    .and_then(|p| p.start(&mut store))
+                    .map_err(|e| {
+                        TransportError::InvalidConfig(format!("WaterV1 instantiate/start failed: {e}"))
+                    })?;
+                let memory = instance.get_memory(&store, "memory").ok_or_else(|| {
+                    TransportError::InvalidConfig("WASM module must export 'memory'".to_string())
+                })?;
+                if memory.data_size(&store) < MIN_LINEAR_MEMORY_BYTES {
+                    return Err(TransportError::InvalidConfig(format!(
+                        "WASM linear memory must be at least {MIN_LINEAR_MEMORY_BYTES} bytes (2 pages)"
+                    )));
                 }
-            };
-            if let Err(e) = validate_water_v1_imports(&module) {
-                let _ = ready_tx.send(Err(e));
-                return;
-            }
-            let limits = StoreLimitsBuilder::new()
-                .memory_size(mem_limit)
-                .memories(1)
-                .tables(2)
-                .table_elements(4096)
-                .instances(1)
-                .build();
-            let state = WaterV1HostState {
-                limits,
-                upstream_addrs: addrs,
-                upstream_use_tls: use_tls,
-                upstream_sni: sni_c,
-                tls_config,
-                protector: prot_c,
-                timeout,
-                deadline: Instant::now() + timeout,
-                stream: None,
-                rng: SystemRandom::new(),
-            };
-            let mut store = Store::new(&engine, state);
-            store.limiter(|s| &mut s.limits);
-            if let Err(e) = store.set_fuel(fuel_cap) {
-                let _ = ready_tx.send(Err(TransportError::Protocol(format!(
-                    "WASM set_fuel failed: {e}"
-                ))));
-                return;
-            }
-            let mut linker: Linker<WaterV1HostState> = Linker::new(&engine);
-            if let Err(e) = register_water_v1_imports(&mut linker) {
-                let _ = ready_tx.send(Err(e));
-                return;
-            }
-            let instance = match linker
-                .instantiate(&mut store, &module)
-                .and_then(|p| p.start(&mut store))
-            {
-                Ok(i) => i,
-                Err(e) => {
-                    let _ = ready_tx.send(Err(TransportError::InvalidConfig(format!(
-                        "WaterV1 instantiate/start failed: {e}"
-                    ))));
-                    return;
-                }
-            };
-            let Some(memory) = instance.get_memory(&store, "memory") else {
-                let _ = ready_tx.send(Err(TransportError::InvalidConfig(
-                    "WASM module must export 'memory'".to_string(),
-                )));
-                return;
-            };
-            if memory.data_size(&store) < MIN_LINEAR_MEMORY_BYTES {
-                let _ = ready_tx.send(Err(TransportError::InvalidConfig(format!(
-                    "WASM linear memory must be at least {MIN_LINEAR_MEMORY_BYTES} bytes (2 pages)"
-                ))));
-                return;
-            }
-            if let Ok(init_fn) = instance.get_typed_func::<(), i32>(&store, "water_init") {
-                match init_fn.call(&mut store, ()) {
-                    Ok(0) => {}
-                    Ok(rc) => {
-                        let _ = ready_tx.send(Err(TransportError::Protocol(format!(
-                            "water_init returned {rc}"
-                        ))));
-                        return;
-                    }
-                    Err(e) => {
-                        let _ = ready_tx.send(Err(TransportError::Protocol(format!(
-                            "water_init trapped: {e}"
-                        ))));
-                        return;
+                if let Ok(init_fn) = instance.get_typed_func::<(), i32>(&store, "water_init") {
+                    match init_fn.call(&mut store, ()) {
+                        Ok(0) => {}
+                        Ok(rc) => {
+                            return Err(TransportError::Protocol(format!(
+                                "water_init returned {rc}"
+                            )));
+                        }
+                        Err(e) => {
+                            return Err(TransportError::Protocol(format!(
+                                "water_init trapped: {e}"
+                            )));
+                        }
                     }
                 }
-            }
-            let send_fn = instance
-                .get_typed_func::<(i32, i32), i32>(&store, "water_send")
-                .ok();
-            let recv_fn = instance
-                .get_typed_func::<(i32, i32), i32>(&store, "water_recv")
-                .ok();
-            let exchange_fn = instance
-                .get_typed_func::<(i32, i32, i32, i32), i32>(&store, "water_exchange")
-                .ok();
-            if !(send_fn.is_some() && recv_fn.is_some()) && exchange_fn.is_none() {
-                let _ = ready_tx.send(Err(TransportError::InvalidConfig(
-                    "WaterV1 module must export 'water_exchange' or ('water_send'+'water_recv')"
-                        .to_string(),
-                )));
-                return;
-            }
-            let _ = ready_tx.send(Ok(()));
+                let send_fn = instance
+                    .get_typed_func::<(i32, i32), i32>(&store, "water_send")
+                    .ok();
+                let recv_fn = instance
+                    .get_typed_func::<(i32, i32), i32>(&store, "water_recv")
+                    .ok();
+                let exchange_fn = instance
+                    .get_typed_func::<(i32, i32, i32, i32), i32>(&store, "water_exchange")
+                    .ok();
+                if !(send_fn.is_some() && recv_fn.is_some()) && exchange_fn.is_none() {
+                    return Err(TransportError::InvalidConfig(
+                        "WaterV1 module must export 'water_exchange' or ('water_send'+'water_recv')"
+                            .to_string(),
+                    ));
+                }
+                Ok((store, memory, send_fn, recv_fn, exchange_fn))
+            })
+            .await
+            .map_err(|_| {
+                TransportError::Protocol("WaterV1 worker exited during init".to_string())
+            })??;
 
+        tokio::spawn(async move {
             let mut tx_closed = false;
+            let mut queued_out: Option<Vec<u8>> = None;
+            let mut idle_backoff_ms = 5u64;
             loop {
                 let mut did_work = false;
                 while !tx_closed {
-                    match out_rx.try_recv() {
+                    let next = if let Some(c) = queued_out.take() {
+                        Ok(c)
+                    } else {
+                        out_rx.try_recv().map_err(|e| match e {
+                            tokio::sync::mpsc::error::TryRecvError::Empty => true,
+                            tokio::sync::mpsc::error::TryRecvError::Disconnected => false,
+                        })
+                    };
+                    match next {
                         Ok(chunk) => {
                             did_work = true;
+                            idle_backoff_ms = 5;
                             let send_slice = &chunk[..chunk.len().min(SCRATCH_IN_CAP)];
                             store.data_mut().deadline = Instant::now() + timeout;
                             if store.set_fuel(fuel_cap).is_err() {
@@ -256,21 +264,22 @@ pub async fn connect_wasm_transport_with_arc(
                                 }
                             }
                         }
-                        Err(tokio::sync::mpsc::error::TryRecvError::Empty) => break,
-                        Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
+                        Err(true) => break,
+                        Err(false) => {
                             tx_closed = true;
                             break;
                         }
                     }
                 }
                 if let Some(ref rfn) = recv_fn {
-                    store.data_mut().deadline = Instant::now() + Duration::from_millis(80);
+                    store.data_mut().deadline = Instant::now() + timeout;
                     let _ = store.set_fuel(fuel_cap);
                     if let Ok(n) =
                         rfn.call(&mut store, (SCRATCH_OUT_PTR as i32, SCRATCH_OUT_CAP as i32))
                     {
                         if n > 0 && (n as usize) <= SCRATCH_OUT_CAP {
                             did_work = true;
+                            idle_backoff_ms = 5;
                             let mut reply = vec![0u8; n as usize];
                             if memory.read(&store, SCRATCH_OUT_PTR, &mut reply).is_ok()
                                 && in_tx.try_send(Ok(reply)).is_err()
@@ -283,21 +292,40 @@ pub async fn connect_wasm_transport_with_arc(
                         }
                     }
                 }
-                if tx_closed && recv_fn.is_none() {
-                    return;
-                }
-                if tx_closed && in_tx.is_closed() {
+                if tx_closed && (recv_fn.is_none() || in_tx.is_closed()) {
                     return;
                 }
                 if !did_work {
-                    std::thread::sleep(Duration::from_millis(5));
+                    let tcp_arc = store.data().stream.as_ref().map(|s| s.tcp_arc());
+                    if let Some(tcp) = tcp_arc {
+                        tokio::select! {
+                            maybe_out = out_rx.recv(), if !tx_closed => {
+                                match maybe_out {
+                                    Some(c) => queued_out = Some(c),
+                                    None => tx_closed = true,
+                                }
+                            }
+                            _ = tcp.readable() => {}
+                        }
+                    } else {
+                        let delay = Duration::from_millis(idle_backoff_ms);
+                        idle_backoff_ms = (idle_backoff_ms * 4).min(250);
+                        tokio::select! {
+                            maybe_out = out_rx.recv(), if !tx_closed => {
+                                match maybe_out {
+                                    Some(c) => {
+                                        idle_backoff_ms = 5;
+                                        queued_out = Some(c);
+                                    }
+                                    None => tx_closed = true,
+                                }
+                            }
+                            _ = tokio::time::sleep(delay) => {}
+                        }
+                    }
                 }
             }
         });
-
-        ready_rx.await.map_err(|_| {
-            TransportError::Protocol("WaterV1 worker exited during init".to_string())
-        })??;
 
         let (client_io, bridge_io) = tokio::io::duplex(65_536);
         let (mut bridge_rd, mut bridge_wr) = tokio::io::split(bridge_io);
@@ -341,6 +369,31 @@ pub async fn connect_wasm_transport_with_arc(
         return Ok((WasmTransportStream::passthrough(boxed), meta));
     }
     connect_wasm_transport_with_options(
+        WasmTransportConnectReq {
+            cfg,
+            target_host,
+            target_port,
+            auth_token,
+            tls_profile,
+            compat,
+            edge_override,
+            outer_desync_override,
+            allow_cf_edge_discovery,
+            allow_outer_desync_cascade,
+            timeout,
+        },
+        protector.as_ref(),
+    )
+    .await
+}
+
+/// Verifies the Ed25519 signature, instantiates the sandboxed `.wasm` transform, and wraps a
+/// `WssRelay` tunnel to `(target_host, target_port)` with Layer 1/2 bypass support.
+pub async fn connect_wasm_transport_with_options(
+    req: WasmTransportConnectReq<'_>,
+    protector: &dyn SocketProtector,
+) -> Result<(WasmTransportStream<BoxedAsyncStream>, RelayConnectMeta), TransportError> {
+    let WasmTransportConnectReq {
         cfg,
         target_host,
         target_port,
@@ -352,28 +405,7 @@ pub async fn connect_wasm_transport_with_arc(
         allow_cf_edge_discovery,
         allow_outer_desync_cascade,
         timeout,
-        protector.as_ref(),
-    )
-    .await
-}
-
-/// Verifies the Ed25519 signature, instantiates the sandboxed `.wasm` transform, and wraps a
-/// `WssRelay` tunnel to `(target_host, target_port)` with Layer 1/2 bypass support.
-#[allow(clippy::too_many_arguments)]
-pub async fn connect_wasm_transport_with_options(
-    cfg: &WasmTransportConfig,
-    target_host: &str,
-    target_port: u16,
-    auth_token: Option<&str>,
-    tls_profile: &TlsClientProfile,
-    compat: &LocalCompatProfile,
-    edge_override: Option<SocketAddr>,
-    outer_desync_override: Option<crate::local_compat::DesyncStrategy>,
-    allow_cf_edge_discovery: bool,
-    allow_outer_desync_cascade: bool,
-    timeout: Duration,
-    protector: &dyn SocketProtector,
-) -> Result<(WasmTransportStream<BoxedAsyncStream>, RelayConnectMeta), TransportError> {
+    } = req;
     let verified = verify_signed_wasm_module(cfg)?;
     if cfg.abi_mode == WasmAbiMode::WaterV1 {
         let _ = parse_and_validate_water_upstream(&cfg.upstream_url)?;
@@ -397,17 +429,19 @@ pub async fn connect_wasm_transport_with_options(
         allow_ipv6: cfg.allow_ipv6,
     };
     let (stream, meta) = connect_wss_tcp_relay_with_options(
-        &relay_cfg,
-        target_host,
-        target_port,
-        auth_token,
-        tls_profile,
-        compat,
-        edge_override,
-        outer_desync_override,
-        allow_cf_edge_discovery,
-        allow_outer_desync_cascade,
-        timeout,
+        crate::wss_relay::WssRelayConnectReq {
+            cfg: &relay_cfg,
+            target_host,
+            target_port,
+            auth_token,
+            tls_profile,
+            compat,
+            edge_override,
+            outer_desync_override,
+            allow_cf_edge_discovery,
+            allow_outer_desync_cascade,
+            timeout,
+        },
         protector,
     )
     .await?;
@@ -452,18 +486,21 @@ pub async fn probe_wasm_transport(
         }
         return Ok(started.elapsed().as_millis() as u32);
     }
+    let compat = LocalCompatProfile::default();
     let stream = connect_wasm_transport_with_options(
-        cfg,
-        "example.com",
-        443,
-        auth_token,
-        tls_profile,
-        &LocalCompatProfile::default(),
-        None,
-        None,
-        true,
-        false,
-        timeout,
+        WasmTransportConnectReq {
+            cfg,
+            target_host: "example.com",
+            target_port: 443,
+            auth_token,
+            tls_profile,
+            compat: &compat,
+            edge_override: None,
+            outer_desync_override: None,
+            allow_cf_edge_discovery: true,
+            allow_outer_desync_cascade: false,
+            timeout,
+        },
         protector,
     )
     .await

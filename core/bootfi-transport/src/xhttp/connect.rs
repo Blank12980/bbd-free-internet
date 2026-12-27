@@ -17,39 +17,30 @@ use tokio::sync::mpsc;
 use super::stream::*;
 use super::url_http::*;
 
+/// Input bundle for `connect_xhttp_relay_with_options` and `connect_xhttp_relay`.
+pub struct XhttpRelayConnectReq<'a> {
+    pub cfg: &'a XhttpRelayConfig,
+    pub target_host: &'a str,
+    pub target_port: u16,
+    pub auth_token: Option<&'a str>,
+    pub tls_profile: &'a TlsClientProfile,
+    pub compat: &'a LocalCompatProfile,
+    pub edge_override: Option<SocketAddr>,
+    pub outer_desync_override: Option<crate::local_compat::DesyncStrategy>,
+    pub allow_cf_edge_discovery: bool,
+    pub allow_outer_desync_cascade: bool,
+    pub timeout: Duration,
+}
+
 /// Connects to an `XHTTP` (`SplitHTTP` `packet-up`) relay with optional Layer 1 clean-edge
 /// override, Layer 2 outer desync cascade, asymmetric `download_url`, backup URL failover, and XMUX budgeting.
-#[allow(clippy::too_many_arguments)]
 pub async fn connect_xhttp_relay_with_options(
-    cfg: &XhttpRelayConfig,
-    target_host: &str,
-    target_port: u16,
-    auth_token: Option<&str>,
-    tls_profile: &TlsClientProfile,
-    compat: &LocalCompatProfile,
-    edge_override: Option<SocketAddr>,
-    outer_desync_override: Option<crate::local_compat::DesyncStrategy>,
-    allow_cf_edge_discovery: bool,
-    allow_outer_desync_cascade: bool,
-    timeout: Duration,
+    req: XhttpRelayConnectReq<'_>,
     protector: Arc<dyn SocketProtector>,
 ) -> Result<(XhttpTunnelStream, RelayConnectMeta), TransportError> {
+    let cfg = req.cfg;
     if cfg.backup_urls.is_empty() {
-        return connect_xhttp_relay_single(
-            cfg,
-            target_host,
-            target_port,
-            auth_token,
-            tls_profile,
-            compat,
-            edge_override,
-            outer_desync_override,
-            allow_cf_edge_discovery,
-            allow_outer_desync_cascade,
-            timeout,
-            protector,
-        )
-        .await;
+        return connect_xhttp_relay_single(req, protector).await;
     }
     let rotator = RelayUrlRotator::new(&cfg.url, &cfg.backup_urls);
     let total = 1 + cfg.backup_urls.len().min(7);
@@ -70,17 +61,11 @@ pub async fn connect_xhttp_relay_with_options(
         let mut attempt_cfg = cfg.clone();
         attempt_cfg.url = url;
         match connect_xhttp_relay_single(
-            &attempt_cfg,
-            target_host,
-            target_port,
-            auth_token,
-            tls_profile,
-            compat,
-            if idx == 0 { edge_override } else { None },
-            outer_desync_override,
-            allow_cf_edge_discovery,
-            allow_outer_desync_cascade,
-            timeout,
+            XhttpRelayConnectReq {
+                cfg: &attempt_cfg,
+                edge_override: if idx == 0 { req.edge_override } else { None },
+                ..req
+            },
             Arc::clone(&protector),
         )
         .await
@@ -93,21 +78,23 @@ pub async fn connect_xhttp_relay_with_options(
     Err(last_err)
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn connect_xhttp_relay_single(
-    cfg: &XhttpRelayConfig,
-    target_host: &str,
-    target_port: u16,
-    auth_token: Option<&str>,
-    tls_profile: &TlsClientProfile,
-    compat: &LocalCompatProfile,
-    edge_override: Option<SocketAddr>,
-    outer_desync_override: Option<crate::local_compat::DesyncStrategy>,
-    allow_cf_edge_discovery: bool,
-    allow_outer_desync_cascade: bool,
-    timeout: Duration,
+    req: XhttpRelayConnectReq<'_>,
     protector: Arc<dyn SocketProtector>,
 ) -> Result<(XhttpTunnelStream, RelayConnectMeta), TransportError> {
+    let XhttpRelayConnectReq {
+        cfg,
+        target_host,
+        target_port,
+        auth_token,
+        tls_profile,
+        compat,
+        edge_override,
+        outer_desync_override,
+        allow_cf_edge_discovery,
+        allow_outer_desync_cascade,
+        timeout,
+    } = req;
     let up_parsed = parse_xhttp_relay_url(&cfg.url)?;
     let dl_parsed = match cfg
         .download_url
@@ -416,13 +403,15 @@ pub(super) async fn connect_xhttp_relay_single(
                             &mut pool,
                             &mut pool_idx,
                             xmux_max_reqs,
-                            &dst_host_owned,
-                            target_port,
-                            &sid,
-                            seq,
-                            &auth_hdr,
-                            chunk,
-                            false,
+                            XhttpPostReq {
+                                target_host: &dst_host_owned,
+                                target_port,
+                                sid: &sid,
+                                seq,
+                                auth_hdr: &auth_hdr,
+                                body: chunk,
+                                close: false,
+                            },
                             &writer_migrated,
                         )
                         .await
@@ -452,13 +441,15 @@ pub(super) async fn connect_xhttp_relay_single(
                             &mut pool,
                             &mut pool_idx,
                             xmux_max_reqs,
-                            &dst_host_owned,
-                            target_port,
-                            &sid,
-                            seq,
-                            &auth_hdr,
-                            &[],
-                            true,
+                            XhttpPostReq {
+                                target_host: &dst_host_owned,
+                                target_port,
+                                sid: &sid,
+                                seq,
+                                auth_hdr: &auth_hdr,
+                                body: &[],
+                                close: true,
+                            },
                             &writer_migrated,
                         )
                         .await
@@ -489,29 +480,18 @@ pub(super) async fn connect_xhttp_relay_single(
     ))
 }
 
-#[allow(clippy::too_many_arguments)]
 pub async fn connect_xhttp_relay(
-    cfg: &XhttpRelayConfig,
-    target_host: &str,
-    target_port: u16,
-    auth_token: Option<&str>,
-    tls_profile: &TlsClientProfile,
-    compat: &LocalCompatProfile,
-    timeout: Duration,
+    req: XhttpRelayConnectReq<'_>,
     protector: Arc<dyn SocketProtector>,
 ) -> Result<XhttpTunnelStream, TransportError> {
     connect_xhttp_relay_with_options(
-        cfg,
-        target_host,
-        target_port,
-        auth_token,
-        tls_profile,
-        compat,
-        None,
-        None,
-        true,
-        false,
-        timeout,
+        XhttpRelayConnectReq {
+            edge_override: None,
+            outer_desync_override: None,
+            allow_cf_edge_discovery: true,
+            allow_outer_desync_cascade: false,
+            ..req
+        },
         protector,
     )
     .await
@@ -527,14 +507,21 @@ pub async fn probe_xhttp_relay(
     protector: Arc<dyn SocketProtector>,
 ) -> Result<u32, TransportError> {
     let started = Instant::now();
+    let compat = LocalCompatProfile::default();
     let stream = connect_xhttp_relay(
-        cfg,
-        "example.com",
-        443,
-        auth_token,
-        tls_profile,
-        &LocalCompatProfile::default(),
-        timeout,
+        XhttpRelayConnectReq {
+            cfg,
+            target_host: "example.com",
+            target_port: 443,
+            auth_token,
+            tls_profile,
+            compat: &compat,
+            edge_override: None,
+            outer_desync_override: None,
+            allow_cf_edge_discovery: true,
+            allow_outer_desync_cascade: false,
+            timeout,
+        },
         protector,
     )
     .await?;

@@ -128,21 +128,36 @@ pub fn open_dns_tunnel_frame(
     Ok((plain[0], plain[1..].to_vec()))
 }
 
-/// Encodes one encrypted uplink packet into an RFC 1035 `IN TXT` query under `zone`.
+/// Parameters for encoding an encrypted DNS tunnel uplink query.
+pub struct DnsTunnelQuerySpec<'a> {
+    pub tx_id: u16,
+    pub zone: &'a str,
+    pub sid: &'a [u8; 8],
+    pub client_pub: Option<&'a [u8; 32]>,
+    pub seq: u64,
+    pub sealed: &'a [u8],
+    pub max_label_bytes: u8,
+    pub max_qname_bytes: u8,
+    pub record_type: bootfi_model::DnsTunnelRecordType,
+}
+
+/// Encodes one encrypted uplink packet into an RFC 1035 query under `zone`.
 /// Layout before base32: `client_pub(32, only seq==1) || sid(8) || seq(8) || sealed_frame`.
 /// Enforces `max_label_bytes <= 63` and `max_qname_bytes <= 253`.
-#[allow(clippy::too_many_arguments)]
 pub fn build_dns_tunnel_query_for_type(
-    tx_id: u16,
-    zone: &str,
-    sid: &[u8; 8],
-    client_pub: Option<&[u8; 32]>,
-    seq: u64,
-    sealed: &[u8],
-    max_label_bytes: u8,
-    max_qname_bytes: u8,
-    record_type: bootfi_model::DnsTunnelRecordType,
+    spec: DnsTunnelQuerySpec<'_>,
 ) -> Result<Vec<u8>, TransportError> {
+    let DnsTunnelQuerySpec {
+        tx_id,
+        zone,
+        sid,
+        client_pub,
+        seq,
+        sealed,
+        max_label_bytes,
+        max_qname_bytes,
+        record_type,
+    } = spec;
     let clean_zone = zone.trim().trim_end_matches('.').to_ascii_lowercase();
     if clean_zone.is_empty() {
         return Err(TransportError::InvalidConfig(
@@ -199,28 +214,9 @@ pub fn build_dns_tunnel_query_for_type(
     Ok(pkt)
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn build_dns_tunnel_query(
-    tx_id: u16,
-    zone: &str,
-    sid: &[u8; 8],
-    client_pub: Option<&[u8; 32]>,
-    seq: u64,
-    sealed: &[u8],
-    max_label_bytes: u8,
-    max_qname_bytes: u8,
-) -> Result<Vec<u8>, TransportError> {
-    build_dns_tunnel_query_for_type(
-        tx_id,
-        zone,
-        sid,
-        client_pub,
-        seq,
-        sealed,
-        max_label_bytes,
-        max_qname_bytes,
-        bootfi_model::DnsTunnelRecordType::Txt,
-    )
+pub fn build_dns_tunnel_query(mut spec: DnsTunnelQuerySpec<'_>) -> Result<Vec<u8>, TransportError> {
+    spec.record_type = bootfi_model::DnsTunnelRecordType::Txt;
+    build_dns_tunnel_query_for_type(spec)
 }
 
 /// Extracts and concatenates base32 TXT character-strings from the first `IN TXT` answer RR.

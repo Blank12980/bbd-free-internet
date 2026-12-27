@@ -81,15 +81,17 @@ impl XdriveDialContext {
             let (addr, is_edge_override, is_cf_discovered) = addrs[idx];
             idx += 1;
             match dial_relay_stream(
-                addr,
-                parsed.use_tls,
-                sni,
-                &self.tls_profile,
-                &self.compat,
-                self.desync_mode,
-                self.outer_desync_override,
-                self.allow_outer_desync_cascade,
-                self.timeout,
+                crate::wss_relay::DialRelayStreamReq {
+                    addr,
+                    use_tls: parsed.use_tls,
+                    sni,
+                    tls_profile: &self.tls_profile,
+                    compat: &self.compat,
+                    desync_mode: self.desync_mode,
+                    outer_desync_override: self.outer_desync_override,
+                    allow_outer_desync_cascade: self.allow_outer_desync_cascade,
+                    timeout: self.timeout,
+                },
                 self.protector.as_ref(),
             )
             .await
@@ -430,20 +432,34 @@ pub(super) struct S3SigV4Ctx {
     pub(super) secret_key: String,
 }
 
-#[allow(clippy::too_many_arguments)]
+pub(super) struct XdriveHttpReq<'a> {
+    pub(super) method: &'a str,
+    pub(super) parsed: &'a ParsedHttpRelayUrl,
+    pub(super) req_target: &'a str,
+    pub(super) sid: &'a str,
+    pub(super) target_hdr: &'a str,
+    pub(super) auth_hdr: &'a str,
+    pub(super) s3_ctx: Option<&'a S3SigV4Ctx>,
+    pub(super) body: &'a [u8],
+    pub(super) max_resp_bytes: usize,
+}
+
 pub(super) async fn xdrive_http_request(
     dial: &XdriveDialContext,
     conn_cache: &mut Option<(String, u16, BoxedAsyncStream)>,
-    method: &str,
-    parsed: &ParsedHttpRelayUrl,
-    req_target: &str,
-    sid: &str,
-    target_hdr: &str,
-    auth_hdr: &str,
-    s3_ctx: Option<&S3SigV4Ctx>,
-    body: &[u8],
-    max_resp_bytes: usize,
+    req: XdriveHttpReq<'_>,
 ) -> Result<(u16, Vec<u8>), TransportError> {
+    let XdriveHttpReq {
+        method,
+        parsed,
+        req_target,
+        sid,
+        target_hdr,
+        auth_hdr,
+        s3_ctx,
+        body,
+        max_resp_bytes,
+    } = req;
     let eff_auth_headers = if let Some(s3) = s3_ctx {
         let secs = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -454,17 +470,17 @@ pub(super) async fn xdrive_http_request(
             Some((u, q)) => (u, q),
             None => (req_target, ""),
         };
-        let (payload_hash, date_hdr, auth_val) = sign_s3_sigv4_headers(
+        let (payload_hash, date_hdr, auth_val) = sign_s3_sigv4_headers(S3SigV4SignReq {
             method,
-            &parsed.host_header(),
+            host: &parsed.host_header(),
             canonical_uri,
             canonical_query,
-            body,
-            &s3.region,
-            &s3.access_key_id,
-            &s3.secret_key,
-            &amz_date,
-        );
+            payload: body,
+            region: &s3.region,
+            access_key_id: &s3.access_key_id,
+            secret_access_key: &s3.secret_key,
+            amz_date: &amz_date,
+        });
         format!(
             "x-amz-content-sha256: {payload_hash}\r\nx-amz-date: {date_hdr}\r\nAuthorization: {auth_val}\r\n"
         )

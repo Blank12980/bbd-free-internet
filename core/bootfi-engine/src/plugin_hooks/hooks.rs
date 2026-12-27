@@ -116,19 +116,33 @@ pub(super) fn validate_plugin_dns_wire(
     !(block_rebinding && has_dns_rebinding_answer(wire, qname))
 }
 
+/// Input bundle for `evaluate_plugin_policy_hooks`.
+pub struct PluginPolicyHookInput<'a> {
+    pub profile: &'a ProfileConfig,
+    pub owner: &'a AppOwner,
+    pub domain: Option<&'a str>,
+    pub dst_ip: IpAddr,
+    pub dst_port: u16,
+    pub proto: TransportProto,
+    pub network: &'a NetworkState,
+    pub decision: PolicyDecision,
+}
+
 /// Evaluates `PolicyHook` attachments strictly subordinate to `evaluate_policy` with a 150ms bound.
-#[allow(clippy::too_many_arguments)]
 pub async fn evaluate_plugin_policy_hooks(
     registry: &Arc<PluginRegistry>,
-    profile: &ProfileConfig,
-    owner: &AppOwner,
-    domain: Option<&str>,
-    dst_ip: IpAddr,
-    dst_port: u16,
-    proto: TransportProto,
-    network: &NetworkState,
-    mut decision: PolicyDecision,
+    input: PluginPolicyHookInput<'_>,
 ) -> (PolicyDecision, Option<String>) {
+    let PluginPolicyHookInput {
+        profile,
+        owner,
+        domain,
+        dst_ip,
+        dst_port,
+        proto,
+        network,
+        mut decision,
+    } = input;
     if registry.is_empty() || profile.plugins.is_empty() {
         return (decision, None);
     }
@@ -183,19 +197,33 @@ pub async fn evaluate_plugin_policy_hooks(
     (decision, strategy_hint)
 }
 
+/// Input bundle for `run_plugin_dns_resolve`.
+pub struct PluginDnsResolveInput<'a> {
+    pub attachments: &'a [PluginAttachmentConfig],
+    pub query: &'a [u8],
+    pub qname: &'a str,
+    pub qtype: u16,
+    pub app_package: Option<String>,
+    pub network_transport: Option<String>,
+    pub block_rebinding: bool,
+    pub is_strict_dns: bool,
+}
+
 /// Runs `DnsHook::resolve_dns` plugins before querying upstream DNS.
-#[allow(clippy::too_many_arguments)]
 pub async fn run_plugin_dns_resolve(
     registry: &Arc<PluginRegistry>,
-    attachments: &[PluginAttachmentConfig],
-    query: &[u8],
-    qname: &str,
-    qtype: u16,
-    app_package: Option<String>,
-    network_transport: Option<String>,
-    block_rebinding: bool,
-    is_strict_dns: bool,
+    input: PluginDnsResolveInput<'_>,
 ) -> PluginDnsPreResult {
+    let PluginDnsResolveInput {
+        attachments,
+        query,
+        qname,
+        qtype,
+        app_package,
+        network_transport,
+        block_rebinding,
+        is_strict_dns,
+    } = input;
     if registry.is_empty() || attachments.is_empty() {
         return PluginDnsPreResult::Pass;
     }
@@ -293,20 +321,35 @@ pub struct PluginStrategyDecision {
     pub fake_ttl: Option<u8>,
 }
 
+/// Input bundle for `request_plugin_strategy_ir`.
+pub struct PluginStrategyInput<'a> {
+    pub attachments: &'a [PluginAttachmentConfig],
+    pub host: Option<&'a str>,
+    pub dst_sa: SocketAddr,
+    pub proto: TransportProto,
+    pub ir_proto: IrProtocolContext,
+    pub attempt_index: u32,
+    pub app_package: Option<&'a str>,
+    pub network_transport: Option<&'a str>,
+    pub last_failure: Option<&'a str>,
+}
+
 /// Requests and strictly validates a Strategy IR v1 program (or fallback tuning) from `StrategyProvider` plugins.
-#[allow(clippy::too_many_arguments)]
 pub async fn request_plugin_strategy_ir(
     registry: &Arc<PluginRegistry>,
-    attachments: &[PluginAttachmentConfig],
-    host: Option<&str>,
-    dst_sa: SocketAddr,
-    proto: TransportProto,
-    ir_proto: IrProtocolContext,
-    attempt_index: u32,
-    app_package: Option<&str>,
-    network_transport: Option<&str>,
-    last_failure: Option<&str>,
+    input: PluginStrategyInput<'_>,
 ) -> Option<PluginStrategyDecision> {
+    let PluginStrategyInput {
+        attachments,
+        host,
+        dst_sa,
+        proto,
+        ir_proto,
+        attempt_index,
+        app_package,
+        network_transport,
+        last_failure,
+    } = input;
     if registry.is_empty() || attachments.is_empty() {
         return None;
     }
@@ -394,18 +437,30 @@ pub async fn apply_plugin_packet_filter_udp(
     }
 }
 
+/// Input bundle for `maybe_wrap_plugin_stream`.
+pub struct PluginStreamWrapInput<'a> {
+    pub attachments: &'a [PluginAttachmentConfig],
+    pub flow_id: u64,
+    pub host: Option<&'a str>,
+    pub dst_sa: SocketAddr,
+    pub node_id: &'a str,
+    pub app_package: Option<&'a str>,
+}
+
 /// Wraps a stream with the highest-priority matching `StreamTransform` plugin, if any.
-#[allow(clippy::too_many_arguments)]
 pub fn maybe_wrap_plugin_stream<S>(
     stream: S,
     registry: &PluginRegistry,
-    attachments: &[PluginAttachmentConfig],
-    flow_id: u64,
-    host: Option<&str>,
-    dst_sa: SocketAddr,
-    node_id: &str,
-    app_package: Option<&str>,
+    input: PluginStreamWrapInput<'_>,
 ) -> Option<PluginObfsStream<S>> {
+    let PluginStreamWrapInput {
+        attachments,
+        flow_id,
+        host,
+        dst_sa,
+        node_id,
+        app_package,
+    } = input;
     if registry.is_empty() || attachments.is_empty() {
         return None;
     }

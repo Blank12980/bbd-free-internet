@@ -169,15 +169,17 @@ impl SessionState {
                 let issue = failure
                     .or_else(|| (down_bytes == 0).then_some(FailureClass::BlackholeZeroDownstream));
                 emit_service_health_update(
-                    (ngen, pver),
                     &tel_tx,
-                    voice_role,
-                    Some(transport.into()),
-                    None,
-                    down_bytes,
-                    false,
-                    false,
-                    issue,
+                    EmitServiceHealthInput {
+                        epoch: (ngen, pver),
+                        service_category: voice_role,
+                        strategy_name: Some(transport.into()),
+                        failed_explicit_strategy: None,
+                        down_bytes,
+                        midstream_stall: false,
+                        used_fallback: false,
+                        failure: issue,
+                    },
                 )
                 .await;
             }

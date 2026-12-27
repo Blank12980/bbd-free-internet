@@ -166,7 +166,16 @@ fn event_ring_telemetry_v2_nano_and_validate_negative_branches() {
         ),
     ];
     for (dh, df, cf, diff, ratio, fk, br, quic, expected) in cases {
-        let (rc, _, _) = classify_root_cause_v2(dh, df, cf, diff, ratio, fk, br, quic);
+        let (rc, _, _) = classify_root_cause_v2(RootCauseEvidenceV2 {
+            dns_hijacked: dh,
+            direct_failed: df,
+            desync_succeeded_same_tuple: cf,
+            diff_outcome: diff,
+            rst_latency_ratio: ratio,
+            fail_kind: fk,
+            bytes_recv: br,
+            is_quic: quic,
+        });
         assert_eq!(rc, expected);
     }
 

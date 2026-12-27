@@ -83,16 +83,17 @@ fn dns_tunnel_base32_aead_and_label_bounds() {
     assert_eq!(flags, 0);
     assert_eq!(plain, b"secret-msg");
 
-    let q = match build_dns_tunnel_query(
-        0x1234,
-        "t.example.com",
-        &sid,
-        Some(&[0x33u8; 32]),
-        1,
-        &sealed,
-        63,
-        220,
-    ) {
+    let q = match build_dns_tunnel_query(DnsTunnelQuerySpec {
+        tx_id: 0x1234,
+        zone: "t.example.com",
+        sid: &sid,
+        client_pub: Some(&[0x33u8; 32]),
+        seq: 1,
+        sealed: &sealed,
+        max_label_bytes: 63,
+        max_qname_bytes: 220,
+        record_type: bootfi_model::DnsTunnelRecordType::Txt,
+    }) {
         Ok(v) => v,
         Err(e) => panic!("query build failed: {e}"),
     };
@@ -291,17 +292,17 @@ fn dns_arq_handles_u32_wraparound_without_panic_or_premature_ack() {
 fn iter3_dns_tunnel_query_sets_qtype_and_rejects_empty_labels() {
     let sid = [1u8, 2, 3, 4, 5, 6, 7, 8];
     let payload = b"hello";
-    let Ok(q_https) = build_dns_tunnel_query_for_type(
-        0x1234,
-        "t.example.com",
-        &sid,
-        None,
-        1,
-        payload,
-        60,
-        240,
-        bootfi_model::DnsTunnelRecordType::HttpsSvc,
-    ) else {
+    let Ok(q_https) = build_dns_tunnel_query_for_type(DnsTunnelQuerySpec {
+        tx_id: 0x1234,
+        zone: "t.example.com",
+        sid: &sid,
+        client_pub: None,
+        seq: 1,
+        sealed: payload,
+        max_label_bytes: 60,
+        max_qname_bytes: 240,
+        record_type: bootfi_model::DnsTunnelRecordType::HttpsSvc,
+    }) else {
         panic!("expected valid HTTPS SVC query");
     };
     assert_eq!(
@@ -309,17 +310,17 @@ fn iter3_dns_tunnel_query_sets_qtype_and_rejects_empty_labels() {
         &65u16.to_be_bytes()
     );
 
-    let Ok(q_aaaa) = build_dns_tunnel_query_for_type(
-        0x1235,
-        "t.example.com",
-        &sid,
-        None,
-        1,
-        payload,
-        60,
-        240,
-        bootfi_model::DnsTunnelRecordType::Aaaa,
-    ) else {
+    let Ok(q_aaaa) = build_dns_tunnel_query_for_type(DnsTunnelQuerySpec {
+        tx_id: 0x1235,
+        zone: "t.example.com",
+        sid: &sid,
+        client_pub: None,
+        seq: 1,
+        sealed: payload,
+        max_label_bytes: 60,
+        max_qname_bytes: 240,
+        record_type: bootfi_model::DnsTunnelRecordType::Aaaa,
+    }) else {
         panic!("expected valid AAAA query");
     };
     assert_eq!(
@@ -327,17 +328,17 @@ fn iter3_dns_tunnel_query_sets_qtype_and_rejects_empty_labels() {
         &28u16.to_be_bytes()
     );
 
-    let bad_zone = build_dns_tunnel_query_for_type(
-        0x1236,
-        "t..example.com",
-        &sid,
-        None,
-        1,
-        payload,
-        60,
-        240,
-        bootfi_model::DnsTunnelRecordType::Txt,
-    );
+    let bad_zone = build_dns_tunnel_query_for_type(DnsTunnelQuerySpec {
+        tx_id: 0x1236,
+        zone: "t..example.com",
+        sid: &sid,
+        client_pub: None,
+        seq: 1,
+        sealed: payload,
+        max_label_bytes: 60,
+        max_qname_bytes: 240,
+        record_type: bootfi_model::DnsTunnelRecordType::Txt,
+    });
     assert!(matches!(bad_zone, Err(TransportError::InvalidConfig(_))));
 }
 

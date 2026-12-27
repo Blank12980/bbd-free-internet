@@ -62,17 +62,28 @@ pub(super) fn classify_flow_service(
     None
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) fn should_emit_service_health_event(
-    previous_consecutive: u32,
-    current: &ServiceRuntimeHealth,
-    midstream_stall: bool,
-    used_fallback: bool,
-    down_bytes: u64,
-    failure_present: bool,
-    last_emit_ms: Option<u64>,
-    now_ms: u64,
-) -> bool {
+pub(super) struct ServiceHealthEmitCheck<'a> {
+    pub(super) previous_consecutive: u32,
+    pub(super) current: &'a ServiceRuntimeHealth,
+    pub(super) midstream_stall: bool,
+    pub(super) used_fallback: bool,
+    pub(super) down_bytes: u64,
+    pub(super) failure_present: bool,
+    pub(super) last_emit_ms: Option<u64>,
+    pub(super) now_ms: u64,
+}
+
+pub(super) fn should_emit_service_health_event(c: ServiceHealthEmitCheck<'_>) -> bool {
+    let ServiceHealthEmitCheck {
+        previous_consecutive,
+        current,
+        midstream_stall,
+        used_fallback,
+        down_bytes,
+        failure_present,
+        last_emit_ms,
+        now_ms,
+    } = c;
     if previous_consecutive >= 2 && current.consecutive_failures == 0 {
         return true;
     }
@@ -85,17 +96,29 @@ pub(super) fn should_emit_service_health_event(
         || (used_fallback && !failure_present && down_bytes > 0)
 }
 
-#[allow(clippy::too_many_arguments)]
+pub(super) struct ServiceHealthUpdateInput {
+    pub(super) service_category: &'static str,
+    pub(super) strategy_name: Option<String>,
+    pub(super) failed_explicit_strategy: Option<String>,
+    pub(super) down_bytes: u64,
+    pub(super) midstream_stall: bool,
+    pub(super) used_fallback: bool,
+    pub(super) failure: Option<FailureClass>,
+}
+
 pub(super) fn apply_service_health_update(
     map: &mut BTreeMap<String, ServiceRuntimeHealth>,
-    service_category: &'static str,
-    strategy_name: Option<String>,
-    failed_explicit_strategy: Option<String>,
-    down_bytes: u64,
-    midstream_stall: bool,
-    used_fallback: bool,
-    failure: Option<FailureClass>,
+    upd: ServiceHealthUpdateInput,
 ) {
+    let ServiceHealthUpdateInput {
+        service_category,
+        strategy_name,
+        failed_explicit_strategy,
+        down_bytes,
+        midstream_stall,
+        used_fallback,
+        failure,
+    } = upd;
     if matches!(
         failure,
         Some(FailureClass::ClientCancelled | FailureClass::PolicyDenied)
@@ -131,29 +154,32 @@ pub(super) fn apply_service_health_update(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+pub(super) struct EmitServiceHealthInput {
+    pub(super) epoch: (NetworkGeneration, PolicyVersion),
+    pub(super) service_category: Option<&'static str>,
+    pub(super) strategy_name: Option<String>,
+    pub(super) failed_explicit_strategy: Option<String>,
+    pub(super) down_bytes: u64,
+    pub(super) midstream_stall: bool,
+    pub(super) used_fallback: bool,
+    pub(super) failure: Option<FailureClass>,
+}
+
 pub(super) async fn emit_service_health_update(
-    epoch: (NetworkGeneration, PolicyVersion),
     tel_tx: &mpsc::Sender<TelemetryMsg>,
-    service_category: Option<&'static str>,
-    strategy_name: Option<String>,
-    failed_explicit_strategy: Option<String>,
-    down_bytes: u64,
-    midstream_stall: bool,
-    used_fallback: bool,
-    failure: Option<FailureClass>,
+    req: EmitServiceHealthInput,
 ) {
-    if let Some(cat) = service_category {
+    if let Some(cat) = req.service_category {
         let _ = tel_tx
             .send(TelemetryMsg::ServiceHealthUpdate {
-                epoch,
+                epoch: req.epoch,
                 service_category: cat,
-                strategy_name,
-                failed_explicit_strategy,
-                down_bytes,
-                midstream_stall,
-                used_fallback,
-                failure,
+                strategy_name: req.strategy_name,
+                failed_explicit_strategy: req.failed_explicit_strategy,
+                down_bytes: req.down_bytes,
+                midstream_stall: req.midstream_stall,
+                used_fallback: req.used_fallback,
+                failure: req.failure,
             })
             .await;
     }
@@ -289,17 +315,27 @@ pub(super) fn parse_plugin_desync_mode(raw: &str) -> Option<TcpDesyncMode> {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[derive(Clone, Copy)]
+pub(super) struct ResolveHostOpts {
+    pub(super) allow_ipv6: bool,
+    pub(super) prefer_ipv4: bool,
+    pub(super) allow_os_fallback: bool,
+    pub(super) allow_private_literal: bool,
+}
+
 pub(super) async fn resolve_host_port(
     host: &str,
     port: u16,
-    allow_ipv6: bool,
-    prefer_ipv4: bool,
-    allow_os_fallback: bool,
-    allow_private_literal: bool,
+    opts: ResolveHostOpts,
     timeout: Duration,
     protector: &dyn SocketProtector,
 ) -> Option<SocketAddr> {
+    let ResolveHostOpts {
+        allow_ipv6,
+        prefer_ipv4,
+        allow_os_fallback,
+        allow_private_literal,
+    } = opts;
     if let Ok(ip) = host.parse::<IpAddr>() {
         if ip.is_ipv6() && !allow_ipv6 {
             return None;
@@ -338,17 +374,29 @@ pub(super) async fn resolve_host_port(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+pub(super) struct BootstrapResolveReq<'a> {
+    pub(super) host: &'a str,
+    pub(super) port: u16,
+    pub(super) bootstrap_ips: &'a [String],
+    pub(super) allow_ipv6: bool,
+    pub(super) prefer_ipv4: bool,
+    pub(super) timeout: Duration,
+    pub(super) allow_system_bootstrap: bool,
+}
+
 pub(super) async fn resolve_bootstrap_candidates(
-    host: &str,
-    port: u16,
-    bootstrap_ips: &[String],
-    allow_ipv6: bool,
-    prefer_ipv4: bool,
-    timeout: Duration,
-    allow_system_bootstrap: bool,
+    req: BootstrapResolveReq<'_>,
     protector: &dyn SocketProtector,
 ) -> Vec<SocketAddr> {
+    let BootstrapResolveReq {
+        host,
+        port,
+        bootstrap_ips,
+        allow_ipv6,
+        prefer_ipv4,
+        timeout,
+        allow_system_bootstrap,
+    } = req;
     let mut v4 = Vec::new();
     let mut v6 = Vec::new();
     for raw in bootstrap_ips {
@@ -380,10 +428,12 @@ pub(super) async fn resolve_bootstrap_candidates(
             if let Some(sa) = resolve_host_port(
                 host,
                 port,
-                allow_ipv6,
-                prefer_ipv4,
-                allow_system_bootstrap,
-                false,
+                ResolveHostOpts {
+                    allow_ipv6,
+                    prefer_ipv4,
+                    allow_os_fallback: allow_system_bootstrap,
+                    allow_private_literal: false,
+                },
                 timeout,
                 protector,
             )

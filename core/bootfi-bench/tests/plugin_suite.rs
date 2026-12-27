@@ -66,18 +66,20 @@ async fn native_example_plugins_integrate_with_engine_dns_policy_and_dpi_lab() {
     profile.plugins.push(att.clone());
     let (dec, _) = evaluate_plugin_policy_hooks(
         &reg,
-        &profile,
-        &AppOwner::Unknown,
-        Some("ads.blocked.test"),
-        IpAddr::V4(Ipv4Addr::new(203, 0, 113, 9)),
-        443,
-        TransportProto::Tcp,
-        &NetworkState::default(),
-        PolicyDecision::AllowCandidates {
-            candidates: vec!["direct".to_string()],
-            quality: bootfi_model::QualityProfile::Default,
-            primary_reason: DecisionReason::DirectAllowed,
-            private_dns_conflict: false,
+        bootfi_engine::PluginPolicyHookInput {
+            profile: &profile,
+            owner: &AppOwner::Unknown,
+            domain: Some("ads.blocked.test"),
+            dst_ip: IpAddr::V4(Ipv4Addr::new(203, 0, 113, 9)),
+            dst_port: 443,
+            proto: TransportProto::Tcp,
+            network: &NetworkState::default(),
+            decision: PolicyDecision::AllowCandidates {
+                candidates: vec!["direct".to_string()],
+                quality: bootfi_model::QualityProfile::Default,
+                primary_reason: DecisionReason::DirectAllowed,
+                private_dns_conflict: false,
+            },
         },
     )
     .await;
@@ -95,14 +97,16 @@ async fn native_example_plugins_integrate_with_engine_dns_policy_and_dpi_lab() {
     };
     let pre = run_plugin_dns_resolve(
         &reg,
-        std::slice::from_ref(&att),
-        &q,
-        "sub.blocked.test",
-        1,
-        None,
-        None,
-        true,
-        false,
+        bootfi_engine::PluginDnsResolveInput {
+            attachments: std::slice::from_ref(&att),
+            query: &q,
+            qname: "sub.blocked.test",
+            qtype: 1,
+            app_package: None,
+            network_transport: None,
+            block_rebinding: true,
+            is_strict_dns: false,
+        },
     )
     .await;
     match pre {
@@ -151,15 +155,17 @@ async fn native_example_plugins_integrate_with_engine_dns_policy_and_dpi_lab() {
     // 4. StrategyProvider & SubscriptionParser plugin hooks.
     let strategy_opt = request_plugin_strategy_ir(
         &reg,
-        std::slice::from_ref(&att),
-        Some("video.example"),
-        SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 10), 443)),
-        TransportProto::Tcp,
-        bootfi_model::IrProtocolContext::Tls,
-        0,
-        None,
-        None,
-        None,
+        bootfi_engine::PluginStrategyInput {
+            attachments: std::slice::from_ref(&att),
+            host: Some("video.example"),
+            dst_sa: SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 10), 443)),
+            proto: TransportProto::Tcp,
+            ir_proto: bootfi_model::IrProtocolContext::Tls,
+            attempt_index: 0,
+            app_package: None,
+            network_transport: None,
+            last_failure: None,
+        },
     )
     .await;
     assert!(

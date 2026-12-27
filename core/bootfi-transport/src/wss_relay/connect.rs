@@ -180,20 +180,35 @@ pub(crate) async fn resolve_relay_candidates(
     Ok((addrs, saw_cf_origin, blocked_cf_ip))
 }
 
+/// Input bundle for `dial_relay_stream`.
+pub(crate) struct DialRelayStreamReq<'a> {
+    pub(crate) addr: SocketAddr,
+    pub(crate) use_tls: bool,
+    pub(crate) sni: &'a str,
+    pub(crate) tls_profile: &'a TlsClientProfile,
+    pub(crate) compat: &'a LocalCompatProfile,
+    pub(crate) desync_mode: TcpDesyncMode,
+    pub(crate) outer_desync_override: Option<DesyncStrategy>,
+    pub(crate) allow_outer_desync_cascade: bool,
+    pub(crate) timeout: Duration,
+}
+
 /// Dials a relay TCP or TLS stream with optional Layer 2 outer DPI desync override or cascade.
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn dial_relay_stream(
-    addr: SocketAddr,
-    use_tls: bool,
-    sni: &str,
-    tls_profile: &TlsClientProfile,
-    compat: &LocalCompatProfile,
-    desync_mode: TcpDesyncMode,
-    outer_desync_override: Option<DesyncStrategy>,
-    allow_outer_desync_cascade: bool,
-    timeout: Duration,
+    req: DialRelayStreamReq<'_>,
     protector: &dyn SocketProtector,
 ) -> Result<(BoxedAsyncStream, Option<DesyncStrategy>), TransportError> {
+    let DialRelayStreamReq {
+        addr,
+        use_tls,
+        sni,
+        tls_profile,
+        compat,
+        desync_mode,
+        outer_desync_override,
+        allow_outer_desync_cascade,
+        timeout,
+    } = req;
     if !use_tls {
         let tcp = connect_tcp_protected(addr, timeout, protector, true).await?;
         return Ok((Box::new(tcp), None));
@@ -237,39 +252,30 @@ pub(crate) async fn dial_relay_stream(
     }
 }
 
+/// Input bundle for `connect_wss_tcp_relay_with_options`.
+pub struct WssRelayConnectReq<'a> {
+    pub cfg: &'a WssRelayConfig,
+    pub target_host: &'a str,
+    pub target_port: u16,
+    pub auth_token: Option<&'a str>,
+    pub tls_profile: &'a TlsClientProfile,
+    pub compat: &'a LocalCompatProfile,
+    pub edge_override: Option<SocketAddr>,
+    pub outer_desync_override: Option<DesyncStrategy>,
+    pub allow_cf_edge_discovery: bool,
+    pub allow_outer_desync_cascade: bool,
+    pub timeout: Duration,
+}
+
 /// Connects to a serverless WSS-to-TCP relay with optional Layer 1 clean-edge IP/port override,
 /// Layer 2 outer DPI desync override or bounded fallback cascade, and backup URL failover.
-#[allow(clippy::too_many_arguments)]
 pub async fn connect_wss_tcp_relay_with_options(
-    cfg: &WssRelayConfig,
-    target_host: &str,
-    target_port: u16,
-    auth_token: Option<&str>,
-    tls_profile: &TlsClientProfile,
-    compat: &LocalCompatProfile,
-    edge_override: Option<SocketAddr>,
-    outer_desync_override: Option<DesyncStrategy>,
-    allow_cf_edge_discovery: bool,
-    allow_outer_desync_cascade: bool,
-    timeout: Duration,
+    req: WssRelayConnectReq<'_>,
     protector: &dyn SocketProtector,
 ) -> Result<(WssTcpTunnelStream<BoxedAsyncStream>, RelayConnectMeta), TransportError> {
+    let cfg = req.cfg;
     if cfg.backup_urls.is_empty() {
-        return connect_wss_tcp_relay_single(
-            cfg,
-            target_host,
-            target_port,
-            auth_token,
-            tls_profile,
-            compat,
-            edge_override,
-            outer_desync_override,
-            allow_cf_edge_discovery,
-            allow_outer_desync_cascade,
-            timeout,
-            protector,
-        )
-        .await;
+        return connect_wss_tcp_relay_single(req, protector).await;
     }
     let rotator = crate::xhttp::RelayUrlRotator::new(&cfg.url, &cfg.backup_urls);
     let total = 1 + cfg.backup_urls.len().min(7);
@@ -290,17 +296,11 @@ pub async fn connect_wss_tcp_relay_with_options(
         let mut attempt_cfg = cfg.clone();
         attempt_cfg.url = url;
         match connect_wss_tcp_relay_single(
-            &attempt_cfg,
-            target_host,
-            target_port,
-            auth_token,
-            tls_profile,
-            compat,
-            if idx == 0 { edge_override } else { None },
-            outer_desync_override,
-            allow_cf_edge_discovery,
-            allow_outer_desync_cascade,
-            timeout,
+            WssRelayConnectReq {
+                cfg: &attempt_cfg,
+                edge_override: if idx == 0 { req.edge_override } else { None },
+                ..req
+            },
             protector,
         )
         .await
@@ -313,21 +313,23 @@ pub async fn connect_wss_tcp_relay_with_options(
     Err(last_err)
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn connect_wss_tcp_relay_single(
-    cfg: &WssRelayConfig,
-    target_host: &str,
-    target_port: u16,
-    auth_token: Option<&str>,
-    tls_profile: &TlsClientProfile,
-    compat: &LocalCompatProfile,
-    edge_override: Option<SocketAddr>,
-    outer_desync_override: Option<DesyncStrategy>,
-    allow_cf_edge_discovery: bool,
-    allow_outer_desync_cascade: bool,
-    timeout: Duration,
+    req: WssRelayConnectReq<'_>,
     protector: &dyn SocketProtector,
 ) -> Result<(WssTcpTunnelStream<BoxedAsyncStream>, RelayConnectMeta), TransportError> {
+    let WssRelayConnectReq {
+        cfg,
+        target_host,
+        target_port,
+        auth_token,
+        tls_profile,
+        compat,
+        edge_override,
+        outer_desync_override,
+        allow_cf_edge_discovery,
+        allow_outer_desync_cascade,
+        timeout,
+    } = req;
     let parsed = parse_wss_relay_url(&cfg.url)?;
     let mut addrs: Vec<(SocketAddr, bool, bool)> = Vec::with_capacity(6);
     if let Some(ov) = edge_override {
@@ -548,29 +550,18 @@ pub(super) async fn connect_wss_tcp_relay_single(
 
 /// Connects to a serverless WSS-to-TCP relay (Google Cloud Run / Cloudflare Worker),
 /// automatically trying DPI desync if the relay domain's TLS handshake is interfered with.
-#[allow(clippy::too_many_arguments)]
 pub async fn connect_wss_tcp_relay(
-    cfg: &WssRelayConfig,
-    target_host: &str,
-    target_port: u16,
-    auth_token: Option<&str>,
-    tls_profile: &TlsClientProfile,
-    compat: &LocalCompatProfile,
-    timeout: Duration,
+    req: WssRelayConnectReq<'_>,
     protector: &dyn SocketProtector,
 ) -> Result<WssTcpTunnelStream<BoxedAsyncStream>, TransportError> {
     connect_wss_tcp_relay_with_options(
-        cfg,
-        target_host,
-        target_port,
-        auth_token,
-        tls_profile,
-        compat,
-        None,
-        None,
-        true,
-        false,
-        timeout,
+        WssRelayConnectReq {
+            edge_override: None,
+            outer_desync_override: None,
+            allow_cf_edge_discovery: true,
+            allow_outer_desync_cascade: false,
+            ..req
+        },
         protector,
     )
     .await
@@ -586,14 +577,21 @@ pub async fn probe_wss_relay(
     protector: &dyn SocketProtector,
 ) -> Result<u32, TransportError> {
     let started = Instant::now();
+    let compat = LocalCompatProfile::default();
     let stream = connect_wss_tcp_relay(
-        cfg,
-        "example.com",
-        443,
-        auth_token,
-        tls_profile,
-        &LocalCompatProfile::default(),
-        timeout,
+        WssRelayConnectReq {
+            cfg,
+            target_host: "example.com",
+            target_port: 443,
+            auth_token,
+            tls_profile,
+            compat: &compat,
+            edge_override: None,
+            outer_desync_override: None,
+            allow_cf_edge_discovery: true,
+            allow_outer_desync_cascade: false,
+            timeout,
+        },
         protector,
     )
     .await?;

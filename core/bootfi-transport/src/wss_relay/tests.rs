@@ -129,26 +129,38 @@ async fn ws_tunnel_stream_masks_client_frames_enforces_auth_and_echoes_binary(
     let protector = NoopProtector;
 
     let err = connect_wss_tcp_relay(
-        &cfg,
-        "api.openai.com",
-        443,
-        None,
-        &TlsClientProfile::default(),
-        &LocalCompatProfile::default(),
-        Duration::from_secs(2),
+        WssRelayConnectReq {
+            cfg: &cfg,
+            target_host: "api.openai.com",
+            target_port: 443,
+            auth_token: None,
+            tls_profile: &TlsClientProfile::default(),
+            compat: &LocalCompatProfile::default(),
+            edge_override: None,
+            outer_desync_override: None,
+            allow_cf_edge_discovery: true,
+            allow_outer_desync_cascade: false,
+            timeout: Duration::from_secs(2),
+        },
         &protector,
     )
     .await;
     assert!(matches!(err, Err(TransportError::Auth(_))));
 
     let mut ws = connect_wss_tcp_relay(
-        &cfg,
-        "api.openai.com",
-        443,
-        Some("secret-123"),
-        &TlsClientProfile::default(),
-        &LocalCompatProfile::default(),
-        Duration::from_secs(2),
+        WssRelayConnectReq {
+            cfg: &cfg,
+            target_host: "api.openai.com",
+            target_port: 443,
+            auth_token: Some("secret-123"),
+            tls_profile: &TlsClientProfile::default(),
+            compat: &LocalCompatProfile::default(),
+            edge_override: None,
+            outer_desync_override: None,
+            allow_cf_edge_discovery: true,
+            allow_outer_desync_cascade: false,
+            timeout: Duration::from_secs(2),
+        },
         &protector,
     )
     .await?;
@@ -188,13 +200,19 @@ async fn ws_tunnel_rejects_101_without_valid_sec_websocket_accept(
         allow_ipv6: false,
     };
     let err = connect_wss_tcp_relay(
-        &cfg,
-        "api.openai.com",
-        443,
-        None,
-        &TlsClientProfile::default(),
-        &LocalCompatProfile::default(),
-        Duration::from_secs(2),
+        WssRelayConnectReq {
+            cfg: &cfg,
+            target_host: "api.openai.com",
+            target_port: 443,
+            auth_token: None,
+            tls_profile: &TlsClientProfile::default(),
+            compat: &LocalCompatProfile::default(),
+            edge_override: None,
+            outer_desync_override: None,
+            allow_cf_edge_discovery: true,
+            allow_outer_desync_cascade: false,
+            timeout: Duration::from_secs(2),
+        },
         &NoopProtector,
     )
     .await;

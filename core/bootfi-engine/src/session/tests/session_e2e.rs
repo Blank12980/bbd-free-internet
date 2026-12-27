@@ -260,22 +260,25 @@ async fn doh_backup_endpoints_race_in_parallel_when_primary_stalls(
     };
     let node = NodeConfig::direct_default();
     let started = Instant::now();
-    let _ = resolve_dns_over_node_checked(
-        &node,
-        &dns_cfg,
-        &query,
-        SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 53)), 53),
-        &SecretBundle::default(),
-        Duration::from_millis(500),
-        &[],
-        1,
-        1,
-        &DohWinnerCache::default(),
-        &Arc::new(Mutex::new(HashMap::new())),
-        &AtomicU64::new(1),
-        1,
-        Arc::new(NoopProtector),
-    )
+    let empty_plugins = Arc::new(bootfi_plugin_host::PluginRegistry::new());
+    let _ = resolve_dns_over_node_checked(NodeDnsResolveArgs {
+        node: &node,
+        dns_cfg: &dns_cfg,
+        query: &query,
+        fallback_dns: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 53)), 53),
+        secrets: &SecretBundle::default(),
+        timeout: Duration::from_millis(500),
+        extra_roots: &[],
+        net_gen: 1,
+        policy_ver: 1,
+        doh_cache: &DohWinnerCache::default(),
+        pool_caches: &Arc::new(Mutex::new(HashMap::new())),
+        plugin_registry: &empty_plugins,
+        live_epoch: &AtomicU64::new(1),
+        expected_epoch: 1,
+        allow_ipv6: true,
+        protector: Arc::new(NoopProtector),
+    })
     .await;
     let elapsed = started.elapsed();
     let t1 = b1_hit

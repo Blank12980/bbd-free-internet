@@ -16,7 +16,7 @@ use bootfi_model::{
 use std::net::{IpAddr, SocketAddr};
 use std::time::{Duration, Instant};
 
-use super::external_dial::probe_relay_node_layered;
+use super::external_dial::{probe_relay_node_layered, ExternalNodeProbeReq};
 use super::http_l7::{probe_tls_http_l7, L7ProbeOutcome, L7ProbeSpec};
 use super::smart_dns::resolve_node_ip;
 
@@ -116,22 +116,24 @@ pub(super) fn classify_outer_transport_err(err: TransportError) -> ExternalProbe
 /// - Applies optional Layer 1 clean-edge IP/port override (and CF clean-edge discovery)
 /// - Applies optional Layer 2 outer DPI desync (or bounded cascade on `HttpsProxy` / `WssRelay` / `HttpProxy`)
 /// - Verifies inner TLS + L7 target response (including geo/WAF markers and 20 KB body check)
-#[allow(clippy::too_many_arguments)]
 pub async fn probe_target_via_external_node_layered(
-    node: &NodeConfig,
-    secrets: &SecretBundle,
-    bootstrap_doh: &[(SocketAddr, &str, &str)],
-    compat: &LocalCompatProfile,
-    target_host: &str,
-    target_port: u16,
-    l7_spec: &L7ProbeSpec,
-    outer_desync_hint: Option<DesyncStrategy>,
-    edge_override: Option<SocketAddr>,
-    allow_outer_desync_cascade: bool,
-    allow_cf_edge_discovery: bool,
-    timeout: Duration,
+    req: ExternalNodeProbeReq<'_>,
     protector: SharedProtector,
 ) -> Result<ExternalProbeSuccess, ExternalProbeError> {
+    let ExternalNodeProbeReq {
+        node,
+        secrets,
+        bootstrap_doh,
+        compat,
+        target_host,
+        target_port,
+        l7_spec,
+        outer_desync_hint,
+        edge_override,
+        allow_outer_desync_cascade,
+        allow_cf_edge_discovery,
+        timeout,
+    } = req;
     if !node.enabled {
         return Err(ExternalProbeError::OuterUnreachable(
             "node_disabled".to_string(),
@@ -331,14 +333,16 @@ pub async fn probe_target_via_external_node_layered(
 
                 if let Some(strat) = outer_desync_hint {
                     match https_connect_with_desync(
-                        addr,
-                        sni,
-                        &proxy_target,
-                        auth,
-                        &outer_tls,
-                        compat,
-                        strat,
-                        step_timeout,
+                        crate::proxy::HttpsDesyncConnectReq {
+                            proxy_addr: addr,
+                            sni_host: sni,
+                            target: &proxy_target,
+                            auth,
+                            tls_profile: &outer_tls,
+                            compat,
+                            strategy: strat,
+                            timeout: step_timeout,
+                        },
                         protector.as_ref(),
                     )
                     .await
@@ -381,14 +385,16 @@ pub async fn probe_target_via_external_node_layered(
                                         break;
                                     }
                                     match https_connect_with_desync(
-                                        addr,
-                                        sni,
-                                        &proxy_target,
-                                        auth,
-                                        &outer_tls,
-                                        compat,
-                                        strat,
-                                        timeout.min(crem),
+                                        crate::proxy::HttpsDesyncConnectReq {
+                                            proxy_addr: addr,
+                                            sni_host: sni,
+                                            target: &proxy_target,
+                                            auth,
+                                            tls_profile: &outer_tls,
+                                            compat,
+                                            strategy: strat,
+                                            timeout: timeout.min(crem),
+                                        },
                                         protector.as_ref(),
                                     )
                                     .await
@@ -457,18 +463,20 @@ pub async fn probe_target_via_external_node_layered(
         }
         _ => {
             probe_relay_node_layered(
-                node,
-                secrets,
-                bootstrap_doh,
-                compat,
-                target_host,
-                target_port,
-                l7_spec,
-                outer_desync_hint,
-                edge_override,
-                allow_outer_desync_cascade,
-                allow_cf_edge_discovery,
-                timeout,
+                ExternalNodeProbeReq {
+                    node,
+                    secrets,
+                    bootstrap_doh,
+                    compat,
+                    target_host,
+                    target_port,
+                    l7_spec,
+                    outer_desync_hint,
+                    edge_override,
+                    allow_outer_desync_cascade,
+                    allow_cf_edge_discovery,
+                    timeout,
+                },
                 protector,
             )
             .await
@@ -476,31 +484,38 @@ pub async fn probe_target_via_external_node_layered(
     }
 }
 
+/// Basic target probe parameters for `probe_target_via_external_node`.
+pub struct ExternalNodeSimpleProbeReq<'a> {
+    pub node: &'a NodeConfig,
+    pub secrets: &'a SecretBundle,
+    pub bootstrap_doh: &'a [(SocketAddr, &'a str, &'a str)],
+    pub target_host: &'a str,
+    pub target_port: u16,
+    pub l7_spec: &'a L7ProbeSpec,
+    pub timeout: Duration,
+}
+
 /// Tests reachability & L7 unblocking of `(target_host, target_port)` through a user-configured external proxy or WSS relay node.
-#[allow(clippy::too_many_arguments)]
 pub async fn probe_target_via_external_node(
-    node: &NodeConfig,
-    secrets: &SecretBundle,
-    bootstrap_doh: &[(SocketAddr, &str, &str)],
-    target_host: &str,
-    target_port: u16,
-    l7_spec: &L7ProbeSpec,
-    timeout: Duration,
+    req: ExternalNodeSimpleProbeReq<'_>,
     protector: SharedProtector,
 ) -> Result<(u32, bool), String> {
+    let compat = LocalCompatProfile::default();
     probe_target_via_external_node_layered(
-        node,
-        secrets,
-        bootstrap_doh,
-        &LocalCompatProfile::default(),
-        target_host,
-        target_port,
-        l7_spec,
-        None,
-        None,
-        false,
-        true,
-        timeout,
+        ExternalNodeProbeReq {
+            node: req.node,
+            secrets: req.secrets,
+            bootstrap_doh: req.bootstrap_doh,
+            compat: &compat,
+            target_host: req.target_host,
+            target_port: req.target_port,
+            l7_spec: req.l7_spec,
+            outer_desync_hint: None,
+            edge_override: None,
+            allow_outer_desync_cascade: false,
+            allow_cf_edge_discovery: true,
+            timeout: req.timeout,
+        },
         protector,
     )
     .await

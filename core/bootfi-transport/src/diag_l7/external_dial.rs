@@ -18,26 +18,44 @@ use super::external_node::{
 };
 use super::http_l7::{probe_tls_http_l7, L7ProbeSpec};
 
+/// Input bundle for layered external-node probes (`probe_target_via_external_node_layered` / `probe_relay_node_layered`).
+pub struct ExternalNodeProbeReq<'a> {
+    pub node: &'a NodeConfig,
+    pub secrets: &'a SecretBundle,
+    pub bootstrap_doh: &'a [(SocketAddr, &'a str, &'a str)],
+    pub compat: &'a LocalCompatProfile,
+    pub target_host: &'a str,
+    pub target_port: u16,
+    pub l7_spec: &'a L7ProbeSpec,
+    pub outer_desync_hint: Option<DesyncStrategy>,
+    pub edge_override: Option<SocketAddr>,
+    pub allow_outer_desync_cascade: bool,
+    pub allow_cf_edge_discovery: bool,
+    pub timeout: Duration,
+}
+
 /// Layered probe through a user-configured external proxy or WSS relay node:
 /// - Applies optional Layer 1 clean-edge IP/port override (and CF clean-edge discovery)
 /// - Applies optional Layer 2 outer DPI desync (or bounded cascade on `HttpsProxy` / `WssRelay` / `HttpProxy`)
 /// - Verifies inner TLS + L7 target response (including geo/WAF markers and 20 KB body check)
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn probe_relay_node_layered(
-    node: &NodeConfig,
-    secrets: &SecretBundle,
-    _bootstrap_doh: &[(SocketAddr, &str, &str)],
-    compat: &LocalCompatProfile,
-    target_host: &str,
-    target_port: u16,
-    l7_spec: &L7ProbeSpec,
-    outer_desync_hint: Option<DesyncStrategy>,
-    edge_override: Option<SocketAddr>,
-    allow_outer_desync_cascade: bool,
-    allow_cf_edge_discovery: bool,
-    timeout: Duration,
+    req: ExternalNodeProbeReq<'_>,
     protector: SharedProtector,
 ) -> Result<ExternalProbeSuccess, ExternalProbeError> {
+    let ExternalNodeProbeReq {
+        node,
+        secrets,
+        bootstrap_doh: _bootstrap_doh,
+        compat,
+        target_host,
+        target_port,
+        l7_spec,
+        outer_desync_hint,
+        edge_override,
+        allow_outer_desync_cascade,
+        allow_cf_edge_discovery,
+        timeout,
+    } = req;
     if !node.enabled {
         return Err(ExternalProbeError::OuterUnreachable(
             "node_disabled".to_string(),
@@ -58,17 +76,19 @@ pub(super) async fn probe_relay_node_layered(
                 .and_then(|r| secrets.get(r))
                 .map(|v| v.expose().to_string());
             let (stream, meta) = connect_wss_tcp_relay_with_options(
-                wr,
-                target_host,
-                target_port,
-                tok.as_deref(),
-                &tls,
-                compat,
-                edge_override,
-                outer_desync_hint,
-                allow_cf_edge_discovery,
-                allow_outer_desync_cascade,
-                timeout,
+                crate::wss_relay::WssRelayConnectReq {
+                    cfg: wr,
+                    target_host,
+                    target_port,
+                    auth_token: tok.as_deref(),
+                    tls_profile: &tls,
+                    compat,
+                    edge_override,
+                    outer_desync_override: outer_desync_hint,
+                    allow_cf_edge_discovery,
+                    allow_outer_desync_cascade,
+                    timeout,
+                },
                 protector.as_ref(),
             )
             .await
@@ -99,17 +119,19 @@ pub(super) async fn probe_relay_node_layered(
                 .and_then(|r| secrets.get(r))
                 .map(|v| v.expose().to_string());
             let (stream, meta) = connect_xhttp_relay_with_options(
-                xr,
-                target_host,
-                target_port,
-                tok.as_deref(),
-                &tls,
-                compat,
-                edge_override,
-                outer_desync_hint,
-                allow_cf_edge_discovery,
-                allow_outer_desync_cascade,
-                timeout,
+                crate::xhttp::XhttpRelayConnectReq {
+                    cfg: xr,
+                    target_host,
+                    target_port,
+                    auth_token: tok.as_deref(),
+                    tls_profile: &tls,
+                    compat,
+                    edge_override,
+                    outer_desync_override: outer_desync_hint,
+                    allow_cf_edge_discovery,
+                    allow_outer_desync_cascade,
+                    timeout,
+                },
                 Arc::clone(&protector),
             )
             .await
@@ -145,18 +167,20 @@ pub(super) async fn probe_relay_node_layered(
                 .and_then(|r| secrets.get(r))
                 .map(|v| v.expose().to_string());
             let (stream, meta) = connect_xdrive_relay_with_secrets(
-                xd,
-                target_host,
-                target_port,
-                tok.as_deref(),
-                s3_secret.as_deref(),
-                &tls,
-                compat,
-                edge_override,
-                outer_desync_hint,
-                allow_cf_edge_discovery,
-                allow_outer_desync_cascade,
-                timeout,
+                crate::xdrive::XdriveRelayConnectReq {
+                    cfg: xd,
+                    target_host,
+                    target_port,
+                    auth_token: tok.as_deref(),
+                    s3_secret_key: s3_secret.as_deref(),
+                    tls_profile: &tls,
+                    compat,
+                    edge_override,
+                    outer_desync_override: outer_desync_hint,
+                    allow_cf_edge_discovery,
+                    allow_outer_desync_cascade,
+                    timeout,
+                },
                 Arc::clone(&protector),
             )
             .await
@@ -187,17 +211,19 @@ pub(super) async fn probe_relay_node_layered(
                 .and_then(|r| secrets.get(r))
                 .map(|v| v.expose().to_string());
             let (stream, meta) = connect_wasm_transport_with_arc(
-                wt,
-                target_host,
-                target_port,
-                tok.as_deref(),
-                &tls,
-                compat,
-                edge_override,
-                outer_desync_hint,
-                allow_cf_edge_discovery,
-                allow_outer_desync_cascade,
-                timeout,
+                crate::wasm_transport::WasmTransportConnectReq {
+                    cfg: wt,
+                    target_host,
+                    target_port,
+                    auth_token: tok.as_deref(),
+                    tls_profile: &tls,
+                    compat,
+                    edge_override,
+                    outer_desync_override: outer_desync_hint,
+                    allow_cf_edge_discovery,
+                    allow_outer_desync_cascade,
+                    timeout,
+                },
                 Arc::clone(&protector),
             )
             .await
@@ -235,16 +261,18 @@ pub(super) async fn probe_relay_node_layered(
             let pool_cache = ProxyIpPoolCache::default();
             let (stream, meta) = connect_proxy_pool_cached_with_secrets(
                 &pool_cache,
-                pp,
-                target_host,
-                target_port,
-                tok.as_deref(),
-                vless_uuid.as_deref(),
-                &tls,
-                compat,
-                edge_override,
-                outer_desync_hint,
-                timeout,
+                crate::proxy_pool::ProxyPoolConnectReq {
+                    cfg: pp,
+                    target_host,
+                    target_port,
+                    source_auth_token: tok.as_deref(),
+                    vless_uuid: vless_uuid.as_deref(),
+                    tls_profile: &tls,
+                    compat,
+                    edge_override,
+                    outer_desync_override: outer_desync_hint,
+                    timeout,
+                },
                 Arc::clone(&protector),
             )
             .await
@@ -355,13 +383,15 @@ pub(super) async fn probe_relay_node_layered(
                 .and_then(|r| secrets.get(r))
                 .map(|s| s.expose());
             let stream = crate::webrtc_sfu::connect_webrtc_sfu(
-                sfu,
-                tok,
-                target_host,
-                target_port,
-                &tls,
-                compat,
-                timeout,
+                crate::webrtc_sfu::WebRtcSfuConnectReq {
+                    cfg: sfu,
+                    token: tok,
+                    target_host,
+                    target_port,
+                    tls_profile: &tls,
+                    compat,
+                    timeout,
+                },
                 protector.as_ref(),
             )
             .await
@@ -466,14 +496,16 @@ pub(super) async fn probe_relay_node_layered(
                 port: target_port,
             };
             let (stream, meta) = crate::vless::connect_vless_stream(
-                v,
-                uuid_str,
-                crate::vless::VlessCmd::Tcp,
-                &target,
-                edge_override,
-                compat,
-                &tls,
-                timeout,
+                crate::vless::VlessStreamConnectReq {
+                    cfg: v,
+                    uuid_str,
+                    cmd: crate::vless::VlessCmd::Tcp,
+                    target: &target,
+                    edge_override,
+                    compat,
+                    tls_profile: &tls,
+                    timeout,
+                },
                 Arc::clone(&protector),
             )
             .await

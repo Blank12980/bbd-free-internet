@@ -67,15 +67,17 @@ impl XhttpDialContext {
             let (addr, is_edge_override, is_cf_discovered) = addrs[idx];
             idx += 1;
             match dial_relay_stream(
-                addr,
-                self.parsed.use_tls,
-                &self.sni,
-                &self.tls_profile,
-                &self.compat,
-                self.desync_mode,
-                self.outer_desync_override,
-                self.allow_outer_desync_cascade,
-                self.timeout,
+                crate::wss_relay::DialRelayStreamReq {
+                    addr,
+                    use_tls: self.parsed.use_tls,
+                    sni: &self.sni,
+                    tls_profile: &self.tls_profile,
+                    compat: &self.compat,
+                    desync_mode: self.desync_mode,
+                    outer_desync_override: self.outer_desync_override,
+                    allow_outer_desync_cascade: self.allow_outer_desync_cascade,
+                    timeout: self.timeout,
+                },
                 self.protector.as_ref(),
             )
             .await
@@ -408,21 +410,33 @@ pub(super) fn transport_to_io(err: TransportError) -> io::Error {
     io::Error::new(kind, err.to_string())
 }
 
-#[allow(clippy::too_many_arguments)]
+pub(super) struct XhttpPostReq<'a> {
+    pub(super) target_host: &'a str,
+    pub(super) target_port: u16,
+    pub(super) sid: &'a str,
+    pub(super) seq: u64,
+    pub(super) auth_hdr: &'a str,
+    pub(super) body: &'a [u8],
+    pub(super) close: bool,
+}
+
 pub(super) async fn send_xhttp_post(
     dial: &XhttpDialContext,
     pool: &mut [PooledConn],
     pool_idx: &mut usize,
     xmux_max_requests: u32,
-    target_host: &str,
-    target_port: u16,
-    sid: &str,
-    seq: u64,
-    auth_hdr: &str,
-    body: &[u8],
-    close: bool,
+    req: XhttpPostReq<'_>,
     migrated_url: &Arc<Mutex<Option<String>>>,
 ) -> Result<(), TransportError> {
+    let XhttpPostReq {
+        target_host,
+        target_port,
+        sid,
+        seq,
+        auth_hdr,
+        body,
+        close,
+    } = req;
     let enc_dst = encode_query_component(target_host);
     let close_qs = if close { "&close=1" } else { "" };
     let conn_hdr = if close { "close" } else { "keep-alive" };

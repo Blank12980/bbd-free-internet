@@ -243,17 +243,29 @@ pub(super) async fn probe_telegram_alt_ports(
     best
 }
 
-#[allow(clippy::too_many_arguments)]
+pub(super) struct TgWsRelayProbeReq<'a> {
+    pub(super) spec: &'a DynTargetSpec,
+    pub(super) relay_raw: &'a str,
+    pub(super) doh_list: &'a [WorkingDoh],
+    pub(super) compat: &'a LocalCompatProfile,
+    pub(super) dns_timeout: Duration,
+    pub(super) tcp_timeout: Duration,
+    pub(super) tls_timeout: Duration,
+}
+
 pub(super) async fn probe_telegram_ws_relay_direct(
-    spec: &DynTargetSpec,
-    relay_raw: &str,
-    doh_list: &[WorkingDoh],
-    compat: &LocalCompatProfile,
-    dns_timeout: Duration,
-    tcp_timeout: Duration,
-    tls_timeout: Duration,
+    req: TgWsRelayProbeReq<'_>,
     protector: SharedProtector,
 ) -> Option<DirectStageOutcome> {
+    let TgWsRelayProbeReq {
+        spec,
+        relay_raw,
+        doh_list,
+        compat,
+        dns_timeout,
+        tcp_timeout,
+        tls_timeout,
+    } = req;
     let relay = parse_telegram_ws_relay_url(relay_raw)?;
     let mut relay_ips: Vec<IpAddr> = Vec::with_capacity(8);
     let mut dns_ms = None;

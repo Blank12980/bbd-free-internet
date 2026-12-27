@@ -129,15 +129,16 @@ async fn whatsapp_vip_cache_resolve_and_connect_uses_cached_ip(
     let accept_task = tokio::spawn(async move { listener.accept().await });
     let protector: SharedProtector = Arc::new(NoopProtector);
     let (stream, connected_ip) = cache
-        .resolve_and_connect(
-            7,
-            blocked_vip,
-            local_port,
-            Duration::from_millis(1000),
+        .resolve_and_connect(crate::google_gfe::FallbackConnectReq {
+            net_gen: 7,
+            blocked_ip: blocked_vip,
+            port: local_port,
+            allow_ipv6: true,
+            timeout: Duration::from_millis(1000),
             protector,
-            None,
-            None,
-        )
+            tcp_mss: None,
+            tcp_window_clamp: None,
+        })
         .await?;
     assert_eq!(connected_ip, IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)));
     drop(stream);

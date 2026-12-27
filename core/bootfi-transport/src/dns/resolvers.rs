@@ -325,18 +325,31 @@ pub async fn resolve_dns_doh(
     resolve_dns_doh_over_stream(tcp, host_header, path, query, tls_profile, timeout).await
 }
 
+/// Input parameters for `resolve_dns_doh_desync`.
+pub struct DohDesyncQuery<'a> {
+    pub server: SocketAddr,
+    pub host_header: &'a str,
+    pub path: &'a str,
+    pub query: &'a [u8],
+    pub tls_profile: &'a TlsClientProfile,
+    pub compat: &'a LocalCompatProfile,
+    pub timeout: Duration,
+}
+
 /// Resolves a raw DNS wire query over DoH while applying local TLS ClientHello desync on connect.
-#[allow(clippy::too_many_arguments)]
 pub async fn resolve_dns_doh_desync(
-    server: SocketAddr,
-    host_header: &str,
-    path: &str,
-    query: &[u8],
-    tls_profile: &TlsClientProfile,
-    compat: &LocalCompatProfile,
-    timeout: Duration,
+    req: DohDesyncQuery<'_>,
     protector: &dyn SocketProtector,
 ) -> Result<Vec<u8>, TransportError> {
+    let DohDesyncQuery {
+        server,
+        host_header,
+        path,
+        query,
+        tls_profile,
+        compat,
+        timeout,
+    } = req;
     let tcp = connect_tcp_protected(server, timeout, protector, true).await?;
     let desync = DesyncFirstWriteStream::new(tcp, compat.clone());
     resolve_dns_doh_over_stream(desync, host_header, path, query, tls_profile, timeout).await
@@ -372,13 +385,15 @@ pub async fn resolve_dns_doh_with_desync_fallback(
                 ..Default::default()
             };
             resolve_dns_doh_desync(
-                server,
-                host_header,
-                path,
-                query,
-                tls_profile,
-                &compat,
-                timeout,
+                DohDesyncQuery {
+                    server,
+                    host_header,
+                    path,
+                    query,
+                    tls_profile,
+                    compat: &compat,
+                    timeout,
+                },
                 protector,
             )
             .await
@@ -503,7 +518,6 @@ pub async fn resolve_smart_dns_addrs_with_policy(
 
 /// Queries a `SmartDnsProvider` (DoH or DoT), retrying with local TLS desync if ISP DPI interferes,
 /// while strictly aborting on `TlsCert` MITM errors.
-#[allow(clippy::too_many_arguments)]
 pub async fn resolve_dns_via_smart_provider(
     provider: &SmartDnsProvider,
     query: &[u8],
@@ -560,13 +574,15 @@ pub async fn resolve_dns_via_smart_provider(
                                 continue;
                             }
                             match resolve_dns_doh_desync(
-                                addr,
-                                &provider.host,
-                                try_path,
-                                query,
-                                tls_profile,
-                                compat,
-                                timeout,
+                                DohDesyncQuery {
+                                    server: addr,
+                                    host_header: &provider.host,
+                                    path: try_path,
+                                    query,
+                                    tls_profile,
+                                    compat,
+                                    timeout,
+                                },
                                 protector,
                             )
                             .await

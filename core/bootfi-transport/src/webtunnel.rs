@@ -43,20 +43,34 @@ pub fn build_webtunnel_hello_preview(
     hs
 }
 
+/// Options for `connect_webtunnel`.
+pub struct WebTunnelConnectReq<'a> {
+    pub cfg: &'a WebTunnelConfig,
+    pub target_host: &'a str,
+    pub target_port: u16,
+    pub tls_profile: &'a TlsClientProfile,
+    pub compat: &'a LocalCompatProfile,
+    pub edge_override: Option<SocketAddr>,
+    pub outer_desync_override: Option<DesyncStrategy>,
+    pub timeout: Duration,
+}
+
 /// Connects a `WebTunnel` stream using covert-path WebSocket Upgrade over TLS with outer desync
 /// and Cloudflare clean-edge fallback.
-#[allow(clippy::too_many_arguments)]
 pub async fn connect_webtunnel(
-    cfg: &WebTunnelConfig,
-    target_host: &str,
-    target_port: u16,
-    tls_profile: &TlsClientProfile,
-    compat: &LocalCompatProfile,
-    edge_override: Option<SocketAddr>,
-    outer_desync_override: Option<DesyncStrategy>,
-    timeout: Duration,
+    req: WebTunnelConnectReq<'_>,
     protector: &dyn SocketProtector,
 ) -> Result<(WssTcpTunnelStream<BoxedAsyncStream>, RelayConnectMeta), TransportError> {
+    let WebTunnelConnectReq {
+        cfg,
+        target_host,
+        target_port,
+        tls_profile,
+        compat,
+        edge_override,
+        outer_desync_override,
+        timeout,
+    } = req;
     let trimmed = cfg.url.trim();
     if trimmed.is_empty() || trimmed.bytes().any(|b| b.is_ascii_whitespace() || b < 0x20) {
         return Err(TransportError::InvalidConfig(
@@ -93,17 +107,19 @@ pub async fn connect_webtunnel(
         allow_ipv6: cfg.allow_ipv6,
     };
     connect_wss_tcp_relay_with_options(
-        &wss_cfg,
-        target_host,
-        target_port,
-        None,
-        &wt_tls,
-        compat,
-        edge_override,
-        effective_desync,
-        true,
-        true,
-        timeout,
+        crate::wss_relay::WssRelayConnectReq {
+            cfg: &wss_cfg,
+            target_host,
+            target_port,
+            auth_token: None,
+            tls_profile: &wt_tls,
+            compat,
+            edge_override,
+            outer_desync_override: effective_desync,
+            allow_cf_edge_discovery: true,
+            allow_outer_desync_cascade: true,
+            timeout,
+        },
         protector,
     )
     .await
@@ -118,14 +134,16 @@ pub async fn probe_webtunnel(
 ) -> Result<u32, TransportError> {
     let started = Instant::now();
     let _ = connect_webtunnel(
-        cfg,
-        "example.com",
-        443,
-        tls_profile,
-        &LocalCompatProfile::default(),
-        None,
-        None,
-        timeout,
+        WebTunnelConnectReq {
+            cfg,
+            target_host: "example.com",
+            target_port: 443,
+            tls_profile,
+            compat: &LocalCompatProfile::default(),
+            edge_override: None,
+            outer_desync_override: None,
+            timeout,
+        },
         protector,
     )
     .await?;
@@ -170,14 +188,16 @@ mod tests {
                 allow_ipv6: false,
             };
             let res = connect_webtunnel(
-                &cfg,
-                "example.com",
-                443,
-                &tls,
-                &compat,
-                None,
-                None,
-                Duration::from_millis(200),
+                WebTunnelConnectReq {
+                    cfg: &cfg,
+                    target_host: "example.com",
+                    target_port: 443,
+                    tls_profile: &tls,
+                    compat: &compat,
+                    edge_override: None,
+                    outer_desync_override: None,
+                    timeout: Duration::from_millis(200),
+                },
                 &noop,
             )
             .await;
