@@ -27,6 +27,41 @@ struct BenchSummary {
 
 #[tokio::main]
 async fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(pos) = args.iter().position(|a| a == "--export-dpi-lab-jsonl") {
+        let Some(out_path) = args.get(pos + 1) else {
+            eprintln!("error: missing path for --export-dpi-lab-jsonl");
+            std::process::exit(1);
+        };
+        let episodes = args
+            .iter()
+            .position(|a| a == "--episodes")
+            .and_then(|i| args.get(i + 1))
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(16);
+        match bootfi_bench::dpi_lab::export_dpi_lab_dataset_jsonl(
+            std::path::Path::new(out_path),
+            episodes,
+        )
+        .await
+        {
+            Ok(events) => {
+                let report = serde_json::json!({
+                    "ok": true,
+                    "path": out_path,
+                    "episodes": episodes.max(1),
+                    "events": events,
+                });
+                println!("{report}");
+                return;
+            }
+            Err(e) => {
+                eprintln!("error: dpi_lab JSONL export failed: {e}");
+                std::process::exit(1);
+            }
+        }
+    }
+
     let servers = match BenchServers::start().await {
         Ok(s) => s,
         Err(e) => {

@@ -340,16 +340,16 @@ pub async fn run_ir_lab_episode(
             .and_then(|e| e.outcome.fail_kind.as_deref())
             .map(str::to_owned);
         let base_bytes = events.first().and_then(|e| e.metrics.bytes_recv);
-        let (rc, src, conf) = bootfi_model::classify_root_cause_v2(
-            false,
-            true,
-            true,
-            bootfi_model::TelemetryDiffOutcome::None,
-            base_ratio,
-            base_fail_kind.as_deref(),
-            base_bytes,
-            false,
-        );
+        let (rc, src, conf) =
+            bootfi_model::classify_root_cause_v2(bootfi_model::RootCauseEvidenceV2 {
+                direct_failed: true,
+                desync_succeeded_same_tuple: true,
+                diff_outcome: bootfi_model::TelemetryDiffOutcome::None,
+                rst_latency_ratio: base_ratio,
+                fail_kind: base_fail_kind.as_deref(),
+                bytes_recv: base_bytes,
+                ..bootfi_model::RootCauseEvidenceV2::default()
+            });
         for ev in &mut events {
             if ev.action.is_direct_baseline || ev.outcome.ok {
                 ev.diag.root_cause = rc;

@@ -41,11 +41,7 @@ try:
 except ImportError:
     HAS_TORCH_NUMPY = False
 
-sim2real = (
-    load_script_module("sim2real_pipeline", SCRIPTS_DIR / "ai" / "sim2real_pipeline.py")
-    if HAS_TORCH_NUMPY
-    else None
-)
+sim2real = load_script_module("sim2real_pipeline", SCRIPTS_DIR / "ai" / "sim2real_pipeline.py")
 
 
 def make_synthetic_elf(
@@ -411,6 +407,81 @@ class ExtractReleaseNotesTests(unittest.TestCase):
                 with mock.patch.object(sys, "argv", argv):
                     with redirect_stderr(err):
                         self.assertEqual(extract_notes.main(), 1)
+
+
+class Sim2RealParityAndExportTests(unittest.TestCase):
+    def test_strategy_catalog_matches_rust_nano_model_verbatim(self) -> None:
+        import re
+
+        rust_src = (REPO_ROOT / "core" / "bootfi-model" / "src" / "nano_model.rs").read_text(encoding="utf-8")
+        match = re.search(
+            r"pub const NANO_STRATEGY_CATALOG:.*?=\s*\[(.*?)\];",
+            rust_src,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(match)
+        rust_entries = re.findall(r'\("([^"]+)",\s*"([^"]+)"\)', match.group(1))
+        self.assertEqual(len(rust_entries), 16)
+        py_entries = [(name, ir) for _slot, name, ir in sim2real.STRATEGY_CATALOG]
+        self.assertEqual(py_entries, rust_entries)
+        self.assertEqual(py_entries[10][0], "sni_micro_ladder")
+
+    def test_telemetry_feature_vector_jsonl_loader_and_rust_export(self) -> None:
+        import gzip
+
+        ev_base = {
+            "episode_id": "ep1",
+            "net": {"transport": "cellular", "ip_family": "v6", "mtu": 1420},
+            "target": {"protocol": "tls13", "ch_bytes": 1100},
+            "action": {"strategy_ir": "v1:1000", "is_direct_baseline": True},
+            "outcome": {"ok": False, "fail_kind": "rst", "dns_hijacked": False},
+            "metrics": {"syn_rtt_ms": 40.0, "fail_or_ttfb_ms": 10.0, "bytes_recv": 0, "tcp_retrans": 2},
+            "diag": {"root_cause": "tspu_sni_rst", "diff_outcome": "neutral_ok_target_rst"},
+        }
+        vec = sim2real.telemetry_v2_event_to_features(ev_base)
+        self.assertEqual(len(vec), 24)
+        self.assertEqual(vec[0], 1.0)  # cellular
+        self.assertEqual(vec[1], 1.0)  # ipv6
+        self.assertAlmostEqual(vec[2], (1420.0 - 1280.0) / 220.0, places=5)
+        self.assertEqual(vec[3], 1.0)  # tls
+        self.assertEqual(vec[8], 1.0)  # pq/ech
+        self.assertEqual(vec[13], 1.0)  # rst
+        self.assertEqual(vec[22], 1.0)  # diff_neutral
+
+        ev_win = {
+            "episode_id": "ep1",
+            "action": {"strategy_ir": "v1:1121120308", "is_direct_baseline": False},
+            "outcome": {"ok": True},
+            "diag": {"root_cause": "tspu_sni_rst"},
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            plain_path = pathlib.Path(tmp) / "ep.jsonl"
+            gz_path = pathlib.Path(tmp) / "ep.jsonl.gz"
+            content = json.dumps(ev_base) + "\n" + json.dumps(ev_win) + "\n"
+            plain_path.write_text(content, encoding="utf-8")
+            with gzip.open(gz_path, "wt", encoding="utf-8") as gz_f:
+                gz_f.write(content)
+
+            for p in (str(plain_path), str(gz_path)):
+                xs, y_rc, y_probe, y_strat = sim2real.load_telemetry_jsonl_dataset([p])
+                self.assertEqual(len(xs), 1)
+                self.assertEqual(len(xs[0]), 24)
+                self.assertEqual(y_rc, [1])
+                self.assertEqual(y_probe, [0])
+                self.assertEqual(y_strat[0][10], 1.0)
+
+        doc = {
+            "model_version": "nano-v0.1-test",
+            "layers": {
+                "fc1": {"scale": 0.01, "weights_i8": [0] * (48 * 24), "bias_f32": [0.0] * 48},
+                "fc2": {"scale": 0.02, "weights_i8": [1] * (32 * 48), "bias_f32": [0.1] * 32},
+                "out": {"scale": 0.03, "weights_i8": [-1] * (34 * 32), "bias_f32": [-0.2] * 34},
+            },
+        }
+        rs = sim2real.format_nano_weights_rust(doc)
+        self.assertIn("const FC1_SCALE: f32 = 0.01000000;", rs)
+        self.assertIn("const FC1_W: [i8; NANO_H1_DIM * NANO_INPUT_DIM]", rs)
+        self.assertIn("const OUT_B: [f32; NANO_OUT_DIM]", rs)
 
 
 @unittest.skipUnless(HAS_TORCH_NUMPY, "requires numpy and torch")
