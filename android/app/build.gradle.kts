@@ -5,6 +5,18 @@ plugins {
     id("org.jetbrains.kotlin.plugin.serialization")
 }
 
+val robolectricSdk34 by configurations.creating {
+    isTransitive = false
+}
+val robolectricSdk35 by configurations.creating {
+    isTransitive = false
+}
+val robolectricSdkDir = layout.buildDirectory.dir("robolectric-sdks")
+val syncRobolectricSdks by tasks.registering(Sync::class) {
+    from(robolectricSdk34, robolectricSdk35)
+    into(robolectricSdkDir)
+}
+
 android {
     namespace = "org.bootfi.android"
     compileSdk = 35
@@ -114,6 +126,9 @@ android {
                 it.maxHeapSize = "1536m"
                 it.maxParallelForks = 1
                 it.forkEvery = 12
+                it.dependsOn(syncRobolectricSdks)
+                it.systemProperty("robolectric.offline", "true")
+                it.systemProperty("robolectric.dependency.dir", robolectricSdkDir.get().asFile.absolutePath)
             }
         }
     }
@@ -160,6 +175,8 @@ dependencies {
 
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.robolectric:robolectric:4.14.1")
+    robolectricSdk34("org.robolectric:android-all-instrumented:14-robolectric-10818077-i7")
+    robolectricSdk35("org.robolectric:android-all-instrumented:15-robolectric-12650502-i7")
     testImplementation("androidx.test:core-ktx:1.6.1")
     testImplementation("androidx.test.ext:junit:1.2.1")
     testImplementation(platform("androidx.compose:compose-bom:2024.10.01"))
