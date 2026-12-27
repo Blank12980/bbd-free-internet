@@ -98,7 +98,6 @@ dependencies = [
  "rand 0.8.8",
  "serde_json",
  "smoltcp",
- "thiserror 2.0.21",
  "tokio",
  "tracing",
 ]

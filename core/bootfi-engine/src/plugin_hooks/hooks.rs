@@ -113,10 +113,7 @@ pub(super) fn validate_plugin_dns_wire(
         Some((_, rname, rtype)) if rtype == qtype && rname.eq_ignore_ascii_case(qname) => {}
         _ => return false,
     }
-    if block_rebinding && has_dns_rebinding_answer(wire, qname) {
-        return false;
-    }
-    true
+    !(block_rebinding && has_dns_rebinding_answer(wire, qname))
 }
 
 /// Evaluates `PolicyHook` attachments strictly subordinate to `evaluate_policy` with a 150ms bound.
