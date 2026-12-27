@@ -26,7 +26,6 @@ unwrap_used = "deny"
 expect_used = "deny"
 
 [workspace.dependencies]
-anyhow = "1.0"
 base64 = "0.22"
 blake2 = "0.10"
 boringtun = "0.7"

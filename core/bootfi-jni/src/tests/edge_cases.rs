@@ -1,9 +1,9 @@
 //! JNI boundary between Android Kotlin service (`org.bootfi.android.nativebridge.NativeEngine`)
 //! and the Rust BootFI core. Every entry point is panic-shielded and multi-session safe.
 
-#[cfg(not(unix))]
-use bootfi_engine::create_channel_tun_pair;
-use bootfi_engine::{BootfiSession, BootfiSessionConfig, EventSink, TunHandle};
+use bootfi_engine::{
+    create_channel_tun_pair, BootfiSession, BootfiSessionConfig, EventSink, TunHandle,
+};
 use bootfi_model::{
     AvailabilityDiagMode, AvailabilityDiagRequest, LocalCompatProfile, NodeConfig, ProfileConfig,
     SessionId, TcpDesyncMode,

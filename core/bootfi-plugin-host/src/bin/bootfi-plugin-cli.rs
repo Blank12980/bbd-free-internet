@@ -121,7 +121,7 @@ fn write_private_key(path: &str, bytes: &[u8]) -> Result<(), String> {
             .permissions();
         perms.set_mode(0o600);
         fs::set_permissions(path, perms).map_err(|e| format!("chmod 0600 {path}: {e}"))?;
-        return Ok(());
+        Ok(())
     }
     #[cfg(not(unix))]
     {
