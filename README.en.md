@@ -38,7 +38,7 @@ Enable **CONNECT-UDP** in the HTTPS proxy editor only for a trusted node that su
 1. Open [GitHub Releases](https://github.com/Blank12980/bbd-free-internet/releases) and download the signed `bootfi-vX.Y.Z-universal-release.apk` (or `bootfi-vX.Y.Z-research-release.apk`) together with `SHA256SUMS.txt`.
 2. Verify the SHA-256 checksum:
    ```powershell
-   certutil -hashfile bootfi-v1.7.0-universal-release.apk SHA256
+   certutil -hashfile bootfi-v1.7.1-universal-release.apk SHA256
    ```
 3. In-app update checks (`System → Updates (GitHub Releases)`) query this repository, verify SHA-256 against `SHA256SUMS.txt`, and launch the Android installer.
 

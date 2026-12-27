@@ -2,6 +2,16 @@
 
 Все заметные изменения проекта **BootFI** фиксируются в этом файле. Формат основан на [Keep a Changelog](https://keepachangelog.com/ru/1.1.0/), нумерация версий следует [Semantic Versioning](https://semver.org/).
 
+## [1.7.1] - 2026-12-27
+
+### Добавлено
+- **Режим для дальтоников (`ColorBlindMode`):** в `AppearanceModalSheet` добавлены 5 режимов цветовосприятия (`Обычный`, `Дейтеранопия`, `Протанопия`, `Тританопия`, `Монохром`) с палитрами Okabe-Ito / бирюза-розовый-малиновый / ступени яркости для всех 4 тем (`light`, `light-hc`, `dark`, `dark-hc`), адаптацией акцента (`adaptAccentForColorBlind`), проверкой контраста WCAG AA/AAA, CVD-палитрой графиков (`chartPalette`), штриховкой для монохрома и сохранением в `UiPreferencesStore`.
+- **Одноразовые всплывающие плашки праздников и значимых IT-дат (`EphemeralDateBanner.kt`):** добавлены `EphemeralDatePopupOverlay` (автосворачивание с полосой отсчёта, свайп вбок/вверх, тап для открытия `DateEventDetailSheet`) и включаемый по умолчанию переключатель информационного календаря (`info_calendar_enabled_v1`) в Центре приватности и внутри `DateEventDetailSheet`; добавлено расширенное описание событий (`detailRu`/`detailEn`) и событие за 27 декабря.
+- **Опциональный локальный учёт экранного времени и посещённых сайтов (`site_tracker.rs`, `WellbeingStore.kt`, `UsageStatsCollector.kt`, `BootfiSiteAccessibilityService.kt`, `WellbeingScreen.kt`, `WellbeingCanvases.kt`):** выключен по умолчанию (`allowDeviceActivityTracking = false`, `allowBrowserAccessibilityTracking = false`), без отправки данных в сеть; отслеживание доменов через BootFI VPN (DNS, TLS SNI, QUIC SNI, HTTP Host; JNI `nativeSetSiteTrackingEnabled` / `nativeDrainSiteVisits`) и опциональную службу спец. возможностей для адресной строки поддерживаемых браузеров; 5 интерактивных `Canvas`-графиков (дневные столбцы, 24-часовая теплокарта, кольцо категорий, горизонтальные топы, спарклайн карточки на Главной), фильтры, периоды, группировка по корневому домену, исключения, экспорт JSON/CSV и полная очистка.
+
+### Изменено
+- **Обязательный зимний/новогодний интерфейс (±7 дней от Нового года) и полное удаление раздела «Уведомления и календарь»:** в окне `25 дек – 7 янв` тема автоматически и без возможности отмены переключается на зимнюю палитру `#38BDF8` с эффектами `HolidayFxCanvas(NEW_YEAR)` и `FairyLightsBar`; убраны постоянные баннеры праздников и истории IT с Главной (`HomeBanners.kt`/`HomeScreen.kt`), эмодзи темы из `TopBar`, а также полностью удалены `NotificationsCalendarSheet.kt`, иконка колокольчика в `TopBar`, строка в `SettingsHubMenu` и неиспользуемые строковые ресурсы (`v2_notif_*`, `v2_hub_notif_calendar*`, `v2_loader_preview_title`, `v2_skeleton_preview_title`).
+
 ## [1.7.0] - 2026-12-27
 
 ### Добавлено (энергосбережение, стабильность во сне и укрепление безопасности)

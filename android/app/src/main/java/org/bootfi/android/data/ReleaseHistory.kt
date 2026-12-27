@@ -26,11 +26,30 @@ data class ReleaseHistoryEntry(
 object BootfiReleaseHistory {
     val BUNDLED_RELEASES: List<ReleaseHistoryEntry> = listOf(
         ReleaseHistoryEntry(
-            tag = "v1.7.0",
+            tag = "v1.7.1",
             date = "2026-12-27",
             badgeRu = "Текущая",
             badgeEn = "Current",
             isCurrent = true,
+            notesRu = listOf(
+                "Режим для дальтоников (`ColorBlindMode`): 5 режимов (`Обычный`, `Дейтеранопия`, `Протанопия`, `Тританопия`, `Монохром`), палитры Okabe-Ito / бирюза-розовый-малиновый / ступени яркости во всех 4 темах (`>= 4.5:1` AA / `>= 7.0:1` AAA), адаптация акцента, `chartPalette` и штриховка для монохрома.",
+                "Обязательная новогодняя/зимняя тема (`25 дек – 7 янв`, акцент `#38BDF8`, `HolidayFxCanvas`, `FairyLightsBar` без возможности отмены), одноразовые автосворачивающиеся плашки праздников и значимых IT-дат (`EphemeralDatePopupOverlay` + `DateEventDetailSheet`, включаемый переключатель в Центре приватности).",
+                "Полностью удалён раздел «Уведомления и календарь» из UI (`NotificationsCalendarSheet.kt`, колокольчик в TopBar, строка в `SettingsHubMenu`, 15 неиспользуемых строк EN/RU) и постоянные баннеры праздников/истории с Главной.",
+                "Опциональный локальный учёт экранного времени и посещённых сайтов (по умолчанию выключен): Usage Access + BootFI VPN (DNS/TLS SNI/QUIC/HTTP Host, `SiteActivityTracker`, JNI `nativeSetSiteTrackingEnabled`/`nativeDrainSiteVisits`) + опциональный `BootfiSiteAccessibilityService` (только URL-бары браузеров), 5 `Canvas`-графиков, фильтры, группировка по корневому домену, исключения, экспорт JSON/CSV и полная очистка.",
+            ),
+            notesEn = listOf(
+                "Color blindness mode (`ColorBlindMode`): 5 modes (Standard, Deuteranopia, Protanopia, Tritanopia, Monochrome) using Okabe-Ito / teal-rose-crimson / luminance-stepped palettes across all 4 themes (`>= 4.5:1` AA / `>= 7.0:1` AAA), accent adaptation, `chartPalette`, and monochrome hatch patterns.",
+                "Mandatory Dec 25 – Jan 7 New Year/winter UI (`#38BDF8`, `HolidayFxCanvas`, `FairyLightsBar` with no opt-out), plus one-time auto-collapsing holiday greeting and toggleable significant IT date popups (`EphemeralDatePopupOverlay` + `DateEventDetailSheet`, toggle in Privacy Center).",
+                "Completely removed the Notifications & Calendar UI section (`NotificationsCalendarSheet.kt`, TopBar bell icon, `SettingsHubMenu` row, 15 unused EN/RU strings) and persistent Home holiday/history banners.",
+                "Optional on-device Screen Time & Visited Sites tracking (off by default): Usage Access + BootFI VPN (DNS/TLS SNI/QUIC/HTTP Host, `SiteActivityTracker`, JNI `nativeSetSiteTrackingEnabled`/`nativeDrainSiteVisits`) + optional `BootfiSiteAccessibilityService` (URL bars only), 5 `Canvas` charts, filters, root-domain grouping, exclusions, JSON/CSV export, and full wipe.",
+            ),
+        ),
+        ReleaseHistoryEntry(
+            tag = "v1.7.0",
+            date = "2026-12-27",
+            badgeRu = "Питание / Плагины",
+            badgeEn = "Power / Plugins",
+            isCurrent = false,
             notesRu = listOf(
                 "Стабильность во сне/Doze и раздел «Энергосбережение»: `PowerSaveMode` и поприложенческие политики активности (`ALWAYS_ACTIVE` / `BALANCED` / `ECO`), `poll(-1)` wake-pipe и счётчик дропов `UnixFdTun`, pinned `Sleep`, `nativeNotifyPowerState`, восстановление автозапуска на `ACTION_USER_UNLOCKED`/`ACTION_MY_PACKAGE_REPLACED`.",
                 "Укрепление безопасности и телеметрии: Ed25519-подпись `docs/telemetry-config.json` (`sign-manifest`/`verify-manifest`), `X-BootFI-PoW` v1 + rate limiting + SQLite `TelemetryAggregatorDO` в Cloudflare Worker, проверка токена `UnifiedPushReceiver`, `AES-GCM` `AAD` в `SecretStore`.",
