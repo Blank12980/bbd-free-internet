@@ -100,7 +100,11 @@ internal fun MainViewModel.setAllowDnsTunnelingImpl(enabled: Boolean) {
 
 internal fun MainViewModel.setAllowUnifiedPushBootstrapImpl(enabled: Boolean) {
     _privacyConsents.value = profileRepo.updatePrivacyConsents { it.copy(allowUnifiedPushBootstrap = enabled) }
-    getApplication<Application>().getSharedPreferences(
+    val app = getApplication<Application>()
+    if (enabled) {
+        org.bootfi.android.service.UnifiedPushReceiver.ensureRegistrationToken(app)
+    }
+    app.getSharedPreferences(
         org.bootfi.android.service.UnifiedPushReceiver.PREFS_NAME,
         android.content.Context.MODE_PRIVATE,
     ).edit()

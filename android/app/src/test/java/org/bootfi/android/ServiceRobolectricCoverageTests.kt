@@ -142,22 +142,37 @@ class ServiceRobolectricCoverageTests {
         assertNull(prefs.getString(UnifiedPushReceiver.KEY_ENDPOINT, null))
 
         prefs.edit().putBoolean(UnifiedPushReceiver.KEY_ENABLED, true).commit()
+        val token = UnifiedPushReceiver.ensureRegistrationToken(app)
+        assertEquals(64, token.length)
+        assertEquals(token, UnifiedPushReceiver.ensureRegistrationToken(app))
 
-        // Invalid HTTP endpoint rejected, valid HTTPS endpoint persisted
-        receiver.onReceive(app, Intent(UnifiedPushReceiver.ACTION_NEW_ENDPOINT).putExtra(UnifiedPushReceiver.EXTRA_ENDPOINT, "http://insecure.example"))
+        // Spoofed broadcasts without token or with wrong token are rejected across all 4 actions
+        receiver.onReceive(app, Intent(UnifiedPushReceiver.ACTION_NEW_ENDPOINT).putExtra(UnifiedPushReceiver.EXTRA_ENDPOINT, "https://evil.example/ep"))
+        receiver.onReceive(app, Intent(UnifiedPushReceiver.ACTION_NEW_ENDPOINT).putExtra(UnifiedPushReceiver.EXTRA_TOKEN, "wrong").putExtra(UnifiedPushReceiver.EXTRA_ENDPOINT, "https://evil.example/ep"))
         assertNull(prefs.getString(UnifiedPushReceiver.KEY_ENDPOINT, null))
-        receiver.onReceive(app, Intent(UnifiedPushReceiver.ACTION_NEW_ENDPOINT).putExtra(UnifiedPushReceiver.EXTRA_ENDPOINT, "https://push.example/ep1"))
+        receiver.onReceive(app, Intent(UnifiedPushReceiver.ACTION_REGISTRATION_FAILED).putExtra(UnifiedPushReceiver.EXTRA_MESSAGE, "spoofed"))
+        assertNull(prefs.getString(UnifiedPushReceiver.KEY_REGISTRATION_STATUS, null))
+
+        // Invalid HTTP endpoint rejected, valid HTTPS endpoint persisted when token matches
+        receiver.onReceive(app, Intent(UnifiedPushReceiver.ACTION_NEW_ENDPOINT).putExtra(UnifiedPushReceiver.EXTRA_TOKEN, token).putExtra(UnifiedPushReceiver.EXTRA_ENDPOINT, "http://insecure.example"))
+        assertNull(prefs.getString(UnifiedPushReceiver.KEY_ENDPOINT, null))
+        receiver.onReceive(app, Intent(UnifiedPushReceiver.ACTION_NEW_ENDPOINT).putExtra(UnifiedPushReceiver.EXTRA_TOKEN, token).putExtra(UnifiedPushReceiver.EXTRA_ENDPOINT, "https://push.example/ep1"))
         assertEquals("https://push.example/ep1", prefs.getString(UnifiedPushReceiver.KEY_ENDPOINT, null))
         assertEquals("registered", prefs.getString(UnifiedPushReceiver.KEY_REGISTRATION_STATUS, null))
 
+        // Unregistered without token must NOT clear existing endpoint
+        receiver.onReceive(app, Intent(UnifiedPushReceiver.ACTION_UNREGISTERED))
+        receiver.onReceive(app, Intent(UnifiedPushReceiver.ACTION_UNREGISTERED).putExtra(UnifiedPushReceiver.EXTRA_TOKEN, "bad-token"))
+        assertEquals("https://push.example/ep1", prefs.getString(UnifiedPushReceiver.KEY_ENDPOINT, null))
+
         // Registration failed with custom and empty reasons
-        receiver.onReceive(app, Intent(UnifiedPushReceiver.ACTION_REGISTRATION_FAILED).putExtra(UnifiedPushReceiver.EXTRA_MESSAGE, "rate_limited"))
+        receiver.onReceive(app, Intent(UnifiedPushReceiver.ACTION_REGISTRATION_FAILED).putExtra(UnifiedPushReceiver.EXTRA_TOKEN, token).putExtra(UnifiedPushReceiver.EXTRA_MESSAGE, "rate_limited"))
         assertEquals("failed:rate_limited", prefs.getString(UnifiedPushReceiver.KEY_REGISTRATION_STATUS, null))
-        receiver.onReceive(app, Intent(UnifiedPushReceiver.ACTION_REGISTRATION_FAILED).putExtra(UnifiedPushReceiver.EXTRA_MESSAGE, "   "))
+        receiver.onReceive(app, Intent(UnifiedPushReceiver.ACTION_REGISTRATION_FAILED).putExtra(UnifiedPushReceiver.EXTRA_TOKEN, token).putExtra(UnifiedPushReceiver.EXTRA_MESSAGE, "   "))
         assertEquals("failed:registration_failed", prefs.getString(UnifiedPushReceiver.KEY_REGISTRATION_STATUS, null))
 
-        // Unregistered clears endpoint
-        receiver.onReceive(app, Intent(UnifiedPushReceiver.ACTION_UNREGISTERED))
+        // Unregistered with valid token clears endpoint
+        receiver.onReceive(app, Intent(UnifiedPushReceiver.ACTION_UNREGISTERED).putExtra(UnifiedPushReceiver.EXTRA_TOKEN, token))
         assertNull(prefs.getString(UnifiedPushReceiver.KEY_ENDPOINT, null))
         assertEquals("unregistered", prefs.getString(UnifiedPushReceiver.KEY_REGISTRATION_STATUS, null))
 
@@ -188,11 +203,13 @@ class ServiceRobolectricCoverageTests {
             receiver.onReceive(app, intent)
             Thread.sleep(50L)
         }
-        sendMsg(Intent(UnifiedPushReceiver.ACTION_MESSAGE).putExtra(UnifiedPushReceiver.EXTRA_MESSAGE, "{}"))
-        sendMsg(Intent(UnifiedPushReceiver.ACTION_MESSAGE).putExtra(UnifiedPushReceiver.EXTRA_BYTES_MESSAGE, ByteArray(0)))
+        // Spoofed MESSAGE without token is ignored before goAsync()
+        receiver.onReceive(app, Intent(UnifiedPushReceiver.ACTION_MESSAGE).putExtra(UnifiedPushReceiver.EXTRA_MESSAGE, "{}"))
+        sendMsg(Intent(UnifiedPushReceiver.ACTION_MESSAGE).putExtra(UnifiedPushReceiver.EXTRA_TOKEN, token).putExtra(UnifiedPushReceiver.EXTRA_MESSAGE, "{}"))
+        sendMsg(Intent(UnifiedPushReceiver.ACTION_MESSAGE).putExtra(UnifiedPushReceiver.EXTRA_TOKEN, token).putExtra(UnifiedPushReceiver.EXTRA_BYTES_MESSAGE, ByteArray(0)))
         prefs.edit().putString(UnifiedPushReceiver.KEY_PINNED_PUBKEYS_CSV, "a".repeat(64)).commit()
-        sendMsg(Intent(UnifiedPushReceiver.ACTION_MESSAGE).putExtra(UnifiedPushReceiver.EXTRA_MESSAGE, "{not-json"))
-        sendMsg(Intent(UnifiedPushReceiver.ACTION_MESSAGE).putExtra(UnifiedPushReceiver.EXTRA_BYTES_MESSAGE, byteArrayOf(0xFF.toByte(), 0xFE.toByte())))
+        sendMsg(Intent(UnifiedPushReceiver.ACTION_MESSAGE).putExtra(UnifiedPushReceiver.EXTRA_TOKEN, token).putExtra(UnifiedPushReceiver.EXTRA_MESSAGE, "{not-json"))
+        sendMsg(Intent(UnifiedPushReceiver.ACTION_MESSAGE).putExtra(UnifiedPushReceiver.EXTRA_TOKEN, token).putExtra(UnifiedPushReceiver.EXTRA_BYTES_MESSAGE, byteArrayOf(0xFF.toByte(), 0xFE.toByte())))
         assertNull(prefs.getString(UnifiedPushReceiver.KEY_LAST_VERIFIED_PAYLOAD, null))
     }
 

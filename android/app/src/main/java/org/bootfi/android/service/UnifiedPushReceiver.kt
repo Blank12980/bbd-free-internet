@@ -9,6 +9,8 @@ import org.bootfi.android.data.BootfiJson
 import org.bootfi.android.data.SignedBootstrapVerifier
 import java.nio.ByteBuffer
 import java.nio.charset.CodingErrorAction
+import java.security.MessageDigest
+import java.security.SecureRandom
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -28,6 +30,9 @@ class UnifiedPushReceiver : BroadcastReceiver() {
         if (action !in SUPPORTED_ACTIONS) return
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         if (!prefs.getBoolean(KEY_ENABLED, false)) return
+        val expectedToken = prefs.getString(KEY_REG_TOKEN, null)
+        val providedToken = intent.getStringExtra(EXTRA_TOKEN)
+        if (!isValidToken(expectedToken, providedToken)) return
 
         when (action) {
             ACTION_NEW_ENDPOINT -> {
@@ -121,8 +126,10 @@ class UnifiedPushReceiver : BroadcastReceiver() {
         const val EXTRA_MESSAGE = "message"
         const val EXTRA_BYTES_MESSAGE = "bytesMessage"
         const val EXTRA_ENDPOINT = "endpoint"
+        const val EXTRA_TOKEN = "token"
         const val PREFS_NAME = "bootfi_unifiedpush_bootstrap"
         const val KEY_ENABLED = "enabled"
+        const val KEY_REG_TOKEN = "registration_token"
         const val KEY_PINNED_PUBKEYS_CSV = "pinned_pubkeys_csv"
         const val KEY_ENDPOINT = "registered_endpoint"
         const val KEY_REGISTRATION_STATUS = "registration_status"
@@ -142,6 +149,27 @@ class UnifiedPushReceiver : BroadcastReceiver() {
         private val messageInFlight = AtomicBoolean(false)
         private val worker = Executors.newSingleThreadExecutor { r ->
             Thread(r, "bootfi-unifiedpush").apply { isDaemon = true }
+        }
+
+        private val rng = SecureRandom()
+
+        fun ensureRegistrationToken(context: Context): String {
+            val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            val existing = prefs.getString(KEY_REG_TOKEN, null)
+            if (!existing.isNullOrBlank()) return existing
+            val bytes = ByteArray(32)
+            rng.nextBytes(bytes)
+            val token = bytes.joinToString("") { "%02x".format(it) }
+            prefs.edit().putString(KEY_REG_TOKEN, token).apply()
+            return token
+        }
+
+        internal fun isValidToken(expected: String?, provided: String?): Boolean {
+            if (expected.isNullOrBlank() || provided.isNullOrBlank()) return false
+            return MessageDigest.isEqual(
+                expected.toByteArray(Charsets.UTF_8),
+                provided.toByteArray(Charsets.UTF_8),
+            )
         }
 
         internal fun decodeUtf8Strict(bytes: ByteArray): String? = runCatching {

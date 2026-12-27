@@ -58,27 +58,17 @@ interface SecretBackend {
  * Preserves corrupted or temporarily locked entries so Keystore lock/auth glitches
  * never silently erase keys belonging to any profile.
  */
-class EncryptedSecretBackend(context: Context) : SecretBackend {
-    private val prefs: SharedPreferences =
-        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+class EncryptedSecretBackend internal constructor(
+    private val prefs: SharedPreferences,
+    private val keyProvider: () -> SecretKey,
+) : SecretBackend {
+    constructor(context: Context) : this(
+        prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE),
+        keyProvider = { getOrCreateKey() },
+    )
 
-    private fun getOrCreateKey(): SecretKey = synchronized(keyLock) {
-        val ks = KeyStore.getInstance(KEYSTORE_PROVIDER).apply { load(null) }
-        val existing = ks.getKey(KEY_ALIAS, null) as? SecretKey
-        if (existing != null) return@synchronized existing
-
-        val keyGen = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, KEYSTORE_PROVIDER)
-        val spec = KeyGenParameterSpec.Builder(
-            KEY_ALIAS,
-            KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT,
-        )
-            .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
-            .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
-            .setKeySize(256)
-            .build()
-        keyGen.init(spec)
-        keyGen.generateKey()
-    }
+    private fun aadBytes(ref: String): ByteArray =
+        "$PREFS_NAME:$ref".toByteArray(Charsets.UTF_8)
 
     override fun readSecret(ref: String): SecretReadResult {
         val encoded = try {
@@ -88,14 +78,19 @@ class EncryptedSecretBackend(context: Context) : SecretBackend {
         } ?: return SecretReadResult.Missing
 
         return try {
-            val raw = Base64.decode(encoded, Base64.NO_WRAP)
+            val isV2Aad = encoded.startsWith(PREFIX_V2_AAD)
+            val b64 = if (isV2Aad) encoded.removePrefix(PREFIX_V2_AAD) else encoded
+            val raw = Base64.decode(b64, Base64.NO_WRAP)
             if (raw.size <= IV_SIZE_BYTES) {
                 return SecretReadResult.Corrupted("ciphertext_truncated")
             }
             val iv = raw.copyOfRange(0, IV_SIZE_BYTES)
             val cipherText = raw.copyOfRange(IV_SIZE_BYTES, raw.size)
             val cipher = Cipher.getInstance(CIPHER_TRANSFORMATION)
-            cipher.init(Cipher.DECRYPT_MODE, getOrCreateKey(), GCMParameterSpec(TAG_BITS, iv))
+            cipher.init(Cipher.DECRYPT_MODE, keyProvider(), GCMParameterSpec(TAG_BITS, iv))
+            if (isV2Aad) {
+                cipher.updateAAD(aadBytes(ref))
+            }
             SecretReadResult.Present(String(cipher.doFinal(cipherText), Charsets.UTF_8))
         } catch (_: AEADBadTagException) {
             SecretReadResult.Corrupted("aead_bad_tag")
@@ -120,7 +115,8 @@ class EncryptedSecretBackend(context: Context) : SecretBackend {
         return try {
             val cipher = Cipher.getInstance(CIPHER_TRANSFORMATION)
             // Let AndroidKeyStore generate the randomized 12-byte GCM IV (caller-provided IV is rejected on device).
-            cipher.init(Cipher.ENCRYPT_MODE, getOrCreateKey())
+            cipher.init(Cipher.ENCRYPT_MODE, keyProvider())
+            cipher.updateAAD(aadBytes(ref))
             val encrypted = cipher.doFinal(value.toByteArray(Charsets.UTF_8))
             val iv = cipher.iv
             if (iv == null || iv.size != IV_SIZE_BYTES) {
@@ -129,7 +125,7 @@ class EncryptedSecretBackend(context: Context) : SecretBackend {
             val combined = ByteArray(iv.size + encrypted.size)
             System.arraycopy(iv, 0, combined, 0, iv.size)
             System.arraycopy(encrypted, 0, combined, iv.size, encrypted.size)
-            val encoded = Base64.encodeToString(combined, Base64.NO_WRAP)
+            val encoded = PREFIX_V2_AAD + Base64.encodeToString(combined, Base64.NO_WRAP)
             if (!prefs.edit().putString(ref, encoded).commit()) {
                 return false
             }
@@ -153,9 +149,28 @@ class EncryptedSecretBackend(context: Context) : SecretBackend {
         const val KEYSTORE_PROVIDER = "AndroidKeyStore"
         const val KEY_ALIAS = "bootfi_secrets_aes256_v1"
         const val PREFS_NAME = "bootfi_keystore_secrets_v2"
+        const val PREFIX_V2_AAD = "v2:"
         const val CIPHER_TRANSFORMATION = "AES/GCM/NoPadding"
         const val IV_SIZE_BYTES = 12
         const val TAG_BITS = 128
+
+        fun getOrCreateKey(): SecretKey = synchronized(keyLock) {
+            val ks = KeyStore.getInstance(KEYSTORE_PROVIDER).apply { load(null) }
+            val existing = ks.getKey(KEY_ALIAS, null) as? SecretKey
+            if (existing != null) return@synchronized existing
+
+            val keyGen = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, KEYSTORE_PROVIDER)
+            val spec = KeyGenParameterSpec.Builder(
+                KEY_ALIAS,
+                KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT,
+            )
+                .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                .setKeySize(256)
+                .build()
+            keyGen.init(spec)
+            keyGen.generateKey()
+        }
     }
 }
 
