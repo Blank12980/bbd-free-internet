@@ -25,6 +25,8 @@ import androidx.core.view.WindowCompat
 data class BootfiExtendedColors(
     val mode: BootfiThemeMode,
     val rawAccentHex: String,
+    val colorBlindMode: ColorBlindMode = ColorBlindMode.NONE,
+    val isWinterSeason: Boolean = false,
     val isDark: Boolean,
     val isHighContrast: Boolean,
     val borderWidth: Dp,
@@ -71,9 +73,15 @@ data class BootfiExtendedColors(
     val neutralBg: Color,
 )
 
-private fun buildExtendedColors(mode: BootfiThemeMode, accentHex: String): BootfiExtendedColors {
-    val normAccent = BootfiContrastSolver.normalizeHex(accentHex)
-    val solved = BootfiContrastSolver.solveAccentTokens(mode, normAccent)
+private fun buildExtendedColors(
+    mode: BootfiThemeMode,
+    accentHex: String,
+    colorBlindMode: ColorBlindMode = ColorBlindMode.NONE,
+    winterFrost: Boolean = false,
+): BootfiExtendedColors {
+    val normAccent = BootfiContrastSolver.adaptAccentForColorBlind(accentHex, colorBlindMode)
+    val solved = BootfiContrastSolver.solveAccentTokens(mode, normAccent, winterFrost = winterFrost)
+    val sem = BootfiContrastSolver.solveSemanticPalette(mode, colorBlindMode)
     val isMono = BootfiContrastSolver.argbToHsl(BootfiContrastSolver.hexToArgb(normAccent)).second < 8.0 ||
         normAccent.equals("#71717A", ignoreCase = true)
     val m = solved.monet
@@ -87,6 +95,8 @@ private fun buildExtendedColors(mode: BootfiThemeMode, accentHex: String): Bootf
         BootfiThemeMode.SYSTEM, BootfiThemeMode.LIGHT -> BootfiExtendedColors(
             mode = mode,
             rawAccentHex = normAccent,
+            colorBlindMode = colorBlindMode,
+            isWinterSeason = winterFrost,
             isDark = false,
             isHighContrast = false,
             borderWidth = 1.dp,
@@ -119,22 +129,24 @@ private fun buildExtendedColors(mode: BootfiThemeMode, accentHex: String): Bootf
             elev1 = 1.dp,
             elev2 = 3.dp,
             elev3 = 6.dp,
-            okFg = Color(0xFF146C2E),
-            okBg = Color(0xFFE6F4EA),
-            warnFg = Color(0xFF9A5B00),
-            warnBg = Color(0xFFFEF3DC),
-            errFg = Color(0xFFB3261E),
-            errBg = Color(0xFFF9DEDC),
-            cyanFg = Color(0xFF00667D),
-            cyanBg = Color(0xFFDCF4F9),
-            violetFg = Color(0xFF5B3FC4),
-            violetBg = Color(0xFFEDE7FC),
+            okFg = Color(sem.okFg),
+            okBg = Color(sem.okBg),
+            warnFg = Color(sem.warnFg),
+            warnBg = Color(sem.warnBg),
+            errFg = Color(sem.errFg),
+            errBg = Color(sem.errBg),
+            cyanFg = Color(sem.cyanFg),
+            cyanBg = Color(sem.cyanBg),
+            violetFg = Color(sem.violetFg),
+            violetBg = Color(sem.violetBg),
             neutralFg = Color(0xFF494957),
             neutralBg = Color(0xFFE7E6EE),
         )
         BootfiThemeMode.LIGHT_HIGH_CONTRAST -> BootfiExtendedColors(
             mode = mode,
             rawAccentHex = normAccent,
+            colorBlindMode = colorBlindMode,
+            isWinterSeason = winterFrost,
             isDark = false,
             isHighContrast = true,
             borderWidth = 1.5.dp,
@@ -167,22 +179,24 @@ private fun buildExtendedColors(mode: BootfiThemeMode, accentHex: String): Bootf
             elev1 = 0.dp,
             elev2 = 0.dp,
             elev3 = 0.dp,
-            okFg = Color(0xFF005A2B),
-            okBg = Color(0xFFFFFFFF),
-            warnFg = Color(0xFF6B3600),
-            warnBg = Color(0xFFFFFFFF),
-            errFg = Color(0xFF990000),
-            errBg = Color(0xFFFFFFFF),
-            cyanFg = Color(0xFF004E64),
-            cyanBg = Color(0xFFFFFFFF),
-            violetFg = Color(0xFF4C1D95),
-            violetBg = Color(0xFFFFFFFF),
+            okFg = Color(sem.okFg),
+            okBg = Color(sem.okBg),
+            warnFg = Color(sem.warnFg),
+            warnBg = Color(sem.warnBg),
+            errFg = Color(sem.errFg),
+            errBg = Color(sem.errBg),
+            cyanFg = Color(sem.cyanFg),
+            cyanBg = Color(sem.cyanBg),
+            violetFg = Color(sem.violetFg),
+            violetBg = Color(sem.violetBg),
             neutralFg = Color(0xFF000000),
             neutralBg = Color(0xFFFFFFFF),
         )
         BootfiThemeMode.DARK -> BootfiExtendedColors(
             mode = mode,
             rawAccentHex = normAccent,
+            colorBlindMode = colorBlindMode,
+            isWinterSeason = winterFrost,
             isDark = true,
             isHighContrast = false,
             borderWidth = 1.dp,
@@ -215,22 +229,24 @@ private fun buildExtendedColors(mode: BootfiThemeMode, accentHex: String): Bootf
             elev1 = 1.dp,
             elev2 = 3.dp,
             elev3 = 6.dp,
-            okFg = Color(0xFF6DD58C),
-            okBg = Color(0x246DD58C),
-            warnFg = Color(0xFFFFB951),
-            warnBg = Color(0x24FFB951),
-            errFg = Color(0xFFF2B8B5),
-            errBg = Color(0x26F2B8B5),
-            cyanFg = Color(0xFF67D8EE),
-            cyanBg = Color(0x2467D8EE),
-            violetFg = Color(0xFFCBBDFD),
-            violetBg = Color(0x24CBBDFD),
+            okFg = Color(sem.okFg),
+            okBg = Color(sem.okBg),
+            warnFg = Color(sem.warnFg),
+            warnBg = Color(sem.warnBg),
+            errFg = Color(sem.errFg),
+            errBg = Color(sem.errBg),
+            cyanFg = Color(sem.cyanFg),
+            cyanBg = Color(sem.cyanBg),
+            violetFg = Color(sem.violetFg),
+            violetBg = Color(sem.violetBg),
             neutralFg = Color(0xFFA4AABF),
             neutralBg = Color(0x24A4AABF),
         )
         BootfiThemeMode.DARK_HIGH_CONTRAST -> BootfiExtendedColors(
             mode = mode,
             rawAccentHex = normAccent,
+            colorBlindMode = colorBlindMode,
+            isWinterSeason = winterFrost,
             isDark = true,
             isHighContrast = true,
             borderWidth = 1.5.dp,
@@ -263,16 +279,16 @@ private fun buildExtendedColors(mode: BootfiThemeMode, accentHex: String): Bootf
             elev1 = 0.dp,
             elev2 = 0.dp,
             elev3 = 0.dp,
-            okFg = Color(0xFF5CFF9D),
-            okBg = Color(0xFF000000),
-            warnFg = Color(0xFFFFD447),
-            warnBg = Color(0xFF000000),
-            errFg = Color(0xFFFF8585),
-            errBg = Color(0xFF000000),
-            cyanFg = Color(0xFF5EEAFF),
-            cyanBg = Color(0xFF000000),
-            violetFg = Color(0xFFDFC8FF),
-            violetBg = Color(0xFF000000),
+            okFg = Color(sem.okFg),
+            okBg = Color(sem.okBg),
+            warnFg = Color(sem.warnFg),
+            warnBg = Color(sem.warnBg),
+            errFg = Color(sem.errFg),
+            errBg = Color(sem.errBg),
+            cyanFg = Color(sem.cyanFg),
+            cyanBg = Color(sem.cyanBg),
+            violetFg = Color(sem.violetFg),
+            violetBg = Color(sem.violetBg),
             neutralFg = Color(0xFFFFFFFF),
             neutralBg = Color(0xFF000000),
         )
@@ -296,20 +312,26 @@ fun BootfiTheme(
     themeMode: BootfiThemeMode = BootfiThemeMode.SYSTEM,
     accentHex: String = DEFAULT_ACCENT_HEX,
     seasonalAccentHex: String? = null,
+    colorBlindMode: ColorBlindMode = ColorBlindMode.NONE,
+    forceWinterSeason: Boolean = false,
     content: @Composable () -> Unit,
 ) {
     val resolvedMode = themeMode.resolve(isSystemInDarkTheme())
     val normUser = remember(accentHex) { BootfiContrastSolver.normalizeHex(accentHex) }
-    val effectiveAccent = if (
+    val rawEffectiveAccent = when {
+        // Mandatory ±7d New Year / winter window cannot be overridden by custom user accent.
+        forceWinterSeason -> "#38BDF8"
         !seasonalAccentHex.isNullOrBlank() &&
-        normUser.equals(DEFAULT_ACCENT_HEX, ignoreCase = true)
-    ) {
-        seasonalAccentHex
-    } else {
-        normUser
+            normUser.equals(DEFAULT_ACCENT_HEX, ignoreCase = true) -> seasonalAccentHex
+        else -> normUser
     }
-    val extended = remember(resolvedMode, effectiveAccent) {
-        buildExtendedColors(resolvedMode, effectiveAccent)
+    val extended = remember(resolvedMode, rawEffectiveAccent, colorBlindMode, forceWinterSeason) {
+        buildExtendedColors(
+            mode = resolvedMode,
+            accentHex = rawEffectiveAccent,
+            colorBlindMode = colorBlindMode,
+            winterFrost = forceWinterSeason,
+        )
     }
     val colorScheme = remember(extended) {
         val onErrorInk = if (extended.isDark) Color(0xFF101218) else Color(0xFFFFFFFF)

@@ -119,7 +119,7 @@ class DesignV2FeatureTests {
 
     @Test
     fun seasonalCalendar_techHistoryAndFallback() {
-        assertEquals(18, SeasonalCalendarResolver.EVENTS.size)
+        assertEquals(19, SeasonalCalendarResolver.EVENTS.size)
         val oct29 = SeasonalCalendarResolver.resolve(LocalDate.of(2026, 10, 29), DateTimeSource.DEVICE_CLOCK, isRussian = false)
         assertEquals(DateTimeSource.DEVICE_CLOCK, oct29.source)
         assertTrue(oct29.todayEvents.any { it.year == 1969 && it.titleEn.contains("ARPANET") })

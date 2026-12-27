@@ -65,6 +65,9 @@ fun PrivacyCenterScreen(
     onSetAllowExternalUrnetworkSdk: (Boolean) -> Unit = {},
     onSetAllowAnonymousTelemetry: (Boolean) -> Unit = {},
     onSetTelemetryEndpointUrl: (String) -> Unit = {},
+    onSetInfoCalendarEnabled: (Boolean) -> Unit = {},
+    onSetDeviceActivityTracking: (Boolean) -> Unit = {},
+    onSetBrowserAccessibilityTracking: (Boolean) -> Unit = {},
     onSetRememberNetworkStrategies: (Boolean) -> Unit,
     onSetHistoryRetentionPolicy: (HistoryRetentionPolicy) -> Unit,
     onRevokeAllOptionalConsents: () -> Unit,
@@ -178,6 +181,26 @@ fun PrivacyCenterScreen(
         kicker = if (isRussian) "Устройство" else "On-device",
         title = stringResource(R.string.privacy_local_section),
     ) {
+        QuietSwitchRow(
+            title = stringResource(R.string.info_calendar_toggle_title),
+            subtitle = stringResource(R.string.info_calendar_toggle_sub),
+            checked = state.infoCalendarEnabled,
+            onCheckedChange = onSetInfoCalendarEnabled,
+        )
+        QuietSwitchRow(
+            title = stringResource(R.string.privacy_toggle_wellbeing),
+            subtitle = stringResource(R.string.privacy_toggle_wellbeing_sub),
+            checked = consents.allowDeviceActivityTracking,
+            onCheckedChange = onSetDeviceActivityTracking,
+        )
+        if (consents.allowDeviceActivityTracking) {
+            QuietSwitchRow(
+                title = stringResource(R.string.privacy_toggle_wellbeing_a11y),
+                subtitle = stringResource(R.string.privacy_toggle_wellbeing_a11y_sub),
+                checked = consents.allowBrowserAccessibilityTracking,
+                onCheckedChange = onSetBrowserAccessibilityTracking,
+            )
+        }
         QuietSwitchRow(
             title = stringResource(R.string.privacy_remember_nets),
             subtitle = stringResource(R.string.privacy_remember_nets_sub),

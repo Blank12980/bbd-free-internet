@@ -100,6 +100,31 @@ class UiThemeRobolectricTests {
     }
 
     @Test
+    fun bootfiThemeSupportsAllColorBlindModesAndMandatoryWinterOverride() {
+        var capturedAccent = androidx.compose.ui.graphics.Color.Unspecified
+        var capturedWinter = false
+        var capturedCb = org.bootfi.android.ui.theme.ColorBlindMode.NONE
+        composeRule.setContent {
+            BootfiTheme(
+                themeMode = BootfiThemeMode.DARK,
+                accentHex = "#DC2626",
+                colorBlindMode = org.bootfi.android.ui.theme.ColorBlindMode.DEUTERANOPIA,
+                forceWinterSeason = true,
+            ) {
+                capturedAccent = LocalBootfiColors.current.accent
+                capturedWinter = LocalBootfiColors.current.isWinterSeason
+                capturedCb = LocalBootfiColors.current.colorBlindMode
+                Text("winter-cb", color = LocalBootfiColors.current.fg)
+            }
+        }
+        composeRule.waitForIdle()
+        assertTrue(capturedWinter)
+        assertEquals(org.bootfi.android.ui.theme.ColorBlindMode.DEUTERANOPIA, capturedCb)
+        assertTrue(capturedAccent != androidx.compose.ui.graphics.Color.Unspecified)
+        composeRule.onNodeWithText("winter-cb").assertIsDisplayed()
+    }
+
+    @Test
     @Config(sdk = [34], qualifiers = "night")
     fun bootfiThemeSystemModeResolvesDarkInNightQualifier() {
         var resolvedDark = false

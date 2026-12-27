@@ -373,6 +373,11 @@ internal fun BootfiVpnService.startSessionInternal(
             schedulerState = SchedulerState()
         }
         pushPowerStateToNative()
+        BootfiSiteAccessibilityService.trackingEnabled =
+            consents.allowDeviceActivityTracking && consents.allowBrowserAccessibilityTracking
+        if (consents.allowDeviceActivityTracking) {
+            runCatching { NativeEngine.nativeSetSiteTrackingEnabled(resp.sessionId, true) }
+        }
         applyTracker.onApplySucceeded(attempt, policyVersion = 1L)
         historyStore.record(
             category = QualityEventCategory.LIFECYCLE,
@@ -504,6 +509,18 @@ internal fun BootfiVpnService.stopSessionInternal(
         lastNotifiedNetworkGen = 0L
     }
     if (sid != null) {
+        if (profileRepo.getPrivacyConsents().allowDeviceActivityTracking) {
+            val drainedJson = runCatching { NativeEngine.nativeDrainSiteVisits(sid) }.getOrNull()
+            if (!drainedJson.isNullOrBlank() && drainedJson != "[]") {
+                val records = runCatching {
+                    BootfiJson.decodeFromString<List<org.bootfi.android.model.VpnSiteVisitDto>>(drainedJson)
+                }.getOrDefault(emptyList())
+                if (records.isNotEmpty()) {
+                    BootfiSharedStores.wellbeingStore(applicationContext)
+                        .ingestVpnSiteVisits(records, System.currentTimeMillis())
+                }
+            }
+        }
         runCatching { NativeEngine.nativeStopSession(sid) }
     }
     closeOwnedTunSafely()

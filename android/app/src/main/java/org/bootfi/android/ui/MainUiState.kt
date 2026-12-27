@@ -34,8 +34,10 @@ import org.bootfi.android.data.ReleaseHistoryEntry
 import org.bootfi.android.data.SeasonalCalendarResolver
 import org.bootfi.android.data.TelemetryManifestState
 import org.bootfi.android.ui.components.BootfiToast
+import org.bootfi.android.ui.components.EphemeralDatePopup
 import org.bootfi.android.ui.components.MotionDensity
 import org.bootfi.android.ui.theme.BootfiThemeMode
+import org.bootfi.android.ui.theme.ColorBlindMode
 import org.bootfi.android.ui.theme.DEFAULT_ACCENT_HEX
 
 internal val SecretEasterEggDomains: Map<String, String> = mapOf(
@@ -144,6 +146,8 @@ data class ThemeUiSlice(
     val themeMode: BootfiThemeMode = BootfiThemeMode.SYSTEM,
     val accentHex: String = DEFAULT_ACCENT_HEX,
     val seasonalAccentHex: String? = null,
+    val colorBlindMode: ColorBlindMode = ColorBlindMode.NONE,
+    val isWinterSeason: Boolean = false,
     val motionDensity: org.bootfi.android.ui.components.MotionDensity = org.bootfi.android.ui.components.MotionDensity.MAX,
     val reducedMotion: Boolean = false,
     val slowMotion: Boolean = false,
@@ -203,11 +207,14 @@ data class MainUiState(
     val updateCachedSha256: String? = null,
     val themeMode: BootfiThemeMode = BootfiThemeMode.SYSTEM,
     val accentHex: String = DEFAULT_ACCENT_HEX,
+    val colorBlindMode: ColorBlindMode = ColorBlindMode.NONE,
     val appLanguage: AppLanguage = AppLanguage.SYSTEM,
     val toasts: List<BootfiToast> = emptyList(),
     val dev: DevUiSettings = DevUiSettings(),
     val calendar: CalendarContext = SeasonalCalendarResolver.resolve(isRussian = true),
     val calendarSyncing: Boolean = false,
+    val infoCalendarEnabled: Boolean = true,
+    val ephemeralDatePopup: EphemeralDatePopup? = null,
     val easterEggsFound: Set<String> = emptySet(),
     val logoTapCount: Int = 0,
     val versionTapCount: Int = 0,
@@ -229,6 +236,7 @@ data class MainUiState(
     val installedPlugins: List<org.bootfi.android.model.InstalledPluginRecord> = emptyList(),
     val trustedPluginSigners: List<String> = emptyList(),
     val pluginProbeResults: Map<String, org.bootfi.android.model.PluginProbeResultDto> = emptyMap(),
+    val wellbeing: WellbeingUiState = WellbeingUiState(),
 ) {
     val diagnosticsLoading: Boolean
         get() = diagnosticExport is DiagnosticExportState.Building

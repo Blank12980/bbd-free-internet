@@ -44,8 +44,8 @@ import org.bootfi.android.R
 import org.bootfi.android.service.BootfiVpnService
 import org.bootfi.android.service.VpnRunState
 import org.bootfi.android.ui.components.BootfiCanvasClockProvider
+import org.bootfi.android.ui.components.EphemeralDatePopup
 import org.bootfi.android.ui.components.MotionDensity
-import org.bootfi.android.ui.components.NotifSheetTab
 import org.bootfi.android.ui.components.WizardView
 import org.bootfi.android.ui.screens.SystemDestination
 import org.bootfi.android.ui.theme.BootfiTheme
@@ -84,6 +84,8 @@ class MainActivity : ComponentActivity() {
                 themeMode = theme.themeMode,
                 accentHex = theme.accentHex,
                 seasonalAccentHex = theme.seasonalAccentHex,
+                colorBlindMode = theme.colorBlindMode,
+                forceWinterSeason = theme.isWinterSeason,
             ) {
                 BootfiAppRoot(
                     vm = vm,
@@ -114,10 +116,10 @@ internal class BootfiShellNav {
     var showManualAppsScreen by mutableStateOf(false)
     var systemDest by mutableStateOf(SystemDestination.HUB)
     var showAppearanceSheet by mutableStateOf(false)
-    var notifSheetTab by mutableStateOf<NotifSheetTab?>(null)
     var showAutoTuneCenter by mutableStateOf(false)
     var wizardInitialView by mutableStateOf<WizardView?>(null)
     var wizardInitialCfKind by mutableStateOf("cf_wss")
+    var detailInfoDate by mutableStateOf<EphemeralDatePopup.InfoCalendarDate?>(null)
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -136,7 +138,7 @@ fun BootfiAppRoot(
     var pendingVpnStartAfterNotif by remember { mutableStateOf(false) }
 
     val anyOverlayOpen = shell.showAppearanceSheet ||
-        shell.notifSheetTab != null ||
+        shell.detailInfoDate != null ||
         shell.showAutoTuneCenter ||
         shell.wizardInitialView != null ||
         state.showUpdateModal ||
@@ -158,6 +160,7 @@ fun BootfiAppRoot(
             if (event == Lifecycle.Event.ON_RESUME) {
                 vm.refreshOtherActiveVpn()
                 vm.refreshVpnConsent()
+                vm.refreshWellbeingIfEnabled()
                 vm.onAppResumedForPendingUpdate()
             }
             if (event == Lifecycle.Event.ON_START && !registered) {

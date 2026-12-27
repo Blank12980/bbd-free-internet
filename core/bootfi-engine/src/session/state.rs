@@ -60,6 +60,7 @@ pub(super) struct SessionState {
     pub(super) desync_cache: Arc<DesyncStrategyCache>,
     pub(super) inband_orchestrator: Arc<crate::inband_orchestrator::InBandOrchestrator>,
     pub(super) pcap_ring: Arc<crate::pcap_ring::PcapRingBuffer>,
+    pub(super) site_tracker: Arc<super::site_tracker::SiteActivityTracker>,
     pub(super) tg_ws_cache: Arc<TelegramWsFailCache>,
     pub(super) gfe_cache: Arc<RuntimeVipFailover>,
     pub(super) proxy_pool_caches:

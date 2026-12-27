@@ -438,6 +438,13 @@ pub(super) async fn handle_session_cmd(
             };
             let _ = reply.send(data);
         }
+        SessionCmd::SetSiteTracking { enabled, reply } => {
+            state.site_tracker.set_enabled(enabled);
+            let _ = reply.send(());
+        }
+        SessionCmd::DrainSiteVisits(reply) => {
+            let _ = reply.send(state.site_tracker.drain_records());
+        }
         SessionCmd::GetStatus(reply) => {
             let _ = reply.send(state.snapshot());
         }

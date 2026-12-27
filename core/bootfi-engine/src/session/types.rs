@@ -31,6 +31,7 @@ pub(super) struct RuntimeVipFailover {
     pub(super) plugin_registry: Arc<bootfi_plugin_host::PluginRegistry>,
     pub(super) plugin_attachments:
         Arc<parking_lot::RwLock<Vec<bootfi_model::PluginAttachmentConfig>>>,
+    pub(super) site_tracker: Arc<super::site_tracker::SiteActivityTracker>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -254,6 +255,11 @@ pub(super) enum SessionCmd {
     },
     GetStatus(oneshot::Sender<DiagnosticSnapshot>),
     ExportPcap(oneshot::Sender<Option<Vec<u8>>>),
+    SetSiteTracking {
+        enabled: bool,
+        reply: oneshot::Sender<()>,
+    },
+    DrainSiteVisits(oneshot::Sender<Vec<super::site_tracker::SiteVisitRecord>>),
     PreviewRoute {
         request: Box<PreviewRouteRequest>,
         reply: oneshot::Sender<PreviewRouteResponse>,
@@ -418,6 +424,28 @@ impl BootfiSessionHandle {
             .map_err(|_| "session command channel closed".to_string())?;
         rx.await
             .map_err(|_| "session dropped before pcap reply".to_string())
+    }
+
+    pub async fn set_site_tracking_enabled(&self, enabled: bool) -> Result<(), String> {
+        let (tx, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(SessionCmd::SetSiteTracking { enabled, reply: tx })
+            .await
+            .map_err(|_| "session command channel closed".to_string())?;
+        rx.await
+            .map_err(|_| "session dropped before site tracking reply".to_string())
+    }
+
+    pub async fn drain_site_visits(
+        &self,
+    ) -> Result<Vec<super::site_tracker::SiteVisitRecord>, String> {
+        let (tx, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(SessionCmd::DrainSiteVisits(tx))
+            .await
+            .map_err(|_| "session command channel closed".to_string())?;
+        rx.await
+            .map_err(|_| "session dropped before site visits reply".to_string())
     }
 
     pub async fn preview_route(

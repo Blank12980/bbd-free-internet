@@ -52,9 +52,8 @@ import org.bootfi.android.ui.components.AutoTuneCenterSheet
 import org.bootfi.android.ui.components.BootfiLogo
 import org.bootfi.android.ui.components.BootfiToastHost
 import org.bootfi.android.ui.components.ConnectionWizardSheet
+import org.bootfi.android.ui.components.DateEventDetailSheet
 import org.bootfi.android.ui.components.LockdownStopDialog
-import org.bootfi.android.ui.components.NotifSheetTab
-import org.bootfi.android.ui.components.NotificationsCalendarSheet
 import org.bootfi.android.ui.components.QuietAlertStrip
 import org.bootfi.android.ui.components.SemanticTone
 import org.bootfi.android.ui.components.ToastTone
@@ -169,76 +168,23 @@ internal fun BootfiAppOverlays(
     }
 
     if (shell.showAppearanceSheet) {
-        val seasonalHex = state.calendar.activeSeasonalAccentHex
-        val effectiveSheetAccent = if (
-            !seasonalHex.isNullOrBlank() &&
-            state.accentHex.equals(org.bootfi.android.ui.theme.DEFAULT_ACCENT_HEX, ignoreCase = true)
-        ) {
-            seasonalHex
-        } else {
-            state.accentHex
-        }
         AppearanceModalSheet(
             themeMode = state.themeMode,
-            accentHex = effectiveSheetAccent,
-            calendar = state.calendar,
-            onOpenCalendar = {
-                shell.showAppearanceSheet = false
-                shell.notifSheetTab = NotifSheetTab.CALENDAR
-            },
+            accentHex = state.accentHex,
+            colorBlindMode = state.colorBlindMode,
             onSelectTheme = vm::setThemeMode,
             onSelectAccent = vm::setAccentHex,
+            onSelectColorBlindMode = vm::setColorBlindMode,
             onDismiss = { shell.showAppearanceSheet = false },
         )
     }
 
-    shell.notifSheetTab?.let { startTab ->
-        NotificationsCalendarSheet(
-            state = state,
-            initialTab = startTab,
-            onSyncNetworkDate = { vm.syncNetworkCalendarDate(quiet = false) },
-            onTriggerToastDemo = { tone ->
-                val isUndo = tone == ToastTone.OK
-                vm.pushToast(
-                    title = "BootFI · ${tone.name}",
-                    detail = state.calendar.displayDate,
-                    tone = tone,
-                    actionLabel = if (isUndo) context.getString(R.string.action_undo) else null,
-                    onAction = if (isUndo) {
-                        { vm.pushToast(title = context.getString(R.string.action_undo), tone = ToastTone.NEUTRAL) }
-                    } else null,
-                )
-            },
-            onUnlockFireworks = {
-                vm.unlockEasterEgg("fireworks", "Holiday confetti burst!")
-            },
-            onOpenAutoTuneCenter = {
-                shell.notifSheetTab = null
-                shell.showAutoTuneCenter = true
-            },
-            onOpenDpiLab = {
-                shell.notifSheetTab = null
-                shell.showManualAppsScreen = false
-                shell.currentTab = BootfiTab.SYSTEM
-                shell.systemDest = SystemDestination.NET
-            },
-            onOpenUpdates = {
-                shell.notifSheetTab = null
-                shell.showManualAppsScreen = false
-                shell.currentTab = BootfiTab.SYSTEM
-                shell.systemDest = SystemDestination.UPDATES
-            },
-            onOpenHome = {
-                shell.notifSheetTab = null
-                shell.showManualAppsScreen = false
-                shell.currentTab = BootfiTab.HOME
-            },
-            onOpenProtection = {
-                shell.notifSheetTab = null
-                shell.showManualAppsScreen = false
-                shell.currentTab = BootfiTab.PROTECTION
-            },
-            onDismiss = { shell.notifSheetTab = null },
+    shell.detailInfoDate?.let { detail ->
+        DateEventDetailSheet(
+            dateLabel = detail.dateLabel,
+            events = detail.events,
+            onDisableInfoCalendar = { vm.setInfoCalendarEnabled(false) },
+            onDismiss = { shell.detailInfoDate = null },
         )
     }
 

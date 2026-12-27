@@ -406,3 +406,34 @@ pub(super) fn handle_export_pcap(session_id: i64) -> Option<Vec<u8>> {
         })
         .flatten()
 }
+
+pub(super) fn handle_set_site_tracking(session_id: i64, enabled: bool) -> bool {
+    let Ok(sess) = lookup_session(session_id as u64) else {
+        return false;
+    };
+    sess.runtime
+        .block_on(async {
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                sess.handle.set_site_tracking_enabled(enabled),
+            )
+            .await
+        })
+        .is_ok_and(|r| r.is_ok())
+}
+
+pub(super) fn handle_drain_site_visits(session_id: i64) -> String {
+    let Ok(sess) = lookup_session(session_id as u64) else {
+        return "[]".to_string();
+    };
+    let recs = sess.runtime.block_on(async {
+        tokio::time::timeout(Duration::from_secs(2), sess.handle.drain_site_visits())
+            .await
+            .ok()
+            .and_then(|r| r.ok())
+    });
+    match recs {
+        Some(list) => serde_json::to_string(&list).unwrap_or_else(|_| "[]".to_string()),
+        None => "[]".to_string(),
+    }
+}

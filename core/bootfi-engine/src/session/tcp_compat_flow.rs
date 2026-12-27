@@ -478,7 +478,29 @@ pub(super) async fn run_local_compat_tcp_flow(args: LocalCompatFlowArgs) {
     )
     .await;
 
-    let sni_or_domain = extract_tls_sni_host(&initial).or_else(|| resolved_domain.clone());
+    let tls_sni = extract_tls_sni_host(&initial);
+    let http_host = if tls_sni.is_none() {
+        super::caches::extract_http_host_header(&initial)
+    } else {
+        None
+    };
+    if gfe_cache.site_tracker.is_enabled() {
+        let tracked = tls_sni
+            .as_deref()
+            .map(|h| (h, "tls_sni"))
+            .or_else(|| http_host.as_deref().map(|h| (h, "http_host")))
+            .or_else(|| resolved_domain.as_deref().map(|h| (h, "dns")));
+        if let Some((host, src)) = tracked {
+            let wall_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0);
+            gfe_cache
+                .site_tracker
+                .record_visit(host, app_pkg.as_deref(), src, wall_ms);
+        }
+    }
+    let sni_or_domain = tls_sni.or(http_host).or_else(|| resolved_domain.clone());
     let prefer_direct = profile.as_deref().is_some_and(|p| {
         compute_base_direct_ok(
             p,

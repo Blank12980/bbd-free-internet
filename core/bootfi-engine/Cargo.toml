@@ -22,6 +22,7 @@ bytes.workspace = true
 ipnet.workspace = true
 parking_lot.workspace = true
 rand.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 smoltcp.workspace = true
 tokio.workspace = true

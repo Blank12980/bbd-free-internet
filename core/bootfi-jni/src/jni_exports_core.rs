@@ -271,6 +271,39 @@ pub extern "system" fn Java_org_bootfi_android_nativebridge_NativeEngine_nativeE
 }
 
 #[no_mangle]
+pub extern "system" fn Java_org_bootfi_android_nativebridge_NativeEngine_nativeSetSiteTrackingEnabled<
+    'local,
+>(
+    _env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    session_id: jlong,
+    enabled: jboolean,
+) -> jboolean {
+    let ok = catch_unwind(AssertUnwindSafe(|| {
+        handle_set_site_tracking(session_id, enabled != JNI_FALSE)
+    }))
+    .unwrap_or(false);
+    if ok {
+        JNI_TRUE
+    } else {
+        JNI_FALSE
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_bootfi_android_nativebridge_NativeEngine_nativeDrainSiteVisits<
+    'local,
+>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    session_id: jlong,
+) -> JString<'local> {
+    let json = catch_unwind(AssertUnwindSafe(|| handle_drain_site_visits(session_id)))
+        .unwrap_or_else(|_| "[]".to_string());
+    new_jstring(&mut env, &json)
+}
+
+#[no_mangle]
 pub extern "system" fn Java_org_bootfi_android_nativebridge_NativeEngine_nativeProbeNode<'local>(
     mut env: JNIEnv<'local>,
     _class: JClass<'local>,

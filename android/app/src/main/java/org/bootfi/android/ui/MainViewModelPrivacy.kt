@@ -12,6 +12,7 @@ import org.bootfi.android.data.UpdateStatus
 import org.bootfi.android.model.AvailabilityDiagReportDto
 import org.bootfi.android.model.HistoryRetentionPolicy
 import org.bootfi.android.model.NetworkKnowledgeEntryV2
+import org.bootfi.android.model.ProfileLoadResult
 import org.bootfi.android.model.StrategyControlMode
 import org.bootfi.android.service.BootfiVpnService
 import org.bootfi.android.data.DateTimeSource
@@ -19,6 +20,7 @@ import org.bootfi.android.data.HttpDateHeaderProvider
 import org.bootfi.android.data.SeasonalCalendarResolver
 import org.bootfi.android.data.TelemetryManifestStatus
 import org.bootfi.android.data.TelemetryManifestUrlValidator
+import org.bootfi.android.ui.components.EphemeralDatePopup
 import org.bootfi.android.ui.components.MotionDensity
 import org.bootfi.android.ui.components.ToastTone
 
@@ -300,6 +302,7 @@ internal fun MainViewModel.syncNetworkCalendarDateImpl(quiet: Boolean) {
         )
         _calendar.value = ctx
         _calendarSyncing.value = false
+        evaluateEphemeralDatePopup()
         if (!quiet) {
             val srcLabel = if (ctx.source == DateTimeSource.NETWORK_HTTP_DATE) {
                 appStr(R.string.v2_cal_source_net)
@@ -309,6 +312,64 @@ internal fun MainViewModel.syncNetworkCalendarDateImpl(quiet: Boolean) {
             pushToast(title = ctx.displayDate, detail = srcLabel, tone = ToastTone.OK)
         }
     }
+}
+
+internal fun MainViewModel.setInfoCalendarEnabledImpl(enabled: Boolean) {
+    uiPrefs.setInfoCalendarEnabled(enabled)
+    _infoCalendarEnabled.value = enabled
+    if (!enabled) {
+        if (_ephemeralDatePopup.value is EphemeralDatePopup.InfoCalendarDate) {
+            _ephemeralDatePopup.value = null
+        }
+    } else {
+        evaluateEphemeralDatePopup()
+    }
+}
+
+internal fun MainViewModel.dismissEphemeralDatePopupImpl(popup: EphemeralDatePopup) {
+    when (popup) {
+        is EphemeralDatePopup.HolidayGreeting -> uiPrefs.setLastSeenHolidayGreetingKey(popup.key)
+        is EphemeralDatePopup.InfoCalendarDate -> uiPrefs.setLastSeenInfoDateKey(popup.key)
+    }
+    if (_ephemeralDatePopup.value?.key == popup.key) {
+        _ephemeralDatePopup.value = null
+    }
+}
+
+internal fun MainViewModel.evaluateEphemeralDatePopupImpl() {
+    val lr = _profileLoadResult.value
+    val blockedByRecovery = !_recoveryDismissed.value && (
+        lr is ProfileLoadResult.NeedsRecovery ||
+            lr is ProfileLoadResult.UnsupportedVersion ||
+            lr is ProfileLoadResult.StorageUnavailable
+        )
+    if (!_onboardingDone.value || blockedByRecovery) return
+    if (_ephemeralDatePopup.value != null) return
+
+    val cal = _calendar.value
+    val isRussian = isRussianUi()
+    val holidayKey = cal.holidayGreetingKey
+    if (holidayKey != null && uiPrefs.getLastSeenHolidayGreetingKey() != holidayKey) {
+        uiPrefs.setLastSeenHolidayGreetingKey(holidayKey)
+        _ephemeralDatePopup.value = EphemeralDatePopup.HolidayGreeting(
+            key = holidayKey,
+            themeId = cal.themeId,
+            title = cal.themeId.displayName(isRussian),
+            message = cal.themeId.greeting(isRussian),
+            detailFact = cal.holidayFact,
+        )
+        return
+    }
+
+    if (!_infoCalendarEnabled.value) return
+    val infoKey = cal.infoDateKey ?: return
+    if (cal.todayEvents.isEmpty() || uiPrefs.getLastSeenInfoDateKey() == infoKey) return
+    uiPrefs.setLastSeenInfoDateKey(infoKey)
+    _ephemeralDatePopup.value = EphemeralDatePopup.InfoCalendarDate(
+        key = infoKey,
+        dateLabel = cal.displayDate,
+        events = cal.todayEvents,
+    )
 }
 
 internal fun MainViewModel.onLogoEasterEggTappedImpl() {
@@ -429,9 +490,15 @@ internal fun MainViewModel.revokeAllOptionalBackgroundConsentsImpl() {
             allowUnifiedPushBootstrap = false,
             allowExternalUrnetworkSdk = false,
             allowAnonymousTelemetry = false,
+            allowDeviceActivityTracking = false,
+            allowBrowserAccessibilityTracking = false,
             rememberNetworkStrategies = false,
             historyRetention = HistoryRetentionPolicy.SESSION_ONLY,
         )
+    }
+    org.bootfi.android.service.BootfiSiteAccessibilityService.trackingEnabled = false
+    BootfiVpnService.globalState.value.sessionId?.let { sid ->
+        runCatching { org.bootfi.android.nativebridge.NativeEngine.nativeSetSiteTrackingEnabled(sid, false) }
     }
     _privacyConsents.value = updated
     _autoCheckUpdates.value = false

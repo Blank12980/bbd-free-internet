@@ -57,7 +57,6 @@ import androidx.compose.ui.unit.sp
 import org.bootfi.android.BuildConfig
 import org.bootfi.android.R
 import org.bootfi.android.data.BootfiDefaultPresets
-import org.bootfi.android.data.SeasonalThemeId
 import org.bootfi.android.model.AutoTunePhase
 import org.bootfi.android.model.CaptivePortalPolicy
 import org.bootfi.android.model.DomainRouteAction
@@ -117,10 +116,10 @@ fun HomeScreen(
     onEnableCfProxyAndRetune: () -> Unit = {},
     onOpenAutoTuneCenter: () -> Unit = {},
     onOpenConnectionWizard: () -> Unit = {},
-    onOpenCalendar: () -> Unit = {},
     onNavigateDpiLab: () -> Unit = onNavigateNetworkSettings,
     onDisableResearchTelemetry: () -> Unit = {},
     onEnableResearchTelemetry: () -> Unit = {},
+    onOpenWellbeing: () -> Unit = {},
 ) {
     val colors = LocalBootfiColors.current
     val context = LocalContext.current
@@ -542,33 +541,6 @@ fun HomeScreen(
                     )
                 }
             }
-            // Holiday Banner (.holiday-banner)
-            if (state.calendar.themeId != SeasonalThemeId.NONE) {
-                item(key = "holiday_banner") {
-                    HolidayBanner(
-                        themeId = state.calendar.themeId,
-                        holidayFact = state.calendar.holidayFact,
-                        isRussian = isRussian,
-                        onOpenCalendar = onOpenCalendar,
-                    )
-                }
-            }
-
-            // Separate IT History Banner (.history-banner)
-            if (state.calendar.todayEvents.isNotEmpty() && !state.calendar.isPeakDay) {
-                item(key = "it_event_banner") {
-                    val ev = state.calendar.todayEvents.first()
-                    ItHistoryBanner(
-                        year = ev.year,
-                        category = ev.category.label(isRussian),
-                        title = ev.title(isRussian),
-                        fact = ev.fact(isRussian),
-                        isRussian = isRussian,
-                        onOpenCalendar = onOpenCalendar,
-                    )
-                }
-            }
-
             if (projection.hasPendingUnappliedRevision) {
                 item(key = "apply_pending") {
                     QuietAlertStrip(
@@ -664,6 +636,12 @@ fun HomeScreen(
                             verticalArrangement = Arrangement.spacedBy(14.dp),
                         ) {
                             ServicesCard()
+                            if (state.privacyConsents.allowDeviceActivityTracking && state.wellbeing.settings.showHomeCard) {
+                                WellbeingHomeSummaryCard(
+                                    snapshot = state.wellbeing.snapshot,
+                                    onOpenWellbeing = onOpenWellbeing,
+                                )
+                            }
                             TrafficCard()
                         }
                     }
@@ -671,6 +649,14 @@ fun HomeScreen(
             } else {
                 item(key = "hero") { HeroCard() }
                 item(key = "packs_banner") { PacksBanner() }
+                if (state.privacyConsents.allowDeviceActivityTracking && state.wellbeing.settings.showHomeCard) {
+                    item(key = "wellbeing_home_card") {
+                        WellbeingHomeSummaryCard(
+                            snapshot = state.wellbeing.snapshot,
+                            onOpenWellbeing = onOpenWellbeing,
+                        )
+                    }
+                }
                 item(key = "services") { ServicesCard() }
                 item(key = "autotune") {
                     HomeAutoTuneSection(

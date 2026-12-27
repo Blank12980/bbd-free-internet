@@ -63,16 +63,19 @@ import org.bootfi.android.data.DateTimeSource
 import org.bootfi.android.data.ReleaseHistoryEntry
 import org.bootfi.android.data.SeasonalCalendarResolver
 import org.bootfi.android.ui.components.BootfiToast
+import org.bootfi.android.ui.components.EphemeralDatePopup
 import org.bootfi.android.ui.components.MotionDensity
 import org.bootfi.android.ui.components.ToastTone
 import org.bootfi.android.ui.theme.BootfiContrastSolver
 import org.bootfi.android.ui.theme.BootfiThemeMode
+import org.bootfi.android.ui.theme.ColorBlindMode
 import java.io.File
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
 class MainViewModel(application: Application) : AndroidViewModel(application) {
     internal val profileRepo = BootfiSharedStores.profileRepository(application)
+    internal val uiPrefs = BootfiSharedStores.uiPreferencesStore(application)
     internal val knowledgeStore = BootfiSharedStores.knowledgeStore(application)
     internal val qualityHistoryStore = BootfiSharedStores.qualityHistoryStore(application)
     internal val telemetryManifestResolver = BootfiSharedStores.telemetryManifestResolver(application)
@@ -155,6 +158,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     internal var pendingInstallAfterPermission: Boolean = false
     internal val _themeMode = MutableStateFlow(BootfiThemeMode.fromId(profileRepo.getThemeMode()))
     internal val _accentHex = MutableStateFlow(BootfiContrastSolver.normalizeHex(profileRepo.getAccentHex()))
+    internal val _colorBlindMode = MutableStateFlow(uiPrefs.getColorBlindMode())
+    internal val _infoCalendarEnabled = MutableStateFlow(uiPrefs.isInfoCalendarEnabled())
+    internal val _ephemeralDatePopup = MutableStateFlow<EphemeralDatePopup?>(null)
+    internal val _wellbeing = MutableStateFlow(WellbeingUiState())
     internal val _appLanguage = MutableStateFlow(profileRepo.getAppLanguage())
     internal val _strategyControlMode = MutableStateFlow(profileRepo.getStrategyControlMode())
     internal val _learnedNetworksCount = MutableStateFlow(
@@ -246,6 +253,25 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun setAppLanguage(lang: AppLanguage) = setAppLanguageImpl(lang)
     fun setThemeMode(mode: BootfiThemeMode) = setThemeModeImpl(mode)
     fun setAccentHex(hex: String) = setAccentHexImpl(hex)
+    fun setColorBlindMode(mode: ColorBlindMode) = setColorBlindModeImpl(mode)
+    fun setInfoCalendarEnabled(enabled: Boolean) = setInfoCalendarEnabledImpl(enabled)
+    fun dismissEphemeralDatePopup(popup: EphemeralDatePopup) = dismissEphemeralDatePopupImpl(popup)
+    fun evaluateEphemeralDatePopup() = evaluateEphemeralDatePopupImpl()
+    fun setDeviceActivityTracking(enabled: Boolean) = setDeviceActivityTrackingImpl(enabled)
+    fun setBrowserAccessibilityTracking(enabled: Boolean) = setBrowserAccessibilityTrackingImpl(enabled)
+    fun openWellbeingPermissionSheet() = openWellbeingPermissionSheetImpl()
+    fun dismissWellbeingPermissionSheet() = dismissWellbeingPermissionSheetImpl()
+    fun refreshWellbeingIfEnabled() = refreshWellbeingIfEnabledImpl()
+    fun refreshWellbeingData(collectUsage: Boolean = true) = refreshWellbeingDataImpl(collectUsage)
+    fun setWellbeingPeriod(period: org.bootfi.android.model.WellbeingPeriod) = setWellbeingPeriodImpl(period)
+    fun setWellbeingCustomRange(startDay: String, endDay: String) = setWellbeingCustomRangeImpl(startDay, endDay)
+    fun setWellbeingTab(tab: org.bootfi.android.model.WellbeingTab) = setWellbeingTabImpl(tab)
+    fun setWellbeingCategoryFilter(category: org.bootfi.android.model.AppCategory?) = setWellbeingCategoryFilterImpl(category)
+    fun setWellbeingSearchQuery(query: String) = setWellbeingSearchQueryImpl(query)
+    fun setWellbeingSortOrder(order: org.bootfi.android.model.WellbeingSortOrder) = setWellbeingSortOrderImpl(order)
+    fun updateWellbeingSettings(transform: (org.bootfi.android.model.WellbeingSettings) -> org.bootfi.android.model.WellbeingSettings) = updateWellbeingSettingsImpl(transform)
+    fun clearWellbeingData() = clearWellbeingDataImpl()
+    fun shareWellbeingExport(asCsv: Boolean) = shareWellbeingExportImpl(asCsv)
     fun pushToast(title: String, detail: String? = null, tone: ToastTone = ToastTone.NEUTRAL, actionLabel: String? = null, onAction: (() -> Unit)? = null, durationMs: Long = if (actionLabel != null) 5000L else 3400L) = pushToastImpl(title, detail, tone, actionLabel, onAction, durationMs)
     fun dismissToast(id: Long) = dismissToastImpl(id)
     fun ensureAppsLoaded() = ensureAppsLoadedImpl()

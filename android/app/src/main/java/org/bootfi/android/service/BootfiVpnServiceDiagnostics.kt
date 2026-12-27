@@ -285,6 +285,19 @@ internal fun BootfiVpnService.refreshDiagnostics() {
             handleDeadNativeSession(sid, "session_inactive")
             return
         }
+        val wbConsents = profileRepo.getPrivacyConsents()
+        if (wbConsents.allowDeviceActivityTracking) {
+            val drainedJson = runCatching { NativeEngine.nativeDrainSiteVisits(sid) }.getOrNull()
+            if (!drainedJson.isNullOrBlank() && drainedJson != "[]") {
+                val records = runCatching {
+                    BootfiJson.decodeFromString<List<org.bootfi.android.model.VpnSiteVisitDto>>(drainedJson)
+                }.getOrDefault(emptyList())
+                if (records.isNotEmpty()) {
+                    BootfiSharedStores.wellbeingStore(applicationContext)
+                        .ingestVpnSiteVisits(records, System.currentTimeMillis())
+                }
+            }
+        }
         val netNow = networkMonitor?.state?.value ?: BootfiVpnService.globalState.value.networkState
         val unhealthyNodes = snap.nodes.values.count {
             val h = it.parsedHealth().first

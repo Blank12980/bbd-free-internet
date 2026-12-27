@@ -30,6 +30,12 @@ object BootfiSharedStores {
     @Volatile
     private var pluginRepoInstance: PluginRepository? = null
 
+    @Volatile
+    private var uiPrefsInstance: UiPreferencesStore? = null
+
+    @Volatile
+    private var wellbeingInstance: WellbeingStore? = null
+
     fun profileRepository(context: Context): ProfileRepository =
         repoInstance ?: synchronized(this) {
             repoInstance ?: ProfileRepository(context.applicationContext).also {
@@ -95,6 +101,20 @@ object BootfiSharedStores {
             }
         }
 
+    fun uiPreferencesStore(context: Context): UiPreferencesStore =
+        uiPrefsInstance ?: synchronized(this) {
+            uiPrefsInstance ?: UiPreferencesStore(profileRepository(context).exposeStorage()).also {
+                uiPrefsInstance = it
+            }
+        }
+
+    fun wellbeingStore(context: Context): WellbeingStore =
+        wellbeingInstance ?: synchronized(this) {
+            wellbeingInstance ?: WellbeingStore(profileRepository(context).exposeStorage()).also {
+                wellbeingInstance = it
+            }
+        }
+
     internal fun resetForTests() = synchronized(this) {
         repoInstance = null
         secretStoreInstance = null
@@ -103,6 +123,8 @@ object BootfiSharedStores {
         telemetryManifestInstance = null
         telemetryInstance = null
         pluginRepoInstance = null
+        uiPrefsInstance = null
+        wellbeingInstance = null
     }
 
     internal fun installTestSecretStore(store: SecretStore) = synchronized(this) {

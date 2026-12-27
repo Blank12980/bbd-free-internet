@@ -81,8 +81,6 @@ import org.bootfi.android.ui.components.MotionDensity
 import org.bootfi.android.ui.components.NodeRttSparkCanvas
 import org.bootfi.android.ui.components.NodeTopologyCanvas
 import org.bootfi.android.ui.components.NodesSkeleton
-import org.bootfi.android.ui.components.NotifSheetTab
-import org.bootfi.android.ui.components.NotificationsCalendarSheet
 import org.bootfi.android.ui.components.OnboardingSceneCanvas
 import org.bootfi.android.ui.components.ParticleBurstCanvas
 import org.bootfi.android.ui.components.ParticleBurstController
@@ -308,9 +306,10 @@ class UiComponentsRobolectricTests {
             AppearanceModalSheet(
                 themeMode = BootfiThemeMode.LIGHT,
                 accentHex = "#6366F1",
-                calendar = SeasonalCalendarResolver.resolve(isRussian = true),
+                colorBlindMode = org.bootfi.android.ui.theme.ColorBlindMode.DEUTERANOPIA,
                 onSelectTheme = {},
                 onSelectAccent = {},
+                onSelectColorBlindMode = {},
                 onDismiss = {},
             )
         }
@@ -386,17 +385,6 @@ class UiComponentsRobolectricTests {
                     onDismiss = {},
                 )
                 LockdownStopDialog(onConfirmStop = {}, onDismiss = {})
-                NotificationsCalendarSheet(
-                    state = state,
-                    initialTab = NotifSheetTab.CALENDAR,
-                    onSyncNetworkDate = {},
-                    onTriggerToastDemo = {},
-                    onUnlockFireworks = {},
-                    onOpenAutoTuneCenter = {},
-                    onOpenDpiLab = {},
-                    onOpenUpdates = {},
-                    onDismiss = {},
-                )
             }
         }
     }

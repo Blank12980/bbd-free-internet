@@ -24,7 +24,6 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.outlined.Download
-import androidx.compose.material.icons.outlined.Notifications
 import androidx.compose.material.icons.outlined.Palette
 import androidx.compose.material.icons.outlined.Terminal
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -54,9 +53,11 @@ import org.bootfi.android.data.SeasonalThemeId
 import org.bootfi.android.model.StrategyControlMode
 import org.bootfi.android.service.VpnRunState
 import org.bootfi.android.ui.components.BootfiLogo
+import org.bootfi.android.ui.components.EphemeralDatePopupOverlay
+import org.bootfi.android.ui.components.FairyLightsBar
+import org.bootfi.android.ui.components.HolidayFxCanvas
 import org.bootfi.android.ui.components.InlineStatusTag
 import org.bootfi.android.ui.components.BootfiToastHost
-import org.bootfi.android.ui.components.NotifSheetTab
 import org.bootfi.android.ui.components.QuietAlertStrip
 import org.bootfi.android.ui.components.QuietSpinner
 import org.bootfi.android.ui.components.SemanticTone
@@ -70,6 +71,7 @@ import org.bootfi.android.ui.screens.ProfilesScreen
 import org.bootfi.android.ui.screens.ProtectionScreen
 import org.bootfi.android.ui.screens.SystemDestination
 import org.bootfi.android.ui.screens.SystemScreen
+import org.bootfi.android.ui.screens.WellbeingScreenActions
 import org.bootfi.android.ui.theme.BootfiMonoStyle
 import org.bootfi.android.ui.theme.LocalBootfiColors
 
@@ -88,6 +90,15 @@ internal fun BootfiAppScaffold(
         val useRail = maxWidth >= 720.dp
 
         Box(modifier = Modifier.fillMaxSize()) {
+            if (state.calendar.isNewYearWinterWindow) {
+                HolidayFxCanvas(
+                    themeId = SeasonalThemeId.NEW_YEAR,
+                    density = state.dev.motionDensity,
+                    reducedMotion = state.dev.reducedMotion,
+                    slowMotion = state.dev.slowMotion,
+                    modifier = Modifier.fillMaxSize().zIndex(0f),
+                )
+            }
             Row(modifier = Modifier.fillMaxSize().zIndex(1f)) {
                 if (useRail) {
                     BootfiNavRail(vm = vm, shell = shell)
@@ -117,6 +128,7 @@ internal fun BootfiAppScaffold(
                                             SystemDestination.HUB -> stringResource(R.string.tab_system)
                                             SystemDestination.NET -> stringResource(R.string.settings_hub_net_title)
                                             SystemDestination.POWER -> stringResource(R.string.settings_hub_power_title)
+                                            SystemDestination.WELLBEING -> stringResource(R.string.settings_hub_wellbeing_title)
                                             SystemDestination.DIAGNOSTICS -> stringResource(R.string.settings_hub_diag_title)
                                             SystemDestination.PROFILES -> stringResource(R.string.settings_hub_profiles_title)
                                             SystemDestination.PLUGINS -> stringResource(R.string.plugins_screen_title)
@@ -209,16 +221,7 @@ internal fun BootfiAppScaffold(
                                                             .background(topBarStatusColor),
                                                     )
                                                     Text(
-                                                        text = buildString {
-                                                            append("v")
-                                                            append(BuildConfig.VERSION_NAME)
-                                                            append(" · ")
-                                                            if (state.calendar.themeId != SeasonalThemeId.NONE) {
-                                                                append(state.calendar.themeId.emoji)
-                                                            } else {
-                                                                append("Material 3")
-                                                            }
-                                                        },
+                                                        text = "v${BuildConfig.VERSION_NAME} · Material 3",
                                                         style = MaterialTheme.typography.bodySmall.copy(fontSize = 11.sp),
                                                         color = colors.fgMuted,
                                                         maxLines = 1,
@@ -242,36 +245,6 @@ internal fun BootfiAppScaffold(
                                                 ) {
                                                     Icon(Icons.Outlined.Terminal, contentDescription = null, tint = colors.accentFg, modifier = Modifier.size(15.dp))
                                                     Text(" DEV", color = colors.accentFg, style = BootfiMonoStyle, fontWeight = FontWeight.SemiBold)
-                                                }
-                                            }
-                                            val hasAlertDot = state.service.networkState.captivePortal ||
-                                                state.service.runState == VpnRunState.ERROR ||
-                                                state.calendar.themeId != SeasonalThemeId.NONE ||
-                                                state.calendar.todayEvents.isNotEmpty()
-                                            Box(modifier = Modifier.size(44.dp)) {
-                                                IconButton(
-                                                    onClick = { shell.notifSheetTab = NotifSheetTab.ALERTS },
-                                                    modifier = Modifier
-                                                        .fillMaxSize()
-                                                        .devTouchTargetBorder(state.dev.debugTouchTargets),
-                                                ) {
-                                                    Icon(
-                                                        imageVector = Icons.Outlined.Notifications,
-                                                        contentDescription = stringResource(R.string.v2_notif_sheet_title),
-                                                        tint = colors.fgMuted,
-                                                        modifier = Modifier.size(20.dp),
-                                                    )
-                                                }
-                                                if (hasAlertDot) {
-                                                    Box(
-                                                        modifier = Modifier
-                                                            .align(Alignment.TopEnd)
-                                                            .padding(top = 8.dp, end = 8.dp)
-                                                            .size(8.dp)
-                                                            .clip(CircleShape)
-                                                            .background(colors.okFg)
-                                                            .border(2.dp, colors.surfaceLow, CircleShape),
-                                                    )
                                                 }
                                             }
                                             if (UpdateNotificationPolicy.shouldShowTopBarIndicator(
@@ -360,6 +333,9 @@ internal fun BootfiAppScaffold(
                                         }
                                     }
                                     HorizontalDivider(thickness = colors.borderWidth, color = colors.border)
+                                    if (state.calendar.isNewYearWinterWindow) {
+                                        FairyLightsBar(reducedMotion = state.dev.reducedMotion)
+                                    }
                                 }
                                 TopProgressHairline(
                                     active = state.isTopProgressActive,
@@ -545,9 +521,12 @@ internal fun BootfiAppScaffold(
                                     onEnableCfProxyAndRetune = vm::enableCfProxyAndRetune,
                                     onOpenAutoTuneCenter = { shell.showAutoTuneCenter = true },
                                     onOpenConnectionWizard = { shell.wizardInitialView = WizardView.HUB },
-                                    onOpenCalendar = { shell.notifSheetTab = NotifSheetTab.CALENDAR },
                                     onDisableResearchTelemetry = { vm.setAllowAnonymousTelemetry(false) },
                                     onEnableResearchTelemetry = { vm.setAllowAnonymousTelemetry(true) },
+                                    onOpenWellbeing = {
+                                        shell.currentTab = BootfiTab.SYSTEM
+                                        shell.systemDest = SystemDestination.WELLBEING
+                                    },
                                 )
                                 BootfiTab.PROFILES -> ProfilesScreen(
                                     state = state,
@@ -689,6 +668,7 @@ internal fun BootfiAppScaffold(
                                     onSetAllowExternalUrnetworkSdk = vm::setAllowExternalUrnetworkSdk,
                                     onSetAllowAnonymousTelemetry = vm::setAllowAnonymousTelemetry,
                                     onSetTelemetryEndpointUrl = vm::setTelemetryEndpointUrl,
+                                    onSetInfoCalendarEnabled = vm::setInfoCalendarEnabled,
                                     onSetRememberNetworkStrategies = vm::setRememberNetworkStrategies,
                                     onSetHistoryRetentionPolicy = vm::setHistoryRetentionPolicy,
                                     onRevokeAllOptionalConsents = vm::revokeAllOptionalBackgroundConsents,
@@ -699,7 +679,6 @@ internal fun BootfiAppScaffold(
                                     },
                                     onNavigateConnections = { shell.currentTab = BootfiTab.CONNECTIONS },
                                     onNavigateProtection = { shell.currentTab = BootfiTab.PROTECTION },
-                                    onOpenNotificationsCalendar = { shell.notifSheetTab = NotifSheetTab.ALERTS },
                                     onOpenAutoTuneCenter = { shell.showAutoTuneCenter = true },
                                     onSetMotionDensity = vm::setMotionDensity,
                                     onSetTelemetryManifestUrl = vm::setTelemetryManifestUrl,
@@ -724,6 +703,22 @@ internal fun BootfiAppScaffold(
                                     onUpdatePowerSettings = vm::setPowerSettings,
                                     onSetAppPowerPolicy = vm::setAppPowerPolicy,
                                     onSetIncludeSystemApps = vm::setIncludeSystemApps,
+                                    wellbeingActions = WellbeingScreenActions(
+                                        onSetTrackingEnabled = vm::setDeviceActivityTracking,
+                                        onSetBrowserA11yEnabled = vm::setBrowserAccessibilityTracking,
+                                        onOpenPermissions = vm::openWellbeingPermissionSheet,
+                                        onDismissPermissions = vm::dismissWellbeingPermissionSheet,
+                                        onRefresh = { vm.refreshWellbeingData(true) },
+                                        onSelectPeriod = vm::setWellbeingPeriod,
+                                        onSetCustomRange = vm::setWellbeingCustomRange,
+                                        onSelectTab = vm::setWellbeingTab,
+                                        onSetCategoryFilter = vm::setWellbeingCategoryFilter,
+                                        onSetSearchQuery = vm::setWellbeingSearchQuery,
+                                        onSetSortOrder = vm::setWellbeingSortOrder,
+                                        onUpdateSettings = vm::updateWellbeingSettings,
+                                        onClearData = vm::clearWellbeingData,
+                                        onExport = vm::shareWellbeingExport,
+                                    ),
                                 )
                             }
                         }
@@ -741,6 +736,20 @@ internal fun BootfiAppScaffold(
                     .align(Alignment.TopCenter)
                     .statusBarsPadding()
                     .zIndex(3f),
+            )
+            EphemeralDatePopupOverlay(
+                popup = state.ephemeralDatePopup,
+                reducedMotion = state.dev.reducedMotion,
+                slowMotion = state.dev.slowMotion,
+                onTapInfoDate = { info ->
+                    vm.dismissEphemeralDatePopup(info)
+                    shell.detailInfoDate = info
+                },
+                onDismiss = vm::dismissEphemeralDatePopup,
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .statusBarsPadding()
+                    .zIndex(6f),
             )
         }
     }

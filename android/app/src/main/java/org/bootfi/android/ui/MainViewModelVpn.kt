@@ -73,6 +73,11 @@ internal fun MainViewModel.setAccentHexImpl(hex: String) {
     profileRepo.setAccentHex(norm)
 }
 
+internal fun MainViewModel.setColorBlindModeImpl(mode: org.bootfi.android.ui.theme.ColorBlindMode) {
+    _colorBlindMode.value = mode
+    uiPrefs.setColorBlindMode(mode)
+}
+
 internal fun MainViewModel.pushToastImpl(title: String, detail: String?, tone: ToastTone, actionLabel: String?, onAction: (() -> Unit)?, durationMs: Long) {
     val next = BootfiToast(
         id = toastSeq.getAndIncrement(),
@@ -120,6 +125,7 @@ internal fun MainViewModel.setIncludeSystemAppsImpl(include: Boolean) {
 internal fun MainViewModel.completeOnboardingImpl() {
     profileRepo.setOnboardingDone(true)
     _onboardingDone.value = true
+    evaluateEphemeralDatePopup()
 }
 
 internal fun MainViewModel.completeOnboardingDraftImpl(draftProfile: ProfileConfig, draftConsents: PrivacyConsentState, startVpn: Boolean, onRequestPermission: (Intent) -> Unit,) {
@@ -148,6 +154,7 @@ internal fun MainViewModel.completeOnboardingDraftImpl(draftProfile: ProfileConf
     refreshTelemetryUiStats()
     profileRepo.setOnboardingDone(true)
     _onboardingDone.value = true
+    evaluateEphemeralDatePopup()
     if (startVpn) {
         toggleVpn(onRequestPermission)
     }
@@ -156,6 +163,7 @@ internal fun MainViewModel.completeOnboardingDraftImpl(draftProfile: ProfileConf
 internal fun MainViewModel.skipOnboardingImpl() {
     profileRepo.setOnboardingDone(true)
     _onboardingDone.value = true
+    evaluateEphemeralDatePopup()
 }
 
 internal fun MainViewModel.reopenOnboardingImpl() {

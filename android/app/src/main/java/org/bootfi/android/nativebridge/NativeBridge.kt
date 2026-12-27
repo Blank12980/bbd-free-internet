@@ -73,6 +73,10 @@ object NativeEngine {
 
     external fun nativeExportPcap(sessionId: Long): ByteArray?
 
+    external fun nativeSetSiteTrackingEnabled(sessionId: Long, enabled: Boolean): Boolean
+
+    external fun nativeDrainSiteVisits(sessionId: Long): String
+
     external fun nativeProbeNode(
         nodeJson: String,
         secretsJson: String,

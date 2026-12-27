@@ -29,6 +29,8 @@ data class PrivacyConsentState(
     val allowUnifiedPushBootstrap: Boolean = false,
     val allowExternalUrnetworkSdk: Boolean = false,
     val allowAnonymousTelemetry: Boolean = false,
+    val allowDeviceActivityTracking: Boolean = false,
+    val allowBrowserAccessibilityTracking: Boolean = false,
     val telemetryEndpointUrl: String = "",
     val telemetryManifestUrl: String = "",
     val rememberNetworkStrategies: Boolean = false,

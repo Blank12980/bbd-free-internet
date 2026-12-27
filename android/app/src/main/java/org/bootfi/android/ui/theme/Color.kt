@@ -45,6 +45,32 @@ val BootfiAccentPresets: List<AccentPreset> = listOf(
     AccentPreset(id = "mono", hex = "#71717A", labelRu = "Монохром", labelEn = "Monochrome", isMono = true),
 )
 
+enum class ColorBlindMode(val id: String) {
+    NONE("none"),
+    DEUTERANOPIA("deuteranopia"),
+    PROTANOPIA("protanopia"),
+    TRITANOPIA("tritanopia"),
+    ACHROMATOPSIA("achromatopsia");
+
+    companion object {
+        fun fromId(id: String?): ColorBlindMode =
+            entries.firstOrNull { it.id == id } ?: NONE
+    }
+}
+
+data class SemanticColorPalette(
+    val okFg: Int,
+    val okBg: Int,
+    val warnFg: Int,
+    val warnBg: Int,
+    val errFg: Int,
+    val errBg: Int,
+    val cyanFg: Int,
+    val cyanBg: Int,
+    val violetFg: Int,
+    val violetBg: Int,
+)
+
 data class MonetSurfaces(
     val surface: Int,
     val lowest: Int,
@@ -192,13 +218,26 @@ object BootfiContrastSolver {
         return (0xFF shl 24) or (ri shl 16) or (gi shl 8) or bi
     }
 
-    fun buildMonetSurfaces(mode: BootfiThemeMode, rawHex: String): MonetSurfaces {
+    fun buildMonetSurfaces(
+        mode: BootfiThemeMode,
+        rawHex: String,
+        winterFrost: Boolean = false,
+    ): MonetSurfaces {
         val resolvedMode = mode.resolve(systemIsDark = false)
         val hex = normalizeHex(rawHex)
         val (hue, sat, _) = argbToHsl(hexToArgb(hex))
         val isMono = sat < 8.0 || hex == "#71717A"
-        val hSeed = if (isMono) 240.0 else hue
-        val neutralS = if (isMono) 0.0 else if (resolvedMode.isDark) 10.0 else 12.0
+        val hSeed = when {
+            isMono -> 240.0
+            winterFrost && !resolvedMode.isHighContrast -> 205.0
+            else -> hue
+        }
+        val neutralS = when {
+            isMono -> 0.0
+            winterFrost && !resolvedMode.isHighContrast -> if (resolvedMode.isDark) 16.0 else 18.0
+            resolvedMode.isDark -> 10.0
+            else -> 12.0
+        }
 
         return when {
             resolvedMode == BootfiThemeMode.LIGHT_HIGH_CONTRAST -> MonetSurfaces(
@@ -264,7 +303,210 @@ object BootfiContrastSolver {
         }
     }
 
-    fun solveAccentTokens(mode: BootfiThemeMode, rawHex: String): SolvedAccentTokens {
+    fun adaptAccentForColorBlind(rawHex: String, cbMode: ColorBlindMode): String {
+        val norm = normalizeHex(rawHex)
+        if (cbMode == ColorBlindMode.NONE) return norm
+        if (cbMode == ColorBlindMode.ACHROMATOPSIA) return "#71717A"
+        val (hue, sat, _) = argbToHsl(hexToArgb(norm))
+        if (sat < 8.0 || norm == "#71717A") return norm
+        return when (cbMode) {
+            ColorBlindMode.DEUTERANOPIA, ColorBlindMode.PROTANOPIA -> when {
+                hue in 75.0..165.0 -> "#2563EB" // Shift ambiguous green to CVD-safe blue
+                hue <= 25.0 || hue >= 335.0 -> "#D97706" // Shift ambiguous red to warm amber
+                else -> norm
+            }
+            ColorBlindMode.TRITANOPIA -> when {
+                hue in 200.0..260.0 -> "#0D9488" // Shift blue to distinct teal
+                hue in 45.0..75.0 -> "#DC2626" // Shift yellow to distinct crimson
+                else -> norm
+            }
+            else -> norm
+        }
+    }
+
+    fun solveSemanticPalette(mode: BootfiThemeMode, cbMode: ColorBlindMode): SemanticColorPalette {
+        val resolved = mode.resolve(systemIsDark = false)
+        val isDark = resolved.isDark
+        val isHc = resolved.isHighContrast
+        return when (cbMode) {
+            ColorBlindMode.NONE -> when {
+                isHc && !isDark -> SemanticColorPalette(
+                    okFg = 0xFF005A2B.toInt(), okBg = 0xFFFFFFFF.toInt(),
+                    warnFg = 0xFF6B3600.toInt(), warnBg = 0xFFFFFFFF.toInt(),
+                    errFg = 0xFF990000.toInt(), errBg = 0xFFFFFFFF.toInt(),
+                    cyanFg = 0xFF004E64.toInt(), cyanBg = 0xFFFFFFFF.toInt(),
+                    violetFg = 0xFF4C1D95.toInt(), violetBg = 0xFFFFFFFF.toInt(),
+                )
+                isHc && isDark -> SemanticColorPalette(
+                    okFg = 0xFF5CFF9D.toInt(), okBg = 0xFF000000.toInt(),
+                    warnFg = 0xFFFFD447.toInt(), warnBg = 0xFF000000.toInt(),
+                    errFg = 0xFFFF8585.toInt(), errBg = 0xFF000000.toInt(),
+                    cyanFg = 0xFF5EEAFF.toInt(), cyanBg = 0xFF000000.toInt(),
+                    violetFg = 0xFFDFC8FF.toInt(), violetBg = 0xFF000000.toInt(),
+                )
+                isDark -> SemanticColorPalette(
+                    okFg = 0xFF6DD58C.toInt(), okBg = 0x246DD58C,
+                    warnFg = 0xFFFFB951.toInt(), warnBg = 0x24FFB951,
+                    errFg = 0xFFF2B8B5.toInt(), errBg = 0x26F2B8B5,
+                    cyanFg = 0xFF67D8EE.toInt(), cyanBg = 0x2467D8EE,
+                    violetFg = 0xFFCBBDFD.toInt(), violetBg = 0x24CBBDFD,
+                )
+                else -> SemanticColorPalette(
+                    okFg = 0xFF146C2E.toInt(), okBg = 0xFFE6F4EA.toInt(),
+                    warnFg = 0xFF9A5B00.toInt(), warnBg = 0xFFFEF3DC.toInt(),
+                    errFg = 0xFFB3261E.toInt(), errBg = 0xFFF9DEDC.toInt(),
+                    cyanFg = 0xFF00667D.toInt(), cyanBg = 0xFFDCF4F9.toInt(),
+                    violetFg = 0xFF5B3FC4.toInt(), violetBg = 0xFFEDE7FC.toInt(),
+                )
+            }
+            // Okabe-Ito CVD-safe: Blue (ok), Amber/Gold (warn), Magenta/Vermilion (err)
+            ColorBlindMode.DEUTERANOPIA, ColorBlindMode.PROTANOPIA -> when {
+                isHc && !isDark -> SemanticColorPalette(
+                    okFg = 0xFF003B73.toInt(), okBg = 0xFFFFFFFF.toInt(),
+                    warnFg = 0xFF614000.toInt(), warnBg = 0xFFFFFFFF.toInt(),
+                    errFg = 0xFF8A145A.toInt(), errBg = 0xFFFFFFFF.toInt(),
+                    cyanFg = 0xFF004E64.toInt(), cyanBg = 0xFFFFFFFF.toInt(),
+                    violetFg = 0xFF42307D.toInt(), violetBg = 0xFFFFFFFF.toInt(),
+                )
+                isHc && isDark -> SemanticColorPalette(
+                    okFg = 0xFF7CC4FF.toInt(), okBg = 0xFF000000.toInt(),
+                    warnFg = 0xFFFFDA66.toInt(), warnBg = 0xFF000000.toInt(),
+                    errFg = 0xFFFF9BD5.toInt(), errBg = 0xFF000000.toInt(),
+                    cyanFg = 0xFF6EE7FF.toInt(), cyanBg = 0xFF000000.toInt(),
+                    violetFg = 0xFFD8CCFF.toInt(), violetBg = 0xFF000000.toInt(),
+                )
+                isDark -> SemanticColorPalette(
+                    okFg = 0xFF69B4FF.toInt(), okBg = 0x2469B4FF,
+                    warnFg = 0xFFFFC95C.toInt(), warnBg = 0x24FFC95C,
+                    errFg = 0xFFF598CA.toInt(), errBg = 0x26F598CA,
+                    cyanFg = 0xFF6AD5E8.toInt(), cyanBg = 0x246AD5E8,
+                    violetFg = 0xFFC5BFFF.toInt(), violetBg = 0x24C5BFFF,
+                )
+                else -> SemanticColorPalette(
+                    okFg = 0xFF0055A4.toInt(), okBg = 0xFFE3F0FC.toInt(),
+                    warnFg = 0xFF8A5400.toInt(), warnBg = 0xFFFFF2CC.toInt(),
+                    errFg = 0xFF9C1F62.toInt(), errBg = 0xFFFBE4F0.toInt(),
+                    cyanFg = 0xFF00647A.toInt(), cyanBg = 0xFFDBF2F7.toInt(),
+                    violetFg = 0xFF53409E.toInt(), violetBg = 0xFFECE9FA.toInt(),
+                )
+            }
+            // Tritanopia-safe: Teal (ok), Rose-Magenta (warn), Crimson (err)
+            ColorBlindMode.TRITANOPIA -> when {
+                isHc && !isDark -> SemanticColorPalette(
+                    okFg = 0xFF005252.toInt(), okBg = 0xFFFFFFFF.toInt(),
+                    warnFg = 0xFF7A1D56.toInt(), warnBg = 0xFFFFFFFF.toInt(),
+                    errFg = 0xFF8C0D0D.toInt(), errBg = 0xFFFFFFFF.toInt(),
+                    cyanFg = 0xFF004F5E.toInt(), cyanBg = 0xFFFFFFFF.toInt(),
+                    violetFg = 0xFF4A255E.toInt(), violetBg = 0xFFFFFFFF.toInt(),
+                )
+                isHc && isDark -> SemanticColorPalette(
+                    okFg = 0xFF5CF2E8.toInt(), okBg = 0xFF000000.toInt(),
+                    warnFg = 0xFFFF9CD9.toInt(), warnBg = 0xFF000000.toInt(),
+                    errFg = 0xFFFF8F8F.toInt(), errBg = 0xFF000000.toInt(),
+                    cyanFg = 0xFF7CE8F2.toInt(), cyanBg = 0xFF000000.toInt(),
+                    violetFg = 0xFFE5C1F5.toInt(), violetBg = 0xFF000000.toInt(),
+                )
+                isDark -> SemanticColorPalette(
+                    okFg = 0xFF5CD6CE.toInt(), okBg = 0x245CD6CE,
+                    warnFg = 0xFFF296CC.toInt(), warnBg = 0x24F296CC,
+                    errFg = 0xFFFF8F8F.toInt(), errBg = 0x26FF8F8F,
+                    cyanFg = 0xFF6DD4DF.toInt(), cyanBg = 0x246DD4DF,
+                    violetFg = 0xFFD9B2EB.toInt(), violetBg = 0x24D9B2EB,
+                )
+                else -> SemanticColorPalette(
+                    okFg = 0xFF00645E.toInt(), okBg = 0xFFDEF5F3.toInt(),
+                    warnFg = 0xFF942268.toInt(), warnBg = 0xFFFCE3F2.toInt(),
+                    errFg = 0xFFB01E1E.toInt(), errBg = 0xFFFBE1E1.toInt(),
+                    cyanFg = 0xFF006470.toInt(), cyanBg = 0xFFDCF3F5.toInt(),
+                    violetFg = 0xFF67357D.toInt(), violetBg = 0xFFF2E6F7.toInt(),
+                )
+            }
+            // Achromatopsia: luminance-stepped monochrome
+            ColorBlindMode.ACHROMATOPSIA -> when {
+                isHc && !isDark -> SemanticColorPalette(
+                    okFg = 0xFF363636.toInt(), okBg = 0xFFFFFFFF.toInt(),
+                    warnFg = 0xFF474747.toInt(), warnBg = 0xFFFFFFFF.toInt(),
+                    errFg = 0xFF000000.toInt(), errBg = 0xFFFFFFFF.toInt(),
+                    cyanFg = 0xFF545454.toInt(), cyanBg = 0xFFFFFFFF.toInt(),
+                    violetFg = 0xFF1F1F1F.toInt(), violetBg = 0xFFFFFFFF.toInt(),
+                )
+                isHc && isDark -> SemanticColorPalette(
+                    okFg = 0xFFD9D9D9.toInt(), okBg = 0xFF000000.toInt(),
+                    warnFg = 0xFFC2C2C2.toInt(), warnBg = 0xFF000000.toInt(),
+                    errFg = 0xFFFFFFFF.toInt(), errBg = 0xFF000000.toInt(),
+                    cyanFg = 0xFFADADAD.toInt(), cyanBg = 0xFF000000.toInt(),
+                    violetFg = 0xFFEBEBEB.toInt(), violetBg = 0xFF000000.toInt(),
+                )
+                isDark -> SemanticColorPalette(
+                    okFg = 0xFFF2F2F2.toInt(), okBg = 0x26FFFFFF,
+                    warnFg = 0xFFD1D1D6.toInt(), warnBg = 0x24D1D1D6,
+                    errFg = 0xFFFAFAFA.toInt(), errBg = 0x33FFFFFF,
+                    cyanFg = 0xFFB8B8C0.toInt(), cyanBg = 0x24B8B8C0,
+                    violetFg = 0xFFA1A1AA.toInt(), violetBg = 0x24A1A1AA,
+                )
+                else -> SemanticColorPalette(
+                    okFg = 0xFF1C1C1E.toInt(), okBg = 0xFFE5E5EA.toInt(),
+                    warnFg = 0xFF3A3A3C.toInt(), warnBg = 0xFFECECF0.toInt(),
+                    errFg = 0xFF0A0A0C.toInt(), errBg = 0xFFDCDCE2.toInt(),
+                    cyanFg = 0xFF48484A.toInt(), cyanBg = 0xFFE8E8ED.toInt(),
+                    violetFg = 0xFF525256.toInt(), violetBg = 0xFFEDEDEF.toInt(),
+                )
+            }
+        }
+    }
+
+    fun chartPalette(colors: BootfiExtendedColors): List<androidx.compose.ui.graphics.Color> =
+        when (colors.colorBlindMode) {
+            ColorBlindMode.NONE -> listOf(
+                colors.accentFg,
+                colors.okFg,
+                colors.cyanFg,
+                colors.warnFg,
+                colors.violetFg,
+                colors.errFg,
+            )
+            ColorBlindMode.DEUTERANOPIA, ColorBlindMode.PROTANOPIA -> listOf(
+                colors.okFg,     // blue
+                colors.warnFg,   // amber/gold
+                colors.errFg,    // magenta/rose
+                colors.cyanFg,   // sky/cyan
+                colors.violetFg, // indigo
+                colors.fgMuted,  // slate
+            )
+            ColorBlindMode.TRITANOPIA -> listOf(
+                colors.okFg,     // teal
+                colors.errFg,    // crimson
+                colors.warnFg,   // rose-magenta
+                colors.cyanFg,   // aqua
+                colors.violetFg, // plum
+                colors.fgMuted,  // neutral
+            )
+            ColorBlindMode.ACHROMATOPSIA -> if (colors.isDark) {
+                listOf(
+                    androidx.compose.ui.graphics.Color(0xFFFFFFFF),
+                    androidx.compose.ui.graphics.Color(0xFFD4D4D8),
+                    androidx.compose.ui.graphics.Color(0xFFA1A1AA),
+                    androidx.compose.ui.graphics.Color(0xFF71717A),
+                    androidx.compose.ui.graphics.Color(0xFF52525B),
+                    androidx.compose.ui.graphics.Color(0xFF3F3F46),
+                )
+            } else {
+                listOf(
+                    androidx.compose.ui.graphics.Color(0xFF09090B),
+                    androidx.compose.ui.graphics.Color(0xFF27272A),
+                    androidx.compose.ui.graphics.Color(0xFF52525B),
+                    androidx.compose.ui.graphics.Color(0xFF71717A),
+                    androidx.compose.ui.graphics.Color(0xFFA1A1AA),
+                    androidx.compose.ui.graphics.Color(0xFFD4D4D8),
+                )
+            }
+        }
+
+    fun solveAccentTokens(
+        mode: BootfiThemeMode,
+        rawHex: String,
+        winterFrost: Boolean = false,
+    ): SolvedAccentTokens {
         val resolvedMode = mode.resolve(systemIsDark = false)
         val isDark = resolvedMode.isDark
         val isHc = resolvedMode.isHighContrast
@@ -274,7 +516,7 @@ object BootfiContrastSolver {
         val hex = normalizeHex(rawHex)
         val argb = hexToArgb(hex)
         val (hue, sat, lit) = argbToHsl(argb)
-        val monet = buildMonetSurfaces(resolvedMode, hex)
+        val monet = buildMonetSurfaces(resolvedMode, hex, winterFrost = winterFrost)
 
         if (sat < 8.0 || hex == "#71717A") {
             return when (resolvedMode) {

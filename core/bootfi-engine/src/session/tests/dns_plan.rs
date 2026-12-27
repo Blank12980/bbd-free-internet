@@ -428,6 +428,7 @@ fn t14_t15_queue_drop_accounting_and_path_share_metrics() {
         desync_cache: Arc::new(DesyncStrategyCache::default()),
         inband_orchestrator: Arc::new(crate::inband_orchestrator::InBandOrchestrator::new()),
         pcap_ring: Arc::new(crate::pcap_ring::PcapRingBuffer::default()),
+        site_tracker: Arc::new(crate::session::SiteActivityTracker::new()),
         tg_ws_cache: Arc::new(TelegramWsFailCache::default()),
         gfe_cache: Arc::new(RuntimeVipFailover::default()),
         proxy_pool_caches: Arc::new(Mutex::new(HashMap::new())),

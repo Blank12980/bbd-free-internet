@@ -313,13 +313,16 @@ internal fun MainViewModel.buildUiStateFlows(): Pair<StateFlow<ThemeUiSlice>, St
     val themeUiState: StateFlow<ThemeUiSlice> = combine(
         _themeMode,
         _accentHex,
+        _colorBlindMode,
         _calendar,
         _dev,
-    ) { mode, accent, cal, dev ->
+    ) { mode, accent, cbMode, cal, dev ->
         ThemeUiSlice(
             themeMode = mode,
             accentHex = accent,
             seasonalAccentHex = cal.activeSeasonalAccentHex,
+            colorBlindMode = cbMode,
+            isWinterSeason = cal.isNewYearWinterWindow,
             motionDensity = dev.motionDensity,
             reducedMotion = dev.reducedMotion,
             slowMotion = dev.slowMotion,
@@ -332,6 +335,8 @@ internal fun MainViewModel.buildUiStateFlows(): Pair<StateFlow<ThemeUiSlice>, St
                 themeMode = _themeMode.value,
                 accentHex = _accentHex.value,
                 seasonalAccentHex = _calendar.value.activeSeasonalAccentHex,
+                colorBlindMode = _colorBlindMode.value,
+                isWinterSeason = _calendar.value.isNewYearWinterWindow,
                 motionDensity = _dev.value.motionDensity,
                 reducedMotion = _dev.value.reducedMotion,
                 slowMotion = _dev.value.slowMotion,
@@ -517,16 +522,28 @@ internal fun MainViewModel.buildUiStateFlows(): Pair<StateFlow<ThemeUiSlice>, St
         ),
     )
 
+    val uiPrefsOverlayFlow = combine(
+        _colorBlindMode,
+        _infoCalendarEnabled,
+        _ephemeralDatePopup,
+        _wellbeing,
+    ) { cb, infoEn, popup, wb -> Pair(Triple(cb, infoEn, popup), wb) }
+
     val uiState: StateFlow<MainUiState> = combine(
         _uiStateBase,
         _installedPlugins,
         _trustedPluginSigners,
         _pluginProbeResults,
-    ) { base, plugins, signers, probes ->
+        uiPrefsOverlayFlow,
+    ) { base, plugins, signers, probes, prefs ->
         base.copy(
             installedPlugins = plugins,
             trustedPluginSigners = signers,
             pluginProbeResults = probes,
+            colorBlindMode = prefs.first.first,
+            infoCalendarEnabled = prefs.first.second,
+            ephemeralDatePopup = prefs.first.third,
+            wellbeing = prefs.second,
         )
     }.stateIn(
         scope = viewModelScope,
@@ -535,6 +552,10 @@ internal fun MainViewModel.buildUiStateFlows(): Pair<StateFlow<ThemeUiSlice>, St
             installedPlugins = _installedPlugins.value,
             trustedPluginSigners = _trustedPluginSigners.value,
             pluginProbeResults = _pluginProbeResults.value,
+            colorBlindMode = _colorBlindMode.value,
+            infoCalendarEnabled = _infoCalendarEnabled.value,
+            ephemeralDatePopup = _ephemeralDatePopup.value,
+            wellbeing = _wellbeing.value,
         ),
     )
     return themeUiState to uiState
@@ -573,6 +594,8 @@ internal fun MainViewModel.initObservers() {
         }
         viewModelScope.launch(Dispatchers.IO) {
             if (_onboardingDone.value) {
+                evaluateEphemeralDatePopup()
+                refreshWellbeingIfEnabled()
                 val consents = _privacyConsents.value
                 if (consents.autoCheckUpdates) {
                     syncNetworkCalendarDate(quiet = true)

@@ -9,6 +9,7 @@ mod health_and_policy;
 mod loop_commands;
 mod loop_runner;
 mod pumps;
+pub mod site_tracker;
 mod state;
 mod tcp_compat_auto;
 mod tcp_compat_explicit;
@@ -25,6 +26,9 @@ mod udp_nat_core;
 mod udp_nat_tunnels;
 mod wg_tunnel;
 
+pub use site_tracker::{
+    extract_root_domain, sanitize_trackable_domain, SiteActivityTracker, SiteVisitRecord,
+};
 pub use types::{
     BootfiSession, BootfiSessionConfig, BootfiSessionHandle, EventSink, NoopEventSink,
     OwnerResolver,

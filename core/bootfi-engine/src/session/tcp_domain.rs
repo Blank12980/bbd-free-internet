@@ -291,8 +291,34 @@ impl SessionState {
             )
             .await;
 
-            let extracted_domain = extract_tls_sni_host(&initial)
-                .or_else(|| extract_http_host_header(&initial))
+            let tls_sni = extract_tls_sni_host(&initial);
+            let http_host = if tls_sni.is_none() {
+                extract_http_host_header(&initial)
+            } else {
+                None
+            };
+            if gfe_cache.site_tracker.is_enabled() {
+                let tracked = tls_sni
+                    .as_deref()
+                    .map(|h| (h, "tls_sni"))
+                    .or_else(|| http_host.as_deref().map(|h| (h, "http_host")))
+                    .or_else(|| cached_domain.as_deref().map(|h| (h, "dns")));
+                if let Some((host, src)) = tracked {
+                    let pkg_opt = match &owner {
+                        AppOwner::Known { package_name, .. } => Some(package_name.as_str()),
+                        _ => None,
+                    };
+                    let wall_ms = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_millis() as u64)
+                        .unwrap_or(now_ms);
+                    gfe_cache
+                        .site_tracker
+                        .record_visit(host, pkg_opt, src, wall_ms);
+                }
+            }
+            let extracted_domain = tls_sni
+                .or(http_host)
                 .or_else(|| cached_domain.clone())
                 .or_else(|| domain_ip_cache.lookup(dst_sa.ip(), now_ms));
 

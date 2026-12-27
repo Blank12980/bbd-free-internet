@@ -124,6 +124,7 @@ pub(super) async fn run_session_loop(
         .unwrap_or_default();
     }
     let plugin_event_tx = plugin_registry.spawn_event_dispatcher(Arc::clone(&plugin_attachments));
+    let site_tracker = Arc::new(super::site_tracker::SiteActivityTracker::new());
     let mut state = SessionState {
         session_id: cfg.session_id,
         own_package_name: cfg.own_package_name,
@@ -158,6 +159,7 @@ pub(super) async fn run_session_loop(
         desync_cache: Arc::new(DesyncStrategyCache::default()),
         inband_orchestrator: Arc::clone(&shared_inband_orchestrator),
         pcap_ring,
+        site_tracker: Arc::clone(&site_tracker),
         tg_ws_cache: Arc::new(TelegramWsFailCache::default()),
         gfe_cache: Arc::new(RuntimeVipFailover {
             allow_ipv6: AtomicBool::new(init_allow_ipv6),
@@ -165,6 +167,7 @@ pub(super) async fn run_session_loop(
             inband: Arc::clone(&shared_inband_orchestrator),
             plugin_registry: Arc::clone(&plugin_registry),
             plugin_attachments: Arc::clone(&plugin_attachments),
+            site_tracker,
             ..RuntimeVipFailover::default()
         }),
         proxy_pool_caches: shared_pool_caches,

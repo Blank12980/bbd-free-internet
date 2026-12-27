@@ -56,12 +56,11 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import org.bootfi.android.R
-import org.bootfi.android.data.CalendarContext
-import org.bootfi.android.data.SeasonalCalendarResolver
 import org.bootfi.android.ui.theme.BootfiAccentPresets
 import org.bootfi.android.ui.theme.BootfiContrastSolver
 import org.bootfi.android.ui.theme.BootfiMonoStyle
 import org.bootfi.android.ui.theme.BootfiThemeMode
+import org.bootfi.android.ui.theme.ColorBlindMode
 import org.bootfi.android.ui.theme.DEFAULT_ACCENT_HEX
 import org.bootfi.android.ui.theme.LocalBootfiColors
 import java.util.Locale
@@ -85,10 +84,10 @@ private fun parseHexInput(raw: String, allowShort: Boolean = true): String? {
 fun AppearanceModalSheet(
     themeMode: BootfiThemeMode,
     accentHex: String,
-    calendar: CalendarContext = SeasonalCalendarResolver.resolve(),
-    onOpenCalendar: () -> Unit = {},
+    colorBlindMode: ColorBlindMode = ColorBlindMode.NONE,
     onSelectTheme: (BootfiThemeMode) -> Unit,
     onSelectAccent: (String) -> Unit,
+    onSelectColorBlindMode: (ColorBlindMode) -> Unit = {},
     onDismiss: () -> Unit,
 ) {
     val colors = LocalBootfiColors.current
@@ -176,34 +175,45 @@ fun AppearanceModalSheet(
                 }
             }
 
-            // Read-only automatic seasonal theme status
+            // Color Blindness Mode ("Режим для дальтоников")
             BootfiCompactCard(contentPadding = 12.dp) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
+                Text(
+                    text = stringResource(R.string.cb_mode_section_title),
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    color = colors.fg,
+                )
+                Text(
+                    text = stringResource(R.string.cb_mode_section_sub),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = colors.fgMuted,
+                )
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
-                        Text(
-                            text = "${calendar.themeId.emoji} ${stringResource(R.string.v2_appearance_auto_season_title)}",
-                            style = MaterialTheme.typography.labelMedium,
-                            fontWeight = FontWeight.SemiBold,
-                            color = colors.fg,
-                        )
-                        Text(
-                            text = "${calendar.themeId.displayName(isRussian)} · ${stringResource(R.string.v2_appearance_auto_season_sub)}",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = colors.fgMuted,
+                    listOf(
+                        ColorBlindMode.NONE to stringResource(R.string.cb_mode_none),
+                        ColorBlindMode.DEUTERANOPIA to stringResource(R.string.cb_mode_deuteranopia),
+                        ColorBlindMode.PROTANOPIA to stringResource(R.string.cb_mode_protanopia),
+                        ColorBlindMode.TRITANOPIA to stringResource(R.string.cb_mode_tritanopia),
+                        ColorBlindMode.ACHROMATOPSIA to stringResource(R.string.cb_mode_achromatopsia),
+                    ).forEach { (mode, label) ->
+                        QuietChip(
+                            label = label,
+                            selected = colorBlindMode == mode,
+                            onClick = { onSelectColorBlindMode(mode) },
                         )
                     }
-                    OutlinedButton(
-                        onClick = onOpenCalendar,
-                        shape = RoundedCornerShape(999.dp),
-                        border = BorderStroke(colors.borderWidth, colors.borderStrong),
-                        modifier = Modifier.heightIn(min = 40.dp),
-                    ) {
-                        Text(stringResource(R.string.v2_appearance_open_calendar), color = colors.accentFg)
-                    }
+                }
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    InlineStatusTag(text = "✓ ${stringResource(R.string.cb_preview_ok)}", tone = SemanticTone.PROTECTED)
+                    InlineStatusTag(text = "! ${stringResource(R.string.cb_preview_warn)}", tone = SemanticTone.WARNING)
+                    InlineStatusTag(text = "✕ ${stringResource(R.string.cb_preview_err)}", tone = SemanticTone.BLOCKED)
+                    InlineStatusTag(text = "● ${stringResource(R.string.cb_preview_info)}", tone = SemanticTone.DIRECT)
                 }
             }
 

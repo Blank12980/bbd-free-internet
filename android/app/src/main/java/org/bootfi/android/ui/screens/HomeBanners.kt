@@ -1,52 +1,21 @@
 package org.bootfi.android.ui.screens
 
-import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.background
-import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
-import androidx.compose.foundation.layout.PaddingValues
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.Alignment
-import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.drawBehind
-import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
 import kotlinx.coroutines.delay
 import org.bootfi.android.R
-import org.bootfi.android.data.SeasonalThemeId
 import org.bootfi.android.model.CaptivePortalPolicy
-import org.bootfi.android.ui.components.AdaptiveHeadRow
-import org.bootfi.android.ui.components.InlineStatusTag
 import org.bootfi.android.ui.components.QuietAlertStrip
 import org.bootfi.android.ui.components.SemanticTone
 import org.bootfi.android.ui.theme.LocalBootfiColors
@@ -122,194 +91,6 @@ internal fun AutoTuneRetryCountdownText(
         color = colors.fgMuted,
         style = MaterialTheme.typography.bodySmall,
     )
-}
-
-@OptIn(ExperimentalLayoutApi::class)
-@Composable
-internal fun HolidayBanner(
-    themeId: SeasonalThemeId,
-    holidayFact: String,
-    isRussian: Boolean,
-    onOpenCalendar: () -> Unit,
-) {
-    val colors = LocalBootfiColors.current
-    val shape = RoundedCornerShape(16.dp)
-    Surface(
-        modifier = Modifier.fillMaxWidth(),
-        shape = shape,
-        color = colors.accentSoft,
-        border = BorderStroke(
-            width = if (colors.isHighContrast) colors.borderWidth else 1.dp,
-            color = if (colors.isHighContrast) colors.borderStrong else colors.accent.copy(alpha = 0.45f),
-        ),
-    ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 14.dp, vertical = 12.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(
-                    text = themeId.emoji,
-                    fontSize = 24.sp,
-                )
-                Column(
-                    modifier = Modifier.weight(1f),
-                    verticalArrangement = Arrangement.spacedBy(2.dp),
-                ) {
-                    FlowRow(
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        verticalArrangement = Arrangement.spacedBy(4.dp),
-                    ) {
-                        Text(
-                            text = themeId.displayName(isRussian),
-                            style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
-                            color = colors.fg,
-                            maxLines = 2,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                        InlineStatusTag(
-                            text = if (isRussian) {
-                                "Авто · ${themeId.windowLabel(true)}"
-                            } else {
-                                "Auto · ${themeId.windowLabel(false)}"
-                            },
-                            tone = SemanticTone.DIRECT,
-                        )
-                    }
-                    Text(
-                        text = themeId.greeting(isRussian),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = colors.fgMuted,
-                    )
-                }
-                TextButton(
-                    onClick = onOpenCalendar,
-                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
-                    modifier = Modifier.heightIn(min = 44.dp),
-                ) {
-                    Text(
-                        text = if (isRussian) "Календарь" else "Calendar",
-                        color = colors.accentFg,
-                        style = MaterialTheme.typography.labelMedium,
-                        fontWeight = FontWeight.SemiBold,
-                        maxLines = 1,
-                    )
-                }
-            }
-            if (holidayFact.isNotBlank()) {
-                Surface(
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(10.dp),
-                    color = colors.surfaceContainer.copy(alpha = if (colors.isDark) 0.72f else 0.88f),
-                    border = BorderStroke(colors.borderWidth, colors.border),
-                ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
-                        horizontalArrangement = Arrangement.spacedBy(4.dp),
-                    ) {
-                        Text(
-                            text = "${stringResource(R.string.v2_cal_fact_of_day)}:",
-                            style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.SemiBold),
-                            color = colors.fg,
-                        )
-                        Text(
-                            text = holidayFact,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = colors.fgMuted,
-                            modifier = Modifier.weight(1f),
-                        )
-                    }
-                }
-            }
-        }
-    }
-}
-
-@Composable
-internal fun ItHistoryBanner(
-    year: Int,
-    category: String,
-    title: String,
-    fact: String,
-    isRussian: Boolean,
-    onOpenCalendar: () -> Unit,
-) {
-    val colors = LocalBootfiColors.current
-    val shape = RoundedCornerShape(14.dp)
-    val tagTone = when {
-        category.equals("Open Source", ignoreCase = true) -> SemanticTone.PROTECTED
-        category.equals("Интернет", ignoreCase = true) || category.equals("Internet", ignoreCase = true) -> SemanticTone.DIRECT
-        else -> SemanticTone.WARNING
-    }
-    @OptIn(ExperimentalLayoutApi::class)
-    @Composable
-    fun ItHistoryBannerBody() {
-        Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
-            FlowRow(
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalArrangement = Arrangement.spacedBy(4.dp),
-            ) {
-                InlineStatusTag(
-                    text = "$year · $category",
-                    tone = tagTone,
-                    mono = true,
-                )
-                Text(
-                    text = title,
-                    style = MaterialTheme.typography.bodySmall.copy(
-                        fontSize = 13.sp,
-                        fontWeight = FontWeight.SemiBold,
-                    ),
-                    color = colors.fg,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-            Text(
-                text = fact,
-                style = MaterialTheme.typography.bodySmall,
-                color = colors.fgMuted,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
-            )
-        }
-    }
-    Box(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(shape)
-            .background(colors.surfaceContainer)
-            .border(colors.borderWidth, if (colors.isHighContrast) colors.cyanFg else colors.border, shape)
-            .drawBehind {
-                drawRect(
-                    color = colors.cyanFg,
-                    topLeft = Offset.Zero,
-                    size = size.copy(width = 4.dp.toPx()),
-                )
-            }
-            .clickable(onClick = onOpenCalendar)
-            .padding(start = 16.dp, end = 12.dp, top = 11.dp, bottom = 11.dp),
-    ) {
-        AdaptiveHeadRow(
-            gap = 10.dp,
-            titleContent = { ItHistoryBannerBody() },
-            trailingContent = {
-                Text(
-                    text = if (isRussian) "Хроника IT →" else "IT History →",
-                    style = MaterialTheme.typography.labelMedium,
-                    color = colors.accentFg,
-                    fontWeight = FontWeight.SemiBold,
-                    maxLines = 1,
-                )
-            },
-        )
-    }
 }
 
 internal data class TrafficLaneUi(

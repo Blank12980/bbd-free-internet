@@ -22,6 +22,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.BarChart
 import androidx.compose.material.icons.outlined.BatterySaver
 import androidx.compose.material.icons.automirrored.outlined.KeyboardArrowRight
 import androidx.compose.material.icons.outlined.BugReport
@@ -31,7 +32,6 @@ import androidx.compose.material.icons.outlined.Extension
 import androidx.compose.material.icons.outlined.Language
 import androidx.compose.material.icons.outlined.Lock
 import androidx.compose.material.icons.outlined.MonitorHeart
-import androidx.compose.material.icons.outlined.Notifications
 import androidx.compose.material.icons.outlined.Palette
 import androidx.compose.material.icons.outlined.SystemUpdate
 import androidx.compose.material.icons.outlined.Tune
@@ -78,7 +78,24 @@ import org.bootfi.android.ui.theme.BootfiContrastSolver
 import org.bootfi.android.ui.theme.BootfiThemeMode
 import org.bootfi.android.ui.theme.LocalBootfiColors
 
-enum class SystemDestination { HUB, NET, POWER, DIAGNOSTICS, PROFILES, PLUGINS, PRIVACY, UPDATES, DEV }
+enum class SystemDestination { HUB, NET, POWER, WELLBEING, DIAGNOSTICS, PROFILES, PLUGINS, PRIVACY, UPDATES, DEV }
+
+data class WellbeingScreenActions(
+    val onSetTrackingEnabled: (Boolean) -> Unit = {},
+    val onSetBrowserA11yEnabled: (Boolean) -> Unit = {},
+    val onOpenPermissions: () -> Unit = {},
+    val onDismissPermissions: () -> Unit = {},
+    val onRefresh: () -> Unit = {},
+    val onSelectPeriod: (org.bootfi.android.model.WellbeingPeriod) -> Unit = {},
+    val onSetCustomRange: (String, String) -> Unit = { _, _ -> },
+    val onSelectTab: (org.bootfi.android.model.WellbeingTab) -> Unit = {},
+    val onSetCategoryFilter: (org.bootfi.android.model.AppCategory?) -> Unit = {},
+    val onSetSearchQuery: (String) -> Unit = {},
+    val onSetSortOrder: (org.bootfi.android.model.WellbeingSortOrder) -> Unit = {},
+    val onUpdateSettings: ((org.bootfi.android.model.WellbeingSettings) -> org.bootfi.android.model.WellbeingSettings) -> Unit = {},
+    val onClearData: () -> Unit = {},
+    val onExport: (Boolean) -> Unit = {},
+)
 
 internal enum class EventFilter { ALL, TUNNEL, BYPASS, DNS, BLOCKED }
 
@@ -163,6 +180,7 @@ fun SystemScreen(
     onSetAllowExternalUrnetworkSdk: (Boolean) -> Unit = {},
     onSetAllowAnonymousTelemetry: (Boolean) -> Unit = {},
     onSetTelemetryEndpointUrl: (String) -> Unit = {},
+    onSetInfoCalendarEnabled: (Boolean) -> Unit = {},
     onSetRememberNetworkStrategies: (Boolean) -> Unit = {},
     onSetHistoryRetentionPolicy: (HistoryRetentionPolicy) -> Unit = {},
     onRevokeAllOptionalConsents: () -> Unit = {},
@@ -170,7 +188,6 @@ fun SystemScreen(
     onNavigateApps: () -> Unit = {},
     onNavigateConnections: () -> Unit = {},
     onNavigateProtection: () -> Unit = {},
-    onOpenNotificationsCalendar: () -> Unit = {},
     onOpenAutoTuneCenter: () -> Unit = {},
     onSetMotionDensity: (MotionDensity) -> Unit = {},
     onSetTelemetryManifestUrl: (String) -> Unit = {},
@@ -186,6 +203,7 @@ fun SystemScreen(
     onUpdatePowerSettings: (org.bootfi.android.model.PowerSettings) -> Unit = {},
     onSetAppPowerPolicy: (String, org.bootfi.android.model.AppPowerPolicy) -> Unit = { _, _ -> },
     onSetIncludeSystemApps: (Boolean) -> Unit = {},
+    wellbeingActions: WellbeingScreenActions = WellbeingScreenActions(),
 ) {
     val colors = LocalBootfiColors.current
     var showLanguageDialog by remember { mutableStateOf(false) }
@@ -212,6 +230,7 @@ fun SystemScreen(
         SystemDestination.HUB -> stringResource(R.string.tab_system)
         SystemDestination.NET -> stringResource(R.string.settings_hub_net_title)
         SystemDestination.POWER -> stringResource(R.string.settings_hub_power_title)
+        SystemDestination.WELLBEING -> stringResource(R.string.settings_hub_wellbeing_title)
         SystemDestination.DIAGNOSTICS -> stringResource(R.string.settings_hub_diag_title)
         SystemDestination.PROFILES -> stringResource(R.string.settings_hub_profiles_title)
         SystemDestination.PLUGINS -> stringResource(R.string.plugins_screen_title)
@@ -230,6 +249,23 @@ fun SystemScreen(
                 onSetAppPowerPolicy = onSetAppPowerPolicy,
                 onEnsureAppsLoaded = onEnsureAppsLoaded,
                 onSetIncludeSystemApps = onSetIncludeSystemApps,
+            )
+            SystemDestination.WELLBEING -> WellbeingScreen(
+                state = state,
+                onSetTrackingEnabled = wellbeingActions.onSetTrackingEnabled,
+                onSetBrowserA11yEnabled = wellbeingActions.onSetBrowserA11yEnabled,
+                onOpenPermissions = wellbeingActions.onOpenPermissions,
+                onDismissPermissions = wellbeingActions.onDismissPermissions,
+                onRefresh = wellbeingActions.onRefresh,
+                onSelectPeriod = wellbeingActions.onSelectPeriod,
+                onSetCustomRange = wellbeingActions.onSetCustomRange,
+                onSelectTab = wellbeingActions.onSelectTab,
+                onSetCategoryFilter = wellbeingActions.onSetCategoryFilter,
+                onSetSearchQuery = wellbeingActions.onSetSearchQuery,
+                onSetSortOrder = wellbeingActions.onSetSortOrder,
+                onUpdateSettings = wellbeingActions.onUpdateSettings,
+                onClearData = wellbeingActions.onClearData,
+                onExport = wellbeingActions.onExport,
             )
             SystemDestination.DIAGNOSTICS -> LogSubSection(
                 state = state,
@@ -315,6 +351,9 @@ fun SystemScreen(
                 onSetAllowExternalUrnetworkSdk = onSetAllowExternalUrnetworkSdk,
                 onSetAllowAnonymousTelemetry = onSetAllowAnonymousTelemetry,
                 onSetTelemetryEndpointUrl = onSetTelemetryEndpointUrl,
+                onSetInfoCalendarEnabled = onSetInfoCalendarEnabled,
+                onSetDeviceActivityTracking = wellbeingActions.onSetTrackingEnabled,
+                onSetBrowserAccessibilityTracking = wellbeingActions.onSetBrowserA11yEnabled,
                 onSetRememberNetworkStrategies = onSetRememberNetworkStrategies,
                 onSetHistoryRetentionPolicy = onSetHistoryRetentionPolicy,
                 onRevokeAllOptionalConsents = onRevokeAllOptionalConsents,
@@ -386,7 +425,6 @@ fun SystemScreen(
                         onSelectDestination = onSelectDestination,
                         onOpenAppearance = onOpenAppearance,
                         onOpenLanguage = { showLanguageDialog = true },
-                        onOpenNotificationsCalendar = onOpenNotificationsCalendar,
                     )
                 }
                 VerticalDivider(thickness = colors.borderWidth, color = colors.border)
@@ -425,7 +463,6 @@ fun SystemScreen(
                         onSelectDestination = onSelectDestination,
                         onOpenAppearance = onOpenAppearance,
                         onOpenLanguage = { showLanguageDialog = true },
-                        onOpenNotificationsCalendar = onOpenNotificationsCalendar,
                     )
                 }
             } else {
@@ -450,7 +487,6 @@ internal fun SettingsHubMenu(
     onSelectDestination: (SystemDestination) -> Unit,
     onOpenAppearance: () -> Unit,
     onOpenLanguage: () -> Unit,
-    onOpenNotificationsCalendar: () -> Unit = {},
 ) {
     val colors = LocalBootfiColors.current
     val primaryCompat = state.profile.nodes
@@ -526,6 +562,17 @@ internal fun SettingsHubMenu(
             onClick = { onSelectDestination(SystemDestination.POWER) },
         )
         SettingsHubRow(
+            icon = Icons.Outlined.BarChart,
+            title = stringResource(R.string.settings_hub_wellbeing_title),
+            subtitle = if (state.privacyConsents.allowDeviceActivityTracking) {
+                stringResource(R.string.settings_hub_wellbeing_sub_on)
+            } else {
+                stringResource(R.string.settings_hub_wellbeing_sub_off)
+            },
+            selected = selectedDestination == SystemDestination.WELLBEING,
+            onClick = { onSelectDestination(SystemDestination.WELLBEING) },
+        )
+        SettingsHubRow(
             icon = Icons.Outlined.MonitorHeart,
             title = stringResource(R.string.settings_hub_diag_title),
             subtitle = stringResource(
@@ -549,13 +596,6 @@ internal fun SettingsHubMenu(
             subtitle = "${state.installedPlugins.count { it.enabled }} / ${state.installedPlugins.size}",
             selected = selectedDestination == SystemDestination.PLUGINS,
             onClick = { onSelectDestination(SystemDestination.PLUGINS) },
-        )
-        SettingsHubRow(
-            icon = Icons.Outlined.Notifications,
-            title = stringResource(R.string.v2_hub_notif_calendar),
-            subtitle = stringResource(R.string.v2_hub_notif_calendar_sub),
-            selected = false,
-            onClick = onOpenNotificationsCalendar,
         )
         SettingsHubRow(
             icon = Icons.Outlined.Palette,

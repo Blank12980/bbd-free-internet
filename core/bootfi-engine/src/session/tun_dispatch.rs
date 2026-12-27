@@ -322,6 +322,16 @@ impl SessionState {
                 reason: decision_reason,
             });
             let query_bytes = pkt[parsed.payload_offset..parsed.total_len].to_vec();
+            if self.site_tracker.is_enabled() {
+                if let Some((_, qname, _)) = bootfi_transport::parse_dns_question(&query_bytes) {
+                    let pkg_opt = match &owner {
+                        AppOwner::Known { package_name, .. } => Some(package_name.as_str()),
+                        _ => None,
+                    };
+                    self.site_tracker
+                        .record_visit(&qname, pkg_opt, "dns", now_ms);
+                }
+            }
             self.spawn_udp_dns_handler(node_cfg, owner, src_sa, dst_sa, query_bytes, now_ms)
                 .await;
             return;
@@ -573,6 +583,16 @@ impl SessionState {
         // 4c. UDP via Direct / LocalCompat / SOCKS5 UDP ASSOCIATE.
         if flow_key.proto == TransportProto::Udp {
             let payload = pkt[parsed.payload_offset..parsed.total_len].to_vec();
+            if self.site_tracker.is_enabled() {
+                if let Some(sni) = bootfi_transport::extract_quic_initial_sni(&payload) {
+                    let pkg_opt = match &owner {
+                        AppOwner::Known { package_name, .. } => Some(package_name.as_str()),
+                        _ => None,
+                    };
+                    self.site_tracker
+                        .record_visit(&sni, pkg_opt, "quic_sni", now_ms);
+                }
+            }
             if let NodeKind::LocalCompat(ref c) = effective_node_cfg.kind {
                 if c.block_quic_443 && is_quic_443_datagram(dst_sa.port(), &payload) {
                     if let Some(icmp) = build_icmp_port_unreachable(&pkt) {
