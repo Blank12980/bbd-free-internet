@@ -190,11 +190,11 @@ async fn run_diagnostic_stages(
     };
     let s1 = match run_stage1_doh_and_targets(&ctx).await {
         Ok(s) => s,
-        Err(report) => return report,
+        Err(report) => return *report,
     };
     let (mut outcomes, mut pending_dpi_indices) = match run_stage2_direct(&ctx, &s1).await {
         Ok(v) => v,
-        Err(report) => return report,
+        Err(report) => return *report,
     };
     run_stage2b_cached_winners(&ctx, &s1, &mut outcomes, &mut pending_dpi_indices).await;
     run_stage3_wave1(&ctx, &s1, &mut outcomes, &mut pending_dpi_indices).await;

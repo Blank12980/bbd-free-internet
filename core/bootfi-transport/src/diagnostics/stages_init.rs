@@ -43,7 +43,7 @@ pub(super) struct Stage1State {
 
 pub(super) async fn run_stage1_doh_and_targets(
     ctx: &DiagRunCtx<'_>,
-) -> Result<Stage1State, AvailabilityDiagReport> {
+) -> Result<Stage1State, Box<AvailabilityDiagReport>> {
     let req = ctx.req;
     let protector = &ctx.protector;
     let progress = &ctx.progress;
@@ -97,7 +97,7 @@ pub(super) async fn run_stage1_doh_and_targets(
 
     if cancel.load(Ordering::Relaxed) {
         emit_stage_progress(progress, "cancelled", 100, started, None, None);
-        return Err(AvailabilityDiagReport {
+        return Err(Box::new(AvailabilityDiagReport {
             ok: false,
             mode: req.mode,
             elapsed_ms: started.elapsed().as_millis() as u32,
@@ -109,7 +109,7 @@ pub(super) async fn run_stage1_doh_and_targets(
             },
             targets: Vec::new(),
             error: Some("cancelled".to_string()),
-        });
+        }));
     }
 
     let (yaru_ok, cf_204_ok, gstatic_ok) = tokio::join!(
@@ -172,23 +172,23 @@ pub(super) async fn run_stage1_doh_and_targets(
     }
 
     if req.focused && req.domain_profiles.is_empty() {
-        return Err(failed_diagnostics(
+        return Err(Box::new(failed_diagnostics(
             req.mode,
             started,
             &cancel,
             "no_selected_targets",
-        ));
+        )));
     }
     let specs: Vec<DynTargetSpec> = if !req.domain_profiles.is_empty() {
         let built =
             build_targets_from_domain_profiles_scoped(&req.domain_profiles, req.mode, req.focused);
         if built.is_empty() && req.focused {
-            return Err(failed_diagnostics(
+            return Err(Box::new(failed_diagnostics(
                 req.mode,
                 started,
                 &cancel,
                 "no_selected_targets",
-            ));
+            )));
         }
         if built.is_empty() {
             QUICK_TARGETS
@@ -214,7 +214,7 @@ pub(super) async fn run_stage1_doh_and_targets(
 
     if cancel.load(Ordering::Relaxed) {
         emit_stage_progress(progress, "cancelled", 100, started, None, Some("cancelled"));
-        return Err(AvailabilityDiagReport {
+        return Err(Box::new(AvailabilityDiagReport {
             ok: false,
             mode: req.mode,
             elapsed_ms: started.elapsed().as_millis() as u32,
@@ -227,7 +227,7 @@ pub(super) async fn run_stage1_doh_and_targets(
             },
             targets: Vec::new(),
             error: Some("cancelled".to_string()),
-        });
+        }));
     }
 
     emit_stage_progress(progress, "direct", 16, started, None, None);

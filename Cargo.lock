@@ -200,7 +200,6 @@ dependencies = [
  "bootfi-model",
  "bootfi-plugin-api",
  "bootfi-plugin-host",
- "bootfi-policy",
  "boringtun",
  "bytes",
  "h2",

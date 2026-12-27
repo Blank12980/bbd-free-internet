@@ -25,8 +25,10 @@ use super::{failed_diagnostics, penalty_scope, stop_route_search, target_mode};
 pub(super) async fn run_stage2_direct(
     ctx: &DiagRunCtx<'_>,
     s1: &Stage1State,
-) -> Result<(Vec<Option<(DynTargetSpec, DirectStageOutcome)>>, Vec<usize>), AvailabilityDiagReport>
-{
+) -> Result<
+    (Vec<Option<(DynTargetSpec, DirectStageOutcome)>>, Vec<usize>),
+    Box<AvailabilityDiagReport>,
+> {
     let req = ctx.req;
     let secrets = ctx.secrets;
     let working_doh_labels = &s1.working_doh_labels;
@@ -93,12 +95,12 @@ pub(super) async fn run_stage2_direct(
             );
             outcomes[idx] = Some((spec, outcome));
         } else {
-            return Err(failed_diagnostics(
+            return Err(Box::new(failed_diagnostics(
                 req.mode,
                 started,
                 cancel,
                 "incomplete_diagnostics",
-            ));
+            )));
         }
         if cancel.load(Ordering::Relaxed) {
             direct_set.abort_all();
@@ -714,7 +716,7 @@ pub(super) async fn run_stage2_direct(
             summary.recommended_strategy_label.as_deref(),
             Some(&summary.verdict_code),
         );
-        return Err(AvailabilityDiagReport {
+        return Err(Box::new(AvailabilityDiagReport {
             ok: !was_cancelled,
             mode: req.mode,
             elapsed_ms: started.elapsed().as_millis() as u32,
@@ -725,7 +727,7 @@ pub(super) async fn run_stage2_direct(
             } else {
                 None
             },
-        });
+        }));
     }
 
     let pending_dpi_indices: Vec<usize> = outcomes
