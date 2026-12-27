@@ -7,6 +7,7 @@ import worker, {
 } from "../src/index.js";
 
 import { createMockBucket, gunzipText, registerEdgeAndCoverageTests } from "./helpers.mjs";
+import { registerHardeningTests } from "./hardening.test.mjs";
 
 test("health reports schema v2 and supported schemas [1, 2]", async () => {
   const bucket = createMockBucket();
@@ -61,6 +62,7 @@ test("schema v1 remains backward compatible and writes to raw/v1/", async () => 
 
 test("schema v2 validates strategy_ir, quantizes ts_bucket_s, strips PII, and updates coverage_v2.json", async () => {
   const bucket = createMockBucket();
+  const sampleTsS = Math.floor(Date.now() / 1000 / 900) * 900 + 456;
   const payload = {
     schema_version: 2,
     app_version: "1.6.0-research",
@@ -69,7 +71,7 @@ test("schema v2 validates strategy_ir, quantizes ts_bucket_s, strips PII, and up
     session_salt: "b".repeat(32),
     events: [
       {
-        ts_bucket_s: 1766400456,
+        ts_bucket_s: sampleTsS,
         probe_seq: 1,
         episode_id: "ep_001",
         run_mode: "autotune_full",
@@ -117,7 +119,7 @@ test("schema v2 validates strategy_ir, quantizes ts_bucket_s, strips PII, and up
         },
       },
       {
-        ts_bucket_s: 1766400456,
+        ts_bucket_s: Math.floor(Date.now() / 1000 / 900) * 900 + 456,
         probe_seq: 2,
         episode_id: "ep_001",
         action: {
@@ -500,3 +502,4 @@ test("sanitizeEventV2 handles non-objects, flat events, missing outcome/action, 
 
 
 registerEdgeAndCoverageTests();
+registerHardeningTests();

@@ -13,6 +13,7 @@ import org.bootfi.android.data.GitHubUpdater
 import org.bootfi.android.data.ProfileRepository
 import org.bootfi.android.data.TelemetryCollector
 import org.bootfi.android.data.TelemetryEndpointValidator
+import org.bootfi.android.data.TelemetryPow
 import org.bootfi.android.data.TelemetryTransport
 import org.bootfi.android.model.AvailabilityDiagMode
 import org.bootfi.android.model.AvailabilityDiagReportDto
@@ -472,5 +473,17 @@ class TelemetryCollectorTests {
         assertEquals("http_403", TelemetryCollector.sanitizeErrorCode("upstream HTTP 403 denied"))
         assertEquals("http_5xx", TelemetryCollector.sanitizeErrorCode("gateway 502 bad"))
         assertEquals("rate_limited", TelemetryCollector.sanitizeErrorCode("HTTP 429 retry"))
+    }
+
+    @Test
+    fun telemetryPowComputesVerifiableHeaderAndRejectsTampering() {
+        val body = """{"schema_version":2,"events":[{"episode_id":"ep1"}]}""".toByteArray(Charsets.UTF_8)
+        val nowS = 1_766_800_000L
+        val header = TelemetryPow.computeHeader(body, nowEpochSec = nowS, bits = 10)
+        assertTrue("Unexpected PoW header format: $header", Regex("""^v1:10:\d+:\d+$""").matches(header))
+        assertTrue(TelemetryPow.verifyHeader(header, body, minBits = 10, nowEpochSec = nowS))
+        assertFalse(TelemetryPow.verifyHeader(header, body + byteArrayOf(1), minBits = 10, nowEpochSec = nowS))
+        assertFalse(TelemetryPow.verifyHeader(header, body, minBits = 12, nowEpochSec = nowS))
+        assertFalse(TelemetryPow.verifyHeader(header, body, minBits = 10, nowEpochSec = nowS + 3600L))
     }
 }

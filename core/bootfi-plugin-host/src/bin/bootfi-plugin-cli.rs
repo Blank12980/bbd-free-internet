@@ -1,7 +1,8 @@
 use bootfi_plugin_api::{PluginBundle, PluginManifest, PluginTrustPolicy, MAX_PLUGIN_WASM_BYTES};
 use bootfi_plugin_host::{
     generate_ed25519_keypair, inspect_plugin_bundle, pack_unsigned_plugin_bundle,
-    sign_plugin_bundle, verify_plugin_bundle,
+    sign_plugin_bundle, sign_telemetry_manifest, verify_plugin_bundle, verify_telemetry_manifest,
+    TelemetryManifestDocument,
 };
 use std::env;
 use std::fs::{self, File};
@@ -18,7 +19,9 @@ fn print_usage() {
   bootfi-plugin-cli keygen --priv <key.pkcs8> --pub <key.pub.hex>
   bootfi-plugin-cli pack --manifest <manifest.json> --wasm <plugin.wasm> --out <plugin.bfplug> [--key <key.pkcs8>]
   bootfi-plugin-cli verify --bundle <plugin.bfplug> [--pub-hex <hex>]... [--allow-unsigned-dev] [--pin-sha256 <hex>]...
-  bootfi-plugin-cli inspect --bundle <plugin.bfplug> [--pub-hex <hex>]... [--allow-unsigned-dev] [--pin-sha256 <hex>]..."
+  bootfi-plugin-cli inspect --bundle <plugin.bfplug> [--pub-hex <hex>]... [--allow-unsigned-dev] [--pin-sha256 <hex>]...
+  bootfi-plugin-cli sign-manifest --manifest <telemetry-config.json> --key <key.pkcs8> [--out <path>]
+  bootfi-plugin-cli verify-manifest --manifest <telemetry-config.json> --pub-hex <hex>..."
     );
 }
 
@@ -212,6 +215,46 @@ fn run(args: &[String]) -> Result<(), String> {
                     .error
                     .unwrap_or_else(|| "inspection failed".to_string()))
             }
+        }
+        "sign-manifest" => {
+            let manifest_path = flag_value(rest, "--manifest")
+                .ok_or_else(|| "missing --manifest <path>".to_string())?;
+            let key_path =
+                flag_value(rest, "--key").ok_or_else(|| "missing --key <path>".to_string())?;
+            let out_path = flag_value(rest, "--out").unwrap_or_else(|| manifest_path.clone());
+            let raw = read_bounded_string(&manifest_path, MAX_MANIFEST_FILE_BYTES)?;
+            let mut doc: TelemetryManifestDocument =
+                serde_json::from_str(&raw).map_err(|e| format!("parse telemetry manifest: {e}"))?;
+            let pkcs8 = read_bounded_bytes(&key_path, MAX_KEY_FILE_BYTES)?;
+            let pub_hex = sign_telemetry_manifest(&mut doc, &pkcs8).map_err(|e| e.to_string())?;
+            let json = serde_json::to_string_pretty(&doc)
+                .map_err(|e| format!("serialize telemetry manifest: {e}"))?;
+            fs::write(&out_path, format!("{json}\n"))
+                .map_err(|e| format!("write {out_path}: {e}"))?;
+            println!("Signed telemetry manifest -> {out_path} (pubkey={pub_hex})");
+            Ok(())
+        }
+        "verify-manifest" => {
+            let manifest_path = flag_value(rest, "--manifest")
+                .ok_or_else(|| "missing --manifest <path>".to_string())?;
+            let pub_keys = flag_values(rest, "--pub-hex")?;
+            if pub_keys.is_empty() {
+                return Err("missing at least one --pub-hex <hex>".to_string());
+            }
+            for pk in &pub_keys {
+                if !is_hex64(pk.trim()) {
+                    return Err(format!("invalid --pub-hex '{pk}': expected 64 hex chars"));
+                }
+            }
+            let raw = read_bounded_string(&manifest_path, MAX_MANIFEST_FILE_BYTES)?;
+            let doc: TelemetryManifestDocument =
+                serde_json::from_str(&raw).map_err(|e| format!("parse telemetry manifest: {e}"))?;
+            let matched = verify_telemetry_manifest(&doc, &pub_keys).map_err(|e| e.to_string())?;
+            println!(
+                "VERIFIED telemetry manifest schema={} pubkey={matched}",
+                doc.schema
+            );
+            Ok(())
         }
         _ => {
             print_usage();

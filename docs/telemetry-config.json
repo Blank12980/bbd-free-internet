@@ -1,8 +1,8 @@
 {
   "schema": "bootfi.telemetry-config/v1",
-  "updated_at": "2026-12-22T00:00:00Z",
+  "updated_at": "2026-12-27T00:00:00Z",
   "default_ingest_worker": "https://bootfi-telemetry-ingest.tok627109.workers.dev/v1/telemetry",
   "backup_workers": [],
   "min_app_version": "1.4.2",
-  "signature": "repo:Blank12980/bbd-free-internet@main"
+  "signature": "ed25519:0c3015f9ccf9e1e8e995c05686427eeea47effde6d94eec9de17c8064a9f9903e760be776e8840b7d127aa3a07fd5fe9501e971220dd8635a03e1aa1325e8809"
 }

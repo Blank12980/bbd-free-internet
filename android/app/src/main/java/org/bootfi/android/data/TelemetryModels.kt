@@ -199,6 +199,79 @@ object TelemetryEndpointValidator {
     }
 }
 
+object TelemetryPow {
+    const val DEFAULT_BITS = 14
+    private const val DOMAIN_PREFIX = "bootfi-pow-v1"
+
+    fun computeHeader(
+        rawBodyBytes: ByteArray,
+        nowEpochSec: Long = System.currentTimeMillis() / 1000L,
+        bits: Int = DEFAULT_BITS,
+    ): String {
+        val targetBits = bits.coerceIn(1, 28)
+        val bodyHex = sha256Hex(rawBodyBytes)
+        val digest = java.security.MessageDigest.getInstance("SHA-256")
+        var nonce = 0L
+        while (true) {
+            val candidate = "$DOMAIN_PREFIX:$nowEpochSec:$nonce:$bodyHex"
+            val hash = digest.digest(candidate.toByteArray(Charsets.UTF_8))
+            if (leadingZeroBits(hash) >= targetBits) {
+                return "v1:$targetBits:$nowEpochSec:$nonce"
+            }
+            nonce += 1L
+        }
+    }
+
+    fun verifyHeader(
+        header: String,
+        rawBodyBytes: ByteArray,
+        minBits: Int = DEFAULT_BITS,
+        nowEpochSec: Long = System.currentTimeMillis() / 1000L,
+    ): Boolean {
+        val parts = header.trim().split(':')
+        if (parts.size != 4 || parts[0] != "v1") return false
+        val declaredBits = parts[1].toIntOrNull() ?: return false
+        val tsSec = parts[2].toLongOrNull() ?: return false
+        val nonce = parts[3]
+        val reqBits = minBits.coerceIn(1, 28)
+        if (declaredBits !in reqBits..28 || nonce.isEmpty()) return false
+        if (kotlin.math.abs(nowEpochSec - tsSec) > 15L * 60L) return false
+        val bodyHex = sha256Hex(rawBodyBytes)
+        val candidate = "$DOMAIN_PREFIX:$tsSec:$nonce:$bodyHex"
+        val hash = java.security.MessageDigest.getInstance("SHA-256")
+            .digest(candidate.toByteArray(Charsets.UTF_8))
+        return leadingZeroBits(hash) >= reqBits
+    }
+
+    private fun sha256Hex(bytes: ByteArray): String {
+        val hash = java.security.MessageDigest.getInstance("SHA-256").digest(bytes)
+        val sb = StringBuilder(hash.size * 2)
+        for (b in hash) {
+            sb.append(String.format(java.util.Locale.ROOT, "%02x", b.toInt() and 0xff))
+        }
+        return sb.toString()
+    }
+
+    private fun leadingZeroBits(bytes: ByteArray): Int {
+        var count = 0
+        for (raw in bytes) {
+            val b = raw.toInt() and 0xff
+            if (b == 0) {
+                count += 8
+            } else {
+                for (shift in 7 downTo 0) {
+                    if ((b and (1 shl shift)) == 0) {
+                        count += 1
+                    } else {
+                        return count
+                    }
+                }
+            }
+        }
+        return count
+    }
+}
+
 fun interface TelemetryTransport {
     /** Sends gzip-compressed JSON body to [endpointUrl]; returns true on 2xx acceptance. */
     fun postGzip(endpointUrl: String, gzippedBody: ByteArray, appVersion: String): Boolean
@@ -208,6 +281,7 @@ object HttpTelemetryTransport : TelemetryTransport {
     override fun postGzip(endpointUrl: String, gzippedBody: ByteArray, appVersion: String): Boolean {
         val conn = (URL(endpointUrl).openConnection() as? HttpURLConnection) ?: return false
         return try {
+            val powHeader = TelemetryPow.computeHeader(gzippedBody)
             conn.requestMethod = "POST"
             conn.connectTimeout = 8_000
             conn.readTimeout = 8_000
@@ -215,6 +289,7 @@ object HttpTelemetryTransport : TelemetryTransport {
             conn.doOutput = true
             conn.setRequestProperty("Content-Type", "application/json; charset=utf-8")
             conn.setRequestProperty("Content-Encoding", "gzip")
+            conn.setRequestProperty("X-BootFI-PoW", powHeader)
             conn.setRequestProperty("User-Agent", "BootFI/$appVersion")
             conn.setFixedLengthStreamingMode(gzippedBody.size)
             conn.outputStream.use { it.write(gzippedBody) }

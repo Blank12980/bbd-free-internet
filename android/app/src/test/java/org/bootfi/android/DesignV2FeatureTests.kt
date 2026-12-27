@@ -352,6 +352,14 @@ class DesignV2FeatureTests {
             "https://bootfi-telemetry-ingest.tok627109.workers.dev/v1/telemetry",
             manifest.defaultIngestWorker,
         )
+        assertTrue(
+            "BuildConfig.TELEMETRY_MANIFEST_PUBKEYS must contain pinned 64-hex Ed25519 key(s)",
+            Regex("^[0-9a-f]{64}(,[0-9a-f]{64})*$").matches(BuildConfig.TELEMETRY_MANIFEST_PUBKEYS),
+        )
+        assertTrue(
+            "docs/telemetry-config.json signature must be ed25519:<128-hex>",
+            Regex("^ed25519:[0-9a-f]{128}$").matches(manifest.signature),
+        )
     }
 
     @Test

@@ -10,11 +10,57 @@ import {
   sanitizeEventV2,
 } from "./schema.js";
 import { readBodyText, updateCoverageV2 } from "./coverage.js";
+import {
+  computeSha256Hex,
+  verifyPowHeader,
+  checkEdgeRateLimit,
+  detectSpamOrDrift,
+} from "./guard.js";
+import { TelemetryAggregatorDO } from "./coverage_do.js";
 
-export { sanitizeScalar, sanitizeEventV2, STRATEGY_IR_REGEX };
+export {
+  sanitizeScalar,
+  sanitizeEventV2,
+  STRATEGY_IR_REGEX,
+  TelemetryAggregatorDO,
+};
+
+function getCoverageDoStub(env) {
+  if (!env?.COVERAGE_DO || typeof env.COVERAGE_DO.idFromName !== "function") {
+    return null;
+  }
+  return env.COVERAGE_DO.get(env.COVERAGE_DO.idFromName("global-v2"));
+}
+
+async function readCoverageFromR2(bucket) {
+  const obj = await bucket.get("meta/coverage_v2.json");
+  if (!obj) {
+    return Response.json({
+      ok: true,
+      schema_version: 2,
+      events_v2: 0,
+      episodes_v2: 0,
+      unique_asns: 0,
+      unique_asn_colo_pairs: 0,
+      inconclusive_ratio: 0,
+    });
+  }
+  const data = await obj.json();
+  return Response.json({
+    ok: true,
+    schema_version: data.schema_version ?? 2,
+    events_v2: data.events_v2 ?? 0,
+    episodes_v2: data.episodes_v2 ?? 0,
+    exploration_events: data.exploration_events ?? 0,
+    inconclusive_ratio: data.inconclusive_ratio ?? 0,
+    unique_asns: data.unique_asns ?? 0,
+    unique_asn_colo_pairs: data.unique_asn_colo_pairs ?? 0,
+    updated_at: data.updated_at ?? null,
+  });
+}
 
 export default {
-  async fetch(request, env) {
+  async fetch(request, env, _ctx) {
     const url = new URL(request.url);
 
     if (request.method === "GET" && url.pathname === "/health") {
@@ -25,10 +71,33 @@ export default {
         supported_schemas: [1, 2],
         ir_version: 1,
         storage_bound: Boolean(env.TELEMETRY_BUCKET),
+        do_bound: Boolean(env.COVERAGE_DO),
+        rate_limit_bound: Boolean(env.INGEST_RATE_LIMITER),
+        pow_required: String(env.POW_REQUIRED || "").toLowerCase() === "true",
       });
     }
 
     if (request.method === "GET" && url.pathname === "/v2/coverage") {
+      if (!env.TELEMETRY_BUCKET && !env.COVERAGE_DO) {
+        return Response.json(
+          { ok: false, error: "storage_not_bound" },
+          { status: 500 },
+        );
+      }
+      const doStub = getCoverageDoStub(env);
+      if (doStub) {
+        try {
+          const doRes = await doStub.fetch("https://do/coverage");
+          if (doRes.ok) {
+            return new Response(doRes.body, {
+              status: doRes.status,
+              headers: { "content-type": "application/json; charset=utf-8" },
+            });
+          }
+        } catch {
+          // Fall back to the last R2 snapshot if DO is transiently unavailable.
+        }
+      }
       if (!env.TELEMETRY_BUCKET) {
         return Response.json(
           { ok: false, error: "storage_not_bound" },
@@ -36,30 +105,7 @@ export default {
         );
       }
       try {
-        const obj = await env.TELEMETRY_BUCKET.get("meta/coverage_v2.json");
-        if (!obj) {
-          return Response.json({
-            ok: true,
-            schema_version: 2,
-            events_v2: 0,
-            episodes_v2: 0,
-            unique_asns: 0,
-            unique_asn_colo_pairs: 0,
-            inconclusive_ratio: 0,
-          });
-        }
-        const data = await obj.json();
-        return Response.json({
-          ok: true,
-          schema_version: data.schema_version ?? 2,
-          events_v2: data.events_v2 ?? 0,
-          episodes_v2: data.episodes_v2 ?? 0,
-          exploration_events: data.exploration_events ?? 0,
-          inconclusive_ratio: data.inconclusive_ratio ?? 0,
-          unique_asns: data.unique_asns ?? 0,
-          unique_asn_colo_pairs: data.unique_asn_colo_pairs ?? 0,
-          updated_at: data.updated_at ?? null,
-        });
+        return await readCoverageFromR2(env.TELEMETRY_BUCKET);
       } catch {
         return Response.json(
           { ok: false, error: "coverage_unavailable" },
@@ -81,6 +127,17 @@ export default {
       );
     }
 
+    const now = new Date();
+    const nowMs = now.getTime();
+    const nowIso = now.toISOString();
+    const dt = nowIso.slice(0, 10);
+    const hr = nowIso.slice(11, 13);
+
+    const rl = await checkEdgeRateLimit(request, env, dt);
+    if (!rl.ok) {
+      return Response.json({ ok: false, error: rl.error }, { status: rl.status });
+    }
+
     const bodyRes = await readBodyText(request, MAX_BODY_BYTES_V2);
     if (!bodyRes.ok) {
       return Response.json(
@@ -88,7 +145,18 @@ export default {
         { status: bodyRes.status },
       );
     }
-    const { text, rawBytes } = bodyRes;
+    const { text, rawBytes, rawBodyBytes } = bodyRes;
+    const bodySha256Hex = await computeSha256Hex(rawBodyBytes);
+
+    const powRequired = String(env.POW_REQUIRED || "").toLowerCase() === "true";
+    const powMinBits = Number.parseInt(env.POW_MIN_BITS || "14", 10) || 14;
+    const powHeader = request.headers.get("x-bootfi-pow");
+    if (powRequired || powHeader !== null) {
+      const powRes = await verifyPowHeader(powHeader, bodySha256Hex, powMinBits, nowMs);
+      if (!powRes.ok) {
+        return Response.json({ ok: false, error: powRes.reason }, { status: 403 });
+      }
+    }
 
     let payload;
     try {
@@ -127,11 +195,6 @@ export default {
       );
     }
 
-    const now = new Date();
-    const nowIso = now.toISOString();
-    const dt = nowIso.slice(0, 10);
-    const hr = nowIso.slice(11, 13);
-
     const rawChannel =
       typeof payload.build_channel === "string"
         ? payload.build_channel.trim().toLowerCase()
@@ -156,7 +219,7 @@ export default {
               typeof payload.session_salt === "string"
                 ? payload.session_salt.trim().slice(0, 64)
                 : null,
-            received_bucket_s: Math.floor(now.getTime() / 1000 / 900) * 900,
+            received_bucket_s: Math.floor(nowMs / 1000 / 900) * 900,
             cf_asn:
               typeof request.cf?.asn === "number" ? request.cf.asn : null,
             cf_country:
@@ -176,7 +239,7 @@ export default {
               typeof payload.session_salt === "string"
                 ? payload.session_salt.trim().slice(0, 64)
                 : null,
-            received_at_ms: now.getTime(),
+            received_at_ms: nowMs,
             cf_asn:
               typeof request.cf?.asn === "number" ? request.cf.asn : null,
             cf_country:
@@ -219,6 +282,37 @@ export default {
       );
     }
 
+    if (schemaVersion === 2) {
+      const spamRes = detectSpamOrDrift(cleanEvents, nowMs);
+      if (!spamRes.ok) {
+        return Response.json(
+          { ok: false, error: spamRes.error },
+          { status: 400 },
+        );
+      }
+    }
+
+    const doStub = getCoverageDoStub(env);
+    if (doStub) {
+      const guardRes = await doStub.fetch("https://do/guard", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          batchHash: bodySha256Hex,
+          sessionSalt: edgeMeta.session_salt || "anon",
+          dt,
+          eventCount: lines.length,
+          nowMs,
+        }),
+      });
+      if (!guardRes.ok) {
+        return new Response(guardRes.body, {
+          status: guardRes.status,
+          headers: { "content-type": "application/json; charset=utf-8" },
+        });
+      }
+    }
+
     const ndjson = lines.join("\n") + "\n";
     const gzStream = new Blob([ndjson])
       .stream()
@@ -242,15 +336,27 @@ export default {
     }
 
     if (schemaVersion === 2) {
-      try {
-        await updateCoverageV2(
-          env.TELEMETRY_BUCKET,
-          cleanEvents,
-          edgeMeta,
-          nowIso,
-        );
-      } catch {
-        // Raw batch is already durably stored; avoid returning 500 and triggering duplicates.
+      if (doStub) {
+        try {
+          await doStub.fetch("https://do/record-v2", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ cleanEvents, edgeMeta, nowIso, nowMs }),
+          });
+        } catch {
+          // Raw batch is already durably stored; avoid returning 500 and triggering duplicates.
+        }
+      } else {
+        try {
+          await updateCoverageV2(
+            env.TELEMETRY_BUCKET,
+            cleanEvents,
+            edgeMeta,
+            nowIso,
+          );
+        } catch {
+          // Raw batch is already durably stored; avoid returning 500 and triggering duplicates.
+        }
       }
     }
 

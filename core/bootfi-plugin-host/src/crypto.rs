@@ -504,3 +504,178 @@ pub fn inspect_plugin_bundle(
         error: cap_err,
     }
 }
+
+/// Public telemetry manifest JSON document (`bootfi.telemetry-config/v1`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TelemetryManifestDocument {
+    pub schema: String,
+    pub updated_at: String,
+    pub default_ingest_worker: String,
+    #[serde(default)]
+    pub backup_workers: Vec<String>,
+    pub min_app_version: String,
+    pub signature: String,
+}
+
+/// Produces the exact canonical UTF-8 payload verified by Android `TelemetryManifestResolver`.
+pub fn canonical_telemetry_manifest_payload(doc: &TelemetryManifestDocument) -> String {
+    format!(
+        "{}\n{}\n{}\n{}\n{}",
+        doc.schema,
+        doc.updated_at,
+        doc.default_ingest_worker,
+        doc.backup_workers.join(","),
+        doc.min_app_version
+    )
+}
+
+/// Signs `doc` with an Ed25519 PKCS#8 private key and returns the signer's 64-char hex public key.
+pub fn sign_telemetry_manifest(
+    doc: &mut TelemetryManifestDocument,
+    pkcs8_bytes: &[u8],
+) -> Result<String, PluginError> {
+    let kp = Ed25519KeyPair::from_pkcs8(pkcs8_bytes)
+        .map_err(|e| PluginError::SignatureInvalid(format!("invalid Ed25519 PKCS#8 key: {e}")))?;
+    let payload = canonical_telemetry_manifest_payload(doc);
+    let sig = kp.sign(payload.as_bytes());
+    doc.signature = format!("ed25519:{}", hex::encode(sig.as_ref()));
+    Ok(hex::encode(kp.public_key().as_ref()))
+}
+
+/// Verifies `doc.signature` (raw Ed25519 over the canonical payload) against `trusted_pubkeys_hex`.
+pub fn verify_telemetry_manifest(
+    doc: &TelemetryManifestDocument,
+    trusted_pubkeys_hex: &[String],
+) -> Result<String, PluginError> {
+    let trimmed_sig = doc.signature.trim();
+    let sig_hex = trimmed_sig
+        .strip_prefix("ed25519:")
+        .unwrap_or(trimmed_sig)
+        .trim();
+    if sig_hex.len() != 128 || !sig_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(PluginError::SignatureInvalid(
+            "telemetry manifest signature must be 128 hex chars (optionally prefixed with ed25519:)"
+                .to_string(),
+        ));
+    }
+    let sig_bytes = hex::decode(sig_hex)
+        .map_err(|e| PluginError::SignatureInvalid(format!("invalid signature hex: {e}")))?;
+    let payload = canonical_telemetry_manifest_payload(doc);
+    let mut saw_valid_key = false;
+    for pk_hex in trusted_pubkeys_hex {
+        let trimmed_pk = pk_hex.trim();
+        let Ok(pk_bytes) = hex::decode(trimmed_pk) else {
+            tracing::warn!(pubkey = %trimmed_pk, "ignoring invalid hex entry in trusted_pubkeys_hex");
+            continue;
+        };
+        if pk_bytes.len() != 32 {
+            tracing::warn!(
+                pubkey_len = pk_bytes.len(),
+                "ignoring non-32-byte pubkey entry"
+            );
+            continue;
+        }
+        saw_valid_key = true;
+        let key = UnparsedPublicKey::new(&ED25519, &pk_bytes);
+        if key.verify(payload.as_bytes(), &sig_bytes).is_ok() {
+            return Ok(trimmed_pk.to_ascii_lowercase());
+        }
+    }
+    if !saw_valid_key {
+        Err(PluginError::Untrusted(
+            "no valid 32-byte Ed25519 public key configured for telemetry manifest".to_string(),
+        ))
+    } else {
+        Err(PluginError::SignatureInvalid(
+            "telemetry manifest signature did not verify against any trusted Ed25519 public key"
+                .to_string(),
+        ))
+    }
+}
+
+#[cfg(test)]
+mod telemetry_manifest_tests {
+    use super::*;
+
+    #[test]
+    fn telemetry_manifest_sign_verify_and_tamper_reject() {
+        let (pkcs8, pub_hex) = match generate_ed25519_keypair() {
+            Ok(pair) => pair,
+            Err(e) => panic!("keygen failed: {e}"),
+        };
+        let mut doc = TelemetryManifestDocument {
+            schema: "bootfi.telemetry-config/v1".to_string(),
+            updated_at: "2026-12-27T00:00:00Z".to_string(),
+            default_ingest_worker: "https://worker.example/v1/telemetry".to_string(),
+            backup_workers: vec!["https://backup.example/v1/telemetry".to_string()],
+            min_app_version: "1.4.2".to_string(),
+            signature: String::new(),
+        };
+        let signed_pk = match sign_telemetry_manifest(&mut doc, &pkcs8) {
+            Ok(pk) => pk,
+            Err(e) => panic!("sign failed: {e}"),
+        };
+        assert_eq!(signed_pk, pub_hex);
+        assert!(doc.signature.starts_with("ed25519:"));
+        assert_eq!(doc.signature.len(), "ed25519:".len() + 128);
+        assert_eq!(
+            verify_telemetry_manifest(&doc, std::slice::from_ref(&pub_hex))
+                .ok()
+                .as_deref(),
+            Some(pub_hex.as_str())
+        );
+
+        let mut tampered = doc.clone();
+        tampered.default_ingest_worker = "https://evil.example/v1/telemetry".to_string();
+        assert!(verify_telemetry_manifest(&tampered, std::slice::from_ref(&pub_hex)).is_err());
+
+        assert!(verify_telemetry_manifest(&doc, &[]).is_err());
+        let (_other_pkcs8, other_pub) = match generate_ed25519_keypair() {
+            Ok(pair) => pair,
+            Err(e) => panic!("keygen2 failed: {e}"),
+        };
+        assert!(verify_telemetry_manifest(&doc, &[other_pub]).is_err());
+    }
+
+    #[test]
+    fn repo_telemetry_manifest_verifies_against_gradle_default_pubkey() {
+        let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let doc_path = manifest_dir.join("../../docs/telemetry-config.json");
+        let gradle_path = manifest_dir.join("../../android/app/build.gradle.kts");
+        let doc_raw = match std::fs::read_to_string(&doc_path) {
+            Ok(s) => s,
+            Err(e) => panic!("read {}: {e}", doc_path.display()),
+        };
+        let doc: TelemetryManifestDocument = match serde_json::from_str(&doc_raw) {
+            Ok(d) => d,
+            Err(e) => panic!("parse telemetry-config.json: {e}"),
+        };
+        let gradle_raw = match std::fs::read_to_string(&gradle_path) {
+            Ok(s) => s,
+            Err(e) => panic!("read {}: {e}", gradle_path.display()),
+        };
+        let marker = "val defaultTelemetryManifestPubkeys = \"";
+        let start = match gradle_raw.find(marker) {
+            Some(idx) => idx + marker.len(),
+            None => panic!("missing defaultTelemetryManifestPubkeys in build.gradle.kts"),
+        };
+        let rest = &gradle_raw[start..];
+        let end = match rest.find('"') {
+            Some(idx) => idx,
+            None => panic!("unterminated defaultTelemetryManifestPubkeys literal"),
+        };
+        let pinned_keys: Vec<String> = rest[..end]
+            .split([',', ';', ' '])
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect();
+        assert!(
+            !pinned_keys.is_empty(),
+            "defaultTelemetryManifestPubkeys must not be empty"
+        );
+        if let Err(e) = verify_telemetry_manifest(&doc, &pinned_keys) {
+            panic!("docs/telemetry-config.json failed verification against build.gradle.kts: {e}");
+        }
+    }
+}

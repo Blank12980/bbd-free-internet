@@ -1,11 +1,31 @@
 name = "bootfi-telemetry-ingest"
 main = "src/index.js"
-compatibility_date = "2025-12-01"
+compatibility_date = "2026-12-01"
 workers_dev = true
 
 [[r2_buckets]]
 binding = "TELEMETRY_BUCKET"
 bucket_name = "bootfi-telemetry"
+
+[[ratelimits]]
+name = "INGEST_RATE_LIMITER"
+namespace_id = "1001"
+
+  [ratelimits.simple]
+  limit = 60
+  period = 60
+
+[[durable_objects.bindings]]
+name = "COVERAGE_DO"
+class_name = "TelemetryAggregatorDO"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["TelemetryAggregatorDO"]
+
+[vars]
+POW_REQUIRED = "true"
+POW_MIN_BITS = "14"
 
 [observability]
 enabled = true

@@ -78,6 +78,7 @@ async function readBodyText(request, maxBytes) {
         ok: true,
         text: new TextDecoder().decode(decompressed.bytes),
         rawBytes,
+        rawBodyBytes: compressed.bytes,
       };
     } catch {
       return { ok: false, status: 400, error: "invalid_gzip" };
@@ -87,6 +88,7 @@ async function readBodyText(request, maxBytes) {
     ok: true,
     text: new TextDecoder().decode(compressed.bytes),
     rawBytes,
+    rawBodyBytes: compressed.bytes,
   };
 }
 

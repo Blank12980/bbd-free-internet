@@ -28,10 +28,11 @@ android {
                 ?: System.getenv("TELEMETRY_MANIFEST_URL")
                 ?: "https://raw.githubusercontent.com/Blank12980/bbd-free-internet/main/docs/telemetry-config.json"
             ).replace("\"", "")
+        val defaultTelemetryManifestPubkeys = "fcca47efb1d7ba0322e07032beed1f632dfe4cb9096bd985b73b823913eb9dc3"
         val telemetryManifestPubkeys = (
-            providers.gradleProperty("TELEMETRY_MANIFEST_PUBKEYS").orNull
-                ?: System.getenv("TELEMETRY_MANIFEST_PUBKEYS")
-                ?: ""
+            providers.gradleProperty("TELEMETRY_MANIFEST_PUBKEYS").orNull?.takeIf { it.isNotBlank() }
+                ?: System.getenv("TELEMETRY_MANIFEST_PUBKEYS")?.takeIf { it.isNotBlank() }
+                ?: defaultTelemetryManifestPubkeys
             ).replace("\"", "")
         buildConfigField("String", "TELEMETRY_ENDPOINT", "\"$telemetryEndpoint\"")
         buildConfigField("String", "TELEMETRY_MANIFEST_URL", "\"$telemetryManifestUrl\"")
