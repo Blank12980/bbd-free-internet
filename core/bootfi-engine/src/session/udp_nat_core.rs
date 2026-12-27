@@ -221,7 +221,7 @@ pub(super) async fn run_udp_nat_core(ctx: &mut UdpNatSpawnCtx<'_>) -> bool {
                                             if tokio::time::Instant::now() >= idle_deadline {
                                                 break;
                                             }
-                                            tokio::time::sleep(Duration::from_millis(5)).await;
+                                            tokio::task::yield_now().await;
                                         }
                                         Err(_) => break,
                                     }

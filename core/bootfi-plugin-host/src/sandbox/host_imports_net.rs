@@ -1,7 +1,7 @@
 use super::host_state::{
     charge_fuel_and_deadline, protect_std_socket, read_guest_bytes, read_guest_utf8,
-    write_guest_bytes, HostStream, WasmHostState, HOST_SOCKET_POLL_READ_TIMEOUT, MAX_HOST_IO_BYTES,
-    MAX_HOST_UDP_BYTES,
+    write_guest_bytes, AsyncTlsHostStream, HostStream, HostUdpSocket, WasmHostState,
+    MAX_HOST_IO_BYTES, MAX_HOST_UDP_BYTES,
 };
 use crate::net_bridge::{validate_host_against_scope, validate_host_port_against_scope};
 use bootfi_model::is_private_or_lan_ip;
@@ -170,13 +170,27 @@ pub(super) fn register_net_host_imports(
                         if sock.connect_timeout(&sa.into(), attempt_rem).is_ok() {
                             let stream: StdTcpStream = sock.into();
                             let _ = stream.set_nodelay(true);
-                            let _ = stream.set_read_timeout(Some(HOST_SOCKET_POLL_READ_TIMEOUT));
-                            let _ = stream.set_write_timeout(Some(attempt_rem));
+                            let _ = stream.set_nonblocking(true);
+                            let rt_opt = caller
+                                .data()
+                                .rt_handle
+                                .clone()
+                                .or_else(|| tokio::runtime::Handle::try_current().ok());
+                            let host_stream = if let Some(rt) = rt_opt {
+                                let _guard = rt.enter();
+                                match tokio::net::TcpStream::from_std(stream) {
+                                    Ok(ts) => {
+                                        let arc = Arc::new(ts);
+                                        caller.data().readiness.register_tcp(&arc);
+                                        HostStream::TcpAsync(arc)
+                                    }
+                                    Err(_) => return RC_ERR,
+                                }
+                            } else {
+                                HostStream::TcpSync(stream)
+                            };
                             let handle = caller.data_mut().alloc_handle();
-                            caller
-                                .data_mut()
-                                .tcp_sockets
-                                .insert(handle, HostStream::Tcp(stream));
+                            caller.data_mut().tcp_sockets.insert(handle, host_stream);
                             return handle;
                         }
                     }
@@ -212,12 +226,8 @@ pub(super) fn register_net_host_imports(
                         return RC_ERR;
                     }
                     let mut buf = vec![0u8; want];
-                    let poll_timeout = rem.min(HOST_SOCKET_POLL_READ_TIMEOUT);
                     let res = match caller.data_mut().tcp_sockets.get_mut(&handle) {
-                        Some(stream) => {
-                            stream.set_read_timeout(Some(poll_timeout));
-                            stream.read(&mut buf)
-                        }
+                        Some(stream) => stream.read(&mut buf),
                         None => return RC_ERR,
                     };
                     match res {
@@ -229,6 +239,7 @@ pub(super) fn register_net_host_imports(
                                 io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
                             ) =>
                         {
+                            caller.data().readiness.mark_would_block_read();
                             RC_WOULD_BLOCK
                         }
                         Err(_) => RC_ERR,
@@ -258,7 +269,6 @@ pub(super) fn register_net_host_imports(
                     let Some(stream) = caller.data_mut().tcp_sockets.get_mut(&handle) else {
                         return RC_ERR;
                     };
-                    stream.set_write_timeout(Some(rem));
                     match stream.write(&data) {
                         Ok(n) => {
                             let _ = stream.flush();
@@ -270,6 +280,7 @@ pub(super) fn register_net_host_imports(
                                 io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
                             ) =>
                         {
+                            caller.data().readiness.mark_would_block_write();
                             RC_WOULD_BLOCK
                         }
                         Err(_) => RC_ERR,
@@ -318,7 +329,7 @@ pub(super) fn register_net_host_imports(
                     }
                     if !matches!(
                         caller.data().tcp_sockets.get(&tcp_handle),
-                        Some(HostStream::Tcp(_))
+                        Some(HostStream::TcpAsync(_) | HostStream::TcpSync(_))
                     ) {
                         return RC_ERR;
                     }
@@ -326,10 +337,23 @@ pub(super) fn register_net_host_imports(
                         Ok(cfg) => cfg,
                         Err(_) => return RC_ERR,
                     };
-                    let Some(HostStream::Tcp(mut tcp)) =
-                        caller.data_mut().tcp_sockets.remove(&tcp_handle)
-                    else {
-                        return RC_ERR;
+                    let taken = caller.data_mut().tcp_sockets.remove(&tcp_handle);
+                    let mut tcp = match taken {
+                        Some(HostStream::TcpSync(s)) => {
+                            let _ = s.set_nonblocking(false);
+                            s
+                        }
+                        Some(HostStream::TcpAsync(arc)) => {
+                            let Ok(ts) = Arc::try_unwrap(arc) else {
+                                return RC_ERR;
+                            };
+                            let Ok(std_tcp) = ts.into_std() else {
+                                return RC_ERR;
+                            };
+                            let _ = std_tcp.set_nonblocking(false);
+                            std_tcp
+                        }
+                        _ => return RC_ERR,
                     };
                     let Ok(mut conn) = ClientConnection::new(tls_cfg, server_name) else {
                         return RC_ERR;
@@ -359,12 +383,30 @@ pub(super) fn register_net_host_imports(
                             }
                         }
                     }
-                    let _ = tcp.set_read_timeout(Some(HOST_SOCKET_POLL_READ_TIMEOUT));
+                    let _ = tcp.set_nonblocking(true);
+                    let rt_opt = caller
+                        .data()
+                        .rt_handle
+                        .clone()
+                        .or_else(|| tokio::runtime::Handle::try_current().ok());
+                    let tls_stream = if let Some(rt) = rt_opt {
+                        let _guard = rt.enter();
+                        match tokio::net::TcpStream::from_std(tcp) {
+                            Ok(ts) => {
+                                let arc = Arc::new(ts);
+                                caller.data().readiness.register_tcp(&arc);
+                                HostStream::TlsAsync(Box::new(AsyncTlsHostStream {
+                                    conn,
+                                    stream: arc,
+                                }))
+                            }
+                            Err(_) => return RC_ERR,
+                        }
+                    } else {
+                        HostStream::TlsSync(Box::new(StreamOwned::new(conn, tcp)))
+                    };
                     let new_handle = caller.data_mut().alloc_handle();
-                    caller.data_mut().tcp_sockets.insert(
-                        new_handle,
-                        HostStream::Tls(Box::new(StreamOwned::new(conn, tcp))),
-                    );
+                    caller.data_mut().tcp_sockets.insert(new_handle, tls_stream);
                     new_handle
                 },
             )
@@ -447,10 +489,27 @@ pub(super) fn register_net_host_imports(
                         return RC_ERR;
                     }
                     let udp: StdUdpSocket = sock.into();
-                    let _ = udp.set_read_timeout(Some(HOST_SOCKET_POLL_READ_TIMEOUT));
-                    let _ = udp.set_write_timeout(Some(rem));
+                    let _ = udp.set_nonblocking(true);
+                    let rt_opt = caller
+                        .data()
+                        .rt_handle
+                        .clone()
+                        .or_else(|| tokio::runtime::Handle::try_current().ok());
+                    let host_udp = if let Some(rt) = rt_opt {
+                        let _guard = rt.enter();
+                        match tokio::net::UdpSocket::from_std(udp) {
+                            Ok(us) => {
+                                let arc = Arc::new(us);
+                                caller.data().readiness.register_udp(&arc);
+                                HostUdpSocket::Async(arc)
+                            }
+                            Err(_) => return RC_ERR,
+                        }
+                    } else {
+                        HostUdpSocket::Sync(udp)
+                    };
                     let handle = caller.data_mut().alloc_handle();
-                    caller.data_mut().udp_sockets.insert(handle, udp);
+                    caller.data_mut().udp_sockets.insert(handle, host_udp);
                     handle
                 },
             )
@@ -470,8 +529,12 @@ pub(super) fn register_net_host_imports(
                     let Some(udp) = caller.data().udp_sockets.get(&handle) else {
                         return RC_ERR;
                     };
-                    match udp.send(&data) {
+                    match udp.try_send(&data) {
                         Ok(n) => i32::try_from(n).unwrap_or(RC_ERR),
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                            caller.data().readiness.mark_would_block_write();
+                            RC_WOULD_BLOCK
+                        }
                         Err(_) => RC_ERR,
                     }
                 },
@@ -503,11 +566,7 @@ pub(super) fn register_net_host_imports(
                     }
                     let mut buf = vec![0u8; want];
                     let res = match caller.data().udp_sockets.get(&handle) {
-                        Some(udp) => {
-                            let _ =
-                                udp.set_read_timeout(Some(rem.min(HOST_SOCKET_POLL_READ_TIMEOUT)));
-                            udp.recv(&mut buf)
-                        }
+                        Some(udp) => udp.try_recv(&mut buf),
                         None => return RC_ERR,
                     };
                     match res {
@@ -519,6 +578,7 @@ pub(super) fn register_net_host_imports(
                                 io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
                             ) =>
                         {
+                            caller.data().readiness.mark_would_block_read();
                             RC_WOULD_BLOCK
                         }
                         Err(_) => RC_ERR,

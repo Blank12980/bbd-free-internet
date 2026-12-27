@@ -8,50 +8,163 @@ use socket2::Socket;
 use std::collections::BTreeMap;
 use std::io;
 use std::net::{TcpStream as StdTcpStream, UdpSocket as StdUdpSocket};
-use std::sync::{Arc, OnceLock};
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock, Weak};
+use std::task::{Context, Poll};
+use std::time::Instant;
 use wasmi::{Caller, Extern, StoreLimits};
 
 pub(super) const MAX_HOST_IO_BYTES: usize = 32_768;
 pub(super) const MAX_HOST_UDP_BYTES: usize = 65_535;
 pub(super) const MAX_HOST_RANDOM_BYTES: usize = 4_096;
 pub(super) const MAX_HOST_SLEEP_MS: i32 = 2_000;
-pub(super) const HOST_SOCKET_POLL_READ_TIMEOUT: Duration = Duration::from_millis(80);
 
-pub(super) enum HostStream {
-    Tcp(StdTcpStream),
-    Tls(Box<StreamOwned<ClientConnection, StdTcpStream>>),
+/// Tracks non-blocking Tokio host sockets opened by a WASM instance so the async bridge
+/// can park on kernel epoll readiness instead of dedicating an OS thread or polling every 5 ms.
+#[derive(Default)]
+pub(crate) struct WasmHostReadiness {
+    tcp: Mutex<Vec<Weak<tokio::net::TcpStream>>>,
+    udp: Mutex<Vec<Weak<tokio::net::UdpSocket>>>,
+    wants_read: AtomicBool,
+    wants_write: AtomicBool,
+    changed: tokio::sync::Notify,
 }
 
-impl HostStream {
-    pub(super) fn set_read_timeout(&mut self, dur: Option<Duration>) {
+impl WasmHostReadiness {
+    pub(super) fn register_tcp(&self, s: &Arc<tokio::net::TcpStream>) {
+        let mut guard = self.tcp.lock();
+        guard.retain(|w| w.strong_count() > 0);
+        guard.push(Arc::downgrade(s));
+        self.changed.notify_waiters();
+    }
+
+    pub(super) fn register_udp(&self, s: &Arc<tokio::net::UdpSocket>) {
+        let mut guard = self.udp.lock();
+        guard.retain(|w| w.strong_count() > 0);
+        guard.push(Arc::downgrade(s));
+        self.changed.notify_waiters();
+    }
+
+    pub(super) fn mark_would_block_read(&self) {
+        self.wants_read.store(true, Ordering::Release);
+    }
+
+    pub(super) fn mark_would_block_write(&self) {
+        self.wants_write.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn has_live_sockets(&self) -> bool {
+        let tcp_live = self.tcp.lock().iter().any(|w| w.strong_count() > 0);
+        let udp_live = self.udp.lock().iter().any(|w| w.strong_count() > 0);
+        tcp_live || udp_live
+    }
+
+    pub(crate) async fn wait_io(&self, also_wait_write: bool) -> bool {
+        let tcp_list: Vec<Arc<tokio::net::TcpStream>> = {
+            let mut g = self.tcp.lock();
+            g.retain(|w| w.strong_count() > 0);
+            g.iter().filter_map(Weak::upgrade).collect()
+        };
+        let udp_list: Vec<Arc<tokio::net::UdpSocket>> = {
+            let mut g = self.udp.lock();
+            g.retain(|w| w.strong_count() > 0);
+            g.iter().filter_map(Weak::upgrade).collect()
+        };
+        if tcp_list.is_empty() && udp_list.is_empty() {
+            return false;
+        }
+        let check_read = self.wants_read.swap(false, Ordering::AcqRel) || !also_wait_write;
+        let check_write = self.wants_write.swap(false, Ordering::AcqRel) || also_wait_write;
+        let changed = self.changed.notified();
+        tokio::pin!(changed);
+        std::future::poll_fn(|cx: &mut Context<'_>| {
+            if std::future::Future::poll(changed.as_mut(), cx).is_ready() {
+                return Poll::Ready(true);
+            }
+            for s in &tcp_list {
+                if check_read && s.poll_read_ready(cx).is_ready() {
+                    return Poll::Ready(true);
+                }
+                if check_write && s.poll_write_ready(cx).is_ready() {
+                    return Poll::Ready(true);
+                }
+            }
+            for u in &udp_list {
+                if check_read && u.poll_recv_ready(cx).is_ready() {
+                    return Poll::Ready(true);
+                }
+                if check_write && u.poll_send_ready(cx).is_ready() {
+                    return Poll::Ready(true);
+                }
+            }
+            Poll::Pending
+        })
+        .await
+    }
+}
+
+struct NonBlockingTcpShim<'a>(&'a tokio::net::TcpStream);
+
+impl io::Read for NonBlockingTcpShim<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.0.try_read(buf)
+    }
+}
+
+impl io::Write for NonBlockingTcpShim<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0.try_write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+pub(super) struct AsyncTlsHostStream {
+    pub(super) conn: ClientConnection,
+    pub(super) stream: Arc<tokio::net::TcpStream>,
+}
+
+pub(super) enum HostUdpSocket {
+    Async(Arc<tokio::net::UdpSocket>),
+    Sync(StdUdpSocket),
+}
+
+impl HostUdpSocket {
+    pub(super) fn try_send(&self, data: &[u8]) -> io::Result<usize> {
         match self {
-            Self::Tcp(s) => {
-                let _ = s.set_read_timeout(dur);
-            }
-            Self::Tls(s) => {
-                let _ = s.sock.set_read_timeout(dur);
-            }
+            Self::Async(u) => u.try_send(data),
+            Self::Sync(u) => u.send(data),
         }
     }
 
-    pub(super) fn set_write_timeout(&mut self, dur: Option<Duration>) {
+    pub(super) fn try_recv(&self, buf: &mut [u8]) -> io::Result<usize> {
         match self {
-            Self::Tcp(s) => {
-                let _ = s.set_write_timeout(dur);
-            }
-            Self::Tls(s) => {
-                let _ = s.sock.set_write_timeout(dur);
-            }
+            Self::Async(u) => u.try_recv(buf),
+            Self::Sync(u) => u.recv(buf),
         }
     }
+}
+
+pub(super) enum HostStream {
+    TcpAsync(Arc<tokio::net::TcpStream>),
+    TcpSync(StdTcpStream),
+    TlsAsync(Box<AsyncTlsHostStream>),
+    TlsSync(Box<StreamOwned<ClientConnection, StdTcpStream>>),
 }
 
 impl io::Read for HostStream {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         match self {
-            Self::Tcp(s) => s.read(buf),
-            Self::Tls(s) => s.read(buf),
+            Self::TcpAsync(s) => s.try_read(buf),
+            Self::TcpSync(s) => s.read(buf),
+            Self::TlsAsync(tls) => {
+                let mut shim = NonBlockingTcpShim(&tls.stream);
+                let mut stream = rustls::Stream::new(&mut tls.conn, &mut shim);
+                stream.read(buf)
+            }
+            Self::TlsSync(s) => s.read(buf),
         }
     }
 }
@@ -59,15 +172,27 @@ impl io::Read for HostStream {
 impl io::Write for HostStream {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         match self {
-            Self::Tcp(s) => s.write(buf),
-            Self::Tls(s) => s.write(buf),
+            Self::TcpAsync(s) => s.try_write(buf),
+            Self::TcpSync(s) => s.write(buf),
+            Self::TlsAsync(tls) => {
+                let mut shim = NonBlockingTcpShim(&tls.stream);
+                let mut stream = rustls::Stream::new(&mut tls.conn, &mut shim);
+                stream.write(buf)
+            }
+            Self::TlsSync(s) => s.write(buf),
         }
     }
 
     fn flush(&mut self) -> io::Result<()> {
         match self {
-            Self::Tcp(s) => s.flush(),
-            Self::Tls(s) => s.flush(),
+            Self::TcpAsync(_) => Ok(()),
+            Self::TcpSync(s) => s.flush(),
+            Self::TlsAsync(tls) => {
+                let mut shim = NonBlockingTcpShim(&tls.stream);
+                let mut stream = rustls::Stream::new(&mut tls.conn, &mut shim);
+                stream.flush()
+            }
+            Self::TlsSync(s) => s.flush(),
         }
     }
 }
@@ -78,8 +203,10 @@ pub(super) struct WasmHostState {
     pub(super) net_bridge: Arc<dyn PluginNetBridge>,
     pub(super) tls_client_config: Arc<OnceLock<Result<Arc<ClientConfig>, String>>>,
     pub(super) kv: Arc<Mutex<BTreeMap<String, Vec<u8>>>>,
+    pub(super) rt_handle: Option<tokio::runtime::Handle>,
+    pub(super) readiness: Arc<WasmHostReadiness>,
     pub(super) tcp_sockets: BTreeMap<i32, HostStream>,
-    pub(super) udp_sockets: BTreeMap<i32, StdUdpSocket>,
+    pub(super) udp_sockets: BTreeMap<i32, HostUdpSocket>,
     pub(super) next_handle: i32,
     pub(super) deadline: Instant,
     pub(super) fuel_per_call: u64,

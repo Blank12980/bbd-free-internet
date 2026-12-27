@@ -18,22 +18,6 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use tokio::sync::Semaphore;
 
-pub(super) fn shared_dns_runtime() -> Result<&'static tokio::runtime::Runtime, PluginError> {
-    static RT: OnceLock<Result<tokio::runtime::Runtime, String>> = OnceLock::new();
-    match RT.get_or_init(|| {
-        tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(1)
-            .max_blocking_threads(4)
-            .thread_name("bootfi-plug-dns")
-            .enable_all()
-            .build()
-            .map_err(|e| e.to_string())
-    }) {
-        Ok(rt) => Ok(rt),
-        Err(msg) => Err(PluginError::Io(format!("plugin dns runtime: {msg}"))),
-    }
-}
-
 pub(super) fn shared_dns_semaphore() -> &'static Arc<Semaphore> {
     static SEM: OnceLock<Arc<Semaphore>> = OnceLock::new();
     SEM.get_or_init(|| Arc::new(Semaphore::new(8)))
@@ -122,12 +106,11 @@ impl PluginNetBridge for TransportPluginNetBridge {
                 handle.block_on(fut)?
             }
         } else {
-            let rt = shared_dns_runtime()?;
-            if tokio::runtime::Handle::try_current().is_ok() {
-                tokio::task::block_in_place(|| rt.block_on(fut))?
-            } else {
-                rt.block_on(fut)?
-            }
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|e| PluginError::Io(format!("plugin dns runtime: {e}")))?;
+            rt.block_on(fut)?
         };
         if addrs.is_empty() {
             return Err(PluginError::Io(format!(

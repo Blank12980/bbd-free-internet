@@ -80,6 +80,7 @@ pub(super) async fn execute_water_v1_exchange_inner(
         ));
     }
     let deadline = Instant::now() + timeout;
+    let rt_handle = tokio::runtime::Handle::current();
 
     tokio::task::spawn_blocking(move || -> Result<Vec<u8>, TransportError> {
         let mem_limit = (max_mem as usize).clamp(MIN_LINEAR_MEMORY_BYTES, 16 * 1024 * 1024);
@@ -106,9 +107,11 @@ pub(super) async fn execute_water_v1_exchange_inner(
             upstream_sni: host,
             tls_config,
             protector,
+            rt_handle,
             timeout,
             deadline,
             stream: None,
+            block_on_io: true,
             rng: SystemRandom::new(),
         };
         let mut store = Store::new(&engine, state);

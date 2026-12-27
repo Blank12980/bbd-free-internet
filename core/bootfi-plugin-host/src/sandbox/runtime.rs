@@ -70,12 +70,16 @@ impl CompiledWasmPlugin {
             .table_elements(4096)
             .instances(1)
             .build();
+        let rt_handle = tokio::runtime::Handle::try_current().ok();
+        let readiness = Arc::new(super::host_state::WasmHostReadiness::default());
         let state = WasmHostState {
             limits,
             manifest: Arc::clone(&self.manifest),
             net_bridge: Arc::clone(&self.net_bridge),
             tls_client_config: Arc::clone(&self.tls_client_config),
             kv: Arc::clone(&self.kv),
+            rt_handle,
+            readiness,
             tcp_sockets: BTreeMap::new(),
             udp_sockets: BTreeMap::new(),
             next_handle: 1,

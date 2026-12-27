@@ -22,23 +22,34 @@ pub(super) const ALLOWED_WATER_IMPORTS: [&str; 5] = [
     "random_bytes",
 ];
 
+pub(super) struct NonBlockingWaterShim<'a>(&'a tokio::net::TcpStream);
+
+impl std::io::Read for NonBlockingWaterShim<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.0.try_read(buf)
+    }
+}
+
+impl std::io::Write for NonBlockingWaterShim<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0.try_write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 pub(super) enum WaterUpstreamStream {
-    Plain(StdTcpStream),
-    Tls(Box<rustls::StreamOwned<rustls::ClientConnection, StdTcpStream>>),
+    Plain(Arc<tokio::net::TcpStream>),
+    Tls(Box<(rustls::ClientConnection, Arc<tokio::net::TcpStream>)>),
 }
 
 impl WaterUpstreamStream {
-    pub(super) fn set_read_timeout(&mut self, dur: Option<Duration>) -> io::Result<()> {
+    pub(super) fn tcp_arc(&self) -> Arc<tokio::net::TcpStream> {
         match self {
-            Self::Plain(s) => s.set_read_timeout(dur),
-            Self::Tls(s) => s.sock.set_read_timeout(dur),
-        }
-    }
-
-    pub(super) fn set_write_timeout(&mut self, dur: Option<Duration>) -> io::Result<()> {
-        match self {
-            Self::Plain(s) => s.set_write_timeout(dur),
-            Self::Tls(s) => s.sock.set_write_timeout(dur),
+            Self::Plain(s) => Arc::clone(s),
+            Self::Tls(inner) => Arc::clone(&inner.1),
         }
     }
 }
@@ -46,8 +57,12 @@ impl WaterUpstreamStream {
 impl std::io::Read for WaterUpstreamStream {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         match self {
-            Self::Plain(s) => s.read(buf),
-            Self::Tls(s) => s.read(buf),
+            Self::Plain(s) => s.try_read(buf),
+            Self::Tls(inner) => {
+                let mut shim = NonBlockingWaterShim(&inner.1);
+                let mut stream = rustls::Stream::new(&mut inner.0, &mut shim);
+                stream.read(buf)
+            }
         }
     }
 }
@@ -55,15 +70,23 @@ impl std::io::Read for WaterUpstreamStream {
 impl std::io::Write for WaterUpstreamStream {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         match self {
-            Self::Plain(s) => s.write(buf),
-            Self::Tls(s) => s.write(buf),
+            Self::Plain(s) => s.try_write(buf),
+            Self::Tls(inner) => {
+                let mut shim = NonBlockingWaterShim(&inner.1);
+                let mut stream = rustls::Stream::new(&mut inner.0, &mut shim);
+                stream.write(buf)
+            }
         }
     }
 
     fn flush(&mut self) -> io::Result<()> {
         match self {
-            Self::Plain(s) => s.flush(),
-            Self::Tls(s) => s.flush(),
+            Self::Plain(_) => Ok(()),
+            Self::Tls(inner) => {
+                let mut shim = NonBlockingWaterShim(&inner.1);
+                let mut stream = rustls::Stream::new(&mut inner.0, &mut shim);
+                stream.flush()
+            }
         }
     }
 }
@@ -87,9 +110,11 @@ pub(super) struct WaterV1HostState {
     pub(super) upstream_sni: String,
     pub(super) tls_config: Option<Arc<rustls::ClientConfig>>,
     pub(super) protector: Arc<dyn SocketProtector>,
+    pub(super) rt_handle: tokio::runtime::Handle,
     pub(super) timeout: Duration,
     pub(super) deadline: Instant,
     pub(super) stream: Option<WaterUpstreamStream>,
+    pub(super) block_on_io: bool,
     pub(super) rng: SystemRandom,
 }
 
@@ -297,11 +322,21 @@ pub(super) fn register_water_v1_imports(
                                     }
                                 }
                             }
-                            caller.data_mut().stream = Some(WaterUpstreamStream::Tls(Box::new(
-                                rustls::StreamOwned::new(conn, tcp),
-                            )));
+                            let _ = tcp.set_nonblocking(true);
+                            let _guard = caller.data().rt_handle.enter();
+                            let Ok(ts) = tokio::net::TcpStream::from_std(tcp) else {
+                                return -1;
+                            };
+                            caller.data_mut().stream =
+                                Some(WaterUpstreamStream::Tls(Box::new((conn, Arc::new(ts)))));
                         } else {
-                            caller.data_mut().stream = Some(WaterUpstreamStream::Plain(tcp));
+                            let _ = tcp.set_nonblocking(true);
+                            let _guard = caller.data().rt_handle.enter();
+                            let Ok(ts) = tokio::net::TcpStream::from_std(tcp) else {
+                                return -1;
+                            };
+                            caller.data_mut().stream =
+                                Some(WaterUpstreamStream::Plain(Arc::new(ts)));
                         }
                         return WATER_UPSTREAM_HANDLE;
                     }
@@ -343,11 +378,31 @@ pub(super) fn register_water_v1_imports(
                 if mem.read(&caller, ptr as usize, &mut buf).is_err() {
                     return -1;
                 }
-                let Some(stream) = caller.data_mut().stream.as_mut() else {
-                    return -1;
+                let block_on_io = caller.data().block_on_io;
+                let rt_handle = caller.data().rt_handle.clone();
+                let deadline = caller.data().deadline;
+                let write_res = loop {
+                    let Some(stream) = caller.data_mut().stream.as_mut() else {
+                        return -1;
+                    };
+                    match stream.write(&buf) {
+                        Ok(written) => break Ok(written),
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock && block_on_io => {
+                            let rem = deadline.saturating_duration_since(Instant::now());
+                            if rem.is_zero() {
+                                break Err(e);
+                            }
+                            let tcp = stream.tcp_arc();
+                            let waited =
+                                rt_handle.block_on(tokio::time::timeout(rem, tcp.writable()));
+                            if !matches!(waited, Ok(Ok(()))) {
+                                break Err(e);
+                            }
+                        }
+                        Err(e) => break Err(e),
+                    }
                 };
-                let _ = stream.set_write_timeout(Some(rem));
-                match stream.write(&buf) {
+                match write_res {
                     Ok(written) => written as i32,
                     Err(_) => -1,
                 }
@@ -381,13 +436,27 @@ pub(super) fn register_water_v1_imports(
                     return -1;
                 };
                 let mut buf = vec![0u8; want];
-                let read_n = {
+                let block_on_io = caller.data().block_on_io;
+                let rt_handle = caller.data().rt_handle.clone();
+                let deadline = caller.data().deadline;
+                let read_n = loop {
                     let Some(stream) = caller.data_mut().stream.as_mut() else {
                         return -1;
                     };
-                    let _ = stream.set_read_timeout(Some(rem));
                     match stream.read(&mut buf) {
-                        Ok(n) => n,
+                        Ok(n) => break n,
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock && block_on_io => {
+                            let rem = deadline.saturating_duration_since(Instant::now());
+                            if rem.is_zero() {
+                                return -1;
+                            }
+                            let tcp = stream.tcp_arc();
+                            let waited =
+                                rt_handle.block_on(tokio::time::timeout(rem, tcp.readable()));
+                            if !matches!(waited, Ok(Ok(()))) {
+                                return -1;
+                            }
+                        }
                         Err(_) => return -1,
                     }
                 };

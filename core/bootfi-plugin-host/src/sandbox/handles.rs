@@ -139,6 +139,11 @@ impl PluginTransportStream for WasmTransportHandle {
     fn close(&mut self) {
         self.do_close();
     }
+
+    fn readiness_token(&self) -> Option<std::sync::Arc<dyn std::any::Any + Send + Sync>> {
+        let concrete = std::sync::Arc::clone(&self.inst.store.data().readiness);
+        Some(concrete)
+    }
 }
 
 impl PluginTransportDatagram for WasmTransportHandle {
@@ -193,6 +198,11 @@ impl PluginTransportDatagram for WasmTransportHandle {
 
     fn close(&mut self) {
         self.do_close();
+    }
+
+    fn readiness_token(&self) -> Option<std::sync::Arc<dyn std::any::Any + Send + Sync>> {
+        let concrete = std::sync::Arc::clone(&self.inst.store.data().readiness);
+        Some(concrete)
     }
 }
 

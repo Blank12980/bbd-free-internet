@@ -101,11 +101,14 @@ pub trait PluginStreamInstance: Send {
 }
 
 /// Blocking bidirectional TCP transport connection provided by a plugin.
-/// The host wraps this in a dedicated blocking task to expose non-blocking `AsyncRead + AsyncWrite`.
+/// The host drives this asynchronously via epoll readiness when a readiness token is exposed.
 pub trait PluginTransportStream: Send {
     fn send(&mut self, data: &[u8]) -> Result<usize, PluginError>;
     fn recv(&mut self, max_len: usize) -> Result<Vec<u8>, PluginError>;
     fn close(&mut self) {}
+    fn readiness_token(&self) -> Option<std::sync::Arc<dyn std::any::Any + Send + Sync>> {
+        None
+    }
 }
 
 /// Blocking UDP datagram transport socket provided by a plugin.
@@ -113,6 +116,9 @@ pub trait PluginTransportDatagram: Send {
     fn send_dgram(&mut self, data: &[u8]) -> Result<usize, PluginError>;
     fn recv_dgram(&mut self, max_len: usize) -> Result<Vec<u8>, PluginError>;
     fn close(&mut self) {}
+    fn readiness_token(&self) -> Option<std::sync::Arc<dyn std::any::Any + Send + Sync>> {
+        None
+    }
 }
 
 /// Unified Rust plugin interface implemented by both compile-time native plugins and the
