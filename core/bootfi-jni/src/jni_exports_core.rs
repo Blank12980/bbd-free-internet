@@ -324,6 +324,33 @@ pub extern "system" fn Java_org_bootfi_android_nativebridge_NativeEngine_nativeC
 }
 
 #[no_mangle]
+pub extern "system" fn Java_org_bootfi_android_nativebridge_NativeEngine_nativeNotifyPowerState<
+    'local,
+>(
+    _env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    session_id: jlong,
+    screen_off: jboolean,
+    device_idle: jboolean,
+    power_save_os: jboolean,
+) -> jboolean {
+    let ok = catch_unwind(AssertUnwindSafe(|| {
+        handle_notify_power_state(
+            session_id,
+            screen_off != JNI_FALSE,
+            device_idle != JNI_FALSE,
+            power_save_os != JNI_FALSE,
+        )
+    }))
+    .unwrap_or(false);
+    if ok {
+        JNI_TRUE
+    } else {
+        JNI_FALSE
+    }
+}
+
+#[no_mangle]
 pub extern "system" fn Java_org_bootfi_android_nativebridge_NativeEngine_nativeRunDiagnostics<
     'local,
 >(

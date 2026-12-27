@@ -103,14 +103,28 @@ internal fun BootfiVpnService.startDiagnosticsPolling() {
     diagPollJob?.cancel()
     diagPollJob = serviceScope.launch {
         while (isActive && activeSessionId != null) {
-            val intervalMs = if (BootfiVpnService.uiSubscriberCount.get() > 0) 2_500L else 15_000L
-            delay(intervalMs)
-            val saver = isPowerSaveMode()
-            if (powerSave != saver) {
-                powerSave = saver
-                scheduleAutonomousTune(false)
+            val uiVisible = BootfiVpnService.uiSubscriberCount.get() > 0
+            val powerCfg = activeSessionProfile?.powerSettings ?: org.bootfi.android.model.PowerSettings()
+            if (VpnPowerPolicy.shouldSuspendDiagPolling(uiVisible, isDeviceIdle, isScreenOff, powerCfg.adaptiveSleepEnabled)) {
+                diagWakeChannel.receive()
+                continue
             }
-            refreshDiagnostics()
+            val intervalMs = VpnPowerPolicy.diagPollIntervalMs(uiVisible, powerCfg.mode)
+            withTimeoutOrNull(intervalMs) { diagWakeChannel.receive() }
+            if (!isActive || activeSessionId == null) break
+            val wasSleeping = isDeviceIdle || isScreenOff
+            if (refreshSystemPowerFlags()) {
+                onPowerOrScreenStateChanged(wasSleeping)
+            }
+            if (!VpnPowerPolicy.shouldSuspendDiagPolling(
+                    BootfiVpnService.uiSubscriberCount.get() > 0,
+                    isDeviceIdle,
+                    isScreenOff,
+                    (activeSessionProfile?.powerSettings ?: org.bootfi.android.model.PowerSettings()).adaptiveSleepEnabled,
+                )
+            ) {
+                refreshDiagnostics()
+            }
         }
     }
 }
@@ -128,6 +142,12 @@ internal fun BootfiVpnService.startPeriodicHealthMonitor() {
             ) {
                 continue
             }
+            val profile = loadNormalizedReadyProfile()
+            val pauseOnScreenOff = profile?.powerSettings?.pauseProbesOnScreenOff ?: true
+            if (VpnPowerPolicy.shouldDeferAutoTuneProbes(isDeviceIdle, isScreenOff, pauseOnScreenOff)) {
+                pendingAutoTuneOnWake = true
+                continue
+            }
             val net = networkMonitor?.state?.value ?: BootfiVpnService.globalState.value.networkState
             if (net.transport == "none" || (!net.hasIpv4 && !net.hasIpv6)) {
                 continue
@@ -135,7 +155,6 @@ internal fun BootfiVpnService.startPeriodicHealthMonitor() {
             val netKey = NetworkStrategyKey.fromNetworkState(net.transport, net.dnsServers)
             val nowMs = System.currentTimeMillis()
             val nowMono = SystemClock.elapsedRealtime()
-            val profile = loadNormalizedReadyProfile()
             val suppressedByRegistry = netKey != null && profile != null &&
                 BootfiVpnService.partialCooldownRegistry.activeEntry(
                     NetworkPartialCooldownRegistry.Key(netKey, profile.profileId, profile.revision, consents.consentRevision),
@@ -163,6 +182,13 @@ internal fun BootfiVpnService.startPeriodicHealthMonitor() {
 internal fun BootfiVpnService.handleNativeEvent(eventJson: String) {
     val parsed = runCatching { BootfiJson.decodeFromString<EngineEventDto>(eventJson) }.getOrNull()
     if (parsed != null && parsed.sessionId != activeSessionId) return
+    if (parsed?.eventType == "stopped") {
+        val sid = activeSessionId
+        if (sid != null && parsed.sessionId == sid && !cancelPendingStart.get()) {
+            serviceScope.launch { handleDeadNativeSession(sid, "native_stopped") }
+        }
+        return
+    }
     if (parsed?.eventType == "service_health_changed") {
         if (parsed.sessionId == activeSessionId && healthRefreshRequested.compareAndSet(false, true)) {
             serviceScope.launch {
@@ -231,7 +257,15 @@ internal fun BootfiVpnService.handleNativeEvent(eventJson: String) {
         VpnRunState.ERROR, VpnRunState.AWAITING_PERMISSION -> getString(R.string.notif_public_attention)
         VpnRunState.STOPPED -> getString(R.string.notif_public_stopped)
     }
-    if (notifMsg != null && activeSessionId != null && (stateChanged || nowMs - lastNotifUpdateMs >= 2_000L)) {
+    if (notifMsg != null && activeSessionId != null &&
+        !VpnPowerPolicy.shouldThrottleRoutineNotification(
+            stateChanged = stateChanged,
+            isDeviceIdle = isDeviceIdle,
+            isScreenOff = isScreenOff,
+            uiVisible = BootfiVpnService.uiSubscriberCount.get() > 0,
+            elapsedSinceLastMs = nowMs - lastNotifUpdateMs,
+        )
+    ) {
         updateForegroundNotificationIfChanged(notifMsg, publicText, isLockdownEnabled)
         lastNotifUpdateMs = nowMs
     }
@@ -247,6 +281,10 @@ internal fun BootfiVpnService.refreshDiagnostics() {
     val snap = runCatching { BootfiJson.decodeFromString<DiagnosticSnapshotDto>(raw) }.getOrNull()
     if (snap != null) {
         if (activeSessionId != sid) return
+        if (!snap.active) {
+            handleDeadNativeSession(sid, "session_inactive")
+            return
+        }
         val netNow = networkMonitor?.state?.value ?: BootfiVpnService.globalState.value.networkState
         val unhealthyNodes = snap.nodes.values.count {
             val h = it.parsedHealth().first

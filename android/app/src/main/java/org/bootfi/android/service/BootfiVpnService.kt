@@ -161,15 +161,34 @@ class BootfiVpnService : VpnService() {
     @Volatile internal var heldForSession = false
     @Volatile internal var beforeProbe: AutoTuneSnapshot? = null
     internal val healthRefreshRequested = AtomicBoolean()
+    internal val diagWakeChannel = Channel<Unit>(Channel.CONFLATED)
+    internal val reconnectAttempts = AtomicInteger(0)
+    @Volatile internal var reconnectJob: Job? = null
     @Volatile internal var powerSave = false
+    @Volatile internal var isDeviceIdle = false
+    @Volatile internal var isScreenOff = false
+    @Volatile internal var pendingAutoTuneOnWake = false
+    @Volatile internal var pendingTunReconcileOnWake = false
+    @Volatile internal var waitingForUserUnlock = false
     internal val powerSaveReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
-            if (intent?.action != PowerManager.ACTION_POWER_SAVE_MODE_CHANGED) return
-            val saver = isPowerSaveMode()
-            if (powerSave != saver) {
-                powerSave = saver
-                serviceScope.launch(Dispatchers.IO) {
-                    if (activeSessionId != null) scheduleAutonomousTune(false)
+            val action = intent?.action ?: return
+            when (action) {
+                Intent.ACTION_USER_UNLOCKED -> {
+                    if (waitingForUserUnlock && !cancelPendingStart.get() && profileRepo.isVpnDesiredRunning()) {
+                        waitingForUserUnlock = false
+                        commandChannel.trySend(VpnCommand.Start(commandSeq.incrementAndGet(), startId = latestStartId.get()))
+                    }
+                }
+                PowerManager.ACTION_POWER_SAVE_MODE_CHANGED,
+                PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED,
+                Intent.ACTION_SCREEN_OFF,
+                Intent.ACTION_SCREEN_ON -> {
+                    val wasSleeping = isDeviceIdle || isScreenOff
+                    val changed = refreshSystemPowerFlags()
+                    if (changed || action == Intent.ACTION_SCREEN_ON || action == Intent.ACTION_SCREEN_OFF) {
+                        onPowerOrScreenStateChanged(wasSleeping)
+                    }
                 }
             }
         }
@@ -234,9 +253,15 @@ class BootfiVpnService : VpnService() {
         historyStore = BootfiSharedStores.qualityHistoryStore(applicationContext)
         telemetryCollector = BootfiSharedStores.telemetryCollector(applicationContext)
         createNotificationChannel()
-        powerSave = isPowerSaveMode()
+        refreshSystemPowerFlags()
         runCatching {
-            val filter = IntentFilter(PowerManager.ACTION_POWER_SAVE_MODE_CHANGED)
+            val filter = IntentFilter().apply {
+                addAction(PowerManager.ACTION_POWER_SAVE_MODE_CHANGED)
+                addAction(PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED)
+                addAction(Intent.ACTION_SCREEN_OFF)
+                addAction(Intent.ACTION_SCREEN_ON)
+                addAction(Intent.ACTION_USER_UNLOCKED)
+            }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 registerReceiver(powerSaveReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
             } else {
@@ -374,6 +399,10 @@ class BootfiVpnService : VpnService() {
                     latestStartId.set(startId)
                     cancelPendingStart.set(true)
                 }
+                reconnectJob?.cancel()
+                reconnectAttempts.set(0)
+                waitingForUserUnlock = false
+                profileRepo.setVpnDesiredRunning(false)
                 lifecycleState = VpnLifecycleStateMachine.onStopRequested(lifecycleState, cmdId, revokedBySystem = false)
                 updateGlobalState {
                     it.copy(
@@ -425,7 +454,8 @@ class BootfiVpnService : VpnService() {
                 commandChannel.trySend(VpnCommand.RevertAutoTune(commandSeq.incrementAndGet(), activeSessionId))
             }
             ACTION_START, VpnService.SERVICE_INTERFACE, null -> {
-                synchronized(foregroundLock) {
+                profileRepo.setVpnDesiredRunning(true)
+                val promoted = synchronized(foregroundLock) {
                     latestStartId.set(startId)
                     cancelPendingStart.set(false)
                     if (activeSessionId != null) {
@@ -441,18 +471,22 @@ class BootfiVpnService : VpnService() {
                         } else {
                             getString(R.string.notif_public_transition)
                         }
-                        promoteToForeground(
+                        promoteToForegroundSafely(
                             contentText = notifMsg,
                             publicSummaryText = pubText,
                             lockdown = isLockdownEnabled,
                         )
                     } else {
-                        promoteToForeground(
+                        promoteToForegroundSafely(
                             contentText = getString(R.string.notif_starting),
                             publicSummaryText = getString(R.string.notif_public_transition),
                             lockdown = isLockdownEnabled,
                         )
                     }
+                }
+                if (!promoted && intent == null) {
+                    stopSelfSafely(startId)
+                    return START_NOT_STICKY
                 }
                 commandChannel.trySend(VpnCommand.Start(commandSeq.incrementAndGet(), startId = startId))
             }
@@ -464,6 +498,10 @@ class BootfiVpnService : VpnService() {
         synchronized(foregroundLock) {
             cancelPendingStart.set(true)
         }
+        reconnectJob?.cancel()
+        reconnectAttempts.set(0)
+        waitingForUserUnlock = false
+        profileRepo.setVpnDesiredRunning(false)
         val cmdId = commandSeq.incrementAndGet()
         lifecycleState = VpnLifecycleStateMachine.onStopRequested(lifecycleState, cmdId, revokedBySystem = true)
         updateGlobalState {
@@ -476,9 +514,34 @@ class BootfiVpnService : VpnService() {
         super.onRevoke()
     }
 
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (level >= TRIM_MEMORY_BACKGROUND || level >= TRIM_MEMORY_RUNNING_LOW) {
+            uidPackageCache.clear()
+        }
+    }
+
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        if (activeSessionId != null && !cancelPendingStart.get()) {
+            val stateNow = globalState.value
+            val msg = if (stateNow.runState == VpnRunState.DEGRADED_BLOCKING) {
+                getString(R.string.notif_degraded_fmt, stateNow.diagnostics.blockedFlows)
+            } else {
+                getString(R.string.notif_running_flows_fmt, stateNow.diagnostics.activeFlows)
+            }
+            promoteToForegroundSafely(
+                contentText = msg,
+                publicSummaryText = getString(R.string.notif_public_active),
+                lockdown = isLockdownEnabled,
+            )
+        }
+        super.onTaskRemoved(rootIntent)
+    }
+
     override fun onDestroy() {
         cancelPendingStart.set(true)
         activeInstance = null
+        reconnectJob?.cancel()
         if (powerSaveReceiverRegistered) {
             runCatching { unregisterReceiver(powerSaveReceiver) }
             powerSaveReceiverRegistered = false
@@ -503,7 +566,7 @@ class BootfiVpnService : VpnService() {
         commandChannel.close()
         runCatching {
             runBlocking {
-                withTimeoutOrNull(2_000L) {
+                withTimeoutOrNull(400L) {
                     commandActorJob?.join()
                 }
             }
@@ -517,7 +580,7 @@ class BootfiVpnService : VpnService() {
             lastNotifiedNetworkGen = 0L
         }
         if (sid != null) {
-            runCatching { NativeEngine.nativeStopSession(sid) }
+            Thread({ runCatching { NativeEngine.nativeStopSession(sid) } }, "bootfi-stop-bg").start()
         }
         closeOwnedTunSafely()
         applyTracker.onSessionStopped()
@@ -642,6 +705,7 @@ class BootfiVpnService : VpnService() {
 
         fun registerUiSubscriber() {
             uiSubscriberCount.incrementAndGet()
+            activeInstance?.diagWakeChannel?.trySend(Unit)
             activeInstance?.onUiResumed()
         }
 

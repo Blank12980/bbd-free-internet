@@ -104,7 +104,11 @@ internal fun BootfiVpnService.isPowerSaveMode(): Boolean =
 
 internal fun BootfiVpnService.currentSchedulerBudget(): SchedulerBudget = SchedulerBudget(
     meteredAllowed = true,
-    batterySaverActive = isPowerSaveMode(),
+    batterySaverActive = isPowerSaveMode() || VpnPowerPolicy.shouldDeferAutoTuneProbes(
+        isDeviceIdle = isDeviceIdle,
+        isScreenOff = isScreenOff,
+        pauseProbesOnScreenOff = activeSessionProfile?.powerSettings?.pauseProbesOnScreenOff ?: true,
+    ),
 )
 
 internal fun BootfiVpnService.buildAutoTuneContext(

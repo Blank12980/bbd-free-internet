@@ -68,13 +68,21 @@ impl TunHandle {
             Self::UnixFd(u) => u.close(),
         }
     }
+
+    pub fn ingress_drops(&self) -> u64 {
+        match self {
+            Self::Channel(_) => 0,
+            #[cfg(unix)]
+            Self::UnixFd(u) => u.ingress_drops(),
+        }
+    }
 }
 
 #[cfg(unix)]
 pub mod unix_tun {
     use std::io;
     use std::os::fd::RawFd;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::Arc;
     use std::thread::JoinHandle;
     use tokio::sync::{mpsc, Mutex};
@@ -84,6 +92,7 @@ pub mod unix_tun {
         tun_fd: RawFd,
         wake_write_fd: RawFd,
         closed: Arc<AtomicBool>,
+        ingress_drops: Arc<AtomicU64>,
         rx: Mutex<mpsc::Receiver<Vec<u8>>>,
         writer_tx: Option<mpsc::Sender<Vec<u8>>>,
         reader_thread: Option<JoinHandle<()>>,
@@ -109,6 +118,8 @@ pub mod unix_tun {
             let closed = Arc::new(AtomicBool::new(false));
             let closed_clone = Arc::clone(&closed);
             let closed_tx = Arc::clone(&closed);
+            let ingress_drops = Arc::new(AtomicU64::new(0));
+            let ingress_drops_rx = Arc::clone(&ingress_drops);
 
             let reader_thread = match std::thread::Builder::new()
                 .name("bootfi-tun-rx".to_string())
@@ -127,8 +138,8 @@ pub mod unix_tun {
                                 revents: 0,
                             },
                         ];
-                        // SAFETY: valid pollfd array of length 2.
-                        let ready = unsafe { libc::poll(fds.as_mut_ptr(), 2, 500) };
+                        // SAFETY: valid pollfd array of length 2; infinite wait relies on wake_read_fd pipe.
+                        let ready = unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) };
                         if ready < 0 {
                             let err = io::Error::last_os_error();
                             if err.kind() == io::ErrorKind::Interrupted {
@@ -159,6 +170,10 @@ pub mod unix_tun {
                                 ) {
                                     continue;
                                 }
+                                if err.raw_os_error() == Some(libc::ENOBUFS) {
+                                    ingress_drops_rx.fetch_add(1, Ordering::Relaxed);
+                                    continue;
+                                }
                                 break;
                             }
                             let pkt = buf[..(n as usize)].to_vec();
@@ -166,6 +181,7 @@ pub mod unix_tun {
                                 Ok(()) => {}
                                 Err(mpsc::error::TrySendError::Full(_)) => {
                                     // Drop excess ingress packets so reader never blocks close()/Drop join().
+                                    ingress_drops_rx.fetch_add(1, Ordering::Relaxed);
                                 }
                                 Err(mpsc::error::TrySendError::Closed(_)) => break,
                             }
@@ -252,11 +268,16 @@ pub mod unix_tun {
                 tun_fd: owned_tun_fd,
                 wake_write_fd,
                 closed,
+                ingress_drops,
                 rx: Mutex::new(rx),
                 writer_tx: Some(writer_tx),
                 reader_thread: Some(reader_thread),
                 writer_thread: Some(writer_thread),
             })
+        }
+
+        pub fn ingress_drops(&self) -> u64 {
+            self.ingress_drops.load(Ordering::Relaxed)
         }
 
         pub async fn recv_packet(&self) -> Option<Vec<u8>> {
@@ -329,5 +350,50 @@ mod tests {
         assert_eq!(h_a.recv_packet().await, None);
         let err = h_a.send_packet(vec![9]).await;
         assert!(matches!(err, Err(e) if e.kind() == io::ErrorKind::BrokenPipe));
+    }
+
+    #[test]
+    fn channel_tun_ingress_drops_defaults_to_zero() {
+        let (a, _b) = create_channel_tun_pair(16);
+        assert_eq!(TunHandle::Channel(a).ingress_drops(), 0);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unix_fd_tun_tracks_ingress_drops_and_wakes_immediately_on_close() {
+        let mut pair = [0 as libc::c_int; 2];
+        // SAFETY: valid 2-element fd array passed to POSIX socketpair(2).
+        let rc = unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_DGRAM, 0, pair.as_mut_ptr()) };
+        assert_eq!(rc, 0);
+        let tun = unix_tun::UnixFdTun::from_owned_fd(pair[0]);
+        assert!(tun.is_ok());
+        let Ok(tun) = tun else {
+            unsafe {
+                libc::close(pair[1]);
+            }
+            return;
+        };
+        let payload = [0x45u8; 20];
+        for _ in 0..560 {
+            // SAFETY: writing bounded datagram into live Unix datagram socketpair.
+            let _ = unsafe {
+                libc::send(
+                    pair[1],
+                    payload.as_ptr().cast::<libc::c_void>(),
+                    payload.len(),
+                    libc::MSG_DONTWAIT,
+                )
+            };
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+        let drops = tun.ingress_drops();
+        let started = std::time::Instant::now();
+        tun.close();
+        assert!(started.elapsed() < std::time::Duration::from_millis(400));
+        // SAFETY: peer socketpair end owned by test.
+        unsafe {
+            libc::close(pair[1]);
+        }
+        assert!(drops <= 560);
     }
 }

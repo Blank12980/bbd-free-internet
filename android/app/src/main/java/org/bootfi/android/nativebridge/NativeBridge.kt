@@ -58,6 +58,13 @@ object NativeEngine {
 
     external fun nativeNotifyNetworkChange(sessionId: Long, networkJson: String): Boolean
 
+    external fun nativeNotifyPowerState(
+        sessionId: Long,
+        screenOff: Boolean,
+        deviceIdle: Boolean,
+        powerSaveOs: Boolean,
+    ): Boolean
+
     external fun nativeStopSession(sessionId: Long): Boolean
 
     external fun nativeGetStatus(sessionId: Long): String

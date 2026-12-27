@@ -21,11 +21,13 @@ object BootAutostartPolicy {
         elapsedRealtimeMs: Long,
         profileReady: Boolean = true,
         alreadyActive: Boolean = false,
+        vpnDesiredRunning: Boolean = false,
     ): Boolean {
-        if (!optInEnabled || !hasVpnConsent || !profileReady || alreadyActive) return false
+        if (!hasVpnConsent || !profileReady || alreadyActive) return false
         return when (action) {
-            Intent.ACTION_BOOT_COMPLETED -> elapsedRealtimeMs <= MAX_BOOT_DELAY_MS
-            Intent.ACTION_MY_PACKAGE_REPLACED -> true
+            Intent.ACTION_BOOT_COMPLETED -> optInEnabled && elapsedRealtimeMs <= MAX_BOOT_DELAY_MS
+            Intent.ACTION_MY_PACKAGE_REPLACED -> optInEnabled || vpnDesiredRunning
+            Intent.ACTION_USER_UNLOCKED -> optInEnabled || vpnDesiredRunning
             else -> false
         }
     }
@@ -45,6 +47,7 @@ class BootfiBootReceiver : BroadcastReceiver() {
             elapsedRealtimeMs = SystemClock.elapsedRealtime(),
             profileReady = profileReady,
             alreadyActive = alreadyActive,
+            vpnDesiredRunning = repo.isVpnDesiredRunning(),
         )
         if (ok) {
             runCatching {

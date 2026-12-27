@@ -37,10 +37,44 @@ data class ProfileConfig(
     @SerialName("smart_dns_catalog") val smartDnsCatalog: List<SmartDnsProvider> = emptyList(),
     @EncodeDefault(EncodeDefault.Mode.NEVER)
     val plugins: List<PluginAttachmentConfig> = emptyList(),
+    @SerialName("power_settings") val powerSettings: PowerSettings = PowerSettings(),
 ) {
     fun hasEnabledExternalNode(): Boolean =
         nodes.any { it.enabled && it.kind !is NodeKind.Direct && it.kind !is NodeKind.LocalCompat }
 }
+
+@Serializable
+enum class PowerSaveMode {
+    @SerialName("performance")
+    PERFORMANCE,
+
+    @SerialName("balanced")
+    BALANCED,
+
+    @SerialName("eco")
+    ECO,
+}
+
+@Serializable
+enum class AppPowerPolicy {
+    @SerialName("balanced")
+    BALANCED,
+
+    @SerialName("eco")
+    ECO,
+
+    @SerialName("always_active")
+    ALWAYS_ACTIVE,
+}
+
+@Serializable
+data class PowerSettings(
+    val mode: PowerSaveMode = PowerSaveMode.BALANCED,
+    @SerialName("pause_probes_on_screen_off") val pauseProbesOnScreenOff: Boolean = true,
+    @SerialName("adaptive_sleep_enabled") val adaptiveSleepEnabled: Boolean = true,
+    @SerialName("exclude_eco_apps_from_vpn") val excludeEcoAppsFromVpn: Boolean = false,
+    @SerialName("app_policies") val appPolicies: Map<String, AppPowerPolicy> = emptyMap(),
+)
 
 @Serializable
 enum class RulePrecedenceMode {

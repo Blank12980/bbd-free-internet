@@ -47,10 +47,12 @@ pub(super) async fn run_session_loop(
     ));
     let pcap_ring_writer = Arc::clone(&pcap_ring);
     let tun_writer = Arc::clone(&tun);
+    let (writer_dead_tx, mut writer_dead_rx) = oneshot::channel::<()>();
     let writer_task = tokio::spawn(async move {
         while let Some(pkt) = tun_out_rx.recv().await {
             pcap_ring_writer.record_l3_packet(&pkt);
             if tun_writer.send_packet(pkt).await.is_err() {
+                let _ = writer_dead_tx.send(());
                 break;
             }
         }
@@ -189,6 +191,8 @@ pub(super) async fn run_session_loop(
         cancelled_flows: 0,
         queue_drop_full: 0,
         queue_drop_closed: 0,
+        tun_handle: Arc::clone(&tun),
+        power_state: RuntimePowerState::default(),
         dns_failed_flows: Arc::new(AtomicU64::new(0)),
         service_health: BTreeMap::new(),
         last_health_event_ms: BTreeMap::new(),
@@ -204,13 +208,47 @@ pub(super) async fn run_session_loop(
     // Session is now listening on TUN with validated rules active.
     state.emit_event(EngineEventKind::Ready);
 
-    let mut stack_tick = tokio::time::interval(Duration::from_millis(25));
-    stack_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let mut wg_tick = tokio::time::interval(Duration::from_secs(1));
-    wg_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let stack_sleep = tokio::time::sleep(Duration::from_secs(30));
+    tokio::pin!(stack_sleep);
+    let wg_sleep = tokio::time::sleep(Duration::from_secs(2));
+    tokio::pin!(wg_sleep);
+    let mut next_wg_deadline: Option<tokio::time::Instant> = None;
     let mut stop_reply: Option<oneshot::Sender<()>> = None;
+    let mut explicit_stop = false;
 
     loop {
+        let now_loop = state.clock.now_ms();
+        let next_stack_ms = state.netstack.next_poll_delay_ms(now_loop);
+        let stack_armed = next_stack_ms.is_some();
+        if let Some(delay_ms) = next_stack_ms {
+            let bounded = delay_ms.min(30_000);
+            stack_sleep
+                .as_mut()
+                .reset(tokio::time::Instant::now() + Duration::from_millis(bounded));
+        }
+
+        let wg_armed = !state.wg_tunnels.is_empty()
+            || matches!(
+                state.profile.captive_portal_policy,
+                CaptivePortalPolicy::TemporaryBypass { .. }
+            );
+        let wg_interval = if state.power_state.device_idle {
+            Duration::from_secs(60)
+        } else if state.power_state.screen_off {
+            Duration::from_secs(15)
+        } else {
+            Duration::from_secs(2)
+        };
+        if wg_armed {
+            let desired = tokio::time::Instant::now() + wg_interval;
+            if next_wg_deadline.is_none_or(|cur| desired < cur) {
+                wg_sleep.as_mut().reset(desired);
+                next_wg_deadline = Some(desired);
+            }
+        } else {
+            next_wg_deadline = None;
+        }
+
         tokio::select! {
             maybe_pkt = tun.recv_packet() => {
                 match maybe_pkt {
@@ -221,8 +259,12 @@ pub(super) async fn run_session_loop(
                     None => break,
                 }
             }
+            _ = &mut writer_dead_rx => {
+                tracing::warn!(session_id = state.session_id, "TUN writer exited unexpectedly");
+                break;
+            }
             Some(cmd) = cmd_rx.recv() => {
-                if handle_session_cmd(cmd, &mut state, &mut stop_reply).await {
+                if handle_session_cmd(cmd, &mut state, &mut stop_reply, &mut explicit_stop).await {
                     break;
                 }
             }
@@ -359,13 +401,15 @@ pub(super) async fn run_session_loop(
                         let failure_present = failure.is_some();
                         apply_service_health_update(
                             &mut state.service_health,
-                            service_category,
-                            strategy_name,
-                            failed_explicit_strategy,
-                            down_bytes,
-                            midstream_stall,
-                            used_fallback,
-                            failure,
+                            ServiceHealthUpdateInput {
+                                service_category,
+                                strategy_name,
+                                failed_explicit_strategy,
+                                down_bytes,
+                                midstream_stall,
+                                used_fallback,
+                                failure,
+                            },
                         );
                         // Notify on recovery immediately (both transfers for 2-transfer confirmation),
                         // and throttle threshold/stall/reserve signals per role (skip .voice for TLS triggers).
@@ -378,16 +422,16 @@ pub(super) async fn run_session_loop(
                                 && !used_fallback
                                 && down_bytes > 0;
                             let base_emit = state.service_health.get(service_category).is_some_and(|h| {
-                                should_emit_service_health_event(
-                                    previous,
-                                    h,
+                                should_emit_service_health_event(ServiceHealthEmitCheck {
+                                    previous_consecutive: previous,
+                                    current: h,
                                     midstream_stall,
                                     used_fallback,
                                     down_bytes,
                                     failure_present,
-                                    last_emit,
-                                    now,
-                                )
+                                    last_emit_ms: last_emit,
+                                    now_ms: now,
+                                })
                             });
                             let recovery_emit = is_clean_ok
                                 && state
@@ -550,10 +594,16 @@ pub(super) async fn run_session_loop(
                             });
                         }
                         if fatal {
-                            if let Some(entry) = state.wg_tunnels.remove(&node_id) {
-                                entry.shutdown();
+                            if state.power_state.is_sleeping() {
+                                if let Some(entry) = state.wg_tunnels.get_mut(&node_id) {
+                                    entry.needs_rehandshake_on_wake = true;
+                                }
+                            } else {
+                                if let Some(entry) = state.wg_tunnels.remove(&node_id) {
+                                    entry.shutdown();
+                                }
+                                state.wg_flows.retain(|_, meta| meta.node_id != node_id);
                             }
-                            state.wg_flows.retain(|_, meta| meta.node_id != node_id);
                         }
                     }
                 }
@@ -566,7 +616,7 @@ pub(super) async fn run_session_loop(
                 }
                 state.cleanup_finished_tcp_meta();
             }
-            _ = stack_tick.tick(), if state.netstack.active_flow_count() > 0 => {
+            _ = &mut stack_sleep, if stack_armed => {
                 let now = state.clock.now_ms();
                 let out = state.netstack.process_packet(None, now);
                 for p in out {
@@ -574,7 +624,8 @@ pub(super) async fn run_session_loop(
                 }
                 state.cleanup_finished_tcp_meta();
             }
-            _ = wg_tick.tick(), if !state.wg_tunnels.is_empty() || matches!(state.profile.captive_portal_policy, CaptivePortalPolicy::TemporaryBypass { .. }) => {
+            _ = &mut wg_sleep, if wg_armed => {
+                next_wg_deadline = None;
                 let now = state.clock.now_ms();
                 if let CaptivePortalPolicy::TemporaryBypass { expires_at_ms } = state.profile.captive_portal_policy {
                     if now >= expires_at_ms {
@@ -601,31 +652,43 @@ pub(super) async fn run_session_loop(
 
                 let sid = state.session_id;
                 let ngen = state.network.generation;
-                for (nid, entry) in &state.wg_tunnels {
-                    let tun = Arc::clone(&entry.tunnel);
-                    let tunnel_id = entry.tunnel_id;
-                    let tel_tx = state.telemetry_tx.clone();
-                    let node_id = nid.clone();
-                    tokio::spawn(async move {
-                        if let Err(err) = tun.tick_timers().await {
-                            let fatal = matches!(err, TransportError::Protocol(_) | TransportError::Io(_));
-                            let _ = tel_tx
-                                .send(TelemetryMsg::WgTunnelFailure {
+                let sleeping = state.power_state.is_sleeping();
+                let pending_wg: Vec<_> = state
+                    .wg_tunnels
+                    .iter()
+                    .map(|(nid, entry)| (nid.clone(), entry.tunnel_id, Arc::clone(&entry.tunnel)))
+                    .collect();
+                for (node_id, tunnel_id, wg_tun) in pending_wg {
+                    if let Err(err) = wg_tun.tick_timers().await {
+                        if sleeping
+                            && matches!(err, TransportError::Protocol(_) | TransportError::Io(_))
+                        {
+                            if let Some(entry) = state.wg_tunnels.get_mut(&node_id) {
+                                entry.needs_rehandshake_on_wake = true;
+                            }
+                        } else {
+                            let fatal =
+                                matches!(err, TransportError::Protocol(_) | TransportError::Io(_));
+                            let _ = state
+                                .telemetry_tx
+                                .try_send(TelemetryMsg::WgTunnelFailure {
                                     node_id,
                                     session_id: sid,
                                     net_gen: ngen,
                                     tunnel_id,
                                     failure: err.failure_class(),
                                     fatal,
-                                })
-                                .await;
+                                });
                         }
-                    });
+                    }
                 }
             }
         }
     }
 
+    if !explicit_stop {
+        state.emit_event(EngineEventKind::Stopped);
+    }
     drop(state);
     let _ = writer_task.await;
     if let Ok(t) = Arc::try_unwrap(tun) {

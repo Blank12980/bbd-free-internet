@@ -450,11 +450,11 @@ pub(crate) fn build_quic_client_config(
     let mut cfg = quinn::ClientConfig::new(Arc::new(quic_crypto));
     let mut transport = quinn::TransportConfig::default();
     transport.max_idle_timeout(Some(
-        Duration::from_secs(30)
+        Duration::from_secs(90)
             .try_into()
-            .unwrap_or(quinn::IdleTimeout::from(quinn::VarInt::from_u32(30_000))),
+            .unwrap_or(quinn::IdleTimeout::from(quinn::VarInt::from_u32(90_000))),
     ));
-    transport.keep_alive_interval(Some(Duration::from_secs(10)));
+    transport.keep_alive_interval(Some(Duration::from_secs(25)));
     cfg.transport_config(Arc::new(transport));
     Ok(cfg)
 }

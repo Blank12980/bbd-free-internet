@@ -33,10 +33,12 @@ impl SessionState {
         let endpoint = resolve_host_port(
             &wg_cfg.endpoint_host,
             wg_cfg.endpoint_port,
-            self.network.has_ipv6,
-            false,
-            allow_os_dns_fallback(&self.profile),
-            true,
+            ResolveHostOpts {
+                allow_ipv6: self.network.has_ipv6,
+                prefer_ipv4: false,
+                allow_os_fallback: allow_os_dns_fallback(&self.profile),
+                allow_private_literal: true,
+            },
             self.connect_timeout,
             self.protector.as_ref(),
         )
@@ -86,9 +88,15 @@ impl SessionState {
         let tx_tel = self.telemetry_tx.clone();
         let nid_rx = node.id.clone();
         let rx_task = tokio::spawn(async move {
+            let cap = tun_rx.recommended_rx_buf_len();
+            let mut rx_buf = vec![0u8; cap];
+            let mut out_buf = vec![0u8; cap];
             let mut consecutive_proto_errs = 0u32;
             loop {
-                match tun_rx.recv_and_decapsulate(Duration::from_secs(2)).await {
+                match tun_rx
+                    .recv_and_decapsulate_into(&mut rx_buf, &mut out_buf, Duration::from_secs(30))
+                    .await
+                {
                     Ok(Some(ip_pkt)) => {
                         consecutive_proto_errs = 0;
                         if tx_tel
@@ -154,6 +162,7 @@ impl SessionState {
                 allowed_ips: wg_cfg.allowed_ips.clone(),
                 default_tun_v4: self.tun_client_ipv4,
                 default_tun_v6: IpAddr::V6(Ipv6Addr::new(0xfd00, 0xb007, 0, 0, 0, 0, 0, 1)),
+                needs_rehandshake_on_wake: false,
             },
         );
         Ok(())
@@ -327,14 +336,16 @@ impl SessionState {
             let is_strict_dns = is_strict_dns_config(&eff_dns_cfg);
             let pre_res = crate::plugin_hooks::run_plugin_dns_resolve(
                 &plugin_registry,
-                &plugin_attachments,
-                &query,
-                &qname,
-                qtype,
-                owner_pkg_for_dns,
-                Some(net_transport_for_dns),
-                block_rebinding,
-                is_strict_dns,
+                crate::plugin_hooks::PluginDnsResolveInput {
+                    attachments: &plugin_attachments,
+                    query: &query,
+                    qname: &qname,
+                    qtype,
+                    app_package: owner_pkg_for_dns,
+                    network_transport: Some(net_transport_for_dns),
+                    block_rebinding,
+                    is_strict_dns,
+                },
             )
             .await;
             let (reply_bytes, failed_outcome) = match pre_res {
@@ -353,23 +364,25 @@ impl SessionState {
                         allow_plain_udp_fallback: false,
                     };
                     let mut outcome = resolve_dns_for_plan(
-                        &eff_node,
-                        &eff_dns_cfg,
                         &dns_plan,
-                        &query,
-                        fallback_dns,
-                        &secrets,
-                        timeout,
-                        &extra_roots,
-                        net_gen,
-                        policy_ver,
-                        doh_cache.as_ref(),
-                        &pool_caches,
-                        &plugin_registry,
-                        &live_epoch,
-                        expected_epoch,
-                        profile_for_dns.allow_ipv6,
-                        Arc::clone(&protector),
+                        NodeDnsResolveArgs {
+                            node: &eff_node,
+                            dns_cfg: &eff_dns_cfg,
+                            query: &query,
+                            fallback_dns,
+                            secrets: &secrets,
+                            timeout,
+                            extra_roots: &extra_roots,
+                            net_gen,
+                            policy_ver,
+                            doh_cache: doh_cache.as_ref(),
+                            pool_caches: &pool_caches,
+                            plugin_registry: &plugin_registry,
+                            live_epoch: &live_epoch,
+                            expected_epoch,
+                            allow_ipv6: profile_for_dns.allow_ipv6,
+                            protector: Arc::clone(&protector),
+                        },
                     )
                     .await;
                     if let Ok(raw) = outcome.result {
@@ -392,40 +405,42 @@ impl SessionState {
                         &mut outcome,
                     );
                     let fin_now_ms = clock.now_ms();
-                    finalize_dns_reply(
-                        &query,
-                        &qname,
+                    finalize_dns_reply(FinalizeDnsReplyArgs {
+                        query: &query,
+                        qname: &qname,
                         outcome,
                         cache_key,
-                        cache.as_ref(),
-                        domain_ip_cache.as_ref(),
-                        dns_status.as_ref(),
-                        &live_epoch,
+                        cache: cache.as_ref(),
+                        domain_ip_cache: domain_ip_cache.as_ref(),
+                        status_slot: dns_status.as_ref(),
+                        live_epoch: &live_epoch,
                         expected_epoch,
-                        policy_ver,
+                        policy_version: policy_ver,
                         block_rebinding,
-                        fin_now_ms,
-                    )
+                        now_ms: fin_now_ms,
+                    })
                 }
                 crate::plugin_hooks::PluginDnsPreResult::Pass => {
                     let mut outcome = resolve_dns_for_plan(
-                        &eff_node,
-                        &eff_dns_cfg,
                         &dns_plan,
-                        &query,
-                        fallback_dns,
-                        &secrets,
-                        timeout,
-                        &extra_roots,
-                        net_gen,
-                        policy_ver,
-                        doh_cache.as_ref(),
-                        &pool_caches,
-                        &plugin_registry,
-                        &live_epoch,
-                        expected_epoch,
-                        profile_for_dns.allow_ipv6,
-                        Arc::clone(&protector),
+                        NodeDnsResolveArgs {
+                            node: &eff_node,
+                            dns_cfg: &eff_dns_cfg,
+                            query: &query,
+                            fallback_dns,
+                            secrets: &secrets,
+                            timeout,
+                            extra_roots: &extra_roots,
+                            net_gen,
+                            policy_ver,
+                            doh_cache: doh_cache.as_ref(),
+                            pool_caches: &pool_caches,
+                            plugin_registry: &plugin_registry,
+                            live_epoch: &live_epoch,
+                            expected_epoch,
+                            allow_ipv6: profile_for_dns.allow_ipv6,
+                            protector: Arc::clone(&protector),
+                        },
                     )
                     .await;
                     if let Ok(raw) = outcome.result {
@@ -448,20 +463,20 @@ impl SessionState {
                         &mut outcome,
                     );
                     let fin_now_ms = clock.now_ms();
-                    finalize_dns_reply(
-                        &query,
-                        &qname,
+                    finalize_dns_reply(FinalizeDnsReplyArgs {
+                        query: &query,
+                        qname: &qname,
                         outcome,
                         cache_key,
-                        cache.as_ref(),
-                        domain_ip_cache.as_ref(),
-                        dns_status.as_ref(),
-                        &live_epoch,
+                        cache: cache.as_ref(),
+                        domain_ip_cache: domain_ip_cache.as_ref(),
+                        status_slot: dns_status.as_ref(),
+                        live_epoch: &live_epoch,
                         expected_epoch,
-                        policy_ver,
+                        policy_version: policy_ver,
                         block_rebinding,
-                        fin_now_ms,
-                    )
+                        now_ms: fin_now_ms,
+                    })
                 }
             };
             if live_epoch.load(Ordering::Acquire) == expected_epoch && failed_outcome {
@@ -589,14 +604,16 @@ impl SessionState {
                         let is_strict_dns = is_strict_dns_config(&eff_dns_cfg);
                         let pre_res = crate::plugin_hooks::run_plugin_dns_resolve(
                             &plugin_registry,
-                            &plugin_attachments,
-                            &query,
-                            &qname,
-                            qtype,
-                            owner_pkg_for_dns.clone(),
-                            Some(net_transport_for_dns.clone()),
-                            block_rebinding,
-                            is_strict_dns,
+                            crate::plugin_hooks::PluginDnsResolveInput {
+                                attachments: &plugin_attachments,
+                                query: &query,
+                                qname: &qname,
+                                qtype,
+                                app_package: owner_pkg_for_dns.clone(),
+                                network_transport: Some(net_transport_for_dns.clone()),
+                                block_rebinding,
+                                is_strict_dns,
+                            },
                         )
                         .await;
                         match pre_res {
@@ -620,23 +637,25 @@ impl SessionState {
                                     _ => eff_dns_cfg,
                                 };
                                 let mut outcome = resolve_dns_for_plan(
-                                    &eff_node,
-                                    &eff_dns_cfg,
                                     &dns_plan,
-                                    &query,
-                                    fallback_dns,
-                                    &secrets,
-                                    timeout,
-                                    &extra_roots,
-                                    net_gen,
-                                    policy_ver,
-                                    doh_cache.as_ref(),
-                                    &pool_caches,
-                                    &plugin_registry,
-                                    &live_epoch,
-                                    expected_epoch,
-                                    profile.allow_ipv6,
-                                    Arc::clone(&protector),
+                                    NodeDnsResolveArgs {
+                                        node: &eff_node,
+                                        dns_cfg: &eff_dns_cfg,
+                                        query: &query,
+                                        fallback_dns,
+                                        secrets: &secrets,
+                                        timeout,
+                                        extra_roots: &extra_roots,
+                                        net_gen,
+                                        policy_ver,
+                                        doh_cache: doh_cache.as_ref(),
+                                        pool_caches: &pool_caches,
+                                        plugin_registry: &plugin_registry,
+                                        live_epoch: &live_epoch,
+                                        expected_epoch,
+                                        allow_ipv6: profile.allow_ipv6,
+                                        protector: Arc::clone(&protector),
+                                    },
                                 )
                                 .await;
                                 if let Ok(raw) = outcome.result {
@@ -659,20 +678,21 @@ impl SessionState {
                                     &mut outcome,
                                 );
                                 let fin_now_ms = clock.now_ms();
-                                let (reply_bytes, failed_outcome) = finalize_dns_reply(
-                                    &query,
-                                    &qname,
-                                    outcome,
-                                    key,
-                                    cache.as_ref(),
-                                    domain_ip_cache.as_ref(),
-                                    dns_status.as_ref(),
-                                    &live_epoch,
-                                    expected_epoch,
-                                    policy_ver,
-                                    block_rebinding,
-                                    fin_now_ms,
-                                );
+                                let (reply_bytes, failed_outcome) =
+                                    finalize_dns_reply(FinalizeDnsReplyArgs {
+                                        query: &query,
+                                        qname: &qname,
+                                        outcome,
+                                        cache_key: key,
+                                        cache: cache.as_ref(),
+                                        domain_ip_cache: domain_ip_cache.as_ref(),
+                                        status_slot: dns_status.as_ref(),
+                                        live_epoch: &live_epoch,
+                                        expected_epoch,
+                                        policy_version: policy_ver,
+                                        block_rebinding,
+                                        now_ms: fin_now_ms,
+                                    });
                                 if live_epoch.load(Ordering::Acquire) == expected_epoch
                                     && failed_outcome
                                 {

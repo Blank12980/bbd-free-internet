@@ -1,10 +1,7 @@
-use bootfi_model::{
-    FailureClass, IpFamily, NetworkGeneration, NodeConfig, PolicyVersion, QualityProfile,
-    SecretBundle, SessionId, TransportProto,
-};
+use bootfi_model::{FailureClass, PolicyVersion, QualityProfile, SessionId, TransportProto};
 use bootfi_transport::{
-    restore_tcp_window_clamp, write_tcp_initial_with_compat, MtprotoAbridgedSplitter, ProxyTarget,
-    SharedProtector, TelegramWsEvent, TelegramWsStream,
+    restore_tcp_window_clamp, write_tcp_initial_with_compat, MtprotoAbridgedSplitter,
+    TelegramWsEvent, TelegramWsStream,
 };
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -15,48 +12,44 @@ use super::external_dial::*;
 use super::tcp_compat_flow::*;
 use super::types::*;
 
-#[allow(clippy::too_many_arguments)]
+pub(super) struct InitialPumpNodeArgs<'a> {
+    pub(super) dial: ExternalDialArgs<'a>,
+    pub(super) initial: &'a [u8],
+    pub(super) client_done: bool,
+    pub(super) pre_up_bytes: u64,
+    pub(super) started: Instant,
+    pub(super) to_upstream_rx: &'a mut mpsc::Receiver<Vec<u8>>,
+    pub(super) from_upstream_tx: &'a mpsc::Sender<Vec<u8>>,
+    pub(super) wake: &'a Notify,
+    pub(super) tel_tx: &'a mpsc::Sender<TelemetryMsg>,
+    pub(super) sid: SessionId,
+    pub(super) pver: PolicyVersion,
+    pub(super) quality: QualityProfile,
+}
+
 pub(super) async fn send_initial_and_pump_node(
-    node: &NodeConfig,
-    target: &ProxyTarget,
-    eff_family: IpFamily,
-    has_ipv6: bool,
-    initial: &[u8],
-    client_done: bool,
-    pre_up_bytes: u64,
-    started: Instant,
-    secrets: &SecretBundle,
-    extra_roots: &[Vec<u8>],
-    attempt_timeout: Duration,
-    protector: &SharedProtector,
-    gfe_domain_hint: Option<&str>,
-    gfe_cache: &RuntimeVipFailover,
-    stacked: &StackedBindingOverrides,
-    to_upstream_rx: &mut mpsc::Receiver<Vec<u8>>,
-    from_upstream_tx: &mpsc::Sender<Vec<u8>>,
-    wake: &Notify,
-    tel_tx: &mpsc::Sender<TelemetryMsg>,
-    sid: SessionId,
-    ngen: NetworkGeneration,
-    pver: PolicyVersion,
-    quality: QualityProfile,
+    args: InitialPumpNodeArgs<'_>,
 ) -> Result<(), FailureClass> {
-    let mut s = connect_external_or_direct(
-        node,
-        target,
-        eff_family,
-        has_ipv6,
-        secrets,
-        extra_roots,
-        attempt_timeout,
-        protector,
-        gfe_domain_hint,
-        gfe_cache,
-        stacked,
-        ngen,
-    )
-    .await
-    .map_err(|e| e.failure_class())?;
+    let node_id = args.dial.node.id.clone();
+    let eff_family = args.dial.eff_family;
+    let ngen = args.dial.ngen;
+    let InitialPumpNodeArgs {
+        dial,
+        initial,
+        client_done,
+        pre_up_bytes,
+        started,
+        to_upstream_rx,
+        from_upstream_tx,
+        wake,
+        tel_tx,
+        sid,
+        pver,
+        quality,
+    } = args;
+    let mut s = connect_external_or_direct(dial)
+        .await
+        .map_err(|e| e.failure_class())?;
 
     if !initial.is_empty() && s.write_all(initial).await.is_err() {
         return Err(FailureClass::Network);
@@ -69,7 +62,7 @@ pub(super) async fn send_initial_and_pump_node(
         pump_generic_stream(s.as_mut(), to_upstream_rx, from_upstream_tx, wake).await;
     let _ = tel_tx
         .send(TelemetryMsg::FlowOutcome {
-            node_id: node.id.clone(),
+            node_id,
             session_id: sid,
             net_gen: ngen,
             policy_ver: pver,
@@ -99,9 +92,18 @@ pub(super) async fn pump_telegram_ws_stream(
     let mut down_bytes = 0u64;
     let mut client_done = false;
     let mut last_activity_at = Instant::now();
-    let mut watchdog = tokio::time::interval(Duration::from_secs(2));
+    let sleep = tokio::time::sleep(TCP_READ_IDLE_TIMEOUT);
+    tokio::pin!(sleep);
 
     loop {
+        let idle_limit = if client_done {
+            TCP_HALF_CLOSE_TIMEOUT
+        } else {
+            TCP_READ_IDLE_TIMEOUT
+        };
+        sleep.as_mut().reset(tokio::time::Instant::from_std(
+            last_activity_at + idle_limit,
+        ));
         tokio::select! {
             chunk = to_upstream.recv(), if !client_done => {
                 match chunk {
@@ -175,7 +177,7 @@ pub(super) async fn pump_telegram_ws_stream(
                     }
                 }
             }
-            _ = watchdog.tick() => {
+            _ = &mut sleep => {
                 let idle_limit = if client_done {
                     TCP_HALF_CLOSE_TIMEOUT
                 } else {
@@ -208,64 +210,57 @@ pub(super) async fn pump_tcp_stream(
         to_upstream,
         from_upstream,
         wake,
-        compat,
-        true,
-        0,
-        0,
-        None,
-        true,
-        TCP_READ_IDLE_TIMEOUT,
+        TcpPumpOpts {
+            compat,
+            first_write: true,
+            initial_up: 0,
+            initial_down: 0,
+            restore_clamp_at_bytes: None,
+            enable_16k_stall_watchdog: true,
+            idle_timeout: TCP_READ_IDLE_TIMEOUT,
+        },
     )
     .await;
     (up, down, fail)
 }
 
-#[allow(clippy::too_many_arguments)]
+pub(super) struct TcpPumpOpts<'a> {
+    pub(super) compat: Option<&'a bootfi_model::LocalCompatProfile>,
+    pub(super) first_write: bool,
+    pub(super) initial_up: u64,
+    pub(super) initial_down: u64,
+    pub(super) restore_clamp_at_bytes: Option<u64>,
+    pub(super) enable_16k_stall_watchdog: bool,
+    pub(super) idle_timeout: Duration,
+}
+
 pub(super) async fn pump_tcp_stream_inner(
     stream: &mut TcpStream,
     to_upstream: &mut mpsc::Receiver<Vec<u8>>,
     from_upstream: &mpsc::Sender<Vec<u8>>,
     wake: &Notify,
-    compat: Option<&bootfi_model::LocalCompatProfile>,
-    first_write: bool,
-    initial_up: u64,
-    initial_down: u64,
-    restore_clamp_at_bytes: Option<u64>,
-    enable_16k_stall_watchdog: bool,
-    idle_timeout: Duration,
+    opts: TcpPumpOpts<'_>,
 ) -> (u64, u64, Option<FailureClass>, bool) {
-    pump_tcp_stream_inner_sampled(
-        stream,
-        to_upstream,
-        from_upstream,
-        wake,
-        compat,
-        first_write,
-        initial_up,
-        initial_down,
-        restore_clamp_at_bytes,
-        enable_16k_stall_watchdog,
-        idle_timeout,
-        None,
-    )
-    .await
+    pump_tcp_stream_inner_sampled(stream, to_upstream, from_upstream, wake, opts, None).await
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn pump_tcp_stream_inner_sampled(
     stream: &mut TcpStream,
     to_upstream: &mut mpsc::Receiver<Vec<u8>>,
     from_upstream: &mpsc::Sender<Vec<u8>>,
     wake: &Notify,
-    compat: Option<&bootfi_model::LocalCompatProfile>,
-    mut first_write: bool,
-    initial_up: u64,
-    initial_down: u64,
-    mut restore_clamp_at_bytes: Option<u64>,
-    enable_16k_stall_watchdog: bool,
-    idle_timeout: Duration,
+    opts: TcpPumpOpts<'_>,
     mut first_down_sample: Option<&mut Vec<u8>>,
 ) -> (u64, u64, Option<FailureClass>, bool) {
+    let TcpPumpOpts {
+        compat,
+        mut first_write,
+        initial_up,
+        initial_down,
+        mut restore_clamp_at_bytes,
+        enable_16k_stall_watchdog,
+        idle_timeout,
+    } = opts;
     let mut up_bytes = initial_up;
     let mut down_bytes = initial_down;
     let mut client_done = false;
@@ -273,9 +268,33 @@ pub(super) async fn pump_tcp_stream_inner_sampled(
     let mut last_down_at = Instant::now();
     let mut last_activity_at = Instant::now();
     let mut unanswered_up_since: Option<Instant> = None;
-    let mut watchdog = tokio::time::interval(Duration::from_secs(2));
+    let sleep = tokio::time::sleep(idle_timeout);
+    tokio::pin!(sleep);
 
     loop {
+        let idle_limit = if client_done {
+            TCP_HALF_CLOSE_TIMEOUT
+        } else {
+            idle_timeout
+        };
+        let mut next_deadline = last_activity_at + idle_limit;
+        if up_bytes >= BLACKHOLE_WATCHDOG_BYTES && down_bytes == 0 {
+            let bh = last_down_at + Duration::from_secs(BLACKHOLE_WATCHDOG_SECS);
+            if bh < next_deadline {
+                next_deadline = bh;
+            }
+        }
+        if enable_16k_stall_watchdog && (8_192..=24_576).contains(&down_bytes) && !client_done {
+            if let Some(since) = unanswered_up_since {
+                let stall_dl = since + Duration::from_secs(12);
+                if stall_dl < next_deadline {
+                    next_deadline = stall_dl;
+                }
+            }
+        }
+        sleep
+            .as_mut()
+            .reset(tokio::time::Instant::from_std(next_deadline));
         tokio::select! {
             chunk = to_upstream.recv(), if !client_done => {
                 match chunk {
@@ -368,7 +387,7 @@ pub(super) async fn pump_tcp_stream_inner_sampled(
                     }
                 }
             }
-            _ = watchdog.tick() => {
+            _ = &mut sleep => {
                 if up_bytes >= BLACKHOLE_WATCHDOG_BYTES
                     && down_bytes == 0
                     && last_down_at.elapsed() >= Duration::from_secs(BLACKHOLE_WATCHDOG_SECS)
@@ -417,9 +436,25 @@ where
     let mut rx_buf = vec![0u8; 16_384];
     let mut last_down_at = Instant::now();
     let mut last_activity_at = Instant::now();
-    let mut watchdog = tokio::time::interval(Duration::from_secs(2));
+    let sleep = tokio::time::sleep(TCP_READ_IDLE_TIMEOUT);
+    tokio::pin!(sleep);
 
     loop {
+        let idle_limit = if client_done {
+            TCP_HALF_CLOSE_TIMEOUT
+        } else {
+            TCP_READ_IDLE_TIMEOUT
+        };
+        let mut next_deadline = last_activity_at + idle_limit;
+        if up_bytes >= BLACKHOLE_WATCHDOG_BYTES && down_bytes == 0 {
+            let bh = last_down_at + Duration::from_secs(BLACKHOLE_WATCHDOG_SECS);
+            if bh < next_deadline {
+                next_deadline = bh;
+            }
+        }
+        sleep
+            .as_mut()
+            .reset(tokio::time::Instant::from_std(next_deadline));
         tokio::select! {
             chunk = to_upstream.recv(), if !client_done => {
                 match chunk {
@@ -468,7 +503,7 @@ where
                     }
                 }
             }
-            _ = watchdog.tick() => {
+            _ = &mut sleep => {
                 if up_bytes >= BLACKHOLE_WATCHDOG_BYTES
                     && down_bytes == 0
                     && last_down_at.elapsed() >= Duration::from_secs(BLACKHOLE_WATCHDOG_SECS)

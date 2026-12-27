@@ -126,6 +126,7 @@ data class CanonicalTunSignature(
     val lanPolicy: LanPolicy,
     val strictKillSwitch: Boolean,
     val excludedLanCidrs: List<String>,
+    val excludedEcoPackages: List<String> = emptyList(),
 )
 
 object TunSignatureHash {
@@ -139,6 +140,14 @@ object TunSignatureHash {
             ScopeConfig.AllApps -> "AllApps" to emptyList()
             is ScopeConfig.DenyList -> "DenyList" to s.packages.sorted()
             is ScopeConfig.AllowList -> "AllowList" to s.packages.sorted()
+        }
+        val ecoPkgs = if (profile.powerSettings.excludeEcoAppsFromVpn && profile.scope !is ScopeConfig.AllowList) {
+            profile.powerSettings.appPolicies
+                .filterValues { it == org.bootfi.android.model.AppPowerPolicy.ECO }
+                .keys
+                .sorted()
+        } else {
+            emptyList()
         }
         val lanCidrs = if (profile.lanPolicy == LanPolicy.ALLOW_PRIVATE_SUBNETS &&
             !profile.requiresInTunLanEnforcement() &&
@@ -161,6 +170,7 @@ object TunSignatureHash {
             lanPolicy = profile.lanPolicy,
             strictKillSwitch = profile.killSwitch == KillSwitchMode.STRICT,
             excludedLanCidrs = lanCidrs,
+            excludedEcoPackages = ecoPkgs,
         )
     }
 
@@ -171,15 +181,18 @@ object TunSignatureHash {
         apiLevel: Int = 35,
     ): String {
         val sig = buildCanonicalSignature(profile, effectiveTunMtu, effectiveIpv6, apiLevel)
-        val seed = listOf(
-            sig.scopeMode,
-            sig.scopePackages.joinToString(","),
-            sig.effectiveTunMtu.toString(),
-            if (sig.effectiveIpv6) "v6" else "v4",
-            if (sig.lanPolicy == LanPolicy.ALLOW_PRIVATE_SUBNETS) "lan1" else "lan0",
-            if (sig.strictKillSwitch) "strict1" else "strict0",
-            sig.excludedLanCidrs.joinToString(","),
-        ).joinToString("|")
+        val seed = buildList {
+            add(sig.scopeMode)
+            add(sig.scopePackages.joinToString(","))
+            add(sig.effectiveTunMtu.toString())
+            add(if (sig.effectiveIpv6) "v6" else "v4")
+            add(if (sig.lanPolicy == LanPolicy.ALLOW_PRIVATE_SUBNETS) "lan1" else "lan0")
+            add(if (sig.strictKillSwitch) "strict1" else "strict0")
+            add(sig.excludedLanCidrs.joinToString(","))
+            if (sig.excludedEcoPackages.isNotEmpty()) {
+                add("eco:" + sig.excludedEcoPackages.joinToString(","))
+            }
+        }.joinToString("|")
         var h = 0x811c9dc5u
         for (ch in seed) {
             h = h xor ch.code.toUInt()

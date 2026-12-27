@@ -201,6 +201,12 @@ internal fun BootfiVpnService.handleNetworkTunReconcile() {
         apiLevel = Build.VERSION.SDK_INT,
     )
     if (newSig != prevSig) {
+        if (isDeviceIdle) {
+            pendingTunReconcileOnWake = true
+            val net = networkMonitor?.state?.value ?: return
+            notifyNativeNetworkChangeIfNewer(sid, net, "reconcile_deferred_doze")
+            return
+        }
         handleReloadCommand()
     } else {
         if (appliedOverlayActiveInRust && currentAutoOverlay == null) {
@@ -264,6 +270,7 @@ internal fun BootfiVpnService.establishTun(profile: ProfileConfig): ParcelFileDe
     runCatching { builder.setUnderlyingNetworks(null) }
 
     val excludeSystemConnectivity = VpnNetworkPolicy.shouldExcludeSystemConnectivityPackages(profile)
+    val ecoExcluded = VpnPowerPolicy.ecoExcludedPackages(profile, packageName)
     var missingCount = 0
     when (val scope = profile.scope) {
         ScopeConfig.AllApps -> {
@@ -273,6 +280,9 @@ internal fun BootfiVpnService.establishTun(profile: ProfileConfig): ParcelFileDe
                     runCatching { builder.addDisallowedApplication(pkg) }
                 }
             }
+            ecoExcluded.forEach { pkg ->
+                runCatching { builder.addDisallowedApplication(pkg) }
+            }
         }
         is ScopeConfig.DenyList -> {
             runCatching { builder.addDisallowedApplication(packageName) }
@@ -281,7 +291,7 @@ internal fun BootfiVpnService.establishTun(profile: ProfileConfig): ParcelFileDe
                     runCatching { builder.addDisallowedApplication(pkg) }
                 }
             }
-            scope.packages.filter { it != packageName }.forEach { pkg ->
+            (scope.packages + ecoExcluded).filter { it != packageName }.forEach { pkg ->
                 if (runCatching { builder.addDisallowedApplication(pkg) }.isFailure) {
                     missingCount += 1
                 }

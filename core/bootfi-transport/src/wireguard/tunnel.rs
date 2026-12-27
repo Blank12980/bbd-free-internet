@@ -183,15 +183,37 @@ impl WireGuardTunnel {
         &self,
         timeout: Duration,
     ) -> Result<Option<Vec<u8>>, TransportError> {
-        let deadline = tokio::time::Instant::now() + timeout;
+        let cap = self.recommended_rx_buf_len();
+        let mut rx_buf = vec![0u8; cap];
+        let mut out_buf = vec![0u8; cap];
+        self.recv_and_decapsulate_into(&mut rx_buf, &mut out_buf, timeout)
+            .await
+    }
+
+    pub fn recommended_rx_buf_len(&self) -> usize {
         let max_s = self
             .obfuscation
             .as_ref()
             .map(|a| usize::from(a.s1.max(a.s2).max(a.s3).max(a.s4)))
             .unwrap_or(0);
-        let buf_cap = (usize::from(self.mtu) + max_s + 256).clamp(4096, 12_288);
-        let mut rx_buf = vec![0u8; buf_cap];
-        let mut out_buf = vec![0u8; buf_cap];
+        (usize::from(self.mtu) + max_s + 256).clamp(4096, 12_288)
+    }
+
+    /// Receives and decapsulates using caller-owned scratch buffers to avoid per-timeout allocations.
+    pub async fn recv_and_decapsulate_into(
+        &self,
+        rx_buf: &mut Vec<u8>,
+        out_buf: &mut Vec<u8>,
+        timeout: Duration,
+    ) -> Result<Option<Vec<u8>>, TransportError> {
+        let deadline = tokio::time::Instant::now() + timeout;
+        let cap = self.recommended_rx_buf_len();
+        if rx_buf.len() < cap {
+            rx_buf.resize(cap, 0);
+        }
+        if out_buf.len() < cap {
+            out_buf.resize(cap, 0);
+        }
 
         enum Action {
             Ip(Vec<u8>),
@@ -206,7 +228,7 @@ impl WireGuardTunnel {
                     "WireGuard UDP recv timed out".to_string(),
                 ));
             }
-            let (n, from) = tokio::time::timeout(remaining, self.udp.recv_from(&mut rx_buf))
+            let (n, from) = tokio::time::timeout(remaining, self.udp.recv_from(rx_buf))
                 .await
                 .map_err(|_| {
                     TransportError::Timeout("WireGuard UDP recv timed out".to_string())
@@ -226,7 +248,7 @@ impl WireGuardTunnel {
             };
 
             let mut tunn = self.tunn.lock();
-            match tunn.decapsulate(Some(from.ip()), datagram, &mut out_buf) {
+            match tunn.decapsulate(Some(from.ip()), datagram, out_buf) {
                 TunnResult::WriteToTunnelV4(slice, _) | TunnResult::WriteToTunnelV6(slice, _) => {
                     self.connected.store(true, Ordering::Release);
                     self.set_peer_addr(from);

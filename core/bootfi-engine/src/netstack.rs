@@ -207,6 +207,17 @@ impl TcpUserspaceStack {
     /// Registers a new TCP stream flow bounded by global flow and memory caps.
     /// Returns `(to_upstream_rx, from_upstream_tx)` for the upstream transport task.
     pub fn open_flow(&mut self, key: FlowKey, node_id: NodeId) -> Option<FlowStreamPair> {
+        self.open_flow_with_power(key, node_id, 120, Some(45))
+    }
+
+    /// Registers a new TCP stream flow with explicit idle timeout and optional keepalive interval.
+    pub fn open_flow_with_power(
+        &mut self,
+        key: FlowKey,
+        node_id: NodeId,
+        timeout_secs: u64,
+        keepalive_secs: Option<u64>,
+    ) -> Option<FlowStreamPair> {
         if self.flows.contains_key(&key) {
             return None;
         }
@@ -226,8 +237,10 @@ impl TcpUserspaceStack {
         let tx_buf = SocketBuffer::new(vec![0u8; PER_FLOW_BUF_BYTES]);
         let mut sock = TcpSocket::new(rx_buf, tx_buf);
         sock.set_ack_delay(None);
-        sock.set_timeout(Some(smoltcp::time::Duration::from_secs(120)));
-        sock.set_keep_alive(Some(smoltcp::time::Duration::from_secs(30)));
+        sock.set_timeout(Some(smoltcp::time::Duration::from_secs(
+            timeout_secs.max(10),
+        )));
+        sock.set_keep_alive(keepalive_secs.map(|s| smoltcp::time::Duration::from_secs(s.max(15))));
 
         let listen_ep = IpListenEndpoint {
             addr: Some(IpAddress::from(key.dst_ip)),
@@ -299,6 +312,22 @@ impl TcpUserspaceStack {
                     .saturating_sub(PER_FLOW_TOTAL_ALLOC_BYTES);
             }
         }
+    }
+
+    /// Explicitly reclaims `Closed` and `TimeWait` sockets (e.g. on entering screen-off / Doze).
+    pub fn reclaim_idle_time_wait(&mut self) {
+        self.reclaim_time_wait_flows();
+    }
+
+    /// Returns milliseconds until `smoltcp` next needs polling, or `None` when completely idle.
+    pub fn next_poll_delay_ms(&mut self, now_ms: u64) -> Option<u64> {
+        if self.flows.is_empty() {
+            return None;
+        }
+        let ts = Instant::from_millis(now_ms as i64);
+        self.iface
+            .poll_delay(ts, &self.sockets)
+            .map(|d| d.total_millis())
     }
 
     /// Feeds a TUN packet into `smoltcp`, pumps active sockets, and returns packets to write back to TUN.

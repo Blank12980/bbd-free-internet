@@ -13,6 +13,7 @@ pub(super) async fn handle_session_cmd(
     cmd: SessionCmd,
     state: &mut SessionState,
     stop_reply: &mut Option<oneshot::Sender<()>>,
+    explicit_stop: &mut bool,
 ) -> bool {
     match cmd {
         SessionCmd::UpdatePolicy {
@@ -391,6 +392,44 @@ pub(super) async fn handle_session_cmd(
             });
             let _ = reply.send(());
         }
+        SessionCmd::UpdatePowerState {
+            screen_off,
+            device_idle,
+            power_save_os,
+            reply,
+        } => {
+            let prev = state.power_state;
+            let next = RuntimePowerState {
+                screen_off,
+                device_idle,
+                power_save_os,
+            };
+            state.power_state = next;
+            if next.is_sleeping() && !prev.is_sleeping() {
+                state.netstack.reclaim_idle_time_wait();
+                state.cleanup_finished_tcp_meta();
+            }
+            if !next.is_sleeping() && prev.is_sleeping() {
+                let to_wake: Vec<_> = state
+                    .wg_tunnels
+                    .values_mut()
+                    .filter_map(|e| {
+                        if e.needs_rehandshake_on_wake {
+                            e.needs_rehandshake_on_wake = false;
+                            Some(Arc::clone(&e.tunnel))
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                for tun in to_wake {
+                    tokio::spawn(async move {
+                        let _ = tun.tick_timers().await;
+                    });
+                }
+            }
+            let _ = reply.send(());
+        }
         SessionCmd::ExportPcap(reply) => {
             let data = if state.pcap_ring.is_enabled() {
                 Some(state.pcap_ring.export_pcap_bytes())
@@ -474,6 +513,7 @@ pub(super) async fn handle_session_cmd(
                 entry.task.abort();
             }
             state.emit_event(EngineEventKind::Stopped);
+            *explicit_stop = true;
             *stop_reply = Some(reply);
             return true;
         }

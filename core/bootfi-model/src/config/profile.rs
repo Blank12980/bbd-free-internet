@@ -31,6 +31,59 @@ pub struct ProfileConfig {
     pub smart_dns_catalog: Vec<SmartDnsProvider>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub plugins: Vec<PluginAttachmentConfig>,
+    #[serde(default)]
+    pub power_settings: PowerSettings,
+}
+
+/// Global power-saving mode trading keepalive/probe cadence against battery usage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PowerSaveMode {
+    Performance,
+    #[default]
+    Balanced,
+    Eco,
+}
+
+/// Per-application background activity policy inside BootFI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AppPowerPolicy {
+    #[default]
+    Balanced,
+    Eco,
+    AlwaysActive,
+}
+
+/// User-configurable battery optimization and idle sleep controls.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PowerSettings {
+    #[serde(default)]
+    pub mode: PowerSaveMode,
+    #[serde(default = "default_true")]
+    pub pause_probes_on_screen_off: bool,
+    #[serde(default = "default_true")]
+    pub adaptive_sleep_enabled: bool,
+    #[serde(default)]
+    pub exclude_eco_apps_from_vpn: bool,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub app_policies: BTreeMap<String, AppPowerPolicy>,
+}
+
+const fn default_true() -> bool {
+    true
+}
+
+impl Default for PowerSettings {
+    fn default() -> Self {
+        Self {
+            mode: PowerSaveMode::Balanced,
+            pause_probes_on_screen_off: true,
+            adaptive_sleep_enabled: true,
+            exclude_eco_apps_from_vpn: false,
+            app_policies: BTreeMap::new(),
+        }
+    }
 }
 
 impl Default for ProfileConfig {
@@ -61,6 +114,7 @@ impl Default for ProfileConfig {
             domain_profiles: Vec::new(),
             smart_dns_catalog: Vec::new(),
             plugins: Vec::new(),
+            power_settings: PowerSettings::default(),
         }
     }
 }

@@ -714,6 +714,12 @@ class ProfileRepository(
         storage.putString(KEY_LAST_PROMPTED_UPDATE_TAG, tag.trim())
     }
 
+    fun isVpnDesiredRunning(): Boolean = storage.getBoolean(KEY_VPN_DESIRED_RUNNING, false)
+
+    fun setVpnDesiredRunning(desired: Boolean) {
+        storage.putBoolean(KEY_VPN_DESIRED_RUNNING, desired)
+    }
+
     fun getCachedUpdateInfo(): AppUpdateInfo? {
         val raw = storage.getString(KEY_CACHED_UPDATE_INFO) ?: return null
         return runCatching { BootfiJson.decodeFromString<AppUpdateInfo>(raw) }.getOrNull()
@@ -737,6 +743,7 @@ class ProfileRepository(
         const val KEY_LAST_GOOD_PROFILE = "last_good_profile_v1"
         const val KEY_ONBOARDING_DONE = "onboarding_done_v1"
         const val KEY_START_ON_BOOT = "start_on_boot_v1"
+        const val KEY_VPN_DESIRED_RUNNING = "vpn_desired_running_v1"
         const val KEY_AUTO_CHECK_UPDATES = "auto_check_updates_v1"
         const val KEY_PRIVACY_CONSENTS_V1 = "privacy_consents_v1"
         const val KEY_SAVED_PROFILES_LIST = "saved_profiles_v1"

@@ -336,9 +336,31 @@ pub(super) fn handle_stop_session(session_id: i64) -> bool {
     true
 }
 
+pub(super) fn handle_notify_power_state(
+    session_id: i64,
+    screen_off: bool,
+    device_idle: bool,
+    power_save_os: bool,
+) -> bool {
+    let Ok(sess) = lookup_session(session_id as u64) else {
+        return false;
+    };
+    sess.runtime
+        .block_on(async {
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                sess.handle
+                    .notify_power_state(screen_off, device_idle, power_save_os),
+            )
+            .await
+        })
+        .is_ok_and(|r| r.is_ok())
+}
+
 pub(super) fn handle_get_status(session_id: i64) -> String {
+    let sid = session_id as u64;
     let res = (|| -> Result<String, String> {
-        let sess = lookup_session(session_id as u64)?;
+        let sess = lookup_session(sid)?;
         let snap = sess.runtime.block_on(async {
             tokio::time::timeout(Duration::from_secs(5), sess.handle.status())
                 .await
@@ -347,7 +369,17 @@ pub(super) fn handle_get_status(session_id: i64) -> String {
         *sess.last_snapshot.lock() = Some(snap.clone());
         serde_json::to_string(&snap).map_err(|e| e.to_string())
     })();
-    res.unwrap_or_else(|_| "{\"active\":false}".to_string())
+    match res {
+        Ok(json) => json,
+        Err(err) => {
+            if err.contains("command channel closed") || err.contains("dropped before status") {
+                if let Some(dead) = registry().lock().remove(&sid) {
+                    drop(dead);
+                }
+            }
+            "{\"active\":false}".to_string()
+        }
+    }
 }
 
 pub(super) fn handle_export_diagnostics(session_id: i64) -> String {

@@ -434,6 +434,25 @@ internal fun MainViewModel.setKillSwitchImpl(mode: KillSwitchMode) {
     applyProfileUpdate(_profile.value.copy(killSwitch = mode))
 }
 
+internal fun MainViewModel.setPowerSettingsImpl(settings: org.bootfi.android.model.PowerSettings) {
+    applyProfileUpdate(_profile.value.copy(powerSettings = settings))
+}
+
+internal fun MainViewModel.setAppPowerPolicyImpl(
+    packageName: String,
+    policy: org.bootfi.android.model.AppPowerPolicy,
+) {
+    if (packageName == ownPackage) return
+    val current = _profile.value.powerSettings
+    val nextMap = current.appPolicies.toMutableMap()
+    if (policy == org.bootfi.android.model.AppPowerPolicy.BALANCED) {
+        nextMap.remove(packageName)
+    } else {
+        nextMap[packageName] = policy
+    }
+    applyProfileUpdate(_profile.value.copy(powerSettings = current.copy(appPolicies = nextMap)))
+}
+
 internal fun MainViewModel.setDnsImpl(dns: DnsConfig) {
     applyProfileUpdate(_profile.value.copy(dns = dns))
 }

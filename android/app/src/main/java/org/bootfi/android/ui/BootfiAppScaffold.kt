@@ -116,6 +116,7 @@ internal fun BootfiAppScaffold(
                                         showSysSubBack -> when (shell.systemDest) {
                                             SystemDestination.HUB -> stringResource(R.string.tab_system)
                                             SystemDestination.NET -> stringResource(R.string.settings_hub_net_title)
+                                            SystemDestination.POWER -> stringResource(R.string.settings_hub_power_title)
                                             SystemDestination.DIAGNOSTICS -> stringResource(R.string.settings_hub_diag_title)
                                             SystemDestination.PROFILES -> stringResource(R.string.settings_hub_profiles_title)
                                             SystemDestination.PLUGINS -> stringResource(R.string.plugins_screen_title)
@@ -720,6 +721,9 @@ internal fun BootfiAppScaffold(
                                         shell.wizardInitialView = WizardView.CF_WORKER
                                     },
                                     onEnsureAppsLoaded = vm::ensureAppsLoaded,
+                                    onUpdatePowerSettings = vm::setPowerSettings,
+                                    onSetAppPowerPolicy = vm::setAppPowerPolicy,
+                                    onSetIncludeSystemApps = vm::setIncludeSystemApps,
                                 )
                             }
                         }

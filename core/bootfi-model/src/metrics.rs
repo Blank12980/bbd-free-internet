@@ -174,6 +174,8 @@ pub struct DiagnosticSnapshot {
     #[serde(default)]
     pub queue_drop_closed: u64,
     #[serde(default)]
+    pub queue_drop_tun_rx: u64,
+    #[serde(default)]
     pub dns_failed_flows: u64,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub service_health: BTreeMap<String, ServiceRuntimeHealth>,

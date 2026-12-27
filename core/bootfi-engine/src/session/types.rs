@@ -222,6 +222,19 @@ impl Default for BootfiSessionConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct RuntimePowerState {
+    pub(super) screen_off: bool,
+    pub(super) device_idle: bool,
+    pub(super) power_save_os: bool,
+}
+
+impl RuntimePowerState {
+    pub(super) fn is_sleeping(&self) -> bool {
+        self.device_idle || self.screen_off
+    }
+}
+
 pub(super) enum SessionCmd {
     UpdatePolicy {
         profile: Box<ProfileConfig>,
@@ -231,6 +244,12 @@ pub(super) enum SessionCmd {
     },
     NotifyNetworkChange {
         network: NetworkState,
+        reply: oneshot::Sender<()>,
+    },
+    UpdatePowerState {
+        screen_off: bool,
+        device_idle: bool,
+        power_save_os: bool,
         reply: oneshot::Sender<()>,
     },
     GetStatus(oneshot::Sender<DiagnosticSnapshot>),
@@ -360,6 +379,26 @@ impl BootfiSessionHandle {
             .map_err(|_| "session dropped before network reply".to_string())
     }
 
+    pub async fn notify_power_state(
+        &self,
+        screen_off: bool,
+        device_idle: bool,
+        power_save_os: bool,
+    ) -> Result<(), String> {
+        let (tx, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(SessionCmd::UpdatePowerState {
+                screen_off,
+                device_idle,
+                power_save_os,
+                reply: tx,
+            })
+            .await
+            .map_err(|_| "session command channel closed".to_string())?;
+        rx.await
+            .map_err(|_| "session dropped before power reply".to_string())
+    }
+
     pub async fn status(&self) -> Result<DiagnosticSnapshot, String> {
         let (tx, rx) = oneshot::channel();
         self.cmd_tx
@@ -417,6 +456,7 @@ pub(super) struct ActiveWgEntry {
     pub(super) allowed_ips: Vec<String>,
     pub(super) default_tun_v4: IpAddr,
     pub(super) default_tun_v6: IpAddr,
+    pub(super) needs_rehandshake_on_wake: bool,
 }
 
 impl ActiveWgEntry {
@@ -519,4 +559,40 @@ impl BootfiSession {
             Arc::new(SystemClock),
         )
     }
+}
+
+pub(super) struct TcpFallbackDialOpts<'a> {
+    pub(super) dst_sa: SocketAddr,
+    pub(super) attempt_timeout: Duration,
+    pub(super) protector: &'a SharedProtector,
+    pub(super) tcp_mss: Option<u16>,
+    pub(super) tcp_window_clamp: Option<u32>,
+    pub(super) is_tg_dc: bool,
+    pub(super) sni_host: Option<&'a str>,
+    pub(super) gfe_cache: &'a RuntimeVipFailover,
+    pub(super) ngen: NetworkGeneration,
+}
+
+pub(super) struct LocalCompatFlowArgs {
+    pub(super) node: NodeConfig,
+    pub(super) compat: bootfi_model::LocalCompatProfile,
+    pub(super) eff_family: IpFamily,
+    pub(super) dst_sa: SocketAddr,
+    pub(super) app_pkg: Option<String>,
+    pub(super) resolved_domain: Option<String>,
+    pub(super) profile: Option<Arc<ProfileConfig>>,
+    pub(super) quality: QualityProfile,
+    pub(super) timeout: Duration,
+    pub(super) extra_roots: Vec<Vec<u8>>,
+    pub(super) protector: SharedProtector,
+    pub(super) desync_cache: Arc<bootfi_transport::DesyncStrategyCache>,
+    pub(super) tg_ws_cache: Arc<bootfi_transport::TelegramWsFailCache>,
+    pub(super) gfe_cache: Arc<RuntimeVipFailover>,
+    pub(super) to_upstream_rx: mpsc::Receiver<Vec<u8>>,
+    pub(super) from_upstream_tx: mpsc::Sender<Vec<u8>>,
+    pub(super) wake: Arc<tokio::sync::Notify>,
+    pub(super) tel_tx: mpsc::Sender<TelemetryMsg>,
+    pub(super) sid: SessionId,
+    pub(super) ngen: NetworkGeneration,
+    pub(super) pver: PolicyVersion,
 }

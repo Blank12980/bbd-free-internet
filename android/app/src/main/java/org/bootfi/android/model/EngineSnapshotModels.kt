@@ -319,6 +319,7 @@ data class DiagnosticSnapshotDto(
     @SerialName("cancelled_flows") val cancelledFlows: Long = 0L,
     @SerialName("queue_drop_full") val queueDropFull: Long = 0L,
     @SerialName("queue_drop_closed") val queueDropClosed: Long = 0L,
+    @SerialName("queue_drop_tun_rx") val queueDropTunRx: Long = 0L,
     @SerialName("dns_failed_flows") val dnsFailedFlows: Long = 0L,
     @SerialName("service_health") val serviceHealth: Map<String, ServiceRuntimeHealthDto> = emptyMap(),
 )

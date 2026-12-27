@@ -163,22 +163,25 @@ async fn t06_independent_observers_verify_strict_balanced_and_stale_epoch_isolat
         }],
         allow_plain_udp_fallback: true,
     };
-    let out_strict = resolve_dns_over_node_checked(
-        &node,
-        &strict_cfg,
-        &query,
-        udp_addr,
-        &secrets,
-        Duration::from_millis(400),
-        &[],
-        1,
-        1,
-        &doh_cache,
-        &Arc::new(Mutex::new(HashMap::new())),
-        &epoch,
-        1,
-        Arc::clone(&prot),
-    )
+    let empty_plugins = Arc::new(bootfi_plugin_host::PluginRegistry::new());
+    let out_strict = resolve_dns_over_node_checked(NodeDnsResolveArgs {
+        node: &node,
+        dns_cfg: &strict_cfg,
+        query: &query,
+        fallback_dns: udp_addr,
+        secrets: &secrets,
+        timeout: Duration::from_millis(400),
+        extra_roots: &[],
+        net_gen: 1,
+        policy_ver: 1,
+        doh_cache: &doh_cache,
+        pool_caches: &Arc::new(Mutex::new(HashMap::new())),
+        plugin_registry: &empty_plugins,
+        live_epoch: &epoch,
+        expected_epoch: 1,
+        allow_ipv6: true,
+        protector: Arc::clone(&prot),
+    })
     .await;
     assert!(out_strict.result.is_err());
     assert!(primary_hits.load(Ordering::SeqCst) > 0);
@@ -196,22 +199,24 @@ async fn t06_independent_observers_verify_strict_balanced_and_stale_epoch_isolat
         }],
         allow_plain_udp_fallback: true,
     };
-    let _ = resolve_dns_over_node_checked(
-        &node,
-        &bal_cfg,
-        &query,
-        udp_addr,
-        &secrets,
-        Duration::from_millis(400),
-        &[],
-        1,
-        2,
-        &doh_cache,
-        &Arc::new(Mutex::new(HashMap::new())),
-        &epoch,
-        1,
-        Arc::clone(&prot),
-    )
+    let _ = resolve_dns_over_node_checked(NodeDnsResolveArgs {
+        node: &node,
+        dns_cfg: &bal_cfg,
+        query: &query,
+        fallback_dns: udp_addr,
+        secrets: &secrets,
+        timeout: Duration::from_millis(400),
+        extra_roots: &[],
+        net_gen: 1,
+        policy_ver: 2,
+        doh_cache: &doh_cache,
+        pool_caches: &Arc::new(Mutex::new(HashMap::new())),
+        plugin_registry: &empty_plugins,
+        live_epoch: &epoch,
+        expected_epoch: 1,
+        allow_ipv6: true,
+        protector: Arc::clone(&prot),
+    })
     .await;
     assert!(backup_hits.load(Ordering::SeqCst) > 0);
     assert_eq!(udp_hits.load(Ordering::SeqCst), 0);
@@ -228,22 +233,24 @@ async fn t06_independent_observers_verify_strict_balanced_and_stale_epoch_isolat
         }],
         allow_plain_udp_fallback: true,
     };
-    let out_max = resolve_dns_over_node_checked(
-        &node,
-        &max_cfg,
-        &query,
-        udp_addr,
-        &secrets,
-        Duration::from_millis(400),
-        &[],
-        1,
-        3,
-        &doh_cache,
-        &Arc::new(Mutex::new(HashMap::new())),
-        &epoch,
-        1,
-        Arc::clone(&prot),
-    )
+    let out_max = resolve_dns_over_node_checked(NodeDnsResolveArgs {
+        node: &node,
+        dns_cfg: &max_cfg,
+        query: &query,
+        fallback_dns: udp_addr,
+        secrets: &secrets,
+        timeout: Duration::from_millis(400),
+        extra_roots: &[],
+        net_gen: 1,
+        policy_ver: 3,
+        doh_cache: &doh_cache,
+        pool_caches: &Arc::new(Mutex::new(HashMap::new())),
+        plugin_registry: &empty_plugins,
+        live_epoch: &epoch,
+        expected_epoch: 1,
+        allow_ipv6: true,
+        protector: Arc::clone(&prot),
+    })
     .await;
     assert!(out_max.result.is_ok());
     assert!(out_max.using_fallback);
@@ -261,20 +268,20 @@ async fn t06_independent_observers_verify_strict_balanced_and_stale_epoch_isolat
         "example.org",
         1,
     );
-    let _ = finalize_dns_reply(
-        &query,
-        "example.org",
-        out_max,
-        key.clone(),
-        &cache,
-        &DomainIpCache::default(),
-        &status_slot,
-        &epoch,
-        1,
-        3,
-        true,
-        5_000,
-    );
+    let _ = finalize_dns_reply(FinalizeDnsReplyArgs {
+        query: &query,
+        qname: "example.org",
+        outcome: out_max,
+        cache_key: key.clone(),
+        cache: &cache,
+        domain_ip_cache: &DomainIpCache::default(),
+        status_slot: &status_slot,
+        live_epoch: &epoch,
+        expected_epoch: 1,
+        policy_version: 3,
+        block_rebinding: true,
+        now_ms: 5_000,
+    });
     assert!(cache.is_empty());
     assert!(status_slot.lock().is_none());
 
@@ -309,20 +316,20 @@ async fn t06_independent_observers_verify_strict_balanced_and_stale_epoch_isolat
         using_fallback: false,
         fallback_reason: Some("tls_cert_error".to_string()),
     };
-    let _ = finalize_dns_reply(
-        &query,
-        "example.org",
-        tls_fail_outcome,
-        key,
-        &cache,
-        &DomainIpCache::default(),
-        &status_slot,
-        &epoch,
-        2,
-        4,
-        true,
-        6_000,
-    );
+    let _ = finalize_dns_reply(FinalizeDnsReplyArgs {
+        query: &query,
+        qname: "example.org",
+        outcome: tls_fail_outcome,
+        cache_key: key,
+        cache: &cache,
+        domain_ip_cache: &DomainIpCache::default(),
+        status_slot: &status_slot,
+        live_epoch: &epoch,
+        expected_epoch: 2,
+        policy_version: 4,
+        block_rebinding: true,
+        now_ms: 6_000,
+    });
     let st = status_slot.lock().clone();
     assert_eq!(
         st.and_then(|s| s.last_error_code),
@@ -447,6 +454,10 @@ fn t14_t15_queue_drop_accounting_and_path_share_metrics() {
         cancelled_flows: 0,
         queue_drop_full: 0,
         queue_drop_closed: 0,
+        tun_handle: Arc::new(crate::TunHandle::Channel(
+            crate::tun_io::create_channel_tun_pair(16).0,
+        )),
+        power_state: RuntimePowerState::default(),
         dns_failed_flows: Arc::new(AtomicU64::new(0)),
         service_health: BTreeMap::new(),
         last_health_event_ms: BTreeMap::new(),

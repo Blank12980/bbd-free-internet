@@ -280,6 +280,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun setScope(scope: ScopeConfig) = setScopeImpl(scope)
     fun toggleScopePackage(packageName: String, checked: Boolean) = toggleScopePackageImpl(packageName, checked)
     fun setAppRule(packageName: String, rule: AppRule?) = setAppRuleImpl(packageName, rule)
+    fun setPowerSettings(settings: org.bootfi.android.model.PowerSettings) = setPowerSettingsImpl(settings)
+    fun setAppPowerPolicy(packageName: String, policy: org.bootfi.android.model.AppPowerPolicy) = setAppPowerPolicyImpl(packageName, policy)
     fun setKillSwitch(mode: KillSwitchMode) = setKillSwitchImpl(mode)
     fun setDns(dns: DnsConfig) = setDnsImpl(dns)
     fun setLanPolicy(policy: LanPolicy) = setLanPolicyImpl(policy)

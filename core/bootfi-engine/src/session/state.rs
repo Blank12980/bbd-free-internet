@@ -88,6 +88,8 @@ pub(super) struct SessionState {
     pub(super) cancelled_flows: u64,
     pub(super) queue_drop_full: u64,
     pub(super) queue_drop_closed: u64,
+    pub(super) tun_handle: Arc<crate::tun_io::TunHandle>,
+    pub(super) power_state: RuntimePowerState,
     pub(super) dns_failed_flows: Arc<AtomicU64>,
     pub(super) service_health: BTreeMap<String, ServiceRuntimeHealth>,
     pub(super) last_health_event_ms: BTreeMap<String, u64>,
@@ -324,9 +326,53 @@ impl SessionState {
             cancelled_flows: self.cancelled_flows,
             queue_drop_full: self.queue_drop_full,
             queue_drop_closed: self.queue_drop_closed,
+            queue_drop_tun_rx: self.tun_handle.ingress_drops(),
             dns_failed_flows: self.dns_failed_flows.load(Ordering::Relaxed),
             service_health: self.service_health.clone(),
         }
+    }
+
+    pub(super) fn effective_tcp_power_params(&self, app_pkg: &str) -> (u64, Option<u64>) {
+        use bootfi_model::{AppPowerPolicy, PowerSaveMode};
+        let ps = &self.profile.power_settings;
+        let policy = ps
+            .app_policies
+            .get(app_pkg)
+            .copied()
+            .unwrap_or(AppPowerPolicy::Balanced);
+        let timeout_secs = match policy {
+            AppPowerPolicy::AlwaysActive => 300,
+            AppPowerPolicy::Eco => 35,
+            AppPowerPolicy::Balanced => {
+                if self.power_state.is_sleeping() || self.power_state.power_save_os {
+                    match ps.mode {
+                        PowerSaveMode::Performance => 120,
+                        PowerSaveMode::Balanced => 90,
+                        PowerSaveMode::Eco => 60,
+                    }
+                } else {
+                    match ps.mode {
+                        PowerSaveMode::Performance => 180,
+                        PowerSaveMode::Balanced => 120,
+                        PowerSaveMode::Eco => 75,
+                    }
+                }
+            }
+        };
+        let keepalive_secs = match policy {
+            AppPowerPolicy::AlwaysActive => Some(30),
+            AppPowerPolicy::Eco => None,
+            AppPowerPolicy::Balanced => {
+                if self.power_state.device_idle || ps.mode == PowerSaveMode::Eco {
+                    None
+                } else if self.power_state.screen_off || ps.mode == PowerSaveMode::Balanced {
+                    Some(60)
+                } else {
+                    Some(30)
+                }
+            }
+        };
+        (timeout_secs, keepalive_secs)
     }
 
     pub(super) fn cleanup_finished_tcp_meta(&mut self) {

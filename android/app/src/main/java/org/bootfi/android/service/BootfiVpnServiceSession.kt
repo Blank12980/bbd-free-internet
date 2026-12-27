@@ -140,6 +140,17 @@ internal fun BootfiVpnService.handleStartCommand(cmd: VpnCommand.Start) {
 
     val secJson = exportSecretsForProfileChecked(profile).getOrElse { err ->
         val reason = (err as? VpnPreflightException)?.stopReason ?: VpnStopReason.ERROR
+        if (reason == VpnStopReason.KEYSTORE_LOCKED && !isUserUnlockedSafe() && !cancelPendingStart.get()) {
+            waitingForUserUnlock = true
+            BootfiVpnService.updateGlobalState {
+                it.copy(
+                    runState = VpnRunState.RECONFIGURING,
+                    stopReason = reason,
+                    lastError = err.message,
+                )
+            }
+            return
+        }
         lifecycleState = VpnLifecycleStateMachine.onStartOrReconfigureError(lifecycleState, reason)
         BootfiVpnService.updateGlobalState {
             it.copy(
@@ -205,6 +216,10 @@ internal fun BootfiVpnService.startSessionInternal(
     val pfd = establishTun(profile)
     if (pfd == null) {
         applyTracker.onApplyFailed(attempt, "tun_establish_failed", previousInterfaceStillAlive = false)
+        if (isReconfigure && !cancelPendingStart.get() && profileRepo.isVpnDesiredRunning()) {
+            scheduleResilientReconnect("tun_establish_failed")
+            return false
+        }
         lifecycleState = VpnLifecycleStateMachine.onStartOrReconfigureError(lifecycleState, VpnStopReason.ERROR)
         BootfiVpnService.updateGlobalState {
             it.copy(
@@ -348,6 +363,8 @@ internal fun BootfiVpnService.startSessionInternal(
         }
 
         activeSessionId = resp.sessionId
+        reconnectAttempts.set(0)
+        reconnectJob?.cancel()
         activeSessionProfile = runtimeProfile
         cachedUserProfileForHealth = canonicalProfileForRollback ?: runtimeProfile
         appliedOverlayActiveInRust = (activeOverlayNow != null)
@@ -355,6 +372,7 @@ internal fun BootfiVpnService.startSessionInternal(
         synchronized(schedulerLock) {
             schedulerState = SchedulerState()
         }
+        pushPowerStateToNative()
         applyTracker.onApplySucceeded(attempt, policyVersion = 1L)
         historyStore.record(
             category = QualityEventCategory.LIFECYCLE,
@@ -412,6 +430,10 @@ internal fun BootfiVpnService.startSessionInternal(
             isRussianUi(),
         )
         applyTracker.onApplyFailed(attempt, resp?.error ?: "native_startup_failed", previousInterfaceStillAlive = false)
+        if (isReconfigure && !cancelPendingStart.get() && profileRepo.isVpnDesiredRunning()) {
+            scheduleResilientReconnect("native_startup_failed")
+            return false
+        }
         lifecycleState = VpnLifecycleStateMachine.onStartOrReconfigureError(lifecycleState, VpnStopReason.ERROR)
         BootfiVpnService.updateGlobalState {
             it.copy(

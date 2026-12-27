@@ -216,14 +216,16 @@ impl SessionState {
                 } else {
                     let res = crate::plugin_hooks::evaluate_plugin_policy_hooks(
                         &self.plugin_registry,
-                        &self.profile,
-                        &owner,
-                        plugin_domain_hint.as_deref(),
-                        parsed.dst_ip,
-                        parsed.dst_port,
-                        flow_key.proto,
-                        &self.network,
-                        decision,
+                        crate::plugin_hooks::PluginPolicyHookInput {
+                            profile: &self.profile,
+                            owner: &owner,
+                            domain: plugin_domain_hint.as_deref(),
+                            dst_ip: parsed.dst_ip,
+                            dst_port: parsed.dst_port,
+                            proto: flow_key.proto,
+                            network: &self.network,
+                            decision,
+                        },
                     )
                     .await;
                     if self.policy_hook_cache.len() >= POLICY_HOOK_CACHE_CAP {
@@ -594,10 +596,13 @@ impl SessionState {
         }
 
         // 4d. TCP via smoltcp -> Domain-aware or standard upstream bridge.
-        let Some((to_up_rx, from_up_tx)) = self
-            .netstack
-            .open_flow(flow_key.clone(), effective_node_id.clone())
-        else {
+        let (tcp_timeout_secs, tcp_keepalive_secs) = self.effective_tcp_power_params(&app_label);
+        let Some((to_up_rx, from_up_tx)) = self.netstack.open_flow_with_power(
+            flow_key.clone(),
+            effective_node_id.clone(),
+            tcp_timeout_secs,
+            tcp_keepalive_secs,
+        ) else {
             self.record_block_event(&app_label, DecisionReason::ResourceLimitExceeded, &pkt);
             return;
         };

@@ -22,6 +22,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.BatterySaver
 import androidx.compose.material.icons.automirrored.outlined.KeyboardArrowRight
 import androidx.compose.material.icons.outlined.BugReport
 import androidx.compose.material.icons.outlined.Check
@@ -77,7 +78,7 @@ import org.bootfi.android.ui.theme.BootfiContrastSolver
 import org.bootfi.android.ui.theme.BootfiThemeMode
 import org.bootfi.android.ui.theme.LocalBootfiColors
 
-enum class SystemDestination { HUB, NET, DIAGNOSTICS, PROFILES, PLUGINS, PRIVACY, UPDATES, DEV }
+enum class SystemDestination { HUB, NET, POWER, DIAGNOSTICS, PROFILES, PLUGINS, PRIVACY, UPDATES, DEV }
 
 internal enum class EventFilter { ALL, TUNNEL, BYPASS, DNS, BLOCKED }
 
@@ -182,6 +183,9 @@ fun SystemScreen(
     onOpenCfWorkerWizard: () -> Unit = {},
     onOpenTelegramCfWizard: () -> Unit = {},
     onEnsureAppsLoaded: () -> Unit = {},
+    onUpdatePowerSettings: (org.bootfi.android.model.PowerSettings) -> Unit = {},
+    onSetAppPowerPolicy: (String, org.bootfi.android.model.AppPowerPolicy) -> Unit = { _, _ -> },
+    onSetIncludeSystemApps: (Boolean) -> Unit = {},
 ) {
     val colors = LocalBootfiColors.current
     var showLanguageDialog by remember { mutableStateOf(false) }
@@ -207,6 +211,7 @@ fun SystemScreen(
     fun destinationTitle(dest: SystemDestination): String = when (dest) {
         SystemDestination.HUB -> stringResource(R.string.tab_system)
         SystemDestination.NET -> stringResource(R.string.settings_hub_net_title)
+        SystemDestination.POWER -> stringResource(R.string.settings_hub_power_title)
         SystemDestination.DIAGNOSTICS -> stringResource(R.string.settings_hub_diag_title)
         SystemDestination.PROFILES -> stringResource(R.string.settings_hub_profiles_title)
         SystemDestination.PLUGINS -> stringResource(R.string.plugins_screen_title)
@@ -219,6 +224,13 @@ fun SystemScreen(
     fun renderDetailContent(dest: SystemDestination) {
         when (dest) {
             SystemDestination.HUB -> {}
+            SystemDestination.POWER -> PowerSubSection(
+                state = state,
+                onUpdatePowerSettings = onUpdatePowerSettings,
+                onSetAppPowerPolicy = onSetAppPowerPolicy,
+                onEnsureAppsLoaded = onEnsureAppsLoaded,
+                onSetIncludeSystemApps = onSetIncludeSystemApps,
+            )
             SystemDestination.DIAGNOSTICS -> LogSubSection(
                 state = state,
                 onSelectDiagnosticLevel = onSelectDiagnosticLevel,
@@ -495,6 +507,23 @@ internal fun SettingsHubMenu(
             subtitle = netSummary,
             selected = selectedDestination == SystemDestination.NET,
             onClick = { onSelectDestination(SystemDestination.NET) },
+        )
+        val powerModeLabel = when (state.profile.powerSettings.mode) {
+            org.bootfi.android.model.PowerSaveMode.PERFORMANCE -> stringResource(R.string.power_mode_perf)
+            org.bootfi.android.model.PowerSaveMode.BALANCED -> stringResource(R.string.power_mode_balanced)
+            org.bootfi.android.model.PowerSaveMode.ECO -> stringResource(R.string.power_mode_eco)
+        }
+        val powerAppsCount = state.profile.powerSettings.appPolicies.size
+        SettingsHubRow(
+            icon = Icons.Outlined.BatterySaver,
+            title = stringResource(R.string.settings_hub_power_title),
+            subtitle = if (powerAppsCount > 0) {
+                stringResource(R.string.settings_hub_power_sub_apps_fmt, powerModeLabel, powerAppsCount)
+            } else {
+                powerModeLabel
+            },
+            selected = selectedDestination == SystemDestination.POWER,
+            onClick = { onSelectDestination(SystemDestination.POWER) },
         )
         SettingsHubRow(
             icon = Icons.Outlined.MonitorHeart,
