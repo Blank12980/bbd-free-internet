@@ -62,7 +62,7 @@ dependencies = [
 
 [[package]]
 name = "bootfi-bench"
-version = "1.6.2"
+version = "1.7.0"
 dependencies = [
  "base64",
  "bootfi-engine",
@@ -84,7 +84,7 @@ dependencies = [
 
 [[package]]
 name = "bootfi-engine"
-version = "1.6.2"
+version = "1.7.0"
 dependencies = [
  "bootfi-model",
  "bootfi-plugin-api",
@@ -105,7 +105,7 @@ dependencies = [
 
 [[package]]
 name = "bootfi-jni"
-version = "1.6.2"
+version = "1.7.0"
 dependencies = [
  "bootfi-engine",
  "bootfi-model",
@@ -126,7 +126,7 @@ dependencies = [
 
 [[package]]
 name = "bootfi-model"
-version = "1.6.2"
+version = "1.7.0"
 dependencies = [
  "base64",
  "bootfi-plugin-api",
@@ -141,7 +141,7 @@ dependencies = [
 
 [[package]]
 name = "bootfi-plugin-api"
-version = "1.6.2"
+version = "1.7.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -151,7 +151,7 @@ dependencies = [
 
 [[package]]
 name = "bootfi-plugin-host"
-version = "1.6.2"
+version = "1.7.0"
 dependencies = [
  "base64",
  "bootfi-model",
@@ -173,7 +173,7 @@ dependencies = [
 
 [[package]]
 name = "bootfi-plugin-sdk"
-version = "1.6.2"
+version = "1.7.0"
 dependencies = [
  "bootfi-plugin-api",
  "rand 0.8.8",
@@ -183,7 +183,7 @@ dependencies = [
 
 [[package]]
 name = "bootfi-policy"
-version = "1.6.2"
+version = "1.7.0"
 dependencies = [
  "bootfi-model",
  "bootfi-plugin-api",
@@ -193,7 +193,7 @@ dependencies = [
 
 [[package]]
 name = "bootfi-transport"
-version = "1.6.2"
+version = "1.7.0"
 dependencies = [
  "base64",
  "blake2",
@@ -1243,7 +1243,7 @@ checksum = "3244542535d5de959d90ec55d1b5ff0fd2bb7b1310223907d5f11932847f7b59"
 
 [[package]]
 name = "smart-route-plugin"
-version = "1.6.2"
+version = "1.7.0"
 dependencies = [
  "bootfi-plugin-sdk",
  "serde",
@@ -1811,7 +1811,7 @@ dependencies = [
 
 [[package]]
 name = "xor-obfs-plugin"
-version = "1.6.2"
+version = "1.7.0"
 dependencies = [
  "bootfi-plugin-sdk",
  "serde",

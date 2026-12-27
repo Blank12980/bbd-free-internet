@@ -26,11 +26,32 @@ data class ReleaseHistoryEntry(
 object BootfiReleaseHistory {
     val BUNDLED_RELEASES: List<ReleaseHistoryEntry> = listOf(
         ReleaseHistoryEntry(
-            tag = "v1.6.2",
-            date = "2026-12-25",
+            tag = "v1.7.0",
+            date = "2026-12-27",
             badgeRu = "Текущая",
             badgeEn = "Current",
             isCurrent = true,
+            notesRu = listOf(
+                "Гибридная система плагинов Rust/WASM ABI v1 (`bootfi.plugin/v1`): SDK, песочница `wasmi`, Ed25519-подписи, dev SHA-256 pinning, 7 JNI-методов, экран «Плагины Rust» и тип узла `Plugin`.",
+                "Минимализм UI «Quiet Pure»: убраны фоновые/декоративные Canvas-анимации, добавлен такт по требованию `BootfiCanvasClockProvider` и компактные статичные компоненты.",
+                "Аудит безопасности и стабильности: исправлены 80 подтверждённых багов по всему стеку (плагины, модель, политика, транспорты, движок, JNI, Android, Worker, CI и ML).",
+                "Покрытие тестами `> 50%` во всех слоях (Rust, Android `standard`/`research`, Cloudflare Worker v2, Python-скрипты).",
+                "Полномасштабная модульная декомпозиция: все 503 файла кода приведены к размеру `<= 800` строк без изменения публичных API, сериализации и 24 JNI-экспортов.",
+            ),
+            notesEn = listOf(
+                "Hybrid Rust/WASM plugin system ABI v1 (`bootfi.plugin/v1`): SDK, `wasmi` sandbox, Ed25519 signatures, dev SHA-256 pinning, 7 JNI methods, Rust Plugins screen, and `Plugin` node kind.",
+                "Quiet Pure UI minimalism: removed background/decorative Canvas animations, added on-demand `BootfiCanvasClockProvider`, and introduced compact static Compose replacements.",
+                "Security and stability audit: fixed 80 confirmed bugs across plugins, model, policy, transports, engine, JNI, Android, Worker, CI, and ML pipeline.",
+                "Test coverage raised above 50% across all layers (Rust, Android `standard`/`research`, Cloudflare Worker v2, Python scripts).",
+                "Full codebase modularization: all 503 code files are now `<= 800` lines while preserving public APIs, serialization schemas, and all 24 JNI exports.",
+            ),
+        ),
+        ReleaseHistoryEntry(
+            tag = "v1.6.2",
+            date = "2026-12-25",
+            badgeRu = "BugHunt",
+            badgeEn = "BugHunt",
+            isCurrent = false,
             notesRu = listOf(
                 "DPI-обход и Strategy IR v1: 6-уровневая сортировка Phase 3 в ir_executor, корректное размещение oob_byte и Disorder TTL в FakeDecoy, ранний выход should_trigger_ir до Phase 1, MIN_WINDOW_CLAMP_BYTES = 1024, валидация QUIC Initial SNI и защита DesyncFirstWriteStream / UDP decoy в LocalCompat.",
                 "InBandOrchestrator: разделение стратегий по (host, протокол), сигнал HandshakeTimeout, строгий разбор HTTP DPI-редиректов, монотонный SystemClock и продвижение проверенной стратегии в AUTO-плане.",
