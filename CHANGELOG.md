@@ -2,6 +2,14 @@
 
 Все заметные изменения проекта **BootFI** фиксируются в этом файле. Формат основан на [Keep a Changelog](https://keepachangelog.com/ru/1.1.0/), нумерация версий следует [Semantic Versioning](https://semver.org/).
 
+## [1.7.4] - 2026-12-31
+
+### Исправлено
+- **Обход self-exclusion VPN и 16 КБ троттлинга Cloudflare на стадии 4 автодеплоя (`http_client.rs`, `nativeHttpRequest`, `NativeBootfiHttpTransport.kt`, `CloudflareKvStagedInstaller.kt`):**
+  - Добавлен защищённый Rust HTTPS-клиент `bootfi_transport::execute_resilient_http_request` и JNI-метод `NativeEngine.nativeHttpRequest` (чтение запросов и секретов через `Zeroizing<String>`), направляющий управляющие запросы BootFI через активные внешние узлы профиля и каскад `LocalCompat` DPI-desync (поскольку сам пакет BootFI исключён из своего `VpnService`).
+  - Добавлен автоматический **Layer B** fallback для стадии 4 (`UPLOAD_WORKER`): при сетевом обрыве прямой `~84 KiB` загрузки на `api.cloudflare.com` модули загружаются чанками по `6 KiB` в KV (`expiration_ttl=600`), собираются и публикуются временным `~2.3 KiB` воркером-установщиком на edge Cloudflare, после чего временный воркер гарантированно удаляется в `finally` (и ключи KV очищаются).
+  - Убран тихий `.getOrNull()` в `CloudflareApiProvisioner.safeCfRequest`: реальная причина сетевого сбоя (без утечки токенов) теперь сохраняется в диагностике стадии, `UrlConnectionPersonalWorkerTransport` закрывает соединения (`Connection: close`), а `compatibility_date` при автодеплое выровнен на `"2026-12-01"`. Проба `/diag/20kb` оставлена на сыром `UrlConnectionPersonalWorkerTransport` для честного измерения лимита 16 КБ.
+
 ## [1.7.3] - 2026-12-31
 
 ### Добавлено

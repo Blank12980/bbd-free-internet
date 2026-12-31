@@ -26,11 +26,28 @@ data class ReleaseHistoryEntry(
 object BootfiReleaseHistory {
     val BUNDLED_RELEASES: List<ReleaseHistoryEntry> = listOf(
         ReleaseHistoryEntry(
-            tag = "v1.7.3",
+            tag = "v1.7.4",
             date = "2026-12-31",
             badgeRu = "Текущая",
             badgeEn = "Current",
             isCurrent = true,
+            notesRu = listOf(
+                "Layer A — обход self-exclusion VPN при автодеплое Cloudflare Worker: добавлен защищённый Rust HTTPS-клиент (`bootfi_transport::execute_resilient_http_request`) и JNI `NativeEngine.nativeHttpRequest` (`Zeroizing<String>`), направляющий запросы через активные внешние узлы профиля и каскад `LocalCompat` DPI-desync.",
+                "Layer B — автоматический обход лимита 16 КБ на стадии 4 (`CloudflareKvStagedInstaller`): при сетевом обрыве загрузки `~84 KiB` модули отправляются чанками по `6 KiB` в KV (`expiration_ttl=600`), собираются временным `~2.3 KiB` воркером на edge Cloudflare и удаляются в `finally`.",
+                "Честная диагностика ошибок и совместимость: убран тихий `.getOrNull()` в `CloudflareApiProvisioner.safeCfRequest` (реальная причина сбоя без утечки токена), `Connection: close` в `UrlConnectionPersonalWorkerTransport`, `compatibility_date = \"2026-12-01\"`, `/diag/20kb` оставлен на сыром соединении для точного детекта шейпинга 16 КБ.",
+            ),
+            notesEn = listOf(
+                "Layer A — bypasses VPN self-exclusion during Cloudflare Worker auto-deploy via protected Rust HTTPS client (`bootfi_transport::execute_resilient_http_request`) and JNI `NativeEngine.nativeHttpRequest` (`Zeroizing<String>`), routing requests through active external nodes and the `LocalCompat` DPI desync cascade.",
+                "Layer B — automatic 16 KB throttle bypass for Stage 4 (`CloudflareKvStagedInstaller`): when the `~84 KiB` direct upload stalls, modules upload as `6 KiB` KV chunks (`expiration_ttl=600`), assemble on Cloudflare's edge via a temporary `~2.3 KiB` installer Worker, and delete the temporary Worker in `finally`.",
+                "Preserved network diagnostics and compatibility: removed silent `.getOrNull()` in `CloudflareApiProvisioner.safeCfRequest` (real root cause with zero token leak), `Connection: close` in `UrlConnectionPersonalWorkerTransport`, `compatibility_date = \"2026-12-01\"`, and kept `/diag/20kb` on the raw socket for honest 16 KB throttle detection.",
+            ),
+        ),
+        ReleaseHistoryEntry(
+            tag = "v1.7.3",
+            date = "2026-12-31",
+            badgeRu = "Автодеплой CF",
+            badgeEn = "CF Auto-Deploy",
+            isCurrent = false,
             notesRu = listOf(
                 "Автодеплой универсального Cloudflare Worker прямо из BootFI через Cloudflare API v4: предзаполненная ссылка минимального токена (`account_settings:read`, `workers_scripts:edit`, `workers_kv_storage:edit`) с политикой zero-retention (токен не сохраняется на диске и стирается из памяти сразу после деплоя).",
                 "7-стадийный визуальный stepper (`CloudflareAutoDeploySheet`): проверка токена и выбор аккаунта, проверка/регистрация `workers.dev`-поддомена, создание бесплатного KV для E2EE-синхронизации (graceful skip при 403), загрузка 10 встроенных ES-модулей `personal-gateway` и SQLite DO с умным повтором миграций, установка `RELAY_TOKEN`, включение маршрута и проверка `/capabilities` + маяка `20 КБ`.",
