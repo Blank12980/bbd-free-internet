@@ -275,10 +275,25 @@ object TelemetryPow {
 fun interface TelemetryTransport {
     /** Sends gzip-compressed JSON body to [endpointUrl]; returns true on 2xx acceptance. */
     fun postGzip(endpointUrl: String, gzippedBody: ByteArray, appVersion: String): Boolean
+
+    fun postGzipWithAuth(
+        endpointUrl: String,
+        gzippedBody: ByteArray,
+        appVersion: String,
+        bearerToken: String?,
+    ): Boolean = postGzip(endpointUrl, gzippedBody, appVersion)
 }
 
 object HttpTelemetryTransport : TelemetryTransport {
-    override fun postGzip(endpointUrl: String, gzippedBody: ByteArray, appVersion: String): Boolean {
+    override fun postGzip(endpointUrl: String, gzippedBody: ByteArray, appVersion: String): Boolean =
+        postGzipWithAuth(endpointUrl, gzippedBody, appVersion, bearerToken = null)
+
+    override fun postGzipWithAuth(
+        endpointUrl: String,
+        gzippedBody: ByteArray,
+        appVersion: String,
+        bearerToken: String?,
+    ): Boolean {
         val conn = (URL(endpointUrl).openConnection() as? HttpURLConnection) ?: return false
         return try {
             val powHeader = TelemetryPow.computeHeader(gzippedBody)
@@ -290,6 +305,10 @@ object HttpTelemetryTransport : TelemetryTransport {
             conn.setRequestProperty("Content-Type", "application/json; charset=utf-8")
             conn.setRequestProperty("Content-Encoding", "gzip")
             conn.setRequestProperty("X-BootFI-PoW", powHeader)
+            val cleanToken = bearerToken?.trim().orEmpty()
+            if (cleanToken.isNotEmpty()) {
+                conn.setRequestProperty("Authorization", "Bearer $cleanToken")
+            }
             conn.setRequestProperty("User-Agent", "BootFI/$appVersion")
             conn.setFixedLengthStreamingMode(gzippedBody.size)
             conn.outputStream.use { it.write(gzippedBody) }

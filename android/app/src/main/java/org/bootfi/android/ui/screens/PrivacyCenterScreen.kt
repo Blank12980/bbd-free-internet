@@ -380,6 +380,7 @@ fun PrivacyCenterScreen(
                 OutboundEndpointCategory.DNS_TUNNELING -> consents.allowDnsTunneling to null
                 OutboundEndpointCategory.UNIFIED_PUSH_BOOTSTRAP -> consents.allowUnifiedPushBootstrap to null
                 OutboundEndpointCategory.EXTERNAL_URNETWORK_HOOK -> consents.allowExternalUrnetworkSdk to null
+                OutboundEndpointCategory.PERSONAL_CF_WORKER -> (state.personalWorker.config.enabled && state.personalWorker.config.isConfigured()) to state.personalWorker.config.lastCapabilities?.checkedAtMs
                 OutboundEndpointCategory.NODE_PROBES -> false to null
                 OutboundEndpointCategory.DNS_RESOLVER -> true to null
             }

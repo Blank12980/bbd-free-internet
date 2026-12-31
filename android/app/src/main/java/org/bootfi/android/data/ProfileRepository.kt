@@ -285,6 +285,7 @@ class ProfileRepository(
                 prev?.lastKnownGoodByProfileId?.values?.forEach { refs += it.secretRefs }
             }
             extraProfiles.forEach { refs += ProfileSanitizer.collectSecretRefs(it) }
+            refs += PersonalWorkerStore(storage).liveSecretRefs()
             refs to true
         }
 

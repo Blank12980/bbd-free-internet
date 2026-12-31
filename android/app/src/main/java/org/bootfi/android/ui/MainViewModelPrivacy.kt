@@ -397,9 +397,12 @@ internal fun MainViewModel.unlockEasterEggImpl(id: String, message: String) {
 
 internal fun MainViewModel.refreshRecentReleasesImpl() {
     viewModelScope.launch(Dispatchers.IO) {
+        val mirror = personalWorkerMirrorCredentials()
         val remote = GitHubUpdater.fetchRecentReleases(
             currentVersion = BuildConfig.VERSION_NAME,
             limit = 10,
+            mirrorBaseUrl = mirror?.first,
+            mirrorAuthToken = mirror?.second,
             isCancelled = { false },
         )
         if (!remote.isNullOrEmpty()) {

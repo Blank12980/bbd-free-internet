@@ -17,6 +17,7 @@ pub struct ParsedHttpRelayUrl {
     pub host: String,
     pub port: u16,
     pub base_path: String,
+    pub base_query: Option<String>,
     pub use_tls: bool,
 }
 
@@ -31,6 +32,16 @@ impl ParsedHttpRelayUrl {
             host
         } else {
             format!("{host}:{}", self.port)
+        }
+    }
+
+    pub(crate) fn format_request_target(&self, extra_query: &str) -> String {
+        let extra = extra_query.trim().trim_start_matches('&');
+        match (self.base_query.as_deref().filter(|q| !q.is_empty()), extra) {
+            (Some(base), "") => format!("{}?{base}", self.base_path),
+            (Some(base), ext) => format!("{}?{base}&{ext}", self.base_path),
+            (None, "") => self.base_path.clone(),
+            (None, ext) => format!("{}?{ext}", self.base_path),
         }
     }
 }
@@ -67,7 +78,14 @@ pub fn parse_xhttp_relay_url(raw: &str) -> Result<ParsedHttpRelayUrl, TransportE
             "plain http:// XHTTP relay URL is allowed only for loopback tests".to_string(),
         ));
     }
-    let path_clean = path_raw.split(['?', '#']).next().unwrap_or("/xhttp");
+    let no_frag = path_raw.split('#').next().unwrap_or("/xhttp");
+    let (path_clean, base_query) = match no_frag.split_once('?') {
+        Some((p, q)) => {
+            let qt = q.trim();
+            (p, (!qt.is_empty()).then(|| qt.to_string()))
+        }
+        None => (no_frag, None),
+    };
     let base_path = if path_clean.is_empty() || path_clean == "/" {
         "/xhttp".to_string()
     } else {
@@ -78,6 +96,7 @@ pub fn parse_xhttp_relay_url(raw: &str) -> Result<ParsedHttpRelayUrl, TransportE
         host,
         port,
         base_path,
+        base_query,
         use_tls,
     })
 }

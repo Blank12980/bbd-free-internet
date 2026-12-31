@@ -1,0 +1,48 @@
+# BootFI Universal Personal Cloudflare Worker (`personal-gateway`)
+
+Единый персональный шлюз на Cloudflare Workers (**deploy once → manage all roles in BootFI**). Пользователь разворачивает один Worker в своём аккаунте, добавляет URL и `RELAY_TOKEN` в BootFI, после чего включает и выключает нужные функции прямо в шторке **«Настройки Cloudflare Worker»**.
+
+## Возможности (эндпоинты)
+
+| Путь | Назначение | Требуемые биндинги |
+| --- | --- | --- |
+| `GET /health` | Публичная проверка доступности и привязанных ресурсов | — |
+| `GET /capabilities` | Аутентифицированная авто-проверка возможностей и edge (`asn`/`country`/`colo`) | `RELAY_TOKEN` |
+| `WS /tunnel?dst=<host>&port=<port>[&proxyip=...]` | WSS-to-TCP релей (поддержка `dst`, `host`, `X-Target-Host` и fallback `?proxyip=` для сайтов за CF) | `RELAY_TOKEN` |
+| `WS /apiws` или `/apiws/<tg_sub_token>` | Telegram WebSocket Relay (allowlist `*.web.telegram.org`) | опц. `TG_REQUIRE_SECRET=true` |
+| `WS /vless[?proxyip=...]` | VLESS v0 over WS (TCP + DoH для UDP/53; UUID из `VLESS_UUID` или детерминированно из `RELAY_TOKEN`) | `RELAY_TOKEN` / `VLESS_UUID` |
+| `POST /xhttp?dst=...&port=...` | Stateless HTTP/2 `stream-one` XHTTP + опциональный `X-Bootfi-Migrate-Url` | `RELAY_TOKEN` |
+| `GET+POST /xhttp?sid=...&seq=...` | Stateful HTTP/1.1 `packet-up` XHTTP через `GatewaySessionDO` | `RELAY_TOKEN`, `SESSION_DO` |
+| `PUT/GET/DELETE /xdrive/{dir}/{sid}/{slot}` | `BXD1` ring-buffer релей через `GatewaySessionDO` | `RELAY_TOKEN`, `SESSION_DO` |
+| `POST/GET /dns-query` или `/dns-query/<doh_sub_token>` | Личный DoH (RFC 8484) с `DOH_BLOCKLIST` (NXDOMAIN) | `RELAY_TOKEN` / `DOH_SECRET` |
+| `GET /diag/meta`, `/diag/20kb`, `WS /diag/ws` | Edge-маяк диагностики (ASN/colo/TLS + тест 16 KB шейпинга) | — |
+| `POST /v2/telemetry`, `GET /v2/coverage`, `GET /v2/priors` | Персональная анонимная телеметрия v2 и агрегация лучших `strategy_ir` по ASN | `SESSION_DO` и/или `GATEWAY_BUCKET` |
+| `GET /updates/latest`, `/updates/releases`, `/updates/asset/<tag>/<file>` | Зеркало релизов GitHub (стриминг без буферизации, локальная проверка SHA-256 и подписи APK сохраняется) | `RELAY_TOKEN` |
+| `POST /turn/credentials` | Временные креды Cloudflare Realtime TURN (для UDP-голоса) | `RELAY_TOKEN`, `CF_TURN_TOKEN_ID`, `CF_TURN_API_TOKEN` |
+| `PUT/GET/DELETE /sync/profile` | Zero-knowledge хранилище E2EE-снимка профиля (PBKDF2 + AES-256-GCM на клиенте) | `RELAY_TOKEN`, `GATEWAY_BUCKET` или `GATEWAY_KV` |
+| `GET /bootstrap/latest`, `GET /proxy-pool` | Зеркало подписанного bootstrap и списка публичных ProxyIP | `GATEWAY_KV` / `GATEWAY_BUCKET` |
+
+## Деривация суб-токенов (совпадает байт-в-байт с Kotlin)
+
+Чтобы мастер-секрет `RELAY_TOKEN` никогда не попадал в JSON профиля (`dns.url`, `telegram_ws_relay_url`, `vless.uuid`):
+- DoH path secret: `sha256_hex("bootfi-doh-v1:" + RELAY_TOKEN).slice(0, 24)`
+- Telegram WS path secret: `sha256_hex("bootfi-tg-v1:" + RELAY_TOKEN).slice(0, 24)`
+- VLESS UUID (если `VLESS_UUID` не задан): первые 16 байт `sha256("bootfi-vless-uuid-v1:" + RELAY_TOKEN)` с маской RFC 4122 v4 (`bytes[6] = (bytes[6] & 0x0f) | 0x40; bytes[8] = (bytes[8] & 0x3f) | 0x80`).
+
+## Быстрый деплой (Wrangler CLI)
+
+```bash
+cd workers/personal-gateway
+npx wrangler login
+npx wrangler secret put RELAY_TOKEN
+# Опционально для Realtime TURN (UDP-голос):
+# npx wrangler secret put CF_TURN_TOKEN_ID
+# npx wrangler secret put CF_TURN_API_TOKEN
+npx wrangler deploy
+```
+
+## Локальные тесты (Node.js ≥ 20, без npm-зависимостей)
+
+```bash
+node --test workers/personal-gateway/test/gateway.test.mjs
+```

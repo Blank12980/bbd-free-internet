@@ -188,11 +188,10 @@ pub(super) async fn connect_xhttp_relay_single(
                 let conn_task = tokio::spawn(async move {
                     let _ = conn.await;
                 });
-                let uri = format!(
-                    "https://{}{}?dst={enc_dst}&port={target_port}&sid={sid}",
-                    h2_dial.parsed.host_header(),
-                    h2_dial.parsed.base_path
-                );
+                let req_target = h2_dial
+                    .parsed
+                    .format_request_target(&format!("dst={enc_dst}&port={target_port}&sid={sid}"));
+                let uri = format!("https://{}{req_target}", h2_dial.parsed.host_header());
                 let mut req_b = http::Request::builder()
                     .method(http::Method::POST)
                     .uri(&uri)
@@ -342,9 +341,11 @@ pub(super) async fn connect_xhttp_relay_single(
     }
 
     let (mut dl_stream, meta) = dl_ctx.dial().await?;
+    let dl_target = dl_ctx
+        .parsed
+        .format_request_target(&format!("dst={enc_dst}&port={target_port}&sid={sid}"));
     let dl_req = format!(
-        "GET {}?dst={enc_dst}&port={target_port}&sid={sid} HTTP/1.1\r\nHost: {}\r\nConnection: keep-alive\r\nX-Session-Id: {sid}\r\nAccept: application/octet-stream\r\n{auth_hdr}\r\n",
-        dl_ctx.parsed.base_path,
+        "GET {dl_target} HTTP/1.1\r\nHost: {}\r\nConnection: keep-alive\r\nX-Session-Id: {sid}\r\nAccept: application/octet-stream\r\n{auth_hdr}\r\n",
         dl_ctx.parsed.host_header()
     );
     tokio::time::timeout(timeout, async {

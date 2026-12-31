@@ -82,6 +82,7 @@ internal fun UpdatesSubSection(
     onSetAutoCheckUpdates: (Boolean) -> Unit,
     onCancelUpdate: () -> Unit,
     onRefreshRecentReleases: () -> Unit = {},
+    onOpenPersonalWorkerSettings: () -> Unit = {},
 ) {
     val colors = LocalBootfiColors.current
     val context = LocalContext.current
@@ -160,7 +161,25 @@ internal fun UpdatesSubSection(
             title = stringResource(R.string.adv_auto_check_updates),
             checked = state.autoCheckUpdates,
             onCheckedChange = onSetAutoCheckUpdates,
+            showDivider = true,
+        )
+        QuietRow(
+            title = stringResource(R.string.pw_mirror_row_title),
+            subtitle = if (state.personalWorker.config.isConfigured() && state.personalWorker.config.roles.enableUpdateMirror) {
+                state.personalWorker.config.baseUrl.removePrefix("https://")
+            } else {
+                stringResource(R.string.pw_mirror_row_off)
+            },
+            monoSubtitle = state.personalWorker.config.isConfigured() && state.personalWorker.config.roles.enableUpdateMirror,
             showDivider = false,
+            onClick = onOpenPersonalWorkerSettings,
+            trailing = {
+                InlineStatusTag(
+                    text = if (state.personalWorker.config.isConfigured() && state.personalWorker.config.roles.enableUpdateMirror) "ON" else "OFF",
+                    tone = if (state.personalWorker.config.isConfigured() && state.personalWorker.config.roles.enableUpdateMirror) SemanticTone.PROTECTED else SemanticTone.NEUTRAL,
+                    mono = true,
+                )
+            },
         )
     }
 

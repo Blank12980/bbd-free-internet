@@ -132,6 +132,8 @@ fun ConnectionsScreen(
     onLoadSecretStates: suspend (List<String>) -> Map<String, SecretReadResult> = { emptyMap() },
     onClearRequestedNodeEditor: () -> Unit = {},
     onOpenPlugins: () -> Unit = {},
+    onOpenPersonalWorkerSettings: () -> Unit = {},
+    onTogglePersonalWorker: (Boolean) -> Unit = {},
 ) {
     val colors = LocalBootfiColors.current
     val context = LocalContext.current
@@ -285,6 +287,57 @@ fun ConnectionsScreen(
                                 slowMotion = state.dev.slowMotion,
                             )
                         }
+                    }
+                }
+            }
+
+            // Personal Cloudflare Worker summary card
+            item(key = "personal_worker_card") {
+                val pw = state.personalWorker.config
+                val caps = pw.lastCapabilities
+                BootfiCard(
+                    kicker = stringResource(R.string.pw_kicker_status),
+                    title = if (pw.isConfigured()) {
+                        pw.baseUrl.removePrefix("https://")
+                    } else {
+                        stringResource(R.string.pw_card_setup_title)
+                    },
+                    trailing = {
+                        if (pw.isConfigured()) {
+                            BootfiSwitch(
+                                checked = pw.enabled,
+                                onCheckedChange = onTogglePersonalWorker,
+                            )
+                        }
+                    },
+                ) {
+                    if (pw.isConfigured()) {
+                        val edgeTxt = listOfNotNull(
+                            caps?.edge?.colo,
+                            caps?.rttMs?.let { "${it} ms" },
+                            stringResource(R.string.pw_card_roles_fmt, pw.activeRoleCount()),
+                        ).joinToString(" · ")
+                        Text(edgeTxt, style = BootfiMonoStyle, color = colors.fgMuted)
+                        BootfiTonalButton(
+                            text = stringResource(R.string.pw_card_open_settings),
+                            icon = Icons.Outlined.Cloud,
+                            onClick = onOpenPersonalWorkerSettings,
+                            compact = true,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    } else {
+                        Text(
+                            text = stringResource(R.string.pw_card_setup_sub),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = colors.fgMuted,
+                        )
+                        BootfiTonalButton(
+                            text = stringResource(R.string.pw_card_setup_btn),
+                            icon = Icons.Outlined.Cloud,
+                            onClick = { onOpenWizard(WizardView.CF_WORKER) },
+                            compact = true,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
                     }
                 }
             }

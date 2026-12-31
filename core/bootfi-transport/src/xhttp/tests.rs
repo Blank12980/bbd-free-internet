@@ -30,7 +30,19 @@ fn parse_xhttp_url_rejects_plain_remote_http() {
         assert_eq!(p.host, "relay.example.com");
         assert_eq!(p.port, 8443);
         assert_eq!(p.base_path, "/api/x");
+        assert_eq!(p.base_query.as_deref(), Some("foo=1"));
         assert!(p.use_tls);
+    }
+
+    let proxy_ip = parse_xhttp_relay_url("https://w.example/xhttp?proxyip=1.2.3.4:443");
+    assert!(proxy_ip.is_ok());
+    if let Ok(p) = proxy_ip {
+        assert_eq!(p.base_path, "/xhttp");
+        assert_eq!(p.base_query.as_deref(), Some("proxyip=1.2.3.4:443"));
+        assert_eq!(
+            p.format_request_target("dst=example.com&port=443&sid=abc"),
+            "/xhttp?proxyip=1.2.3.4:443&dst=example.com&port=443&sid=abc"
+        );
     }
 }
 

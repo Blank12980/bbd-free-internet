@@ -199,6 +199,7 @@ fun SystemScreen(
     onOpenDpiLab: () -> Unit = {},
     onOpenCfWorkerWizard: () -> Unit = {},
     onOpenTelegramCfWizard: () -> Unit = {},
+    onOpenPersonalWorkerSettings: () -> Unit = {},
     onEnsureAppsLoaded: () -> Unit = {},
     onUpdatePowerSettings: (org.bootfi.android.model.PowerSettings) -> Unit = {},
     onSetAppPowerPolicy: (String, org.bootfi.android.model.AppPowerPolicy) -> Unit = { _, _ -> },
@@ -304,6 +305,7 @@ fun SystemScreen(
                 onClearTelemetryQueue = onClearTelemetryQueue,
                 onOpenCfWorkerWizard = onOpenCfWorkerWizard,
                 onOpenTelegramCfWizard = onOpenTelegramCfWizard,
+                onOpenPersonalWorkerSettings = onOpenPersonalWorkerSettings,
             )
             SystemDestination.PROFILES -> ProfilesSubSection(
                 state = state,
@@ -382,6 +384,7 @@ fun SystemScreen(
                 onSetAutoCheckUpdates = onSetAutoCheckUpdates,
                 onCancelUpdate = onCancelUpdate,
                 onRefreshRecentReleases = onRefreshRecentReleases,
+                onOpenPersonalWorkerSettings = onOpenPersonalWorkerSettings,
             )
             SystemDestination.DEV -> DeveloperSection(
                 state = state,

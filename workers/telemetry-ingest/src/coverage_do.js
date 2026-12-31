@@ -3,6 +3,7 @@ const MAX_EVENTS_PER_SALT_DAY = 2000;
 const MAX_ASNS_CAP = 4096;
 const MAX_ASN_COLO_PAIRS_CAP = 8192;
 const MAX_RECENT_EPISODES_CAP = 2048;
+const MAX_ASN_STATS_CAP = 16_384;
 const ALARM_FLUSH_DELAY_MS = 5 * 60_000;
 const BATCH_RETENTION_MS = 48 * 3600_000;
 const SALT_QUOTA_RETENTION_MS = 3 * 24 * 3600_000;
@@ -48,6 +49,21 @@ export class TelemetryAggregatorDO {
     sql.exec(
       `CREATE TABLE IF NOT EXISTS seen_batches (batch_hash TEXT PRIMARY KEY, seen_at INTEGER NOT NULL);`,
     );
+    sql.exec(`
+      CREATE TABLE IF NOT EXISTS asn_strategy_stats (
+        asn INTEGER NOT NULL,
+        service_class TEXT NOT NULL,
+        transport TEXT NOT NULL,
+        strategy_ir TEXT NOT NULL,
+        legacy_name TEXT,
+        ok_count INTEGER NOT NULL,
+        fail_count INTEGER NOT NULL,
+        rtt_sum_ms REAL NOT NULL,
+        rtt_count INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL,
+        PRIMARY KEY (asn, service_class, transport, strategy_ir)
+      );
+    `);
   }
 
   async ensureAlarmScheduled(nowMs) {
@@ -168,6 +184,7 @@ export class TelemetryAggregatorDO {
     let expDelta = 0;
     let incDelta = 0;
     const episodes = new Set();
+    const asn = typeof edgeMeta.cf_asn === "number" ? edgeMeta.cf_asn : null;
     for (const ev of cleanEvents) {
       if (typeof ev.episode_id === "string" && ev.episode_id) {
         episodes.add(ev.episode_id);
@@ -178,6 +195,55 @@ export class TelemetryAggregatorDO {
       const rc = ev.diag?.root_cause;
       if (rc === "inconclusive" || rc === "unknown") {
         incDelta += 1;
+      }
+      const strategyIr = ev.action?.strategy_ir;
+      const serviceClass = ev.target?.service_class;
+      const transport = ev.net?.transport || "other";
+      const ok = ev.outcome?.ok;
+      if (
+        asn !== null &&
+        typeof strategyIr === "string" &&
+        typeof serviceClass === "string" &&
+        typeof ok === "boolean"
+      ) {
+        const legacyName =
+          typeof ev.action?.legacy_name === "string" ? ev.action.legacy_name : null;
+        const rtt =
+          ok && typeof ev.metrics?.fail_or_ttfb_ms === "number"
+            ? ev.metrics.fail_or_ttfb_ms
+            : null;
+        const okAdd = ok ? 1 : 0;
+        const failAdd = ok ? 0 : 1;
+        const rttSumAdd = rtt !== null ? rtt : 0;
+        const rttCntAdd = rtt !== null ? 1 : 0;
+        sql.exec(
+          `INSERT INTO asn_strategy_stats
+             (asn, service_class, transport, strategy_ir, legacy_name, ok_count, fail_count, rtt_sum_ms, rtt_count, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(asn, service_class, transport, strategy_ir) DO UPDATE SET
+             ok_count = ok_count + ?,
+             fail_count = fail_count + ?,
+             rtt_sum_ms = rtt_sum_ms + ?,
+             rtt_count = rtt_count + ?,
+             legacy_name = COALESCE(?, legacy_name),
+             updated_at = ?;`,
+          asn,
+          serviceClass,
+          transport,
+          strategyIr,
+          legacyName,
+          okAdd,
+          failAdd,
+          rttSumAdd,
+          rttCntAdd,
+          nowMs,
+          okAdd,
+          failAdd,
+          rttSumAdd,
+          rttCntAdd,
+          legacyName,
+          nowMs,
+        );
       }
     }
 
@@ -226,6 +292,106 @@ export class TelemetryAggregatorDO {
     return Response.json({ ok: true });
   }
 
+  readPriorsForAsn(asn, transportFilter = null) {
+    const sql = this.state.storage.sql;
+    let rows;
+    if (asn !== null && Number.isInteger(asn) && transportFilter) {
+      rows = sql
+        .exec(
+          `SELECT service_class, transport, strategy_ir, legacy_name, ok_count, fail_count, rtt_sum_ms, rtt_count
+           FROM asn_strategy_stats WHERE asn = ? AND transport = ?;`,
+          asn,
+          transportFilter,
+        )
+        .toArray();
+    } else if (asn !== null && Number.isInteger(asn)) {
+      rows = sql
+        .exec(
+          `SELECT service_class, transport, strategy_ir, legacy_name, ok_count, fail_count, rtt_sum_ms, rtt_count
+           FROM asn_strategy_stats WHERE asn = ?;`,
+          asn,
+        )
+        .toArray();
+    } else {
+      rows = [];
+    }
+
+    const grouped = new Map();
+    for (const r of rows) {
+      const ok = Number(r.ok_count) || 0;
+      const fail = Number(r.fail_count) || 0;
+      const score = Number(((ok + 1) / (ok + fail + 3)).toFixed(4));
+      const rttCnt = Number(r.rtt_count) || 0;
+      const avgRttMs =
+        rttCnt > 0 ? Math.round((Number(r.rtt_sum_ms) || 0) / rttCnt) : null;
+      const item = {
+        strategy_ir: r.strategy_ir,
+        legacy_name: r.legacy_name ?? null,
+        transport: r.transport ?? "other",
+        ok_count: ok,
+        fail_count: fail,
+        score,
+        avg_rtt_ms: avgRttMs,
+      };
+      if (!grouped.has(r.service_class)) grouped.set(r.service_class, []);
+      grouped.get(r.service_class).push(item);
+    }
+
+    const priors = {};
+    for (const [svc, list] of grouped.entries()) {
+      list.sort((a, b) => {
+        if (b.score !== a.score) return b.score - a.score;
+        return (a.avg_rtt_ms ?? 999_999) - (b.avg_rtt_ms ?? 999_999);
+      });
+      priors[svc] = list.slice(0, 5);
+    }
+    return { ok: true, asn, priors };
+  }
+
+  buildAllPriorsSnapshot(updatedAt = null) {
+    const sql = this.state.storage.sql;
+    const rows = sql
+      .exec(
+        `SELECT asn, service_class, transport, strategy_ir, legacy_name, ok_count, fail_count, rtt_sum_ms, rtt_count
+         FROM asn_strategy_stats;`,
+      )
+      .toArray();
+    const byAsn = {};
+    for (const r of rows) {
+      const asnKey = String(r.asn);
+      if (!byAsn[asnKey]) byAsn[asnKey] = {};
+      if (!byAsn[asnKey][r.service_class]) byAsn[asnKey][r.service_class] = [];
+      const ok = Number(r.ok_count) || 0;
+      const fail = Number(r.fail_count) || 0;
+      const rttCnt = Number(r.rtt_count) || 0;
+      byAsn[asnKey][r.service_class].push({
+        strategy_ir: r.strategy_ir,
+        legacy_name: r.legacy_name ?? null,
+        transport: r.transport ?? "other",
+        ok_count: ok,
+        fail_count: fail,
+        score: Number(((ok + 1) / (ok + fail + 3)).toFixed(4)),
+        avg_rtt_ms:
+          rttCnt > 0 ? Math.round((Number(r.rtt_sum_ms) || 0) / rttCnt) : null,
+      });
+    }
+    for (const svcMap of Object.values(byAsn)) {
+      for (const [svc, list] of Object.entries(svcMap)) {
+        list.sort((a, b) => {
+          if (b.score !== a.score) return b.score - a.score;
+          return (a.avg_rtt_ms ?? 999_999) - (b.avg_rtt_ms ?? 999_999);
+        });
+        svcMap[svc] = list.slice(0, 15);
+      }
+    }
+    return {
+      ok: true,
+      schema_version: 2,
+      updated_at: updatedAt,
+      priors_by_asn: byAsn,
+    };
+  }
+
   async flushSnapshotToR2(nowMs = Date.now()) {
     const sql = this.state.storage.sql;
     sql.exec(
@@ -246,12 +412,28 @@ export class TelemetryAggregatorDO {
         overflow,
       );
     }
+    const statsCount = Number(
+      sql.exec(`SELECT COUNT(*) AS cnt FROM asn_strategy_stats;`).toArray()[0]?.cnt ?? 0,
+    );
+    if (statsCount > MAX_ASN_STATS_CAP) {
+      const overflow = statsCount - MAX_ASN_STATS_CAP;
+      sql.exec(
+        `DELETE FROM asn_strategy_stats WHERE rowid IN (SELECT rowid FROM asn_strategy_stats ORDER BY updated_at ASC LIMIT ?);`,
+        overflow,
+      );
+    }
 
     const snapshot = this.readCoverageSnapshot();
     if (this.env?.TELEMETRY_BUCKET) {
       await this.env.TELEMETRY_BUCKET.put(
         "meta/coverage_v2.json",
         JSON.stringify(snapshot),
+        { httpMetadata: { contentType: "application/json; charset=utf-8" } },
+      );
+      const priorsSnapshot = this.buildAllPriorsSnapshot(snapshot.updated_at);
+      await this.env.TELEMETRY_BUCKET.put(
+        "meta/priors_v2.json",
+        JSON.stringify(priorsSnapshot),
         { httpMetadata: { contentType: "application/json; charset=utf-8" } },
       );
     }
@@ -262,6 +444,16 @@ export class TelemetryAggregatorDO {
     const url = new URL(request.url);
     if (request.method === "GET" && url.pathname === "/coverage") {
       return Response.json(this.readCoverageSnapshot());
+    }
+    if (request.method === "GET" && url.pathname === "/priors") {
+      const rawAsn = url.searchParams.get("asn");
+      const asn =
+        rawAsn !== null && /^\d+$/.test(rawAsn)
+          ? Number.parseInt(rawAsn, 10)
+          : null;
+      const transport =
+        (url.searchParams.get("transport") || "").trim().toLowerCase() || null;
+      return Response.json(this.readPriorsForAsn(asn, transport));
     }
     if (request.method === "POST" && url.pathname === "/guard") {
       const body = await request.json();

@@ -25,18 +25,46 @@ object GitHubUpdater {
         repo: String = BuildConfig.GITHUB_REPO,
         currentVersion: String = BuildConfig.VERSION_NAME,
         limit: Int = 10,
+        mirrorBaseUrl: String? = null,
+        mirrorAuthToken: String? = null,
         isCancelled: () -> Boolean = { false },
     ): List<ReleaseHistoryEntry>? = runCatching {
         val cleanRepo = repo.trim().trim('/')
         require(cleanRepo.count { it == '/' } == 1 && !cleanRepo.contains(".."))
         val safeLimit = limit.coerceIn(1, 20)
-        val res = httpGetTextWithEtag(
-            urlStr = "https://api.github.com/repos/$cleanRepo/releases?per_page=$safeLimit",
-            maxBytes = UpdaterUrlPolicy.MAX_RELEASE_JSON_BYTES,
-            accept = "application/vnd.github+json",
-            ifNoneMatch = null,
-            isCancelled = isCancelled,
-        )
+        val mirrorBase = mirrorBaseUrl?.let { PersonalWorkerUrlValidator.normalizeBaseUrl(it) }
+        val mirrorHost = mirrorBase?.let { PersonalWorkerUrlValidator.extractHost(it) }
+        val res = if (mirrorBase != null && mirrorHost != null) {
+            runCatching {
+                httpGetTextWithEtag(
+                    urlStr = "$mirrorBase/updates/releases?limit=$safeLimit",
+                    maxBytes = UpdaterUrlPolicy.MAX_RELEASE_JSON_BYTES,
+                    accept = "application/vnd.github+json,application/json",
+                    ifNoneMatch = null,
+                    extraAllowedHost = mirrorHost,
+                    mirrorHost = mirrorHost,
+                    mirrorAuthToken = mirrorAuthToken,
+                    isCancelled = isCancelled,
+                )
+            }.getOrElse { err ->
+                if (err is UpdateCancelledException) throw err
+                httpGetTextWithEtag(
+                    urlStr = "https://api.github.com/repos/$cleanRepo/releases?per_page=$safeLimit",
+                    maxBytes = UpdaterUrlPolicy.MAX_RELEASE_JSON_BYTES,
+                    accept = "application/vnd.github+json",
+                    ifNoneMatch = null,
+                    isCancelled = isCancelled,
+                )
+            }
+        } else {
+            httpGetTextWithEtag(
+                urlStr = "https://api.github.com/repos/$cleanRepo/releases?per_page=$safeLimit",
+                maxBytes = UpdaterUrlPolicy.MAX_RELEASE_JSON_BYTES,
+                accept = "application/vnd.github+json",
+                ifNoneMatch = null,
+                isCancelled = isCancelled,
+            )
+        }
         val list = BootfiJson.decodeFromString<List<GitHubReleaseDto>>(res.body)
         BootfiReleaseHistory.mapRemoteReleases(list, currentVersion).ifEmpty { null }
     }.getOrNull()
@@ -46,6 +74,8 @@ object GitHubUpdater {
         currentVersion: String = BuildConfig.VERSION_NAME,
         cachedEtag: String? = null,
         cachedInfo: AppUpdateInfo? = null,
+        mirrorBaseUrl: String? = null,
+        mirrorAuthToken: String? = null,
         isCancelled: () -> Boolean = { false },
     ): UpdateCheckResult = runCatching {
         val cleanRepo = repo.trim().trim('/')
@@ -53,13 +83,40 @@ object GitHubUpdater {
             "Invalid GitHub repository coordinate '$repo'"
         }
         val currentSem = SemVer.parseForUpdateComparison(currentVersion)
-        val res = httpGetTextWithEtag(
-            urlStr = "https://api.github.com/repos/$cleanRepo/releases/latest",
-            maxBytes = UpdaterUrlPolicy.MAX_RELEASE_JSON_BYTES,
-            accept = "application/vnd.github+json",
-            ifNoneMatch = if (cachedInfo != null) cachedEtag else null,
-            isCancelled = isCancelled,
-        )
+        val mirrorBase = mirrorBaseUrl?.let { PersonalWorkerUrlValidator.normalizeBaseUrl(it) }
+        val mirrorHost = mirrorBase?.let { PersonalWorkerUrlValidator.extractHost(it) }
+        val ifNoneMatch = if (cachedInfo != null) cachedEtag else null
+        val res = if (mirrorBase != null && mirrorHost != null) {
+            runCatching {
+                httpGetTextWithEtag(
+                    urlStr = "$mirrorBase/updates/latest",
+                    maxBytes = UpdaterUrlPolicy.MAX_RELEASE_JSON_BYTES,
+                    accept = "application/vnd.github+json,application/json",
+                    ifNoneMatch = ifNoneMatch,
+                    extraAllowedHost = mirrorHost,
+                    mirrorHost = mirrorHost,
+                    mirrorAuthToken = mirrorAuthToken,
+                    isCancelled = isCancelled,
+                )
+            }.getOrElse { err ->
+                if (err is UpdateCancelledException) throw err
+                httpGetTextWithEtag(
+                    urlStr = "https://api.github.com/repos/$cleanRepo/releases/latest",
+                    maxBytes = UpdaterUrlPolicy.MAX_RELEASE_JSON_BYTES,
+                    accept = "application/vnd.github+json",
+                    ifNoneMatch = ifNoneMatch,
+                    isCancelled = isCancelled,
+                )
+            }
+        } else {
+            httpGetTextWithEtag(
+                urlStr = "https://api.github.com/repos/$cleanRepo/releases/latest",
+                maxBytes = UpdaterUrlPolicy.MAX_RELEASE_JSON_BYTES,
+                accept = "application/vnd.github+json",
+                ifNoneMatch = ifNoneMatch,
+                isCancelled = isCancelled,
+            )
+        }
         if (res.notModified && cachedInfo != null) {
             val cachedSem = SemVer.parseForUpdateComparison(cachedInfo.latestTag)
             val newer = currentSem != null && cachedSem != null && cachedSem > currentSem
@@ -133,6 +190,8 @@ object GitHubUpdater {
     fun downloadAndVerifyApk(
         context: Context,
         info: AppUpdateInfo,
+        mirrorBaseUrl: String? = null,
+        mirrorAuthToken: String? = null,
         isCancelled: () -> Boolean = { false },
         onProgress: (downloadedBytes: Long, totalBytes: Long, stage: String) -> Unit = { _, _, _ -> },
     ): UpdateDownloadResult {
@@ -156,13 +215,48 @@ object GitHubUpdater {
                 )
             }
 
+            val mirrorBase = mirrorBaseUrl?.let { PersonalWorkerUrlValidator.normalizeBaseUrl(it) }
+            val mirrorHost = mirrorBase?.let { PersonalWorkerUrlValidator.extractHost(it) }
+            val safeTag = java.net.URLEncoder.encode(info.latestTag, "UTF-8")
+            val encApk = java.net.URLEncoder.encode(safeApkName, "UTF-8")
+            val sumsFallbackUrl = checksums.downloadUrl.takeIf { it.isNotBlank() }
+                ?: "https://github.com/${BuildConfig.GITHUB_REPO}/releases/download/$safeTag/SHA256SUMS.txt"
+            val apkFallbackUrl = apk.downloadUrl.takeIf { it.isNotBlank() }
+                ?: "https://github.com/${BuildConfig.GITHUB_REPO}/releases/download/$safeTag/$encApk"
+
             val updatesDir = File(context.cacheDir, "updates").apply { mkdirs() }
-            val sumsText = httpGetText(
-                urlStr = checksums.downloadUrl,
-                maxBytes = UpdaterUrlPolicy.MAX_CHECKSUMS_BYTES,
-                accept = "text/plain,*/*",
-                isCancelled = isCancelled,
-            )
+            val sumsText = if (mirrorBase != null && mirrorHost != null) {
+                runCatching {
+                    httpGetText(
+                        urlStr = "$mirrorBase/updates/asset/$safeTag/SHA256SUMS.txt",
+                        maxBytes = UpdaterUrlPolicy.MAX_CHECKSUMS_BYTES,
+                        accept = "text/plain,*/*",
+                        extraAllowedHost = mirrorHost,
+                        mirrorHost = mirrorHost,
+                        mirrorAuthToken = mirrorAuthToken,
+                        isCancelled = isCancelled,
+                    )
+                }.getOrElse { err ->
+                    if (err is UpdateCancelledException) throw err
+                    httpGetText(
+                        urlStr = if (UpdaterUrlPolicy.validateUrl(sumsFallbackUrl).isSuccess) {
+                            sumsFallbackUrl
+                        } else {
+                            "https://github.com/${BuildConfig.GITHUB_REPO}/releases/download/$safeTag/SHA256SUMS.txt"
+                        },
+                        maxBytes = UpdaterUrlPolicy.MAX_CHECKSUMS_BYTES,
+                        accept = "text/plain,*/*",
+                        isCancelled = isCancelled,
+                    )
+                }
+            } else {
+                httpGetText(
+                    urlStr = sumsFallbackUrl,
+                    maxBytes = UpdaterUrlPolicy.MAX_CHECKSUMS_BYTES,
+                    accept = "text/plain,*/*",
+                    isCancelled = isCancelled,
+                )
+            }
             val parsedSums = Sha256ChecksumsParser.parse(sumsText)
             val expectedHash = parsedSums[safeApkName]
                 ?: return UpdateDownloadResult.Failure("No SHA-256 entry for $safeApkName in SHA256SUMS.txt", "missing_checksum_entry")
@@ -192,14 +286,45 @@ object GitHubUpdater {
             partialFile = partFile
 
             val declaredTotal = apk.size.coerceAtLeast(0L)
-            val actualHash = downloadFileWithSha256(
-                urlStr = apk.downloadUrl,
-                outFile = partFile,
-                fallbackTotalBytes = declaredTotal,
-                maxBytes = UpdaterUrlPolicy.MAX_APK_BYTES,
-                isCancelled = isCancelled,
-                onProgress = onProgress,
-            )
+            val actualHash = if (mirrorBase != null && mirrorHost != null) {
+                runCatching {
+                    downloadFileWithSha256(
+                        urlStr = "$mirrorBase/updates/asset/$safeTag/$encApk",
+                        outFile = partFile,
+                        fallbackTotalBytes = declaredTotal,
+                        maxBytes = UpdaterUrlPolicy.MAX_APK_BYTES,
+                        extraAllowedHost = mirrorHost,
+                        mirrorHost = mirrorHost,
+                        mirrorAuthToken = mirrorAuthToken,
+                        isCancelled = isCancelled,
+                        onProgress = onProgress,
+                    )
+                }.getOrElse { err ->
+                    if (err is UpdateCancelledException) throw err
+                    partFile.delete()
+                    downloadFileWithSha256(
+                        urlStr = if (UpdaterUrlPolicy.validateUrl(apkFallbackUrl).isSuccess) {
+                            apkFallbackUrl
+                        } else {
+                            "https://github.com/${BuildConfig.GITHUB_REPO}/releases/download/$safeTag/$encApk"
+                        },
+                        outFile = partFile,
+                        fallbackTotalBytes = declaredTotal,
+                        maxBytes = UpdaterUrlPolicy.MAX_APK_BYTES,
+                        isCancelled = isCancelled,
+                        onProgress = onProgress,
+                    )
+                }
+            } else {
+                downloadFileWithSha256(
+                    urlStr = apkFallbackUrl,
+                    outFile = partFile,
+                    fallbackTotalBytes = declaredTotal,
+                    maxBytes = UpdaterUrlPolicy.MAX_APK_BYTES,
+                    isCancelled = isCancelled,
+                    onProgress = onProgress,
+                )
+            }
             val verifiedBytes = declaredTotal.coerceAtLeast(partFile.length())
             onProgress(verifiedBytes, verifiedBytes, "verify")
             if (!actualHash.equals(expectedHash, ignoreCase = true)) {
@@ -362,11 +487,15 @@ object GitHubUpdater {
         readTimeoutMs: Int,
         ifNoneMatch: String? = null,
         allowNotModified: Boolean = false,
+        extraAllowedHost: String? = null,
+        mirrorHost: String? = null,
+        mirrorAuthToken: String? = null,
         isCancelled: () -> Boolean,
     ): HttpURLConnection {
-        var currentUrl = UpdaterUrlPolicy.validateUrl(initialUrlStr).getOrElse { err ->
+        var currentUrl = UpdaterUrlPolicy.validateUrl(initialUrlStr, extraAllowedHost).getOrElse { err ->
             throw UpdateSecurityException("disallowed_url", err.message ?: "Disallowed URL")
         }
+        val cleanToken = mirrorAuthToken?.trim().orEmpty()
         for (hop in 0..UpdaterUrlPolicy.MAX_REDIRECTS) {
             if (isCancelled()) throw UpdateCancelledException()
             val conn = (currentUrl.openConnection() as HttpURLConnection).apply {
@@ -380,6 +509,12 @@ object GitHubUpdater {
                 if (ifNoneMatch != null) {
                     setRequestProperty("If-None-Match", ifNoneMatch)
                 }
+                if (cleanToken.isNotEmpty() &&
+                    mirrorHost != null &&
+                    currentUrl.host.equals(mirrorHost, ignoreCase = true)
+                ) {
+                    setRequestProperty("Authorization", "Bearer $cleanToken")
+                }
             }
             val code = conn.responseCode
             if (allowNotModified && code == HttpURLConnection.HTTP_NOT_MODIFIED) {
@@ -391,7 +526,7 @@ object GitHubUpdater {
                 if (hop == UpdaterUrlPolicy.MAX_REDIRECTS) {
                     throw UpdateSecurityException("too_many_redirects", "Exceeded max redirects (${UpdaterUrlPolicy.MAX_REDIRECTS})")
                 }
-                currentUrl = UpdaterUrlPolicy.resolveRedirectUrl(currentUrl, loc).getOrElse { err ->
+                currentUrl = UpdaterUrlPolicy.resolveRedirectUrl(currentUrl, loc, extraAllowedHost).getOrElse { err ->
                     throw UpdateSecurityException("disallowed_redirect", err.message ?: "Disallowed redirect")
                 }
                 continue
@@ -410,6 +545,9 @@ object GitHubUpdater {
         maxBytes: Long,
         accept: String?,
         ifNoneMatch: String?,
+        extraAllowedHost: String? = null,
+        mirrorHost: String? = null,
+        mirrorAuthToken: String? = null,
         isCancelled: () -> Boolean,
     ): EtagTextResponse {
         val conn = openValidatedConnection(
@@ -418,6 +556,9 @@ object GitHubUpdater {
             readTimeoutMs = 15_000,
             ifNoneMatch = ifNoneMatch,
             allowNotModified = ifNoneMatch != null,
+            extraAllowedHost = extraAllowedHost,
+            mirrorHost = mirrorHost,
+            mirrorAuthToken = mirrorAuthToken,
             isCancelled = isCancelled,
         )
         return try {
@@ -465,12 +606,18 @@ object GitHubUpdater {
         urlStr: String,
         maxBytes: Long,
         accept: String?,
+        extraAllowedHost: String? = null,
+        mirrorHost: String? = null,
+        mirrorAuthToken: String? = null,
         isCancelled: () -> Boolean,
     ): String = httpGetTextWithEtag(
         urlStr = urlStr,
         maxBytes = maxBytes,
         accept = accept,
         ifNoneMatch = null,
+        extraAllowedHost = extraAllowedHost,
+        mirrorHost = mirrorHost,
+        mirrorAuthToken = mirrorAuthToken,
         isCancelled = isCancelled,
     ).body
 
@@ -479,6 +626,9 @@ object GitHubUpdater {
         outFile: File,
         fallbackTotalBytes: Long,
         maxBytes: Long,
+        extraAllowedHost: String? = null,
+        mirrorHost: String? = null,
+        mirrorAuthToken: String? = null,
         isCancelled: () -> Boolean,
         onProgress: (downloadedBytes: Long, totalBytes: Long, stage: String) -> Unit,
     ): String {
@@ -486,6 +636,9 @@ object GitHubUpdater {
             initialUrlStr = urlStr,
             accept = "application/octet-stream,*/*",
             readTimeoutMs = 30_000,
+            extraAllowedHost = extraAllowedHost,
+            mirrorHost = mirrorHost,
+            mirrorAuthToken = mirrorAuthToken,
             isCancelled = isCancelled,
         )
         return try {

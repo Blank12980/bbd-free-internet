@@ -4,7 +4,7 @@ When a mobile carrier blocks all Telegram DC IP ranges (`149.154.*`, `91.108.*`,
 
 Configuring a personal **Cloudflare Worker** WebSocket relay routes only your Telegram WebSocket bridge (`wss://.../apiws?dst=kws*.web.telegram.org`) through Cloudflare edge IPs—and BootFI automatically applies its Wave 1 / Wave 2 TLS desync engine to the Cloudflare connection if your mobile operator also inspects TLS SNI!
 
-> **English & Russian guide** · [BootFI README](../README.md)
+> **English & Russian guide** · [BootFI README](../README.md) · For the **all-in-one personal Cloudflare Worker** (including `/apiws/<secret>` with derived sub-token auth), see [`workers/personal-gateway/`](../workers/personal-gateway/README.md).
 
 ---
 
@@ -28,7 +28,7 @@ Configuring a personal **Cloudflare Worker** WebSocket relay routes only your Te
 
 ## `_worker.js` (Strict `*.web.telegram.org` Allowlist)
 
-Only WebSocket upgrades to valid official `*.web.telegram.org` WebSocket subdomains are forwarded; all other hosts and paths return `403` / `404` so your Worker cannot be abused as an open proxy.
+Only WebSocket upgrades to valid official `*.web.telegram.org` WebSocket subdomains are forwarded; all other hosts and paths return `403` / `404` so your Worker cannot be abused as an open proxy. When deployed via [`workers/personal-gateway/`](../workers/personal-gateway/README.md), BootFI uses a secret path `/apiws/<derived-sub-token>` so the Telegram WebSocket handshake does not require sending `RELAY_TOKEN` in headers or storing it in `ProfileConfig`.
 
 ```javascript
 const ALLOWED_DST_RE = /^(?:[kz]ws[1-5](?:-1)?|pluto|venus|aurora|vesta|flora)\.web\.telegram\.org$/i;

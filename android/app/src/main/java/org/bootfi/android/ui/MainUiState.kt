@@ -7,6 +7,7 @@ import org.bootfi.android.data.CfProxyRefreshDraft
 import org.bootfi.android.data.InstalledAppEntry
 import org.bootfi.android.data.ParsedNodeImport
 import org.bootfi.android.data.UpdateStatus
+import org.bootfi.android.model.AsnPriorsResponseDto
 import org.bootfi.android.model.AutoTunePhase
 import org.bootfi.android.model.AutoTuneRuntimeOverlay
 import org.bootfi.android.model.AutoTuneServiceBadge
@@ -16,6 +17,8 @@ import org.bootfi.android.model.DiagnosticExportState
 import org.bootfi.android.model.DiagnosticReportLevel
 import org.bootfi.android.model.EffectiveFieldDiff
 import org.bootfi.android.model.NetworkKnowledgeEntryV2
+import org.bootfi.android.model.PersonalWorkerConfig
+import org.bootfi.android.model.PersonalWorkerDiagResultDto
 import org.bootfi.android.model.PresetUpgradeProposal
 import org.bootfi.android.model.PrivacyConsentState
 import org.bootfi.android.model.ProbeNodeResponseDto
@@ -153,6 +156,20 @@ data class ThemeUiSlice(
     val slowMotion: Boolean = false,
 )
 
+data class PersonalWorkerUiState(
+    val config: PersonalWorkerConfig = PersonalWorkerConfig(),
+    val hasStoredToken: Boolean = false,
+    val probing: Boolean = false,
+    val diagRunning: Boolean = false,
+    val lastDiagResult: PersonalWorkerDiagResultDto? = null,
+    val priorsLoading: Boolean = false,
+    val lastPriors: AsnPriorsResponseDto? = null,
+    val turnRefreshing: Boolean = false,
+    val syncBusy: Boolean = false,
+    val lastStatusMessage: String? = null,
+    val lastErrorMessage: String? = null,
+)
+
 data class MainUiState(
     val onboardingDone: Boolean = false,
     val profileLoadResult: ProfileLoadResult = ProfileLoadResult.FirstRun,
@@ -237,6 +254,7 @@ data class MainUiState(
     val trustedPluginSigners: List<String> = emptyList(),
     val pluginProbeResults: Map<String, org.bootfi.android.model.PluginProbeResultDto> = emptyMap(),
     val wellbeing: WellbeingUiState = WellbeingUiState(),
+    val personalWorker: PersonalWorkerUiState = PersonalWorkerUiState(),
 ) {
     val diagnosticsLoading: Boolean
         get() = diagnosticExport is DiagnosticExportState.Building

@@ -36,6 +36,9 @@ object BootfiSharedStores {
     @Volatile
     private var wellbeingInstance: WellbeingStore? = null
 
+    @Volatile
+    private var personalWorkerInstance: PersonalWorkerStore? = null
+
     fun profileRepository(context: Context): ProfileRepository =
         repoInstance ?: synchronized(this) {
             repoInstance ?: ProfileRepository(context.applicationContext).also {
@@ -78,14 +81,36 @@ object BootfiSharedStores {
             }
         }
 
+    fun personalWorkerStore(context: Context): PersonalWorkerStore =
+        personalWorkerInstance ?: synchronized(this) {
+            personalWorkerInstance ?: PersonalWorkerStore(profileRepository(context).exposeStorage()).also {
+                personalWorkerInstance = it
+            }
+        }
+
     fun telemetryCollector(context: Context): TelemetryCollector =
         telemetryInstance ?: synchronized(this) {
+            val appCtx = context.applicationContext
             telemetryInstance ?: TelemetryCollector(
-                storage = profileRepository(context).exposeStorage(),
+                storage = profileRepository(appCtx).exposeStorage(),
                 appVersion = BuildConfig.VERSION_NAME,
                 defaultEndpointUrl = BuildConfig.TELEMETRY_ENDPOINT,
-                manifestResolver = telemetryManifestResolver(context),
+                manifestResolver = telemetryManifestResolver(appCtx),
                 buildChannel = BuildConfig.BUILD_CHANNEL,
+                personalWorkerAuthProvider = {
+                    val cfg = personalWorkerStore(appCtx).load()
+                    if (!cfg.enabled || !cfg.roles.enableTelemetryAndPriors || !cfg.isConfigured()) {
+                        null
+                    } else {
+                        val base = PersonalWorkerUrlValidator.normalizeBaseUrl(cfg.baseUrl)
+                        val tok = secretStore(appCtx).getSecret(cfg.tokenSecretRef)?.trim().orEmpty()
+                        if (base != null && tok.isNotEmpty()) {
+                            "$base/v2/telemetry" to tok
+                        } else {
+                            null
+                        }
+                    }
+                },
             ).also {
                 telemetryInstance = it
             }
@@ -125,6 +150,7 @@ object BootfiSharedStores {
         pluginRepoInstance = null
         uiPrefsInstance = null
         wellbeingInstance = null
+        personalWorkerInstance = null
     }
 
     internal fun installTestSecretStore(store: SecretStore) = synchronized(this) {

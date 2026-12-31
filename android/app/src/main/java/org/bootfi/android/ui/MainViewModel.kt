@@ -81,6 +81,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     internal val telemetryManifestResolver = BootfiSharedStores.telemetryManifestResolver(application)
     internal val telemetryCollector = BootfiSharedStores.telemetryCollector(application)
     internal val secretStore = BootfiSharedStores.secretStore(application)
+    internal val personalWorkerStore = BootfiSharedStores.personalWorkerStore(application)
     internal val pluginRepo = BootfiSharedStores.pluginRepository(application)
     internal val appsRepo = InstalledAppsRepository(application)
     internal val controller = ServiceController(application)
@@ -162,6 +163,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     internal val _infoCalendarEnabled = MutableStateFlow(uiPrefs.isInfoCalendarEnabled())
     internal val _ephemeralDatePopup = MutableStateFlow<EphemeralDatePopup?>(null)
     internal val _wellbeing = MutableStateFlow(WellbeingUiState())
+    internal val _personalWorkerState = MutableStateFlow(
+        personalWorkerStore.load().let { cfg ->
+            PersonalWorkerUiState(
+                config = cfg,
+                hasStoredToken = !secretStore.getSecret(cfg.tokenSecretRef).isNullOrBlank(),
+            )
+        },
+    )
     internal val _appLanguage = MutableStateFlow(profileRepo.getAppLanguage())
     internal val _strategyControlMode = MutableStateFlow(profileRepo.getStrategyControlMode())
     internal val _learnedNetworksCount = MutableStateFlow(
@@ -422,6 +431,32 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun cancelUpdateOperation() = cancelUpdateOperationImpl()
     fun checkForUpdates(quiet: Boolean = false) = checkForUpdatesImpl(quiet)
     fun downloadAndInstallUpdate() = downloadAndInstallUpdateImpl()
+    fun savePersonalWorker(
+        baseUrl: String,
+        token: String?,
+        clearToken: Boolean = false,
+        proxyIpFallback: String? = null,
+        sniOverride: String? = null,
+        desyncMode: TcpDesyncMode? = null,
+        allowIpv6: Boolean? = null,
+        useHttp2: Boolean? = null,
+        backupBaseUrls: List<String>? = null,
+        roles: org.bootfi.android.model.PersonalWorkerRoles? = null,
+        enabled: Boolean? = null,
+    ): Boolean = savePersonalWorkerImpl(
+        baseUrl, token, clearToken, proxyIpFallback, sniOverride, desyncMode,
+        allowIpv6, useHttp2, backupBaseUrls, roles, enabled,
+    )
+    fun updatePersonalWorkerRoles(transform: (org.bootfi.android.model.PersonalWorkerRoles) -> org.bootfi.android.model.PersonalWorkerRoles) = updatePersonalWorkerRolesImpl(transform)
+    fun togglePersonalWorkerEnabled(enabled: Boolean) = togglePersonalWorkerEnabledImpl(enabled)
+    fun deletePersonalWorker() = deletePersonalWorkerImpl()
+    fun probePersonalWorkerCapabilities(baseUrlOverride: String? = null, tokenOverride: String? = null) = probePersonalWorkerCapabilitiesImpl(baseUrlOverride, tokenOverride)
+    fun runPersonalWorkerDiagBeacon() = runPersonalWorkerDiagBeaconImpl()
+    fun fetchPersonalWorkerAsnPriors() = fetchPersonalWorkerAsnPriorsImpl()
+    fun applyAsnPriorStrategy(prior: org.bootfi.android.model.AsnStrategyPriorDto) = applyAsnPriorStrategyImpl(prior)
+    fun refreshPersonalWorkerTurn(peerAddr: String? = null) = refreshPersonalWorkerTurnImpl(peerAddr)
+    fun pushEncryptedProfileToWorker(passphrase: String) = pushEncryptedProfileToWorkerImpl(passphrase)
+    fun pullEncryptedProfileFromWorker(passphrase: String, onLoaded: (() -> Unit)? = null) = pullEncryptedProfileFromWorkerImpl(passphrase, onLoaded)
     fun setRulePrecedence(mode: RulePrecedenceMode) = setRulePrecedenceImpl(mode)
     fun toggleDomainProfile(profileId: String) = toggleDomainProfileImpl(profileId)
     fun moveDomainProfile(profileId: String, delta: Int) = moveDomainProfileImpl(profileId, delta)

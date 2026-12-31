@@ -566,6 +566,8 @@ internal fun BootfiAppScaffold(
                                         shell.currentTab = BootfiTab.SYSTEM
                                         shell.systemDest = SystemDestination.PLUGINS
                                     },
+                                    onOpenPersonalWorkerSettings = { shell.showPersonalWorkerSettings = true },
+                                    onTogglePersonalWorker = vm::togglePersonalWorkerEnabled,
                                 )
                                 BootfiTab.PROTECTION -> ProtectionScreen(
                                     state = state,
@@ -692,13 +694,14 @@ internal fun BootfiAppScaffold(
                                         shell.systemDest = SystemDestination.NET
                                     },
                                     onOpenCfWorkerWizard = {
-                                        shell.wizardInitialCfKind = "cf_telemetry"
+                                        shell.wizardInitialCfKind = "universal"
                                         shell.wizardInitialView = WizardView.CF_WORKER
                                     },
                                     onOpenTelegramCfWizard = {
                                         shell.wizardInitialCfKind = "tg_ws"
                                         shell.wizardInitialView = WizardView.CF_WORKER
                                     },
+                                    onOpenPersonalWorkerSettings = { shell.showPersonalWorkerSettings = true },
                                     onEnsureAppsLoaded = vm::ensureAppsLoaded,
                                     onUpdatePowerSettings = vm::setPowerSettings,
                                     onSetAppPowerPolicy = vm::setAppPowerPolicy,

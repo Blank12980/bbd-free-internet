@@ -23,8 +23,10 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "20"
-      - name: Telemetry Worker v2 tests
-        run: node --test workers/telemetry-ingest/test/ingest.test.mjs
+      - name: Cloudflare Workers tests
+        run: |
+          node --test workers/telemetry-ingest/test/*.test.mjs
+          node --test workers/personal-gateway/test/*.test.mjs
 
   rust-checks:
     name: Rust Format, Clippy, Tests & Bench

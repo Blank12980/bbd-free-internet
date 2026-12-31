@@ -260,6 +260,13 @@ fn relay_url_parser_and_path_builder_handle_variants() {
         build_ws_relay_request_path("/apiws?v=2", "kws4.web.telegram.org"),
         "/apiws?v=2&dst=kws4.web.telegram.org"
     );
+    let ep3 = parse_telegram_ws_relay_url("wss://w.example/apiws/abc123def456")
+        .unwrap_or_else(|| panic!("expected valid secret-path wss relay"));
+    assert_eq!(ep3.base_path, "/apiws/abc123def456");
+    assert_eq!(
+        build_ws_relay_request_path(&ep3.base_path, "kws2.web.telegram.org"),
+        "/apiws/abc123def456?dst=kws2.web.telegram.org"
+    );
 }
 
 pub(super) fn extract_ws_key_from_request(req: &str) -> String {

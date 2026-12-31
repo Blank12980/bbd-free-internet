@@ -35,6 +35,7 @@ class TelemetryCollector(
     private val manifestResolver: TelemetryManifestResolver? = null,
     private val transport: TelemetryTransport = HttpTelemetryTransport,
     private val buildChannel: String = "release",
+    private val personalWorkerAuthProvider: (() -> Pair<String, String>?)? = null,
 ) {
     private val lock = Any()
     private val rng = SecureRandom()
@@ -294,7 +295,9 @@ class TelemetryCollector(
                 genBefore = clearGeneration
             }
 
-            val accepted = transport.postGzip(endpoint, payloadBytes, appVersion)
+            val authPair = runCatching { personalWorkerAuthProvider?.invoke() }.getOrNull()
+            val bearerToken = if (authPair != null && authPair.first == endpoint) authPair.second else null
+            val accepted = transport.postGzipWithAuth(endpoint, payloadBytes, appVersion, bearerToken)
             if (accepted) {
                 synchronized(lock) {
                     if (clearGeneration != genBefore) {

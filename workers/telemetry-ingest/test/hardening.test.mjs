@@ -18,6 +18,8 @@ function createMockSqlStorage() {
   const seenEpisodes = new Map();
   const saltQuota = new Map();
   const seenBatches = new Map();
+  const asnStats = new Map();
+  let nextRowId = 1;
 
   function cursor(rows) {
     return {
@@ -47,6 +49,61 @@ function createMockSqlStorage() {
       }
       if (q.startsWith("SELECT COUNT(*) AS cnt FROM seen_episodes")) {
         return cursor([{ cnt: seenEpisodes.size }]);
+      }
+      if (q.startsWith("SELECT COUNT(*) AS cnt FROM asn_strategy_stats")) {
+        return cursor([{ cnt: asnStats.size }]);
+      }
+      if (q.startsWith("INSERT INTO asn_strategy_stats")) {
+        const key = `${params[0]}|${params[1]}|${params[2]}|${params[3]}`;
+        const existing = asnStats.get(key);
+        if (!existing) {
+          asnStats.set(key, {
+            rowid: nextRowId++,
+            asn: params[0],
+            service_class: params[1],
+            transport: params[2],
+            strategy_ir: params[3],
+            legacy_name: params[4],
+            ok_count: params[5],
+            fail_count: params[6],
+            rtt_sum_ms: params[7],
+            rtt_count: params[8],
+            updated_at: params[9],
+          });
+        } else {
+          existing.ok_count += params[10];
+          existing.fail_count += params[11];
+          existing.rtt_sum_ms += params[12];
+          existing.rtt_count += params[13];
+          if (params[14] !== null && params[14] !== undefined) {
+            existing.legacy_name = params[14];
+          }
+          existing.updated_at = params[15];
+        }
+        return cursor([]);
+      }
+      if (q.startsWith("SELECT service_class, transport, strategy_ir, legacy_name, ok_count, fail_count, rtt_sum_ms, rtt_count FROM asn_strategy_stats WHERE asn = ? AND transport = ?")) {
+        const rows = Array.from(asnStats.values()).filter(
+          (r) => r.asn === params[0] && r.transport === params[1],
+        );
+        return cursor(rows);
+      }
+      if (q.startsWith("SELECT service_class, transport, strategy_ir, legacy_name, ok_count, fail_count, rtt_sum_ms, rtt_count FROM asn_strategy_stats WHERE asn = ?")) {
+        const rows = Array.from(asnStats.values()).filter((r) => r.asn === params[0]);
+        return cursor(rows);
+      }
+      if (q.startsWith("SELECT asn, service_class, transport, strategy_ir, legacy_name, ok_count, fail_count, rtt_sum_ms, rtt_count FROM asn_strategy_stats")) {
+        return cursor(Array.from(asnStats.values()));
+      }
+      if (q.startsWith("DELETE FROM asn_strategy_stats")) {
+        const overflow = params[0];
+        const sorted = Array.from(asnStats.entries()).sort(
+          (a, b) => a[1].updated_at - b[1].updated_at,
+        );
+        for (let i = 0; i < overflow && i < sorted.length; i += 1) {
+          asnStats.delete(sorted[i][0]);
+        }
+        return cursor([]);
       }
       if (q.startsWith("SELECT batch_hash FROM seen_batches")) {
         return cursor(seenBatches.has(params[0]) ? [{ batch_hash: params[0] }] : []);

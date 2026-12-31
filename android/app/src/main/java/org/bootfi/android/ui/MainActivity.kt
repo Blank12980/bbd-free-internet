@@ -117,8 +117,9 @@ internal class BootfiShellNav {
     var systemDest by mutableStateOf(SystemDestination.HUB)
     var showAppearanceSheet by mutableStateOf(false)
     var showAutoTuneCenter by mutableStateOf(false)
+    var showPersonalWorkerSettings by mutableStateOf(false)
     var wizardInitialView by mutableStateOf<WizardView?>(null)
-    var wizardInitialCfKind by mutableStateOf("cf_wss")
+    var wizardInitialCfKind by mutableStateOf("universal")
     var detailInfoDate by mutableStateOf<EphemeralDatePopup.InfoCalendarDate?>(null)
 }
 
@@ -140,6 +141,7 @@ fun BootfiAppRoot(
     val anyOverlayOpen = shell.showAppearanceSheet ||
         shell.detailInfoDate != null ||
         shell.showAutoTuneCenter ||
+        shell.showPersonalWorkerSettings ||
         shell.wizardInitialView != null ||
         state.showUpdateModal ||
         state.showLockdownStopDialog ||

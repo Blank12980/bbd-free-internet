@@ -1,0 +1,60 @@
+name = "bootfi-personal-gateway"
+main = "src/index.js"
+compatibility_date = "2026-12-31"
+workers_dev = true
+
+[[durable_objects.bindings]]
+name = "SESSION_DO"
+class_name = "GatewaySessionDO"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["GatewaySessionDO"]
+
+[vars]
+ALLOWED_PORTS = "80,443,5222,8443"
+GITHUB_REPO = "Blank12980/bbd-free-internet"
+DOH_UPSTREAM = "https://1.1.1.1/dns-query"
+DOH_FALLBACK = "https://dns.quad9.net/dns-query"
+DEFAULT_PROXYIP = ""
+TG_REQUIRE_SECRET = "false"
+
+[observability]
+enabled = true
+
+[observability.traces]
+enabled = true
+
+# Optional bindings (uncomment after creating resources in Cloudflare Dashboard / Wrangler):
+#
+# [[r2_buckets]]
+# binding = "GATEWAY_BUCKET"
+# bucket_name = "bootfi-personal-gateway"
+#
+# [[kv_namespaces]]
+# binding = "GATEWAY_KV"
+# id = "<your-kv-namespace-id>"
+#
+# [[ratelimits]]
+# name = "GATEWAY_RATE_LIMITER"
+# namespace_id = "1002"
+#
+#   [ratelimits.simple]
+#   limit = 120
+#   period = 60
+#
+# [triggers]
+# crons = ["0 */6 * * *"]
+#
+# Required secret:
+#   npx wrangler secret put RELAY_TOKEN
+#
+# Optional secrets & vars:
+#   npx wrangler secret put VLESS_UUID
+#   npx wrangler secret put DOH_SECRET
+#   npx wrangler secret put CF_TURN_TOKEN_ID
+#   npx wrangler secret put CF_TURN_API_TOKEN
+#   MIGRATE_URL = "https://backup-worker.example.com/xhttp"
+#   DOH_BLOCKLIST = "ads.example.com,tracker.example.net"
+#   PROXYIP_POOL = "198.51.100.10:443,203.0.113.20:443"
+#   PROXYIP_SOURCE_URL = "https://example.com/proxyips.txt"

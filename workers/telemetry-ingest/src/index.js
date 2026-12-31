@@ -59,6 +59,32 @@ async function readCoverageFromR2(bucket) {
   });
 }
 
+async function readPriorsFromR2(bucket, asn, transport, country, colo) {
+  const obj = await bucket.get("meta/priors_v2.json");
+  if (!obj || asn === null) {
+    return Response.json(
+      { ok: true, asn, country, colo, priors: {} },
+      { headers: { "cache-control": "public, max-age=300" } },
+    );
+  }
+  const data = await obj.json();
+  const svcMap = data?.priors_by_asn?.[String(asn)] ?? {};
+  const priors = {};
+  for (const [svc, items] of Object.entries(svcMap)) {
+    if (!Array.isArray(items)) continue;
+    const filtered = transport
+      ? items.filter((item) => item?.transport === transport)
+      : items;
+    if (filtered.length > 0) {
+      priors[svc] = filtered.slice(0, 5);
+    }
+  }
+  return Response.json(
+    { ok: true, asn, country, colo, priors, updated_at: data?.updated_at ?? null },
+    { headers: { "cache-control": "public, max-age=300" } },
+  );
+}
+
 export default {
   async fetch(request, env, _ctx) {
     const url = new URL(request.url);
@@ -70,6 +96,7 @@ export default {
         schema_version: 2,
         supported_schemas: [1, 2],
         ir_version: 1,
+        priors_supported: true,
         storage_bound: Boolean(env.TELEMETRY_BUCKET),
         do_bound: Boolean(env.COVERAGE_DO),
         rate_limit_bound: Boolean(env.INGEST_RATE_LIMITER),
@@ -109,6 +136,100 @@ export default {
       } catch {
         return Response.json(
           { ok: false, error: "coverage_unavailable" },
+          { status: 503 },
+        );
+      }
+    }
+
+    if (request.method === "GET" && url.pathname === "/v2/priors") {
+      if (!env.TELEMETRY_BUCKET && !env.COVERAGE_DO) {
+        return Response.json(
+          { ok: false, error: "storage_not_bound" },
+          { status: 500 },
+        );
+      }
+      const rawAsn = url.searchParams.get("asn");
+      const asn =
+        rawAsn !== null && /^\d+$/.test(rawAsn)
+          ? Number.parseInt(rawAsn, 10)
+          : typeof request.cf?.asn === "number"
+            ? request.cf.asn
+            : null;
+      const transport =
+        (url.searchParams.get("transport") || "").trim().toLowerCase() || "";
+      const country =
+        typeof request.cf?.country === "string" ? request.cf.country : null;
+      const colo =
+        typeof request.cf?.colo === "string" ? request.cf.colo : null;
+
+      const doStub = getCoverageDoStub(env);
+      if (doStub) {
+        try {
+          const qs = new URLSearchParams();
+          if (asn !== null) qs.set("asn", String(asn));
+          if (transport) qs.set("transport", transport);
+          const doRes = await doStub.fetch(`https://do/priors?${qs.toString()}`);
+          if (doRes.ok) {
+            const data = await doRes.json();
+            return Response.json(
+              {
+                ok: true,
+                asn: data.asn ?? asn,
+                country,
+                colo,
+                priors: data.priors ?? {},
+              },
+              { headers: { "cache-control": "public, max-age=300" } },
+            );
+          }
+        } catch {
+          // Fall back to the last flushed R2 priors snapshot.
+        }
+      }
+      if (!env.TELEMETRY_BUCKET) {
+        return Response.json(
+          { ok: false, error: "storage_not_bound" },
+          { status: 500 },
+        );
+      }
+      try {
+        return await readPriorsFromR2(
+          env.TELEMETRY_BUCKET,
+          asn,
+          transport,
+          country,
+          colo,
+        );
+      } catch {
+        return Response.json(
+          { ok: false, error: "priors_unavailable" },
+          { status: 503 },
+        );
+      }
+    }
+
+    if (request.method === "GET" && url.pathname === "/v2/bootstrap") {
+      if (!env.TELEMETRY_BUCKET) {
+        return Response.json(
+          { ok: false, error: "bootstrap_not_found" },
+          { status: 404 },
+        );
+      }
+      try {
+        const obj = await env.TELEMETRY_BUCKET.get("meta/bootstrap_v2.json");
+        if (!obj) {
+          return Response.json(
+            { ok: false, error: "bootstrap_not_found" },
+            { status: 404 },
+          );
+        }
+        const data = await obj.json();
+        return Response.json(data, {
+          headers: { "cache-control": "public, max-age=300" },
+        });
+      } catch {
+        return Response.json(
+          { ok: false, error: "bootstrap_unavailable" },
           { status: 503 },
         );
       }

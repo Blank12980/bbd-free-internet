@@ -43,6 +43,9 @@
 │       ├── data/               # `SecretStore` (AndroidKeyStore), `ProfileRepository`, `EffectiveConfigurationResolver`, `NetworkKnowledgeStore`, `QualityHistoryStore`, `ConfigParsers`, `GitHubUpdater`, `SignedBootstrapVerifier`, `UrNetworkBridge`
 │       ├── service/            # `BootfiVpnService`, `AutoTuneScheduler`, `AutoTuneHealth`, `AutoTuneProbe`, `AutoTunePlanner`, `NetworkMonitor`, `BootfiQuickTileService`, `BootfiBootReceiver`, `UnifiedPushReceiver`
 │       └── ui/                 # Тема (4 режима + WCAG solver), компоненты (`ServiceDetailSheet`, `AppearanceSheet`), `MainViewModel`, `MainActivity`, Compose-экраны (`HomeScreen`, `PrivacyCenterScreen`, `SystemScreen`, `DeveloperSection` и др.)
+├── workers/
+│   ├── personal-gateway/       # Универсальный личный CF Worker (SQLite DO `GatewaySessionDO`, 8 ролей, zero npm deps, `node --test`)
+│   └── telemetry-ingest/       # Cloudflare Worker телеметрии v2 (`TelemetryAggregatorDO`, ASN priors `/v2/priors`, `/v2/bootstrap`)
 └── scripts/
     ├── build-native-android.ps1
     ├── audit-apk.py

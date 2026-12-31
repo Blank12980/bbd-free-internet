@@ -15,6 +15,7 @@ enum class OutboundEndpointCategory {
     DNS_TUNNELING,
     UNIFIED_PUSH_BOOTSTRAP,
     EXTERNAL_URNETWORK_HOOK,
+    PERSONAL_CF_WORKER,
     ANONYMOUS_TELEMETRY,
 }
 
@@ -47,6 +48,7 @@ data class OutboundEndpointEntry(
         OutboundEndpointCategory.DNS_TUNNELING -> consents.allowDnsTunneling
         OutboundEndpointCategory.UNIFIED_PUSH_BOOTSTRAP -> consents.allowUnifiedPushBootstrap
         OutboundEndpointCategory.EXTERNAL_URNETWORK_HOOK -> consents.allowExternalUrnetworkSdk
+        OutboundEndpointCategory.PERSONAL_CF_WORKER -> false
         OutboundEndpointCategory.ANONYMOUS_TELEMETRY -> consents.allowAnonymousTelemetry
     }
 }
@@ -160,6 +162,15 @@ object OutboundEndpointRegistry {
             dataDisclosed = "Managed by the external SDK only when explicitly installed and enabled",
             consentMode = OutboundConsentMode.OPT_IN_DEFAULT_OFF,
             revocationEffect = "Disconnects and stops invoking the optional URnetwork bridge",
+        ),
+        OutboundEndpointEntry(
+            category = OutboundEndpointCategory.PERSONAL_CF_WORKER,
+            recipient = "Your personal Cloudflare Worker (workers/personal-gateway)",
+            endpointSummary = "HTTPS/WSS endpoints toggled per role (relay, DoH, Telegram WS, priors, updates mirror, diag, TURN, E2EE sync)",
+            purpose = "Single deploy-once personal edge endpoint replacing multiple separate relays and mirrors",
+            dataDisclosed = "Only traffic and metadata for the specific roles you enable; master RELAY_TOKEN stays in Android Keystore, Profile Sync is E2EE client-side",
+            consentMode = OutboundConsentMode.OPT_IN_DEFAULT_OFF,
+            revocationEffect = "Turning off a role or the master switch immediately restores previous DNS/Telegram settings and removes managed relay nodes",
         ),
         OutboundEndpointEntry(
             category = OutboundEndpointCategory.ANONYMOUS_TELEMETRY,

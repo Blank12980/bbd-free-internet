@@ -246,7 +246,7 @@ internal fun ColumnScope.ConnectionWizardProtocolViews(
                             onSaveNode(
                                 NodeConfig(
                                     id = id,
-                                    name = ws.proxyName.ifBlank { "$ws.proxyProto · ${ws.proxyHost.trim()}" },
+                                    name = ws.proxyName.ifBlank { "${ws.proxyProto} · ${ws.proxyHost.trim()}" },
                                     enabled = true,
                                     priority = (state.profile.nodes.maxOfOrNull { it.priority } ?: 0) + 10,
                                     kind = kind,
@@ -279,7 +279,7 @@ internal fun ColumnScope.ConnectionWizardProtocolViews(
                     OutlinedTextField(
                         value = ws.vpnUri,
                         onValueChange = { ws.vpnUri = it },
-                        label = { Text("$ws.vpnProto URI / Config") },
+                        label = { Text("${ws.vpnProto} URI / Config") },
                         placeholder = { Text(vpnPlaceholder) },
                         textStyle = BootfiMonoStyle,
                         minLines = 2,

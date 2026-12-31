@@ -2,11 +2,15 @@
 
 `NodeKind::WssRelay` (`wss://` relay node) forwards TCP traffic from BootFI over an encrypted WebSocket-over-TLS (`WSS`) connection to a personal serverless endpoint. This helps when DPI blocks direct TLS/QUIC or when an origin service rejects your mobile/home ISP IP due to geo-blocking (`ORIGIN_GEO_OR_WAF`).
 
+> [!TIP]
+> For a **deploy-once universal personal Cloudflare Worker** that combines WSS Relay, XHTTP (`stream-one` + Durable Object `packet-up`), XDRIVE, VLESS-over-WS, Telegram WS (`/apiws/<secret>`), Private DoH, Telemetry v2 + ASN Priors, APK Update Mirror, Diag Beacon, Realtime TURN, and E2EE Profile Sync in a single Worker, use [`workers/personal-gateway/`](../workers/personal-gateway/README.md).
+
 ## Protocol Contract
 
 BootFI connects via WebSocket (`wss://.../tunnel?...`) and negotiates one target TCP connection per WebSocket stream:
 
-- **Target host & port**: passed in query parameters (`?host=<hostname>&port=<port>`) and headers (`X-Target-Host`, `X-Target-Port`).
+- **Target host & port**: passed in query parameters (`?dst=<hostname>&port=<port>` as primary; relays should also accept legacy `?host=<hostname>` and headers `X-Target-Host`, `X-Target-Port`).
+- **Optional Cloudflare-IP fallback**: `?proxyip=<host[:port]>` may be passed when direct `cloudflare:sockets` egress is blocked to Cloudflare-owned destination IP ranges.
 - **Authentication**: optional `Authorization: Bearer <token>` header when an Auth Token secret is configured in BootFI (`SecretSlot.WSS_AUTH_TOKEN`).
 - **Framing**: raw TCP bytes carried in RFC 6455 binary WebSocket frames (client-to-server frames are masked per RFC 6455).
 
@@ -28,9 +32,25 @@ import { connect } from "cloudflare:sockets";
 
 interface Env {
   RELAY_TOKEN?: string;
+  DEFAULT_PROXYIP?: string;
 }
 
 const ALLOWED_PORTS = new Set([80, 443, 5222, 8443]);
+
+async function timingSafeEqualStrings(a: string, b: string): Promise<boolean> {
+  const enc = new TextEncoder();
+  const [da, db] = await Promise.all([
+    crypto.subtle.digest("SHA-256", enc.encode(a)),
+    crypto.subtle.digest("SHA-256", enc.encode(b)),
+  ]);
+  const ba = new Uint8Array(da);
+  const bb = new Uint8Array(db);
+  let diff = ba.length ^ bb.length;
+  for (let i = 0; i < ba.length; i += 1) {
+    diff |= ba[i] ^ bb[i];
+  }
+  return diff === 0;
+}
 
 function isPrivateOrLoopbackHost(host: string): boolean {
   const lower = host.trim().toLowerCase().replace(/^\[|\]$/g, "");
@@ -48,6 +68,21 @@ function isPrivateOrLoopbackHost(host: string): boolean {
   );
 }
 
+function parseProxyFallback(raw: string | null): { hostname: string; port: number } | null {
+  if (!raw) return null;
+  const trimmed = raw.trim();
+  const idx = trimmed.lastIndexOf(":");
+  if (idx > 0 && !trimmed.endsWith("]")) {
+    const port = Number(trimmed.slice(idx + 1));
+    const hostname = trimmed.slice(0, idx).replace(/^\[|\]$/g, "");
+    if (hostname && !isPrivateOrLoopbackHost(hostname) && port >= 1 && port <= 65535 && port !== 25) {
+      return { hostname, port };
+    }
+  }
+  const hostname = trimmed.replace(/^\[|\]$/g, "");
+  return hostname && !isPrivateOrLoopbackHost(hostname) ? { hostname, port: 443 } : null;
+}
+
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     if (request.headers.get("Upgrade")?.toLowerCase() !== "websocket") {
@@ -56,23 +91,40 @@ export default {
 
     if (env.RELAY_TOKEN) {
       const auth = request.headers.get("Authorization") ?? "";
-      if (auth !== `Bearer ${env.RELAY_TOKEN}`) {
+      const expected = `Bearer ${env.RELAY_TOKEN}`;
+      if (!(await timingSafeEqualStrings(auth, expected))) {
         return new Response("Unauthorized", { status: 401 });
       }
     }
 
     const url = new URL(request.url);
-    const host = (url.searchParams.get("host") || request.headers.get("X-Target-Host") || "").trim();
+    const host = (
+      url.searchParams.get("dst") ||
+      url.searchParams.get("host") ||
+      request.headers.get("X-Target-Host") ||
+      ""
+    ).trim();
     const port = Number(url.searchParams.get("port") || request.headers.get("X-Target-Port") || "443");
 
     if (!host || isPrivateOrLoopbackHost(host) || !ALLOWED_PORTS.has(port)) {
       return new Response("Forbidden target", { status: 403 });
     }
 
+    const proxyFallback = parseProxyFallback(url.searchParams.get("proxyip") || env.DEFAULT_PROXYIP || null);
+    let socket;
+    try {
+      socket = connect({ hostname: host, port });
+      await socket.opened;
+    } catch (err) {
+      if (!proxyFallback) {
+        return new Response("Upstream connect failed", { status: 502 });
+      }
+      socket = connect(proxyFallback);
+    }
+
     const [client, server] = Object.values(new WebSocketPair());
     server.accept();
 
-    const socket = connect({ hostname: host, port });
     const writer = socket.writable.getWriter();
 
     server.addEventListener("message", (event) => {
@@ -139,7 +191,7 @@ wss.on("connection", (ws, req) => {
     return;
   }
   const u = new URL(req.url || "/", "http://localhost");
-  const host = (u.searchParams.get("host") || req.headers["x-target-host"] || "").toString().trim();
+  const host = (u.searchParams.get("dst") || u.searchParams.get("host") || req.headers["x-target-host"] || "").toString().trim();
   const port = Number(u.searchParams.get("port") || req.headers["x-target-port"] || "443");
   if (!host || !ALLOWED_PORTS.has(port)) {
     ws.close(1008, "Invalid target");

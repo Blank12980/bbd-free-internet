@@ -57,7 +57,7 @@ import org.bootfi.android.ui.theme.LocalBootfiColors
 fun ConnectionWizardSheet(
     state: MainUiState,
     initialView: WizardView = WizardView.HUB,
-    initialCfKind: String = "cf_wss",
+    initialCfKind: String = "universal",
     onSaveWssRelay: (
         existingId: String?,
         name: String,
@@ -76,6 +76,17 @@ fun ConnectionWizardSheet(
     onOpenFileImport: () -> Unit,
     onOpenFullEditor: () -> Unit,
     onRegisterWarp: () -> Unit,
+    onSavePersonalWorker: (
+        baseUrl: String,
+        token: String?,
+        proxyIpFallback: String?,
+        sniOverride: String?,
+        desyncMode: TcpDesyncMode,
+        backupBaseUrls: List<String>,
+        roles: org.bootfi.android.model.PersonalWorkerRoles,
+    ) -> Boolean = { _, _, _, _, _, _, _ -> false },
+    onProbePersonalWorker: (baseUrlOverride: String, tokenOverride: String?) -> Unit = { _, _ -> },
+    onOpenPersonalWorkerSettings: () -> Unit = {},
     onDismiss: () -> Unit,
 ) {
     val colors = LocalBootfiColors.current
@@ -246,6 +257,9 @@ fun ConnectionWizardSheet(
                     onSaveTelegramRelayUrl = onSaveTelegramRelayUrl,
                     onSaveTelemetryEndpointUrl = onSaveTelemetryEndpointUrl,
                     onSaveNode = onSaveNode,
+                    onSavePersonalWorker = onSavePersonalWorker,
+                    onProbePersonalWorker = onProbePersonalWorker,
+                    onOpenPersonalWorkerSettings = onOpenPersonalWorkerSettings,
                     onDismiss = onDismiss,
                 )
                 else -> ConnectionWizardProtocolViews(

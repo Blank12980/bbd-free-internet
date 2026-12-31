@@ -2,6 +2,19 @@
 
 Все заметные изменения проекта **BootFI** фиксируются в этом файле. Формат основан на [Keep a Changelog](https://keepachangelog.com/ru/1.1.0/), нумерация версий следует [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Добавлено
+- **Универсальный личный Cloudflare Worker (`workers/personal-gateway/`):** zero-dependency ESM-воркер с SQLite Durable Object `GatewaySessionDO`, реализующий 8 ролей в одном деплое: `/tunnel` (`?dst=` + `?proxyip=` + timing-safe Bearer + защита SSRF/порта 25), `/apiws[/<secret>]`, `/vless` (TCP + UDP-53 через DoH), `/xhttp` (`stream-one` + DO `packet-up`), `/xdrive/{dir}/{sid}/{slot}` (`BXD1`), `/dns-query[/<secret>]`, `/diag/{meta,20kb,ws}`, `/updates/{latest,releases,asset/...}` (стриминг), `/turn/credentials`, `/sync/profile` (E2EE `<= 256 KiB`), `/bootstrap/latest`, `/proxy-pool`, `/v2/{telemetry,coverage,priors}` и `scheduled()` для обновления пула ProxyIP.
+- **Замкнутый цикл ASN-приоров в `workers/telemetry-ingest/`:** добавлена таблица `asn_strategy_stats` в `TelemetryAggregatorDO`, расчёт Laplace-ранга, сброс `meta/priors_v2.json` по `alarm()`, эндпоинты `GET /v2/priors` и `GET /v2/bootstrap`, `priors_supported: true` в `/health`, обновление `compatibility_date = "2026-12-31"` и набор тестов `test/priors.test.mjs`.
+- **Android-управление универсальным воркером (`PersonalWorkerModels.kt`, `PersonalWorkerCrypto.kt`, `PersonalWorkerStore.kt`, `PersonalWorkerReconciler.kt`, `PersonalWorkerClient.kt`, `MainViewModelPersonalWorker.kt`, `PersonalWorkerSettingsSheet.kt`):** настройка одного воркера один раз, деривация sub-token'ов `bootfi-doh-v1`/`bootfi-tg-v1`/`bootfi-vless-uuid-v1` (мастер-токен `RELAY_TOKEN` остаётся только в `AndroidKeyStore` и защищён от GC в `ProfileRepository.collectAllLiveSecretRefs`), E2EE-синхронизация (PBKDF2-120k + AES-256-GCM), зеркало обновлений в `GitHubUpdater` с `extraAllowedHost` (локальные SHA-256 и подпись APK сохраняются), Bearer-заголовок в `TelemetryCollector` только для совпадающего URL воркера, категория `PERSONAL_CF_WORKER` в `OutboundEndpointRegistry`, 3-шаговый мастер с живым `Probe` и шторка настроек всех 8 ролей с EN/RU локализацией и тестами `PersonalWorkerTests.kt`.
+- **CI:** в `.github/workflows/ci.yml` добавлен запуск всех `workers/telemetry-ingest/test/*.test.mjs` и `workers/personal-gateway/test/*.test.mjs`.
+
+### Исправлено
+- **`core/bootfi-transport/src/xhttp/`:** сохранены query-параметры базового URL (например, `?proxyip=HOST:PORT`) в `ParsedHttpRelayUrl.base_query` и `format_request_target(...)`; добавлены регрессионные тесты для xHTTP query и secret-path Telegram WS (`/apiws/<secret>`).
+- **`docs/serverless-relay.md` и `docs/telegram-cf-worker.md`:** исправлен контракт `?dst=` (ранее шаблоны Cloud Run и CF Worker читали только `host`/`X-Target-Host` и возвращали `403`), добавлена constant-time SHA-256 проверка токена и `?proxyip=`-фоллбэк, ссылки на `workers/personal-gateway/` и `/apiws/<secret>`.
+- **`ConnectionWizardHelpers.kt`, `ConnectionWizardProtocolViews.kt`, `ConnectionWizardCfWorkerView.kt`:** заменены заглушки `501 Not Implemented` в шаблонах Worker на рабочие standalone-скрипты (и инструкции Wrangler DO для `cf_xdrive`), исправлены баги интерполяции строк Kotlin (`"$ws.proxyProto"` / `"$ws.vpnProto"`), исправлено вводящее в заблуждение описание автомаршрутизации пакетов Соцсети и ИИ (теперь явный переключатель).
+
 ## [1.7.1] - 2026-12-27
 
 ### Добавлено

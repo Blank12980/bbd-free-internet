@@ -34,7 +34,7 @@ powershell -ExecutionPolicy Bypass -File scripts\build-native-android.ps1
 1. `cargo fmt --all -- --check`
 2. `cargo clippy --workspace --all-targets -- -D warnings`
 3. `cargo test --workspace` и `cargo run -p bootfi-bench`
-4. `node --test workers\telemetry-ingest\test\ingest.test.mjs`
+4. `node --test workers\telemetry-ingest\test\*.test.mjs` и `node --test workers\personal-gateway\test\*.test.mjs`
 5. `python -B -m unittest discover -s scripts/tests -p "test_*.py" -v`
 6. `.\android\gradlew.bat -p android testStandardDebugUnitTest testResearchDebugUnitTest lintStandardDebug lintResearchDebug assembleStandardDebug assembleStandardRelease assembleResearchRelease`
 7. `python scripts\audit-apk.py --release android\app\build\outputs\apk\standard\release\app-standard-release.apk` (и `--unsigned-release` для неподписанной проверки в CI) — проверяет все 3 ABI, несжатый `STORED` и 16 KB выравнивание ZIP/ELF сегментов `PT_LOAD` (`0x4000`), отсутствие `.debug_*` секций, отсутствие дублей и ключей/секретов в APK, а также наличие подписи (без жёсткого лимита размера APK).
@@ -74,6 +74,7 @@ powershell -ExecutionPolicy Bypass -File scripts\build-native-android.ps1
   ```powershell
   npx wrangler deploy --config workers/telemetry-ingest/wrangler.toml
   ```
+- **Личный универсальный воркер (`workers/personal-gateway/`):** каждый пользователь деплоит свой экземпляр один раз через Cloudflare Dashboard (быстрый режим) или Wrangler CLI (`cd workers/personal-gateway && npx wrangler secret put RELAY_TOKEN && npx wrangler deploy`), чтобы активировать SQLite DO (`XHTTP packet-up`, `XDRIVE`, `ASN Priors`), опциональные R2/KV (`E2EE Profile Sync`, кэш `SHA256SUMS.txt`, `bootstrap`, `proxy-pool`), Cron и Realtime TURN (`CF_TURN_TOKEN_ID` / `CF_TURN_API_TOKEN`). Подробности — в [workers/personal-gateway/README.md](workers/personal-gateway/README.md).
 
 ## Откат и восстановление
 

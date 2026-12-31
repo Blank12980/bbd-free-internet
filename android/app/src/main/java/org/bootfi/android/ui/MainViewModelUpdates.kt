@@ -131,10 +131,13 @@ internal fun MainViewModel.checkForUpdatesImpl(quiet: Boolean) {
         if (!quiet && delayMs > 0L) delay(delayMs)
         val nowMs = System.currentTimeMillis()
         val cached = profileRepo.getCachedUpdateInfo()
+        val mirror = personalWorkerMirrorCredentials()
         when (
             val res = GitHubUpdater.fetchLatestRelease(
                 cachedEtag = cached?.etag,
                 cachedInfo = cached,
+                mirrorBaseUrl = mirror?.first,
+                mirrorAuthToken = mirror?.second,
                 isCancelled = { updateCheckCancelled.get() },
             )
         ) {
@@ -304,9 +307,12 @@ internal fun MainViewModel.startNetworkApkDownload(ctx: Context, info: AppUpdate
     _updateProgress.value = UpdateDownloadProgress("download", 0f, 0L, info.apkAsset?.size ?: 0L)
     _updateStatusMsg.value = null
     updateDownloadJob = viewModelScope.launch(Dispatchers.IO) {
+        val mirror = personalWorkerMirrorCredentials()
         val dl = GitHubUpdater.downloadAndVerifyApk(
             context = ctx,
             info = info,
+            mirrorBaseUrl = mirror?.first,
+            mirrorAuthToken = mirror?.second,
             isCancelled = { updateDownloadCancelled.get() },
         ) { bytes, total, stage ->
             if (stage == "verify") {

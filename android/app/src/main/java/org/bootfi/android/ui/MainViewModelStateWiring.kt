@@ -527,7 +527,8 @@ internal fun MainViewModel.buildUiStateFlows(): Pair<StateFlow<ThemeUiSlice>, St
         _infoCalendarEnabled,
         _ephemeralDatePopup,
         _wellbeing,
-    ) { cb, infoEn, popup, wb -> Pair(Triple(cb, infoEn, popup), wb) }
+        _personalWorkerState,
+    ) { cb, infoEn, popup, wb, pw -> Triple(Triple(cb, infoEn, popup), wb, pw) }
 
     val uiState: StateFlow<MainUiState> = combine(
         _uiStateBase,
@@ -544,6 +545,7 @@ internal fun MainViewModel.buildUiStateFlows(): Pair<StateFlow<ThemeUiSlice>, St
             infoCalendarEnabled = prefs.first.second,
             ephemeralDatePopup = prefs.first.third,
             wellbeing = prefs.second,
+            personalWorker = prefs.third,
         )
     }.stateIn(
         scope = viewModelScope,
@@ -556,6 +558,7 @@ internal fun MainViewModel.buildUiStateFlows(): Pair<StateFlow<ThemeUiSlice>, St
             infoCalendarEnabled = _infoCalendarEnabled.value,
             ephemeralDatePopup = _ephemeralDatePopup.value,
             wellbeing = _wellbeing.value,
+            personalWorker = _personalWorkerState.value,
         ),
     )
     return themeUiState to uiState

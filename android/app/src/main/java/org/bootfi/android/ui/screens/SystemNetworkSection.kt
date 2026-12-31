@@ -81,6 +81,7 @@ internal fun NetworkSubSection(
     onClearTelemetryQueue: () -> Unit = {},
     onOpenCfWorkerWizard: () -> Unit = {},
     onOpenTelegramCfWizard: () -> Unit = {},
+    onOpenPersonalWorkerSettings: () -> Unit = {},
 ) {
     val colors = LocalBootfiColors.current
     val context = LocalContext.current
@@ -248,6 +249,37 @@ internal fun NetworkSubSection(
             InlineStatusTag(
                 text = if (isManualMode) stringResource(R.string.autotune_badge_manual) else stringResource(R.string.autotune_badge_auto),
                 tone = if (isManualMode) SemanticTone.WARNING else SemanticTone.PROTECTED,
+            )
+        },
+    )
+    QuietRow(
+        title = stringResource(R.string.pw_title),
+        subtitle = if (state.personalWorker.config.isConfigured()) {
+            state.personalWorker.config.baseUrl.removePrefix("https://")
+        } else {
+            stringResource(R.string.pw_card_setup_sub)
+        },
+        monoSubtitle = state.personalWorker.config.isConfigured(),
+        showDivider = false,
+        onClick = {
+            if (state.personalWorker.config.isConfigured()) {
+                onOpenPersonalWorkerSettings()
+            } else {
+                onOpenCfWorkerWizard()
+            }
+        },
+        trailing = {
+            InlineStatusTag(
+                text = if (state.personalWorker.config.isConfigured()) {
+                    stringResource(R.string.pw_card_roles_fmt, state.personalWorker.config.activeRoleCount())
+                } else {
+                    stringResource(R.string.pw_card_setup_btn)
+                },
+                tone = if (state.personalWorker.config.enabled && state.personalWorker.config.isConfigured()) {
+                    SemanticTone.PROTECTED
+                } else {
+                    SemanticTone.NEUTRAL
+                },
             )
         },
     )

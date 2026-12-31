@@ -51,7 +51,7 @@ object UpdaterUrlPolicy {
     const val MAX_CHECKSUMS_BYTES = 64L * 1024L
     const val MAX_APK_BYTES = 150L * 1024L * 1024L
 
-    fun validateUrl(rawUrl: String): Result<URL> = runCatching {
+    fun validateUrl(rawUrl: String, extraAllowedHost: String? = null): Result<URL> = runCatching {
         val trimmed = rawUrl.trim()
         require(trimmed.isNotEmpty()) { "Empty updater URL" }
         val url = URL(trimmed)
@@ -62,17 +62,23 @@ object UpdaterUrlPolicy {
             "Updater URL must not contain userinfo"
         }
         val host = url.host.lowercase()
-        require(host in ALLOWED_HOSTS) {
+        val extra = extraAllowedHost?.trim()?.lowercase()?.trimEnd('.')
+            ?.takeIf { PersonalWorkerUrlValidator.isAllowedPublicHostname(it) }
+        require(host in ALLOWED_HOSTS || (extra != null && host == extra)) {
             "Disallowed updater host '$host'"
         }
         url
     }
 
-    fun resolveRedirectUrl(currentUrl: URL, locationHeader: String?): Result<URL> = runCatching {
+    fun resolveRedirectUrl(
+        currentUrl: URL,
+        locationHeader: String?,
+        extraAllowedHost: String? = null,
+    ): Result<URL> = runCatching {
         val rawLoc = locationHeader?.trim().orEmpty()
         require(rawLoc.isNotEmpty()) { "Empty redirect Location header" }
         val resolved = URL(currentUrl, rawLoc)
-        validateUrl(resolved.toExternalForm()).getOrThrow()
+        validateUrl(resolved.toExternalForm(), extraAllowedHost).getOrThrow()
     }
 }
 

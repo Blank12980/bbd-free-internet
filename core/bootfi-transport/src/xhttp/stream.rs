@@ -440,9 +440,11 @@ pub(super) async fn send_xhttp_post(
     let enc_dst = encode_query_component(target_host);
     let close_qs = if close { "&close=1" } else { "" };
     let conn_hdr = if close { "close" } else { "keep-alive" };
+    let post_target = dial.parsed.format_request_target(&format!(
+        "dst={enc_dst}&port={target_port}&sid={sid}&seq={seq}{close_qs}"
+    ));
     let req_head = format!(
-        "POST {}?dst={enc_dst}&port={target_port}&sid={sid}&seq={seq}{close_qs} HTTP/1.1\r\nHost: {}\r\nConnection: {conn_hdr}\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nX-Session-Id: {sid}\r\nX-Seq: {seq}\r\n{auth_hdr}\r\n",
-        dial.parsed.base_path,
+        "POST {post_target} HTTP/1.1\r\nHost: {}\r\nConnection: {conn_hdr}\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nX-Session-Id: {sid}\r\nX-Seq: {seq}\r\n{auth_hdr}\r\n",
         dial.parsed.host_header(),
         body.len()
     );

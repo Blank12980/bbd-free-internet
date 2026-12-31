@@ -54,6 +54,7 @@ import org.bootfi.android.ui.components.BootfiToastHost
 import org.bootfi.android.ui.components.ConnectionWizardSheet
 import org.bootfi.android.ui.components.DateEventDetailSheet
 import org.bootfi.android.ui.components.LockdownStopDialog
+import org.bootfi.android.ui.components.PersonalWorkerSettingsSheet
 import org.bootfi.android.ui.components.QuietAlertStrip
 import org.bootfi.android.ui.components.SemanticTone
 import org.bootfi.android.ui.components.ToastTone
@@ -255,10 +256,56 @@ internal fun BootfiAppOverlays(
                     tone = ToastTone.NEUTRAL,
                 )
             },
+            onSavePersonalWorker = { baseUrl, token, proxyIp, sni, desync, backups, roles ->
+                vm.savePersonalWorker(
+                    baseUrl = baseUrl,
+                    token = token,
+                    proxyIpFallback = proxyIp,
+                    sniOverride = sni,
+                    desyncMode = desync,
+                    backupBaseUrls = backups,
+                    roles = roles,
+                )
+            },
+            onProbePersonalWorker = { baseUrlOverride, tokenOverride ->
+                vm.probePersonalWorkerCapabilities(baseUrlOverride, tokenOverride)
+            },
+            onOpenPersonalWorkerSettings = { shell.showPersonalWorkerSettings = true },
             onDismiss = {
                 shell.wizardInitialView = null
-                shell.wizardInitialCfKind = "cf_wss"
+                shell.wizardInitialCfKind = "universal"
             },
+        )
+    }
+
+    if (shell.showPersonalWorkerSettings) {
+        PersonalWorkerSettingsSheet(
+            state = state,
+            onGetStoredToken = { vm.getSecretValue(state.personalWorker.config.tokenSecretRef) },
+            onToggleEnabled = vm::togglePersonalWorkerEnabled,
+            onSaveConnection = { baseUrl, token, clearToken, proxyIp, sni, desync, allowIpv6, useHttp2, backups ->
+                vm.savePersonalWorker(
+                    baseUrl = baseUrl,
+                    token = token,
+                    clearToken = clearToken,
+                    proxyIpFallback = proxyIp,
+                    sniOverride = sni,
+                    desyncMode = desync,
+                    allowIpv6 = allowIpv6,
+                    useHttp2 = useHttp2,
+                    backupBaseUrls = backups,
+                )
+            },
+            onUpdateRoles = vm::updatePersonalWorkerRoles,
+            onProbeCapabilities = { vm.probePersonalWorkerCapabilities() },
+            onRunDiagBeacon = vm::runPersonalWorkerDiagBeacon,
+            onFetchAsnPriors = vm::fetchPersonalWorkerAsnPriors,
+            onApplyPriorStrategy = vm::applyAsnPriorStrategy,
+            onRefreshTurn = vm::refreshPersonalWorkerTurn,
+            onPushSync = vm::pushEncryptedProfileToWorker,
+            onPullSync = { passphrase -> vm.pullEncryptedProfileFromWorker(passphrase) },
+            onDeleteWorker = vm::deletePersonalWorker,
+            onDismiss = { shell.showPersonalWorkerSettings = false },
         )
     }
 
