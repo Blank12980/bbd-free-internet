@@ -16,6 +16,7 @@ enum class OutboundEndpointCategory {
     UNIFIED_PUSH_BOOTSTRAP,
     EXTERNAL_URNETWORK_HOOK,
     PERSONAL_CF_WORKER,
+    CLOUDFLARE_API_PROVISIONING,
     ANONYMOUS_TELEMETRY,
 }
 
@@ -49,6 +50,7 @@ data class OutboundEndpointEntry(
         OutboundEndpointCategory.UNIFIED_PUSH_BOOTSTRAP -> consents.allowUnifiedPushBootstrap
         OutboundEndpointCategory.EXTERNAL_URNETWORK_HOOK -> consents.allowExternalUrnetworkSdk
         OutboundEndpointCategory.PERSONAL_CF_WORKER -> false
+        OutboundEndpointCategory.CLOUDFLARE_API_PROVISIONING -> false
         OutboundEndpointCategory.ANONYMOUS_TELEMETRY -> consents.allowAnonymousTelemetry
     }
 }
@@ -171,6 +173,15 @@ object OutboundEndpointRegistry {
             dataDisclosed = "Only traffic and metadata for the specific roles you enable; master RELAY_TOKEN stays in Android Keystore, Profile Sync is E2EE client-side",
             consentMode = OutboundConsentMode.OPT_IN_DEFAULT_OFF,
             revocationEffect = "Turning off a role or the master switch immediately restores previous DNS/Telegram settings and removes managed relay nodes",
+        ),
+        OutboundEndpointEntry(
+            category = OutboundEndpointCategory.CLOUDFLARE_API_PROVISIONING,
+            recipient = "Cloudflare API v4 (api.cloudflare.com)",
+            endpointSummary = "HTTPS REST /client/v4 (token verify, subdomain, KV, multipart Worker upload, RELAY_TOKEN secret)",
+            purpose = "One-click in-app deployment & updates of your personal Cloudflare Worker (manual action only)",
+            dataDisclosed = "Short-lived scoped API token sent strictly to api.cloudflare.com during deploy; wiped from memory immediately after completion",
+            consentMode = OutboundConsentMode.MANUAL_TRIGGER_ONLY,
+            revocationEffect = "Zero retention: token is never persisted to disk, Keystore, or ProfileConfig; revoke anytime in Cloudflare Dashboard",
         ),
         OutboundEndpointEntry(
             category = OutboundEndpointCategory.ANONYMOUS_TELEMETRY,

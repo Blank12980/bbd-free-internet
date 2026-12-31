@@ -87,6 +87,7 @@ fun ConnectionWizardSheet(
     ) -> Boolean = { _, _, _, _, _, _, _ -> false },
     onProbePersonalWorker: (baseUrlOverride: String, tokenOverride: String?) -> Unit = { _, _ -> },
     onOpenPersonalWorkerSettings: () -> Unit = {},
+    onOpenAutoDeploy: () -> Unit = {},
     onDismiss: () -> Unit,
 ) {
     val colors = LocalBootfiColors.current
@@ -260,6 +261,7 @@ fun ConnectionWizardSheet(
                     onSavePersonalWorker = onSavePersonalWorker,
                     onProbePersonalWorker = onProbePersonalWorker,
                     onOpenPersonalWorkerSettings = onOpenPersonalWorkerSettings,
+                    onOpenAutoDeploy = onOpenAutoDeploy,
                     onDismiss = onDismiss,
                 )
                 else -> ConnectionWizardProtocolViews(

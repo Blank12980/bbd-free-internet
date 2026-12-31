@@ -132,6 +132,7 @@ internal fun ColumnScope.ConnectionWizardCfWorkerView(
     ) -> Boolean = { _, _, _, _, _, _, _ -> false },
     onProbePersonalWorker: (baseUrlOverride: String, tokenOverride: String?) -> Unit = { _, _ -> },
     onOpenPersonalWorkerSettings: () -> Unit = {},
+    onOpenAutoDeploy: () -> Unit = {},
     onDismiss: () -> Unit,
 ) {
     val colors = LocalBootfiColors.current
@@ -237,6 +238,22 @@ internal fun ColumnScope.ConnectionWizardCfWorkerView(
                         QuietChip("XDrive", ws.cfKind == "cf_xdrive") { ws.cfKind = "cf_xdrive" }
                     }
                     if (isUniversal) {
+                        BootfiCard(
+                            kicker = stringResource(R.string.cf_auto_kicker),
+                            title = stringResource(R.string.cf_auto_wiz_card_title),
+                        ) {
+                            Text(
+                                text = stringResource(R.string.cf_auto_wiz_card_sub),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = colors.fgMuted,
+                            )
+                            Button(
+                                onClick = onOpenAutoDeploy,
+                                shape = RoundedCornerShape(999.dp),
+                                colors = ButtonDefaults.buttonColors(containerColor = colors.accent, contentColor = colors.onAccent),
+                                modifier = Modifier.fillMaxWidth().heightIn(min = 46.dp),
+                            ) { Text(stringResource(R.string.cf_auto_wiz_card_btn)) }
+                        }
                         Text(
                             text = stringResource(R.string.pw_wiz_universal_hint),
                             style = MaterialTheme.typography.bodySmall,
@@ -290,6 +307,14 @@ internal fun ColumnScope.ConnectionWizardCfWorkerView(
                             if (isRussian) "3. Задайте секрет RELAY_TOKEN и скопируйте *.workers.dev URL" else "3. Set the RELAY_TOKEN secret and copy the *.workers.dev URL",
                             style = MaterialTheme.typography.bodySmall,
                             color = colors.fg,
+                        )
+                    }
+                    if (isUniversal) {
+                        BootfiTonalButton(
+                            text = stringResource(R.string.cf_auto_wiz_card_btn),
+                            onClick = onOpenAutoDeploy,
+                            compact = true,
+                            modifier = Modifier.fillMaxWidth(),
                         )
                     }
                     QuietSegmentedRow(

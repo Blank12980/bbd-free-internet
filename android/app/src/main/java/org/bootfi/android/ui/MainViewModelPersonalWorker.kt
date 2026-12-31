@@ -8,16 +8,22 @@ import kotlinx.serialization.encodeToString
 import org.bootfi.android.BuildConfig
 import org.bootfi.android.R
 import org.bootfi.android.data.BootfiJson
+import org.bootfi.android.data.CloudflareApiProvisioner
+import org.bootfi.android.data.CloudflareProvisionRequest
 import org.bootfi.android.data.PersonalWorkerClient
 import org.bootfi.android.data.PersonalWorkerReconciler
 import org.bootfi.android.data.PersonalWorkerSyncCrypto
 import org.bootfi.android.data.PersonalWorkerUrlValidator
 import org.bootfi.android.model.AsnStrategyPriorDto
+import org.bootfi.android.model.CloudflareAutoDeployUiState
+import org.bootfi.android.model.CloudflareProvisionOutcome
 import org.bootfi.android.model.EncryptedProfileEnvelopeDto
 import org.bootfi.android.model.PersonalWorkerConfig
 import org.bootfi.android.model.PersonalWorkerRoles
+import org.bootfi.android.model.ProvisionStepStatus
 import org.bootfi.android.model.TcpDesyncMode
 import org.bootfi.android.ui.components.ToastTone
+import org.bootfi.android.ui.components.generateRelayToken
 import java.net.URI
 
 internal fun MainViewModel.personalWorkerClient(): PersonalWorkerClient =
@@ -455,6 +461,224 @@ internal fun MainViewModel.pullEncryptedProfileFromWorkerImpl(
                     lastErrorMessage = msg,
                 )
                 pushToast(appStr(R.string.pw_sync_decrypt_failed), msg, ToastTone.ERR)
+            }
+        }
+    }
+}
+
+internal fun MainViewModel.resetCloudflareAutoDeployStateImpl(isUpdateMode: Boolean = false) {
+    autoDeployCancelled.set(true)
+    autoDeployJob?.cancel()
+    autoDeployJob = null
+    _personalWorkerState.value = _personalWorkerState.value.copy(
+        autoDeploy = CloudflareAutoDeployUiState(isUpdateMode = isUpdateMode),
+    )
+}
+
+internal fun MainViewModel.cancelCloudflareAutoDeployImpl() {
+    autoDeployCancelled.set(true)
+    autoDeployJob?.cancel()
+    autoDeployJob = null
+    val cur = _personalWorkerState.value.autoDeploy
+    _personalWorkerState.value = _personalWorkerState.value.copy(
+        autoDeploy = cur.copy(
+            inProgress = false,
+            errorMessage = appStr(R.string.cf_auto_cancelled),
+        ),
+    )
+}
+
+internal fun MainViewModel.startCloudflareAutoDeployImpl(
+    cfApiToken: String,
+    scriptName: String,
+    proxyIpFallback: String?,
+    createKvForSync: Boolean,
+    roles: PersonalWorkerRoles?,
+    selectedAccountId: String?,
+    desiredSubdomain: String?,
+    isUpdateMode: Boolean,
+) {
+    val ephemeralToken = cfApiToken.trim()
+    if (ephemeralToken.isEmpty()) {
+        val msg = appStr(R.string.cf_auto_err_token_empty)
+        _personalWorkerState.value = _personalWorkerState.value.copy(
+            autoDeploy = _personalWorkerState.value.autoDeploy.copy(
+                inProgress = false,
+                errorMessage = msg,
+            ),
+        )
+        return
+    }
+    autoDeployCancelled.set(false)
+    autoDeployJob?.cancel()
+
+    val existingCfg = personalWorkerStore.load()
+    val effectiveRelayToken = if (isUpdateMode) {
+        currentPersonalWorkerToken(existingCfg) ?: generateRelayToken()
+    } else {
+        generateRelayToken()
+    }
+    val cleanScriptName = scriptName.trim().lowercase().ifEmpty {
+        existingCfg.managedScriptName?.takeIf { it.isNotBlank() } ?: CloudflareApiProvisioner.DEFAULT_SCRIPT_NAME
+    }
+    val effectiveAccountId = selectedAccountId?.trim()?.takeIf { it.isNotEmpty() }
+        ?: if (isUpdateMode) existingCfg.managedAccountId?.takeIf { it.isNotBlank() } else null
+    val initialStages = CloudflareAutoDeployUiState.defaultStages()
+    _personalWorkerState.value = _personalWorkerState.value.copy(
+        autoDeploy = CloudflareAutoDeployUiState(
+            inProgress = true,
+            isUpdateMode = isUpdateMode,
+            stages = initialStages,
+            selectedAccountId = effectiveAccountId,
+        ),
+    )
+
+    val appCtx = getApplication<android.app.Application>()
+    autoDeployJob = viewModelScope.launch(Dispatchers.IO) {
+        val modulesRes = runCatching { CloudflareApiProvisioner.loadBundledModules(appCtx) }
+        val modules = modulesRes.getOrElse { err ->
+            withContext(Dispatchers.Main) {
+                val msg = err.message ?: appStr(R.string.cf_auto_err_missing_assets)
+                _personalWorkerState.value = _personalWorkerState.value.copy(
+                    autoDeploy = _personalWorkerState.value.autoDeploy.copy(
+                        inProgress = false,
+                        errorMessage = msg,
+                    ),
+                )
+            }
+            return@launch
+        }
+
+        val provisioner = CloudflareApiProvisioner()
+        val req = CloudflareProvisionRequest(
+            apiToken = ephemeralToken,
+            scriptName = cleanScriptName,
+            relayToken = effectiveRelayToken,
+            proxyIpFallback = proxyIpFallback?.trim()?.ifBlank { null },
+            createKvForSync = createKvForSync,
+            accountId = effectiveAccountId,
+            desiredSubdomain = desiredSubdomain?.trim()?.ifBlank { null },
+            modules = modules,
+        )
+
+        val outcome = provisioner.provision(
+            req = req,
+            isCancelled = { autoDeployCancelled.get() },
+            onStageUpdate = { nextStage ->
+                val curDeploy = _personalWorkerState.value.autoDeploy
+                val nextStages = curDeploy.stages.map { st ->
+                    if (st.stage == nextStage.stage) nextStage else st
+                }
+                _personalWorkerState.value = _personalWorkerState.value.copy(
+                    autoDeploy = curDeploy.copy(stages = nextStages),
+                )
+            },
+        )
+
+        withContext(Dispatchers.Main) {
+            when (outcome) {
+                is CloudflareProvisionOutcome.Success -> {
+                    val baseRoles = roles ?: existingCfg.roles
+                    val updatedRoles = if (outcome.kvNamespaceId != null && !isUpdateMode) {
+                        baseRoles.copy(enableProfileSync = true)
+                    } else {
+                        baseRoles
+                    }
+                    val curCfg = personalWorkerStore.load()
+                    val nextCfg = curCfg.copy(
+                        enabled = true,
+                        baseUrl = outcome.workerBaseUrl,
+                        proxyIpFallback = proxyIpFallback?.trim()?.takeIf { it.isNotEmpty() } ?: curCfg.proxyIpFallback,
+                        roles = updatedRoles,
+                        lastCapabilities = outcome.capabilities ?: curCfg.lastCapabilities,
+                        managedScriptName = outcome.scriptName,
+                        managedAccountId = outcome.accountId,
+                    )
+                    applyPersonalWorkerReconcile(
+                        nextConfig = nextCfg,
+                        tokenOverride = outcome.relayToken,
+                    )
+                    val edgeSummary = outcome.capabilities?.let { c ->
+                        listOfNotNull(c.edge.colo, c.edge.asn?.let { "AS$it" }, c.rttMs?.let { "${it} ms" })
+                            .joinToString(" · ")
+                            .ifEmpty { null }
+                    }
+                    val curDeploy = _personalWorkerState.value.autoDeploy
+                    _personalWorkerState.value = _personalWorkerState.value.copy(
+                        lastDiagResult = outcome.diagResult ?: _personalWorkerState.value.lastDiagResult,
+                        autoDeploy = curDeploy.copy(
+                            inProgress = false,
+                            needsSubdomain = false,
+                            availableAccounts = emptyList(),
+                            selectedAccountId = outcome.accountId,
+                            deployedUrl = outcome.workerBaseUrl,
+                            deployedEdgeSummary = edgeSummary,
+                            deployedDiagOk = outcome.diagResult?.ok,
+                            deployedDiagThrottle16k = outcome.diagResult?.throttle16kDetected == true,
+                            kvCreated = outcome.kvNamespaceId != null,
+                            tokenClearedFromMemory = true,
+                            errorMessage = null,
+                            failedStage = null,
+                        ),
+                    )
+                    pushToast(
+                        appStr(if (isUpdateMode) R.string.cf_auto_updated_toast else R.string.cf_auto_done_toast),
+                        outcome.workerBaseUrl.removePrefix("https://"),
+                        ToastTone.OK,
+                    )
+                }
+                is CloudflareProvisionOutcome.NeedsAccountSelection -> {
+                    val curDeploy = _personalWorkerState.value.autoDeploy
+                    _personalWorkerState.value = _personalWorkerState.value.copy(
+                        autoDeploy = curDeploy.copy(
+                            inProgress = false,
+                            availableAccounts = outcome.accounts,
+                            selectedAccountId = outcome.accounts.firstOrNull()?.id,
+                            needsSubdomain = false,
+                            errorMessage = null,
+                        ),
+                    )
+                }
+                is CloudflareProvisionOutcome.NeedsSubdomain -> {
+                    val curDeploy = _personalWorkerState.value.autoDeploy
+                    _personalWorkerState.value = _personalWorkerState.value.copy(
+                        autoDeploy = curDeploy.copy(
+                            inProgress = false,
+                            selectedAccountId = outcome.accountId,
+                            needsSubdomain = true,
+                            errorMessage = null,
+                        ),
+                    )
+                }
+                is CloudflareProvisionOutcome.Cancelled -> {
+                    val curDeploy = _personalWorkerState.value.autoDeploy
+                    _personalWorkerState.value = _personalWorkerState.value.copy(
+                        autoDeploy = curDeploy.copy(
+                            inProgress = false,
+                            errorMessage = appStr(R.string.cf_auto_cancelled),
+                        ),
+                    )
+                }
+                is CloudflareProvisionOutcome.Failure -> {
+                    val msg = if (isRussianUi()) outcome.messageRu else outcome.messageEn
+                    val curDeploy = _personalWorkerState.value.autoDeploy
+                    val patchedStages = curDeploy.stages.map { st ->
+                        if (st.stage == outcome.stage) {
+                            st.copy(status = ProvisionStepStatus.FAILED, detail = msg)
+                        } else {
+                            st
+                        }
+                    }
+                    _personalWorkerState.value = _personalWorkerState.value.copy(
+                        autoDeploy = curDeploy.copy(
+                            inProgress = false,
+                            stages = patchedStages,
+                            errorMessage = msg,
+                            failedStage = outcome.stage,
+                        ),
+                    )
+                    pushToast(appStr(R.string.cf_auto_title), msg, ToastTone.ERR)
+                }
             }
         }
     }

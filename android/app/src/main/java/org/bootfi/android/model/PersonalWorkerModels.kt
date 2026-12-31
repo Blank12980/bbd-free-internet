@@ -144,6 +144,8 @@ data class PersonalWorkerConfig(
     @SerialName("last_turn_username") val lastTurnUsername: String? = null,
     @SerialName("last_turn_peer_addr") val lastTurnPeerAddr: String? = null,
     @SerialName("last_sync_at_ms") val lastSyncAtMs: Long? = null,
+    @SerialName("managed_script_name") val managedScriptName: String? = null,
+    @SerialName("managed_account_id") val managedAccountId: String? = null,
 ) {
     fun isConfigured(): Boolean = baseUrl.isNotBlank()
 

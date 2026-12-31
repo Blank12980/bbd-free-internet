@@ -29,6 +29,17 @@
 - Telegram WS path secret: `sha256_hex("bootfi-tg-v1:" + RELAY_TOKEN).slice(0, 24)`
 - VLESS UUID (если `VLESS_UUID` не задан): первые 16 байт `sha256("bootfi-vless-uuid-v1:" + RELAY_TOKEN)` с маской RFC 4122 v4 (`bytes[6] = (bytes[6] & 0x0f) | 0x40; bytes[8] = (bytes[8] & 0x3f) | 0x80`).
 
+## Способ 0 — Автодеплой прямо из приложения BootFI (рекомендуется)
+
+Откройте мастер подключения Cloudflare Worker в BootFI (`+ Worker / Прокси` → **Универсальный CF Worker** → **Автодеплой через API**):
+
+1. Нажмите **«Создать токен в Cloudflare»** — откроется предзаполненная страница Dashboard с минимальными правами: `Account Settings: Read`, `Workers Scripts: Edit`, `Workers KV Storage: Edit`.
+2. Скопируйте выданный API-токен и вставьте его в BootFI (токен живёт только в памяти на время деплоя и **нигде не сохраняется**).
+3. Приложение автоматически проведёт 7 стадий: проверка токена и аккаунта → проверка/создание `workers.dev`-поддомена → создание бесплатного KV `bootfi-personal-gateway-kv` для E2EE-синхронизации (не требует карты, в отличие от R2) → загрузка всех 10 ES-модулей и SQLite DO `GatewaySessionDO` → установка `RELAY_TOKEN` → включение `workers.dev` → проверка `/capabilities` и маяка `20 КБ`.
+4. Позже код воркера обновляется в один клик из футера **«Настройки Cloudflare Worker»** (режим обновления сохраняет существующий `RELAY_TOKEN` и роли).
+
+Если Cloudflare API недоступен напрямую в вашей сети, сначала включите BootFI в базовом режиме или используйте резервную кнопку `Deploy to Cloudflare` (GitHub) / Wrangler CLI ниже.
+
 ## Быстрый деплой (Wrangler CLI)
 
 ```bash

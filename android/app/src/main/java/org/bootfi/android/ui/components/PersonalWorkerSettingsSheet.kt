@@ -85,6 +85,7 @@ fun PersonalWorkerSettingsSheet(
     onPushSync: (passphrase: String) -> Unit,
     onPullSync: (passphrase: String) -> Unit,
     onDeleteWorker: () -> Unit,
+    onOpenAutoUpdateWorker: () -> Unit = {},
     onDismiss: () -> Unit,
 ) {
     val colors = LocalBootfiColors.current
@@ -557,6 +558,15 @@ fun PersonalWorkerSettingsSheet(
 
             // 4. Footer: Worker code & delete
             BootfiCard {
+                if (cfg.isConfigured()) {
+                    BootfiTonalButton(
+                        text = stringResource(R.string.cf_auto_footer_update_btn),
+                        icon = Icons.Outlined.Refresh,
+                        onClick = onOpenAutoUpdateWorker,
+                        compact = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
                 BootfiGhostButton(
                     text = stringResource(R.string.pw_btn_show_code),
                     icon = Icons.Outlined.Code,

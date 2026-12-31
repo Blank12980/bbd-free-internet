@@ -51,6 +51,7 @@ import org.bootfi.android.ui.components.AppearanceModalSheet
 import org.bootfi.android.ui.components.AutoTuneCenterSheet
 import org.bootfi.android.ui.components.BootfiLogo
 import org.bootfi.android.ui.components.BootfiToastHost
+import org.bootfi.android.ui.components.CloudflareAutoDeploySheet
 import org.bootfi.android.ui.components.ConnectionWizardSheet
 import org.bootfi.android.ui.components.DateEventDetailSheet
 import org.bootfi.android.ui.components.LockdownStopDialog
@@ -271,6 +272,12 @@ internal fun BootfiAppOverlays(
                 vm.probePersonalWorkerCapabilities(baseUrlOverride, tokenOverride)
             },
             onOpenPersonalWorkerSettings = { shell.showPersonalWorkerSettings = true },
+            onOpenAutoDeploy = {
+                vm.resetCloudflareAutoDeployState(isUpdateMode = false)
+                shell.wizardInitialView = null
+                shell.cloudflareAutoDeployUpdateMode = false
+                shell.showCloudflareAutoDeploy = true
+            },
             onDismiss = {
                 shell.wizardInitialView = null
                 shell.wizardInitialCfKind = "universal"
@@ -305,7 +312,27 @@ internal fun BootfiAppOverlays(
             onPushSync = vm::pushEncryptedProfileToWorker,
             onPullSync = { passphrase -> vm.pullEncryptedProfileFromWorker(passphrase) },
             onDeleteWorker = vm::deletePersonalWorker,
+            onOpenAutoUpdateWorker = {
+                vm.resetCloudflareAutoDeployState(isUpdateMode = true)
+                shell.showPersonalWorkerSettings = false
+                shell.cloudflareAutoDeployUpdateMode = true
+                shell.showCloudflareAutoDeploy = true
+            },
             onDismiss = { shell.showPersonalWorkerSettings = false },
+        )
+    }
+
+    if (shell.showCloudflareAutoDeploy) {
+        CloudflareAutoDeploySheet(
+            state = state,
+            isUpdateMode = shell.cloudflareAutoDeployUpdateMode,
+            onStartDeploy = vm::startCloudflareAutoDeploy,
+            onCancelDeploy = vm::cancelCloudflareAutoDeploy,
+            onOpenWorkerSettings = { shell.showPersonalWorkerSettings = true },
+            onDismiss = {
+                shell.showCloudflareAutoDeploy = false
+                shell.cloudflareAutoDeployUpdateMode = false
+            },
         )
     }
 

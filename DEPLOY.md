@@ -74,7 +74,7 @@ powershell -ExecutionPolicy Bypass -File scripts\build-native-android.ps1
   ```powershell
   npx wrangler deploy --config workers/telemetry-ingest/wrangler.toml
   ```
-- **Личный универсальный воркер (`workers/personal-gateway/`):** каждый пользователь деплоит свой экземпляр один раз через Cloudflare Dashboard (быстрый режим) или Wrangler CLI (`cd workers/personal-gateway && npx wrangler secret put RELAY_TOKEN && npx wrangler deploy`), чтобы активировать SQLite DO (`XHTTP packet-up`, `XDRIVE`, `ASN Priors`), опциональные R2/KV (`E2EE Profile Sync`, кэш `SHA256SUMS.txt`, `bootstrap`, `proxy-pool`), Cron и Realtime TURN (`CF_TURN_TOKEN_ID` / `CF_TURN_API_TOKEN`). Подробности — в [workers/personal-gateway/README.md](workers/personal-gateway/README.md).
+- **Личный универсальный воркер (`workers/personal-gateway/`):** основной способ — **автодеплой прямо из приложения BootFI** (`CloudflareApiProvisioner`, 7 стадий, встроенные ES-модули в `android/app/src/main/assets/personal_gateway/`, бесплатный KV вместо R2 для E2EE-синхронизации и нулевое хранение API-токена; паритет файлов с `workers/personal-gateway/src/` проверяется тестом `PersonalGatewayAssetSyncTests` в `scripts/tests/test_scripts.py`). Альтернативные способы — кнопка `Deploy to Cloudflare` (GitHub) или Wrangler CLI (`cd workers/personal-gateway && npx wrangler secret put RELAY_TOKEN && npx wrangler deploy`), позволяющие дополнительно подключить R2, Cron и Realtime TURN (`CF_TURN_TOKEN_ID` / `CF_TURN_API_TOKEN`). Подробности — в [workers/personal-gateway/README.md](workers/personal-gateway/README.md).
 
 ## Откат и восстановление
 

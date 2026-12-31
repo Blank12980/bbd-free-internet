@@ -118,6 +118,8 @@ internal class BootfiShellNav {
     var showAppearanceSheet by mutableStateOf(false)
     var showAutoTuneCenter by mutableStateOf(false)
     var showPersonalWorkerSettings by mutableStateOf(false)
+    var showCloudflareAutoDeploy by mutableStateOf(false)
+    var cloudflareAutoDeployUpdateMode by mutableStateOf(false)
     var wizardInitialView by mutableStateOf<WizardView?>(null)
     var wizardInitialCfKind by mutableStateOf("universal")
     var detailInfoDate by mutableStateOf<EphemeralDatePopup.InfoCalendarDate?>(null)
@@ -142,6 +144,7 @@ fun BootfiAppRoot(
         shell.detailInfoDate != null ||
         shell.showAutoTuneCenter ||
         shell.showPersonalWorkerSettings ||
+        shell.showCloudflareAutoDeploy ||
         shell.wizardInitialView != null ||
         state.showUpdateModal ||
         state.showLockdownStopDialog ||

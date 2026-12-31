@@ -237,6 +237,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     internal var importCancelSignal: CancellationSignal? = null
     internal var updateCheckJob: Job? = null
     internal var updateDownloadJob: Job? = null
+    internal var autoDeployJob: Job? = null
+    internal val autoDeployCancelled = AtomicBoolean(false)
     internal val updateCheckCancelled = AtomicBoolean(false)
     internal val updateDownloadCancelled = AtomicBoolean(false)
     internal var testProfileValidatorOverride: ((ProfileConfig) -> ValidationReportDto)? = null
@@ -457,6 +459,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun refreshPersonalWorkerTurn(peerAddr: String? = null) = refreshPersonalWorkerTurnImpl(peerAddr)
     fun pushEncryptedProfileToWorker(passphrase: String) = pushEncryptedProfileToWorkerImpl(passphrase)
     fun pullEncryptedProfileFromWorker(passphrase: String, onLoaded: (() -> Unit)? = null) = pullEncryptedProfileFromWorkerImpl(passphrase, onLoaded)
+    fun startCloudflareAutoDeploy(
+        cfApiToken: String,
+        scriptName: String,
+        proxyIpFallback: String? = null,
+        createKvForSync: Boolean = true,
+        roles: org.bootfi.android.model.PersonalWorkerRoles? = null,
+        selectedAccountId: String? = null,
+        desiredSubdomain: String? = null,
+        isUpdateMode: Boolean = false,
+    ) = startCloudflareAutoDeployImpl(
+        cfApiToken, scriptName, proxyIpFallback, createKvForSync,
+        roles, selectedAccountId, desiredSubdomain, isUpdateMode,
+    )
+    fun cancelCloudflareAutoDeploy() = cancelCloudflareAutoDeployImpl()
+    fun resetCloudflareAutoDeployState(isUpdateMode: Boolean = false) = resetCloudflareAutoDeployStateImpl(isUpdateMode)
     fun setRulePrecedence(mode: RulePrecedenceMode) = setRulePrecedenceImpl(mode)
     fun toggleDomainProfile(profileId: String) = toggleDomainProfileImpl(profileId)
     fun moveDomainProfile(profileId: String, delta: Int) = moveDomainProfileImpl(profileId, delta)

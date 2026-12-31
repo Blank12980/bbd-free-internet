@@ -9,6 +9,7 @@ import org.bootfi.android.data.ParsedNodeImport
 import org.bootfi.android.data.UpdateStatus
 import org.bootfi.android.model.AsnPriorsResponseDto
 import org.bootfi.android.model.AutoTunePhase
+import org.bootfi.android.model.CloudflareAutoDeployUiState
 import org.bootfi.android.model.AutoTuneRuntimeOverlay
 import org.bootfi.android.model.AutoTuneServiceBadge
 import org.bootfi.android.model.AvailabilityDiagMode
@@ -168,6 +169,7 @@ data class PersonalWorkerUiState(
     val syncBusy: Boolean = false,
     val lastStatusMessage: String? = null,
     val lastErrorMessage: String? = null,
+    val autoDeploy: CloudflareAutoDeployUiState = CloudflareAutoDeployUiState(),
 )
 
 data class MainUiState(

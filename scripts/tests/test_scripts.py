@@ -548,5 +548,26 @@ class Sim2RealPipelineTests(unittest.TestCase):
             self.assertEqual(set(meta["layers"].keys()), {"fc1", "fc2", "out"})
 
 
+class PersonalGatewayAssetSyncTests(unittest.TestCase):
+    def test_android_assets_match_personal_gateway_src(self) -> None:
+        repo_root = pathlib.Path(__file__).resolve().parent.parent.parent
+        src_dir = repo_root / "workers" / "personal-gateway" / "src"
+        asset_dir = repo_root / "android" / "app" / "src" / "main" / "assets" / "personal_gateway"
+        self.assertTrue(src_dir.is_dir(), f"Missing {src_dir}")
+        self.assertTrue(asset_dir.is_dir(), f"Missing {asset_dir}")
+        src_files = sorted(p.name for p in src_dir.glob("*.js"))
+        asset_files = sorted(p.name for p in asset_dir.glob("*.js"))
+        self.assertEqual(src_files, asset_files)
+        self.assertGreaterEqual(len(src_files), 10)
+        for name in src_files:
+            src_text = (src_dir / name).read_text(encoding="utf-8").replace("\r\n", "\n")
+            asset_text = (asset_dir / name).read_text(encoding="utf-8").replace("\r\n", "\n")
+            self.assertEqual(
+                src_text,
+                asset_text,
+                f"Asset {name} diverged from workers/personal-gateway/src/{name}",
+            )
+
+
 if __name__ == "__main__":
     unittest.main()

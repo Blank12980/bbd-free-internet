@@ -37,12 +37,14 @@
 │   └── smart-route-plugin/     # Эталонный плагин (`StrategyProvider`, `PolicyHook`, `DnsHook`, `AutoTuneAdvisor`, `SubscriptionParser`, `EventObserver`)
 ├── android/
 │   ├── build.gradle.kts        # Корневая конфигурация Gradle
-│   └── app/src/main/java/org/bootfi/android/
-│       ├── nativebridge/       # `NativeEngine`, `NativeCallbacks`
-│       ├── model/              # `@Serializable` DTO и парсеры статусов ядра
-│       ├── data/               # `SecretStore` (AndroidKeyStore), `ProfileRepository`, `EffectiveConfigurationResolver`, `NetworkKnowledgeStore`, `QualityHistoryStore`, `ConfigParsers`, `GitHubUpdater`, `SignedBootstrapVerifier`, `UrNetworkBridge`
-│       ├── service/            # `BootfiVpnService`, `AutoTuneScheduler`, `AutoTuneHealth`, `AutoTuneProbe`, `AutoTunePlanner`, `NetworkMonitor`, `BootfiQuickTileService`, `BootfiBootReceiver`, `UnifiedPushReceiver`
-│       └── ui/                 # Тема (4 режима + WCAG solver), компоненты (`ServiceDetailSheet`, `AppearanceSheet`), `MainViewModel`, `MainActivity`, Compose-экраны (`HomeScreen`, `PrivacyCenterScreen`, `SystemScreen`, `DeveloperSection` и др.)
+│   └── app/src/main/
+│       ├── assets/personal_gateway/ # Точная копия ES-модулей `workers/personal-gateway/src/*.js` для автодеплоя (проверяется тестом паритета в `scripts/tests/test_scripts.py`)
+│       └── java/org/bootfi/android/
+│           ├── nativebridge/   # `NativeEngine`, `NativeCallbacks`
+│           ├── model/          # `@Serializable` DTO и парсеры статусов ядра
+│           ├── data/           # `SecretStore` (AndroidKeyStore), `ProfileRepository`, `EffectiveConfigurationResolver`, `NetworkKnowledgeStore`, `QualityHistoryStore`, `ConfigParsers`, `GitHubUpdater`, `SignedBootstrapVerifier`, `UrNetworkBridge`, `CloudflareApiProvisioner`
+│           ├── service/        # `BootfiVpnService`, `AutoTuneScheduler`, `AutoTuneHealth`, `AutoTuneProbe`, `AutoTunePlanner`, `NetworkMonitor`, `BootfiQuickTileService`, `BootfiBootReceiver`, `UnifiedPushReceiver`
+│           └── ui/             # Тема (4 режима + WCAG solver), компоненты (`ServiceDetailSheet`, `AppearanceSheet`, `CloudflareAutoDeploySheet`), `MainViewModel`, `MainActivity`, Compose-экраны (`HomeScreen`, `PrivacyCenterScreen`, `SystemScreen`, `DeveloperSection` и др.)
 ├── workers/
 │   ├── personal-gateway/       # Универсальный личный CF Worker (SQLite DO `GatewaySessionDO`, 8 ролей, zero npm deps, `node --test`)
 │   └── telemetry-ingest/       # Cloudflare Worker телеметрии v2 (`TelemetryAggregatorDO`, ASN priors `/v2/priors`, `/v2/bootstrap`)
@@ -91,10 +93,12 @@ python scripts\audit-apk.py --unsigned-release android\app\build\outputs\apk\sta
 python scripts\check-repo-hygiene.py
 ```
 
-### Cloudflare Worker телеметрии (v2)
+### Cloudflare Workers и тесты скриптов
 
 ```powershell
-node --test workers\telemetry-ingest\test\ingest.test.mjs
+node --test workers\personal-gateway\test\gateway.test.mjs
+node --test workers\telemetry-ingest\test\ingest.test.mjs workers\telemetry-ingest\test\hardening.test.mjs workers\telemetry-ingest\test\priors.test.mjs
+python -B -m unittest discover -s scripts/tests -p "test_*.py" -v
 ```
 
 ### Инструментальные тесты на эмуляторе (API 37, 16 KB page-size)
