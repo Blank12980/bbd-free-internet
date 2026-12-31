@@ -26,11 +26,30 @@ data class ReleaseHistoryEntry(
 object BootfiReleaseHistory {
     val BUNDLED_RELEASES: List<ReleaseHistoryEntry> = listOf(
         ReleaseHistoryEntry(
-            tag = "v1.7.1",
-            date = "2026-12-27",
+            tag = "v1.7.2",
+            date = "2026-12-31",
             badgeRu = "Текущая",
             badgeEn = "Current",
             isCurrent = true,
+            notesRu = listOf(
+                "Универсальный личный Cloudflare Worker (`workers/personal-gateway/`): деплой один раз с SQLite DO `GatewaySessionDO` и 8 ролями в одном воркере — релей трафика (`WSS`, `XHTTP` H2/`packet-up`, `XDRIVE` `BXD1`, `VLESS-WS`), Telegram WS (`/apiws/<secret>`), приватный DoH (`/dns-query/<secret>`), телеметрия v2 и ASN-приоры, зеркало обновлений APK, маяк 20 КБ, Cloudflare Realtime TURN и E2EE-синхронизация профиля.",
+                "Замкнутый цикл ASN-приоров в `workers/telemetry-ingest/`: таблица `asn_strategy_stats`, Laplace-ранжирование, сброс `meta/priors_v2.json` по `alarm()`, `GET /v2/priors` и `GET /v2/bootstrap`, обновление `compatibility_date = \"2026-12-31\"`.",
+                "Android-управление личным воркером: 3-шаговый мастер с живым `Probe`, шторка настроек всех 8 ролей (`PersonalWorkerSettingsSheet`), деривация sub-token'ов и VLESS UUID (мастер-токен `RELAY_TOKEN` остаётся только в `AndroidKeyStore` и защищён от GC), E2EE-синхронизация (`PBKDF2-120k + AES-256-GCM`) и зеркало обновлений в `GitHubUpdater` с сохранением проверок SHA-256 и подписи APK.",
+                "Исправления багов: сохранение query-параметров (`?proxyip=...`) в Rust `xhttp`, контракт `?dst=` + timing-safe SHA-256 auth в шаблонах `docs/serverless-relay.md`, замена заглушек `501` на рабочие шаблоны в мастере CF Worker, фикс интерполяции строк Kotlin в `ConnectionWizardProtocolViews.kt` и честный переключатель пакетов Соцсети/ИИ.",
+            ),
+            notesEn = listOf(
+                "Deploy-once Universal Personal Cloudflare Worker (`workers/personal-gateway/`): zero-dependency ESM Worker with SQLite DO `GatewaySessionDO` combining 8 roles — Traffic Relay (`WSS`, `XHTTP` H2/`packet-up`, `XDRIVE` `BXD1`, `VLESS-WS`), Telegram WS (`/apiws/<secret>`), Private DoH (`/dns-query/<secret>`), Telemetry v2 & ASN Priors, APK Update Mirror, 20 KB Diag Beacon, Cloudflare Realtime TURN, and E2EE Profile Sync.",
+                "Closed-loop ASN priors in `workers/telemetry-ingest/`: `asn_strategy_stats` SQLite table, Laplace ranking, `meta/priors_v2.json` flush via `alarm()`, `GET /v2/priors` and `GET /v2/bootstrap`, and `compatibility_date = \"2026-12-31\"`.",
+                "Android personal Worker management: 3-step universal wizard with live `Probe`, `PersonalWorkerSettingsSheet` toggling all 8 roles, deterministic sub-token & VLESS UUID derivation (master `RELAY_TOKEN` stays strictly in `AndroidKeyStore` and protected from GC), E2EE sync (`PBKDF2-120k + AES-256-GCM`), and `GitHubUpdater` mirror keeping local SHA-256 and APK signature checks enforced.",
+                "Bug fixes: preserved query parameters (`?proxyip=...`) in Rust `xhttp`, fixed `?dst=` and timing-safe SHA-256 auth in `docs/serverless-relay.md`, replaced `501` wizard stubs with working templates, fixed Kotlin string interpolation bugs in `ConnectionWizardProtocolViews.kt`, and replaced misleading Social/AI auto-route text with an explicit opt-in switch.",
+            ),
+        ),
+        ReleaseHistoryEntry(
+            tag = "v1.7.1",
+            date = "2026-12-27",
+            badgeRu = "Доступность / Статистика",
+            badgeEn = "A11y / Wellbeing",
+            isCurrent = false,
             notesRu = listOf(
                 "Режим для дальтоников (`ColorBlindMode`): 5 режимов (`Обычный`, `Дейтеранопия`, `Протанопия`, `Тританопия`, `Монохром`), палитры Okabe-Ito / бирюза-розовый-малиновый / ступени яркости во всех 4 темах (`>= 4.5:1` AA / `>= 7.0:1` AAA), адаптация акцента, `chartPalette` и штриховка для монохрома.",
                 "Обязательная новогодняя/зимняя тема (`25 дек – 7 янв`, акцент `#38BDF8`, `HolidayFxCanvas`, `FairyLightsBar` без возможности отмены), одноразовые автосворачивающиеся плашки праздников и значимых IT-дат (`EphemeralDatePopupOverlay` + `DateEventDetailSheet`, включаемый переключатель в Центре приватности).",

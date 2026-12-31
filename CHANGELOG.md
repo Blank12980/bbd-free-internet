@@ -2,7 +2,7 @@
 
 Все заметные изменения проекта **BootFI** фиксируются в этом файле. Формат основан на [Keep a Changelog](https://keepachangelog.com/ru/1.1.0/), нумерация версий следует [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [1.7.2] - 2026-12-31
 
 ### Добавлено
 - **Универсальный личный Cloudflare Worker (`workers/personal-gateway/`):** zero-dependency ESM-воркер с SQLite Durable Object `GatewaySessionDO`, реализующий 8 ролей в одном деплое: `/tunnel` (`?dst=` + `?proxyip=` + timing-safe Bearer + защита SSRF/порта 25), `/apiws[/<secret>]`, `/vless` (TCP + UDP-53 через DoH), `/xhttp` (`stream-one` + DO `packet-up`), `/xdrive/{dir}/{sid}/{slot}` (`BXD1`), `/dns-query[/<secret>]`, `/diag/{meta,20kb,ws}`, `/updates/{latest,releases,asset/...}` (стриминг), `/turn/credentials`, `/sync/profile` (E2EE `<= 256 KiB`), `/bootstrap/latest`, `/proxy-pool`, `/v2/{telemetry,coverage,priors}` и `scheduled()` для обновления пула ProxyIP.
