@@ -2,6 +2,15 @@
 
 Все заметные изменения проекта **BootFI** фиксируются в этом файле. Формат основан на [Keep a Changelog](https://keepachangelog.com/ru/1.1.0/), нумерация версий следует [Semantic Versioning](https://semver.org/).
 
+## [1.7.3] - 2026-12-31
+
+### Добавлено
+- **Автодеплой универсального Cloudflare Worker через прямой Cloudflare API v4 (`CloudflareApiProvisioner.kt`, `CloudflareProvisioningModels.kt`, `CloudflareAutoDeploySheet.kt`):**
+  - Встроенный пакет всех 10 ES-модулей `workers/personal-gateway/src/*.js` в `android/app/src/main/assets/personal_gateway/` с автоматической проверкой байтового паритета в `scripts/tests/test_scripts.py` (`PersonalGatewayAssetSyncTests`).
+  - Предзаполненная ссылка создания минимального токена Cloudflare Dashboard (`account_settings:read`, `workers_scripts:edit`, `workers_kv_storage:edit`) с политикой **zero-retention** (API-токен существует только в памяти на время деплоя, очищается сразу при успехе/закрытии и не попадает в `ProfileStorage`, `SecretStore` или `UiState`).
+  - 7-стадийный визуальный stepper-таймлайн (`VERIFY_TOKEN` → `CHECK_SUBDOMAIN` → `ENSURE_KV` → `UPLOAD_WORKER` → `SET_SECRET` → `ENABLE_ROUTE` → `VERIFY_EDGE`): выбор аккаунта при нескольких аккаунтах (`NeedsAccountSelection`), создание `workers.dev`-поддомена при отсутствии (`NeedsSubdomain`), бесплатный KV `bootfi-personal-gateway-kv` по умолчанию для E2EE-синхронизации (graceful `SKIPPED` при `403`), multipart-загрузка ES-модулей с SQLite DO и умным повтором миграций (`10074`/`10063`/`412` и `10061`), установка `RELAY_TOKEN`, проверка `/capabilities` и маяка `20 КБ`.
+  - Точки входа в шагах 1–2 универсального мастера CF Worker, режим **1-click обновления кода воркера** из футера `PersonalWorkerSettingsSheet` (с сохранением существующего `RELAY_TOKEN` и ролей), резервная ссылка `Deploy to Cloudflare` (GitHub), категория `CLOUDFLARE_API_PROVISIONING` в `OutboundEndpointRegistry`/`PrivacyCenterScreen`, EN/RU локализация (62 ключа `cf_auto_*`) и набор тестов `CloudflareAutoDeployTests.kt` (логика API + 5 Robolectric Compose-сценариев).
+
 ## [1.7.2] - 2026-12-31
 
 ### Добавлено

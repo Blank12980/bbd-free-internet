@@ -26,11 +26,28 @@ data class ReleaseHistoryEntry(
 object BootfiReleaseHistory {
     val BUNDLED_RELEASES: List<ReleaseHistoryEntry> = listOf(
         ReleaseHistoryEntry(
-            tag = "v1.7.2",
+            tag = "v1.7.3",
             date = "2026-12-31",
             badgeRu = "Текущая",
             badgeEn = "Current",
             isCurrent = true,
+            notesRu = listOf(
+                "Автодеплой универсального Cloudflare Worker прямо из BootFI через Cloudflare API v4: предзаполненная ссылка минимального токена (`account_settings:read`, `workers_scripts:edit`, `workers_kv_storage:edit`) с политикой zero-retention (токен не сохраняется на диске и стирается из памяти сразу после деплоя).",
+                "7-стадийный визуальный stepper (`CloudflareAutoDeploySheet`): проверка токена и выбор аккаунта, проверка/регистрация `workers.dev`-поддомена, создание бесплатного KV для E2EE-синхронизации (graceful skip при 403), загрузка 10 встроенных ES-модулей `personal-gateway` и SQLite DO с умным повтором миграций, установка `RELAY_TOKEN`, включение маршрута и проверка `/capabilities` + маяка `20 КБ`.",
+                "Режим обновления кода воркера в один клик из футера `PersonalWorkerSettingsSheet` (сохраняет `RELAY_TOKEN` и роли), точки входа в мастере CF Worker, резервная кнопка `Deploy to Cloudflare` (GitHub), регистрация `CLOUDFLARE_API_PROVISIONING` в Центре приватности и тест паритета встроенных модулей.",
+            ),
+            notesEn = listOf(
+                "In-app 1-click auto-deploy for the universal Cloudflare Worker via direct Cloudflare API v4: prefilled minimal-scope token link (`account_settings:read`, `workers_scripts:edit`, `workers_kv_storage:edit`) with strict zero-retention (API token lives only in memory and is wiped on completion/dismiss).",
+                "7-stage visual stepper (`CloudflareAutoDeploySheet`): token check & multi-account picker, `workers.dev` subdomain lookup/registration, free KV creation for E2EE sync (graceful skip on 403), multipart upload of 10 bundled `personal-gateway` ES modules & SQLite DO with smart migration retries, `RELAY_TOKEN` secret upload, route activation, and `/capabilities` + `20 KB` beacon verification.",
+                "One-click worker code update mode from `PersonalWorkerSettingsSheet` footer (preserves `RELAY_TOKEN` and roles), entry points in the CF Worker wizard, `Deploy to Cloudflare` (GitHub) fallback, `CLOUDFLARE_API_PROVISIONING` privacy registry entry, and asset parity CI test.",
+            ),
+        ),
+        ReleaseHistoryEntry(
+            tag = "v1.7.2",
+            date = "2026-12-31",
+            badgeRu = "CF Worker / Приоры",
+            badgeEn = "CF Worker / Priors",
+            isCurrent = false,
             notesRu = listOf(
                 "Универсальный личный Cloudflare Worker (`workers/personal-gateway/`): деплой один раз с SQLite DO `GatewaySessionDO` и 8 ролями в одном воркере — релей трафика (`WSS`, `XHTTP` H2/`packet-up`, `XDRIVE` `BXD1`, `VLESS-WS`), Telegram WS (`/apiws/<secret>`), приватный DoH (`/dns-query/<secret>`), телеметрия v2 и ASN-приоры, зеркало обновлений APK, маяк 20 КБ, Cloudflare Realtime TURN и E2EE-синхронизация профиля.",
                 "Замкнутый цикл ASN-приоров в `workers/telemetry-ingest/`: таблица `asn_strategy_stats`, Laplace-ранжирование, сброс `meta/priors_v2.json` по `alarm()`, `GET /v2/priors` и `GET /v2/bootstrap`, обновление `compatibility_date = \"2026-12-31\"`.",
