@@ -86,9 +86,10 @@ class CloudflareApiProvisioner(
         if (isCancelled()) return CloudflareProvisionOutcome.Cancelled(CloudflareProvisionStage.VERIFY_TOKEN)
         val t1 = clockMs()
         onStageUpdate(ProvisionStageState(CloudflareProvisionStage.VERIFY_TOKEN, ProvisionStepStatus.RUNNING))
-        val verifyResp = safeCfRequest("GET", "$API_BASE/user/tokens/verify", token, null, null, 12_000)
+        val verifyRes = safeCfRequest("GET", "$API_BASE/user/tokens/verify", token, null, null, 12_000)
+        val verifyResp = verifyRes.response
         if (verifyResp == null) {
-            val err = translateCloudflareError(CloudflareProvisionStage.VERIFY_TOKEN, null, null, "network_error")
+            val err = translateCloudflareError(CloudflareProvisionStage.VERIFY_TOKEN, null, null, "network_error", verifyRes.networkError)
             onStageUpdate(ProvisionStageState(CloudflareProvisionStage.VERIFY_TOKEN, ProvisionStepStatus.FAILED, err.second, clockMs() - t1))
             return CloudflareProvisionOutcome.Failure(CloudflareProvisionStage.VERIFY_TOKEN, null, err.first, err.second)
         }
@@ -111,9 +112,10 @@ class CloudflareApiProvisioner(
             return CloudflareProvisionOutcome.Failure(CloudflareProvisionStage.VERIFY_TOKEN, null, ru, en)
         }
 
-        val accResp = safeCfRequest("GET", "$API_BASE/accounts?per_page=20", token, null, null, 12_000)
+        val accRes = safeCfRequest("GET", "$API_BASE/accounts?per_page=20", token, null, null, 12_000)
+        val accResp = accRes.response
         if (accResp == null) {
-            val err = translateCloudflareError(CloudflareProvisionStage.VERIFY_TOKEN, null, null, "network_error")
+            val err = translateCloudflareError(CloudflareProvisionStage.VERIFY_TOKEN, null, null, "network_error", accRes.networkError)
             onStageUpdate(ProvisionStageState(CloudflareProvisionStage.VERIFY_TOKEN, ProvisionStepStatus.FAILED, err.second, clockMs() - t1))
             return CloudflareProvisionOutcome.Failure(CloudflareProvisionStage.VERIFY_TOKEN, null, err.first, err.second)
         }
@@ -162,9 +164,10 @@ class CloudflareApiProvisioner(
         val t2 = clockMs()
         onStageUpdate(ProvisionStageState(CloudflareProvisionStage.CHECK_SUBDOMAIN, ProvisionStepStatus.RUNNING))
         val subUrl = "$API_BASE/accounts/$accountId/workers/subdomain"
-        val subResp = safeCfRequest("GET", subUrl, token, null, null, 12_000)
+        val subRes = safeCfRequest("GET", subUrl, token, null, null, 12_000)
+        val subResp = subRes.response
         if (subResp == null) {
-            val err = translateCloudflareError(CloudflareProvisionStage.CHECK_SUBDOMAIN, null, null, "network_error")
+            val err = translateCloudflareError(CloudflareProvisionStage.CHECK_SUBDOMAIN, null, null, "network_error", subRes.networkError)
             onStageUpdate(ProvisionStageState(CloudflareProvisionStage.CHECK_SUBDOMAIN, ProvisionStepStatus.FAILED, err.second, clockMs() - t2))
             return CloudflareProvisionOutcome.Failure(CloudflareProvisionStage.CHECK_SUBDOMAIN, null, err.first, err.second)
         }
@@ -186,9 +189,10 @@ class CloudflareApiProvisioner(
                 return CloudflareProvisionOutcome.Failure(CloudflareProvisionStage.CHECK_SUBDOMAIN, null, ru, en)
             }
             val putBody = """{"subdomain":"$desired"}""".toByteArray(Charsets.UTF_8)
-            val putResp = safeCfRequest("PUT", subUrl, token, "application/json", putBody, 12_000)
+            val putRes = safeCfRequest("PUT", subUrl, token, "application/json", putBody, 12_000)
+            val putResp = putRes.response
             if (putResp == null) {
-                val err = translateCloudflareError(CloudflareProvisionStage.CHECK_SUBDOMAIN, null, null, "network_error")
+                val err = translateCloudflareError(CloudflareProvisionStage.CHECK_SUBDOMAIN, null, null, "network_error", putRes.networkError)
                 onStageUpdate(ProvisionStageState(CloudflareProvisionStage.CHECK_SUBDOMAIN, ProvisionStepStatus.FAILED, err.second, clockMs() - t2))
                 return CloudflareProvisionOutcome.Failure(CloudflareProvisionStage.CHECK_SUBDOMAIN, null, err.first, err.second)
             }
@@ -216,7 +220,7 @@ class CloudflareApiProvisioner(
             onStageUpdate(ProvisionStageState(CloudflareProvisionStage.ENSURE_KV, ProvisionStepStatus.SKIPPED, "disabled", 0L))
         } else {
             onStageUpdate(ProvisionStageState(CloudflareProvisionStage.ENSURE_KV, ProvisionStepStatus.RUNNING))
-            val kvListResp = safeCfRequest("GET", "$API_BASE/accounts/$accountId/storage/kv/namespaces?per_page=100", token, null, null, 12_000)
+            val kvListResp = safeCfRequest("GET", "$API_BASE/accounts/$accountId/storage/kv/namespaces?per_page=100", token, null, null, 12_000).response
             if (kvListResp != null && kvListResp.statusCode in 200..299) {
                 val parsed = parseCfEnvelope(kvListResp)
                 if (parsed.success) {
@@ -237,7 +241,7 @@ class CloudflareApiProvisioner(
                     onStageUpdate(ProvisionStageState(CloudflareProvisionStage.ENSURE_KV, ProvisionStepStatus.SKIPPED, "no KV scope", clockMs() - t3))
                 } else {
                     val kvCreateBody = """{"title":"$DEFAULT_KV_TITLE"}""".toByteArray(Charsets.UTF_8)
-                    val kvCreateResp = safeCfRequest("POST", "$API_BASE/accounts/$accountId/storage/kv/namespaces", token, "application/json", kvCreateBody, 12_000)
+                    val kvCreateResp = safeCfRequest("POST", "$API_BASE/accounts/$accountId/storage/kv/namespaces", token, "application/json", kvCreateBody, 12_000).response
                     if (kvCreateResp != null) {
                         val createParsed = parseCfEnvelope(kvCreateResp)
                         val createdId = (createParsed.result as? JsonObject)?.get("id")?.jsonPrimitive?.contentOrNull
@@ -256,23 +260,45 @@ class CloudflareApiProvisioner(
             }
         }
 
-        // Stage 4: Upload ES module bundle + SQLite Durable Object
+        // Stage 4: Upload ES module bundle + SQLite Durable Object (with KV-staged 16 KB bypass fallback)
         if (isCancelled()) return CloudflareProvisionOutcome.Cancelled(CloudflareProvisionStage.UPLOAD_WORKER)
         val t4 = clockMs()
         onStageUpdate(ProvisionStageState(CloudflareProvisionStage.UPLOAD_WORKER, ProvisionStepStatus.RUNNING))
         val scriptUrl = "$API_BASE/accounts/$accountId/workers/scripts/$scriptName"
-        val settingsResp = safeCfRequest("GET", "$scriptUrl/settings", token, null, null, 10_000)
+        val settingsResp = safeCfRequest("GET", "$scriptUrl/settings", token, null, null, 10_000).response
         val scriptExists = settingsResp != null && settingsResp.statusCode in 200..299
         var tryWithMigration = !scriptExists
+        var usedKvStagedBypass = false
 
-        var uploadResp = uploadScriptMultipart(scriptUrl, token, req.modules, kvNamespaceId, validProxyIp, tryWithMigration)
+        var uploadRes = uploadScriptMultipart(scriptUrl, token, req.modules, kvNamespaceId, validProxyIp, tryWithMigration)
+        if (uploadRes.response == null && !kvNamespaceId.isNullOrBlank() && !subdomain.isNullOrBlank() && !isCancelled()) {
+            val staged = CloudflareKvStagedInstaller.uploadViaKvStagedInstaller(
+                accountId = accountId,
+                scriptName = scriptName,
+                subdomain = subdomain,
+                kvNamespaceId = kvNamespaceId,
+                apiToken = token,
+                modules = req.modules,
+                proxyIpFallback = validProxyIp,
+                tryWithMigration = tryWithMigration,
+                transport = transport,
+                delayMs = delayMs,
+                isCancelled = isCancelled,
+                onStageUpdate = onStageUpdate,
+                safeCfRequest = ::safeCfRequest,
+            )
+            if (staged.cancelled) return CloudflareProvisionOutcome.Cancelled(CloudflareProvisionStage.UPLOAD_WORKER)
+            uploadRes = CfRequestResult(staged.response, staged.networkError ?: uploadRes.networkError)
+            usedKvStagedBypass = staged.response != null
+        }
+        var uploadResp = uploadRes.response
         if (uploadResp == null) {
-            val err = translateCloudflareError(CloudflareProvisionStage.UPLOAD_WORKER, null, null, "network_error")
+            val err = translateCloudflareError(CloudflareProvisionStage.UPLOAD_WORKER, null, null, "network_error", uploadRes.networkError)
             onStageUpdate(ProvisionStageState(CloudflareProvisionStage.UPLOAD_WORKER, ProvisionStepStatus.FAILED, err.second, clockMs() - t4))
             return CloudflareProvisionOutcome.Failure(CloudflareProvisionStage.UPLOAD_WORKER, null, err.first, err.second)
         }
         var uploadParsed = parseCfEnvelope(uploadResp)
-        if (!uploadParsed.success) {
+        if (!uploadParsed.success && !usedKvStagedBypass) {
             val code = uploadParsed.errorCode
             val msgLow = uploadParsed.errorMessage.orEmpty().lowercase()
             val shouldRetryWithoutMig = tryWithMigration && (
@@ -287,9 +313,10 @@ class CloudflareApiProvisioner(
                 )
             if (shouldRetryWithoutMig || shouldRetryWithMig) {
                 tryWithMigration = shouldRetryWithMig
-                uploadResp = uploadScriptMultipart(scriptUrl, token, req.modules, kvNamespaceId, validProxyIp, tryWithMigration)
+                val retryRes = uploadScriptMultipart(scriptUrl, token, req.modules, kvNamespaceId, validProxyIp, tryWithMigration)
+                uploadResp = retryRes.response
                 if (uploadResp == null) {
-                    val err = translateCloudflareError(CloudflareProvisionStage.UPLOAD_WORKER, null, null, "network_error")
+                    val err = translateCloudflareError(CloudflareProvisionStage.UPLOAD_WORKER, null, null, "network_error", retryRes.networkError)
                     onStageUpdate(ProvisionStageState(CloudflareProvisionStage.UPLOAD_WORKER, ProvisionStepStatus.FAILED, err.second, clockMs() - t4))
                     return CloudflareProvisionOutcome.Failure(CloudflareProvisionStage.UPLOAD_WORKER, null, err.first, err.second)
                 }
@@ -306,7 +333,12 @@ class CloudflareApiProvisioner(
             onStageUpdate(ProvisionStageState(CloudflareProvisionStage.UPLOAD_WORKER, ProvisionStepStatus.FAILED, err.second, clockMs() - t4))
             return CloudflareProvisionOutcome.Failure(CloudflareProvisionStage.UPLOAD_WORKER, uploadParsed.errorCode, err.first, err.second)
         }
-        onStageUpdate(ProvisionStageState(CloudflareProvisionStage.UPLOAD_WORKER, ProvisionStepStatus.DONE, "${req.modules.size} modules · DO", clockMs() - t4))
+        val uploadDetail = if (usedKvStagedBypass) {
+            "${req.modules.size} modules · DO (KV 16 KB bypass)"
+        } else {
+            "${req.modules.size} modules · DO"
+        }
+        onStageUpdate(ProvisionStageState(CloudflareProvisionStage.UPLOAD_WORKER, ProvisionStepStatus.DONE, uploadDetail, clockMs() - t4))
 
         // Stage 5: Upload RELAY_TOKEN secret
         if (isCancelled()) return CloudflareProvisionOutcome.Cancelled(CloudflareProvisionStage.SET_SECRET)
@@ -317,9 +349,10 @@ class CloudflareApiProvisioner(
             put("text", cleanRelayToken)
             put("type", "secret_text")
         }.toString().toByteArray(Charsets.UTF_8)
-        val secretResp = safeCfRequest("PUT", "$scriptUrl/secrets", token, "application/json", secretJson, 12_000)
+        val secretRes = safeCfRequest("PUT", "$scriptUrl/secrets", token, "application/json", secretJson, 12_000)
+        val secretResp = secretRes.response
         if (secretResp == null) {
-            val err = translateCloudflareError(CloudflareProvisionStage.SET_SECRET, null, null, "network_error")
+            val err = translateCloudflareError(CloudflareProvisionStage.SET_SECRET, null, null, "network_error", secretRes.networkError)
             onStageUpdate(ProvisionStageState(CloudflareProvisionStage.SET_SECRET, ProvisionStepStatus.FAILED, err.second, clockMs() - t5))
             return CloudflareProvisionOutcome.Failure(CloudflareProvisionStage.SET_SECRET, null, err.first, err.second)
         }
@@ -341,9 +374,10 @@ class CloudflareApiProvisioner(
         val t6 = clockMs()
         onStageUpdate(ProvisionStageState(CloudflareProvisionStage.ENABLE_ROUTE, ProvisionStepStatus.RUNNING))
         val enableBody = """{"enabled":true}""".toByteArray(Charsets.UTF_8)
-        val routeResp = safeCfRequest("POST", "$scriptUrl/subdomain", token, "application/json", enableBody, 12_000)
+        val routeRes = safeCfRequest("POST", "$scriptUrl/subdomain", token, "application/json", enableBody, 12_000)
+        val routeResp = routeRes.response
         if (routeResp == null) {
-            val err = translateCloudflareError(CloudflareProvisionStage.ENABLE_ROUTE, null, null, "network_error")
+            val err = translateCloudflareError(CloudflareProvisionStage.ENABLE_ROUTE, null, null, "network_error", routeRes.networkError)
             onStageUpdate(ProvisionStageState(CloudflareProvisionStage.ENABLE_ROUTE, ProvisionStepStatus.FAILED, err.second, clockMs() - t6))
             return CloudflareProvisionOutcome.Failure(CloudflareProvisionStage.ENABLE_ROUTE, null, err.first, err.second)
         }
@@ -409,6 +443,11 @@ class CloudflareApiProvisioner(
         )
     }
 
+    internal data class CfRequestResult(
+        val response: PersonalWorkerHttpResponse?,
+        val networkError: String?,
+    )
+
     private fun uploadScriptMultipart(
         scriptUrl: String,
         apiToken: String,
@@ -416,14 +455,14 @@ class CloudflareApiProvisioner(
         kvNamespaceId: String?,
         proxyIp: String?,
         includeMigration: Boolean,
-    ): PersonalWorkerHttpResponse? {
+    ): CfRequestResult {
         val (contentType, body) = buildWorkerUploadMultipart(
             modules = modules,
             kvNamespaceId = kvNamespaceId,
             proxyIpFallback = proxyIp,
             includeInitialSqliteMigration = includeMigration,
         )
-        return safeCfRequest("PUT", scriptUrl, apiToken, contentType, body, 25_000)
+        return safeCfRequest("PUT", scriptUrl, apiToken, contentType, body, 30_000)
     }
 
     private fun safeCfRequest(
@@ -433,8 +472,10 @@ class CloudflareApiProvisioner(
         contentType: String?,
         body: ByteArray?,
         timeoutMs: Int,
-    ): PersonalWorkerHttpResponse? {
-        if (!validateCloudflareApiUrl(url)) return null
+    ): CfRequestResult {
+        if (!validateCloudflareApiUrl(url)) {
+            return CfRequestResult(null, "invalid_cloudflare_api_url")
+        }
         val headers = linkedMapOf(
             "Authorization" to "Bearer $apiToken",
             "Accept" to "application/json",
@@ -443,9 +484,11 @@ class CloudflareApiProvisioner(
         if (!contentType.isNullOrBlank()) {
             headers["Content-Type"] = contentType
         }
-        return runCatching {
-            transport.execute(method, url, headers, body, timeoutMs)
-        }.getOrNull()
+        return try {
+            CfRequestResult(transport.execute(method, url, headers, body, timeoutMs), null)
+        } catch (err: Exception) {
+            CfRequestResult(null, sanitizeNetworkError(err, apiToken))
+        }
     }
 
     private data class CfEnvelope(
@@ -479,6 +522,7 @@ class CloudflareApiProvisioner(
 
     companion object {
         const val API_BASE = "https://api.cloudflare.com/client/v4"
+        const val WORKER_COMPATIBILITY_DATE = "2026-12-01"
         const val DEFAULT_SCRIPT_NAME = "bootfi-personal-gateway"
         const val DEFAULT_KV_TITLE = "bootfi-personal-gateway-kv"
         const val DEPLOY_TO_CLOUDFLARE_URL =
@@ -534,6 +578,51 @@ class CloudflareApiProvisioner(
             return out
         }
 
+        internal fun buildWorkerMetadataJson(
+            kvNamespaceId: String? = null,
+            proxyIpFallback: String? = null,
+            includeInitialSqliteMigration: Boolean = true,
+        ): String = buildJsonObject {
+            put("main_module", "index.js")
+            put("compatibility_date", WORKER_COMPATIBILITY_DATE)
+            putJsonObject("observability") {
+                put("enabled", true)
+            }
+            put(
+                "bindings",
+                buildJsonArray {
+                    add(
+                        buildJsonObject {
+                            put("type", "durable_object_namespace")
+                            put("name", "SESSION_DO")
+                            put("class_name", "GatewaySessionDO")
+                        },
+                    )
+                    if (!kvNamespaceId.isNullOrBlank()) {
+                        add(
+                            buildJsonObject {
+                                put("type", "kv_namespace")
+                                put("name", "GATEWAY_KV")
+                                put("namespace_id", kvNamespaceId.trim())
+                            },
+                        )
+                    }
+                    add(plainTextBinding("ALLOWED_PORTS", "80,443,5222,8443"))
+                    add(plainTextBinding("GITHUB_REPO", "Blank12980/bbd-free-internet"))
+                    add(plainTextBinding("DOH_UPSTREAM", "https://1.1.1.1/dns-query"))
+                    add(plainTextBinding("DOH_FALLBACK", "https://dns.quad9.net/dns-query"))
+                    add(plainTextBinding("TG_REQUIRE_SECRET", "false"))
+                    add(plainTextBinding("DEFAULT_PROXYIP", proxyIpFallback?.trim().orEmpty()))
+                },
+            )
+            if (includeInitialSqliteMigration) {
+                putJsonObject("migrations") {
+                    put("new_tag", "v1")
+                    put("new_sqlite_classes", JsonArray(listOf(JsonPrimitive("GatewaySessionDO"))))
+                }
+            }
+        }.toString()
+
         fun buildWorkerUploadMultipart(
             modules: Map<String, ByteArray>,
             kvNamespaceId: String? = null,
@@ -541,46 +630,11 @@ class CloudflareApiProvisioner(
             includeInitialSqliteMigration: Boolean = true,
             boundary: String = "----BootfiCfBoundary${randomHex(8)}",
         ): Pair<String, ByteArray> {
-            val metadata = buildJsonObject {
-                put("main_module", "index.js")
-                put("compatibility_date", "2026-12-31")
-                putJsonObject("observability") {
-                    put("enabled", true)
-                }
-                put(
-                    "bindings",
-                    buildJsonArray {
-                        add(
-                            buildJsonObject {
-                                put("type", "durable_object_namespace")
-                                put("name", "SESSION_DO")
-                                put("class_name", "GatewaySessionDO")
-                            },
-                        )
-                        if (!kvNamespaceId.isNullOrBlank()) {
-                            add(
-                                buildJsonObject {
-                                    put("type", "kv_namespace")
-                                    put("name", "GATEWAY_KV")
-                                    put("namespace_id", kvNamespaceId.trim())
-                                },
-                            )
-                        }
-                        add(plainTextBinding("ALLOWED_PORTS", "80,443,5222,8443"))
-                        add(plainTextBinding("GITHUB_REPO", "Blank12980/bbd-free-internet"))
-                        add(plainTextBinding("DOH_UPSTREAM", "https://1.1.1.1/dns-query"))
-                        add(plainTextBinding("DOH_FALLBACK", "https://dns.quad9.net/dns-query"))
-                        add(plainTextBinding("TG_REQUIRE_SECRET", "false"))
-                        add(plainTextBinding("DEFAULT_PROXYIP", proxyIpFallback?.trim().orEmpty()))
-                    },
-                )
-                if (includeInitialSqliteMigration) {
-                    putJsonObject("migrations") {
-                        put("new_tag", "v1")
-                        put("new_sqlite_classes", JsonArray(listOf(JsonPrimitive("GatewaySessionDO"))))
-                    }
-                }
-            }.toString()
+            val metadata = buildWorkerMetadataJson(
+                kvNamespaceId = kvNamespaceId,
+                proxyIpFallback = proxyIpFallback,
+                includeInitialSqliteMigration = includeInitialSqliteMigration,
+            )
 
             val out = ByteArrayOutputStream()
             val crlf = "\r\n".toByteArray(Charsets.UTF_8)
@@ -615,18 +669,36 @@ class CloudflareApiProvisioner(
             return bytes.joinToString("") { "%02x".format(it.toInt() and 0xff) }
         }
 
+        internal fun sanitizeNetworkError(err: Throwable, secretToRedact: String = ""): String {
+            val cls = err.javaClass.simpleName.ifBlank { "IOException" }
+            val raw = err.message.orEmpty()
+                .replace('\r', ' ')
+                .replace('\n', ' ')
+                .trim()
+            val redacted = if (secretToRedact.length >= 6) {
+                raw.replace(secretToRedact, "[redacted]")
+            } else {
+                raw
+            }.replace(Regex("(?i)bearer\\s+\\S+"), "Bearer [redacted]")
+            val combined = if (redacted.isEmpty()) cls else "$cls: $redacted"
+            return combined.take(140)
+        }
+
         fun translateCloudflareError(
             stage: CloudflareProvisionStage,
             statusCode: Int?,
             cfErrorCode: Int?,
             rawMessage: String?,
+            networkError: String? = null,
         ): Pair<String, String> {
             val msg = rawMessage.orEmpty()
             val low = msg.lowercase()
             return when {
-                msg == "network_error" || statusCode == null ->
-                    "Не удалось связаться с api.cloudflare.com. Если сеть ограничивает Cloudflare, сначала включите BootFI в базовом режиме и повторите." to
-                        "Could not reach api.cloudflare.com. If your network restricts Cloudflare, enable BootFI in basic mode and retry."
+                msg == "network_error" || statusCode == null -> {
+                    val detailSuffix = networkError?.trim()?.takeIf { it.isNotEmpty() }?.let { " ($it)" }.orEmpty()
+                    "Не удалось связаться с api.cloudflare.com$detailSuffix. BootFI уже попробовал DPI-обход и активные узлы; если сеть режет Cloudflare, оставьте KV включённым (автообход 16 КБ), включите внешний узел или используйте «Deploy to Cloudflare (GitHub)»." to
+                        "Could not reach api.cloudflare.com$detailSuffix. BootFI already tried DPI desync and active nodes; if your ISP restricts Cloudflare, keep KV enabled (automatic 16 KB bypass), enable an external node, or use Deploy to Cloudflare (GitHub)."
+                }
                 cfErrorCode == 10034 || low.contains("verify your email") || low.contains("email address") ->
                     "Подтвердите email в вашем аккаунте Cloudflare и повторите автодеплой." to
                         "Verify your Cloudflare account email address and retry auto-deploy."

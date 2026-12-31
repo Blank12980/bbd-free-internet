@@ -5,9 +5,13 @@ import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.test.core.app.ApplicationProvider
 import org.bootfi.android.data.BootfiDefaultPresets
 import org.bootfi.android.data.CloudflareApiProvisioner
+import org.bootfi.android.data.CloudflareKvStagedInstaller
 import org.bootfi.android.data.CloudflareProvisionRequest
+import org.bootfi.android.data.NativeBootfiHttpTransport
 import org.bootfi.android.data.PersonalWorkerHttpResponse
 import org.bootfi.android.data.PersonalWorkerHttpTransport
+import java.io.IOException
+import java.net.SocketTimeoutException
 import org.bootfi.android.model.CloudflareAccountOption
 import org.bootfi.android.model.CloudflareAutoDeployUiState
 import org.bootfi.android.model.CloudflareProvisionOutcome
@@ -104,7 +108,7 @@ class CloudflareAutoDeployTests {
         val bodyWithMig = String(bytesWithMig, Charsets.UTF_8)
         assertTrue(bodyWithMig.contains("""name="metadata"; filename="metadata.json""""))
         assertTrue(bodyWithMig.contains(""""main_module":"index.js""""))
-        assertTrue(bodyWithMig.contains(""""compatibility_date":"2026-12-31""""))
+        assertTrue(bodyWithMig.contains(""""compatibility_date":"2026-12-01""""))
         assertTrue(bodyWithMig.contains(""""observability":{"enabled":true}"""))
         assertTrue(bodyWithMig.contains(""""name":"SESSION_DO","class_name":"GatewaySessionDO""""))
         assertTrue(bodyWithMig.contains(""""type":"kv_namespace","name":"GATEWAY_KV","namespace_id":"kv-12345""""))
@@ -450,6 +454,221 @@ class CloudflareAutoDeployTests {
         assertTrue(authEn.lowercase().contains("token"))
     }
 
+    @Test
+    fun stage4FallsBackToKvStagedInstallerWhenDirectUploadHits16KbThrottle() {
+        val largeModules = CloudflareApiProvisioner.BUNDLED_MODULE_FILES.associateWith { name ->
+            ("// $name\n" + "export const data = \"" + "x".repeat(8_400) + "\";\n").toByteArray(Charsets.UTF_8)
+        }
+        val calls = mutableListOf<String>()
+        val kvChunks = linkedMapOf<String, ByteArray>()
+        var installerNonceSeen = ""
+        var installerTokenSeen = ""
+        var installerInvokeBody = ""
+        var deleteCalled = false
+        val snapshots = mutableListOf<ProvisionStageState>()
+
+        val transport = PersonalWorkerHttpTransport { method, url, headers, body, _ ->
+            calls.add("$method $url")
+            if (body != null && body.size > 16_384) {
+                throw SocketTimeoutException("16KB TSPU stall")
+            }
+            val size = body?.size ?: 0
+            assertTrue("Expected <= 10000 B request for $method $url, got $size", size <= 10_000)
+
+            when {
+                url.endsWith("/user/tokens/verify") ->
+                    jsonResp(200, """{"success":true,"result":{"status":"active"}}""")
+                url.contains("/accounts?per_page=20") ->
+                    jsonResp(200, """{"success":true,"result":[{"id":"$testAccountId","name":"Main CF"}]}""")
+                method == "GET" && url.endsWith("/accounts/$testAccountId/workers/subdomain") ->
+                    jsonResp(200, """{"success":true,"result":{"subdomain":"myedge"}}""")
+                method == "GET" && url.contains("/storage/kv/namespaces?per_page=100") ->
+                    jsonResp(200, """{"success":true,"result":[{"id":"kv-reused","title":"bootfi-personal-gateway-kv"}]}""")
+                url.endsWith("/workers/scripts/bootfi-personal-gateway/settings") ->
+                    jsonResp(404, """{"success":false,"errors":[{"code":10007,"message":"not found"}]}""")
+                method == "PUT" && url.contains("/storage/kv/namespaces/kv-reused/values/__bootfi_stage_") -> {
+                    assertTrue(url.contains("expiration_ttl=600"))
+                    val key = url.substringAfter("/values/").substringBefore("?")
+                    kvChunks[key] = body ?: ByteArray(0)
+                    jsonResp(200, """{"success":true,"result":{}}""")
+                }
+                method == "PUT" && url.endsWith("/workers/scripts/bootfi-personal-gateway-inst") -> {
+                    val text = String(body ?: ByteArray(0), Charsets.UTF_8)
+                    val metaPart = text.substringBefore("name=\"installer.js\"")
+                    assertTrue(text.contains("installer.js"))
+                    assertTrue(metaPart.contains("STAGE_KV"))
+                    assertFalse(metaPart.contains("durable_object_namespace"))
+                    assertFalse(metaPart.contains("GatewaySessionDO"))
+                    jsonResp(200, """{"success":true,"result":{"id":"bootfi-personal-gateway-inst"}}""")
+                }
+                method == "POST" && url.endsWith("/workers/scripts/bootfi-personal-gateway-inst/subdomain") ->
+                    jsonResp(200, """{"success":true,"result":{"enabled":true}}""")
+                method == "POST" && url == "https://bootfi-personal-gateway-inst.myedge.workers.dev/__install" -> {
+                    installerNonceSeen = headers["X-Install-Nonce"].orEmpty()
+                    installerTokenSeen = headers["X-CF-Token"].orEmpty()
+                    installerInvokeBody = String(body ?: ByteArray(0), Charsets.UTF_8)
+                    jsonResp(200, """{"success":true,"result":{"id":"bootfi-personal-gateway"}}""")
+                }
+                method == "DELETE" && url.endsWith("/workers/scripts/bootfi-personal-gateway-inst") -> {
+                    deleteCalled = true
+                    jsonResp(200, """{"success":true,"result":{}}""")
+                }
+                method == "PUT" && url.endsWith("/workers/scripts/bootfi-personal-gateway/secrets") ->
+                    jsonResp(200, """{"success":true,"result":{"name":"RELAY_TOKEN"}}""")
+                method == "POST" && url.endsWith("/workers/scripts/bootfi-personal-gateway/subdomain") ->
+                    jsonResp(200, """{"success":true,"result":{"enabled":true}}""")
+                url == "https://bootfi-personal-gateway.myedge.workers.dev/capabilities" ->
+                    jsonResp(200, """{"ok":true,"bindings":{"session_do":true,"kv":true},"edge":{"colo":"DME"}}""")
+                url == "https://bootfi-personal-gateway.myedge.workers.dev/diag/meta" ->
+                    jsonResp(200, """{"ok":true,"cf":{"colo":"DME"}}""")
+                url == "https://bootfi-personal-gateway.myedge.workers.dev/diag/20kb" ->
+                    PersonalWorkerHttpResponse(200, ByteArray(20_480))
+                else -> error("Unexpected call: $method $url")
+            }
+        }
+
+        val outcome = CloudflareApiProvisioner(transport = transport, delayMs = {}).provision(
+            req = CloudflareProvisionRequest(
+                apiToken = testApiToken,
+                relayToken = testRelayToken,
+                createKvForSync = true,
+                modules = largeModules,
+            ),
+            onStageUpdate = { snapshots.add(it) },
+        )
+
+        assertTrue(outcome is CloudflareProvisionOutcome.Success)
+        assertTrue(kvChunks.size >= 14)
+        assertEquals(32, installerNonceSeen.length)
+        assertEquals(testApiToken, installerTokenSeen)
+        assertTrue(installerInvokeBody.contains(""""scriptName":"bootfi-personal-gateway""""))
+        assertTrue(installerInvokeBody.contains(""""chunkCount":${kvChunks.size}"""))
+        assertTrue(installerInvokeBody.contains("2026-12-01"))
+        assertTrue(deleteCalled)
+        val idxInstall = calls.indexOfFirst { it.contains("/__install") }
+        val idxDelete = calls.indexOfFirst { it.startsWith("DELETE ") && it.endsWith("-inst") }
+        assertTrue(idxInstall in 0 until idxDelete)
+
+        val finalStatuses = snapshots.associate { it.stage to it.status }
+        for (stage in CloudflareProvisionStage.entries) {
+            assertEquals("Stage $stage should be DONE", ProvisionStepStatus.DONE, finalStatuses[stage])
+        }
+        val uploadDone = snapshots.last { it.stage == CloudflareProvisionStage.UPLOAD_WORKER }
+        assertTrue(uploadDone.detail.orEmpty().contains("KV 16 KB bypass"))
+    }
+
+    @Test
+    fun kvStagedInstallerCleansUpTempScriptEvenOnFailure() {
+        var deleteCalled = false
+        val transport = PersonalWorkerHttpTransport { method, url, _, body, _ ->
+            when {
+                method == "PUT" && url.contains("/values/__bootfi_stage_") ->
+                    jsonResp(200, """{"success":true,"result":{}}""")
+                method == "PUT" && url.endsWith("/workers/scripts/bootfi-personal-gateway-inst") ->
+                    jsonResp(200, """{"success":true,"result":{}}""")
+                method == "POST" && url.endsWith("/workers/scripts/bootfi-personal-gateway-inst/subdomain") ->
+                    jsonResp(200, """{"success":true,"result":{"enabled":true}}""")
+                method == "POST" && url.endsWith("/__install") ->
+                    jsonResp(500, """{"success":false,"errors":[{"code":10000,"message":"boom"}]}""")
+                method == "DELETE" && url.endsWith("/workers/scripts/bootfi-personal-gateway-inst") -> {
+                    deleteCalled = true
+                    jsonResp(200, """{"success":true,"result":{}}""")
+                }
+                else -> error("Unexpected call: $method $url (size=${body?.size ?: 0})")
+            }
+        }
+        val res = CloudflareKvStagedInstaller.uploadViaKvStagedInstaller(
+            accountId = testAccountId,
+            scriptName = "bootfi-personal-gateway",
+            subdomain = "myedge",
+            kvNamespaceId = "kv-1",
+            apiToken = testApiToken,
+            modules = fakeModules(),
+            proxyIpFallback = null,
+            tryWithMigration = true,
+            transport = transport,
+            delayMs = {},
+            isCancelled = { false },
+            onStageUpdate = {},
+            safeCfRequest = { m, u, _, ct, b, t ->
+                val hdrs = linkedMapOf<String, String>()
+                if (ct != null) hdrs["Content-Type"] = ct
+                CloudflareApiProvisioner.CfRequestResult(transport.execute(m, u, hdrs, b, t), null)
+            },
+        )
+        assertEquals(500, res.response?.statusCode)
+        assertTrue(deleteCalled)
+    }
+
+    @Test
+    fun networkErrorPreservesRootCauseAndNeverLeaksToken() {
+        val transport = PersonalWorkerHttpTransport { _, _, _, _, _ ->
+            throw SocketTimeoutException("read timed out with Bearer $testApiToken")
+        }
+        val out = CloudflareApiProvisioner(transport = transport, delayMs = {}).provision(
+            CloudflareProvisionRequest(
+                apiToken = testApiToken,
+                relayToken = testRelayToken,
+                modules = fakeModules(),
+            ),
+        )
+        assertTrue(out is CloudflareProvisionOutcome.Failure)
+        val fail = out as CloudflareProvisionOutcome.Failure
+        assertTrue(fail.messageRu.contains("SocketTimeoutException"))
+        assertTrue(fail.messageEn.contains("SocketTimeoutException"))
+        assertFalse(fail.messageRu.contains(testApiToken))
+        assertFalse(fail.messageEn.contains(testApiToken))
+        assertTrue(fail.messageRu.contains("16 КБ"))
+        assertTrue(fail.messageEn.contains("16 KB"))
+    }
+
+    @Test
+    fun nativeBootfiHttpTransportFallsBackCleanlyWhenJniUnavailable() {
+        val fallback = NativeBootfiHttpTransport(
+            profileProvider = { BootfiDefaultPresets.defaultServicesProfile() },
+            secretsExporter = { null },
+            fallbackTransport = PersonalWorkerHttpTransport { method, url, _, _, _ ->
+                assertEquals("GET", method)
+                assertEquals("https://api.cloudflare.com/client/v4/user/tokens/verify", url)
+                jsonResp(200, """{"success":true}""")
+            },
+            nativeInvoker = { _, _, _, _ -> throw UnsatisfiedLinkError("no native lib in jvm") },
+        )
+        val resp = fallback.execute("GET", "https://api.cloudflare.com/client/v4/user/tokens/verify", emptyMap(), null, 5_000)
+        assertEquals(200, resp.statusCode)
+        assertEquals("jvm-fallback", fallback.lastVia)
+
+        val sticky = NativeBootfiHttpTransport(
+            profileProvider = { BootfiDefaultPresets.defaultServicesProfile() },
+            secretsExporter = { null },
+            nativeInvoker = { reqJson, _, _, _ ->
+                if (reqJson.contains(""""preferred_strategy":"stms_tiny_split"""")) {
+                    """{"ok":true,"status_code":200,"headers":{},"body_b64":"","via":"desync:stms_tiny_split"}"""
+                } else {
+                    """{"ok":true,"status_code":200,"headers":{},"body_b64":"b2s=","via":"desync:stms_tiny_split"}"""
+                }
+            },
+        )
+        val first = sticky.execute("GET", "https://api.cloudflare.com/client/v4/a", emptyMap(), null, 5_000)
+        assertEquals("ok", first.bodyUtf8())
+        assertEquals("stms_tiny_split", sticky.preferredStrategy)
+        val second = sticky.execute("GET", "https://api.cloudflare.com/client/v4/b", emptyMap(), null, 5_000)
+        assertEquals(200, second.statusCode)
+
+        val failing = NativeBootfiHttpTransport(
+            profileProvider = { null },
+            secretsExporter = { null },
+            nativeInvoker = { _, _, _, _ ->
+                """{"ok":false,"status_code":0,"headers":{},"body_b64":"","via":null,"error":"TLS reset"}"""
+            },
+        )
+        val thrown = runCatching {
+            failing.execute("GET", "https://api.cloudflare.com/client/v4/c", emptyMap(), null, 5_000)
+        }.exceptionOrNull()
+        assertTrue(thrown is IOException)
+        assertTrue(thrown?.message.orEmpty().contains("TLS reset"))
+    }
+
     private fun uiStateWithDeploy(deploy: CloudflareAutoDeployUiState): MainUiState = MainUiState(
         onboardingDone = true,
         profile = BootfiDefaultPresets.defaultServicesProfile(),
@@ -459,11 +678,9 @@ class CloudflareAutoDeployTests {
         ),
     )
 
-    @Test
-    fun autoDeploySheetRendersIdleLight() {
-        val state = uiStateWithDeploy(CloudflareAutoDeployUiState())
+    private fun renderAutoDeploy(state: MainUiState, themeMode: BootfiThemeMode) {
         composeRule.setContent {
-            BootfiTheme(themeMode = BootfiThemeMode.LIGHT) {
+            BootfiTheme(themeMode = themeMode) {
                 CloudflareAutoDeploySheet(
                     state = state,
                     onStartDeploy = { _, _, _, _, _, _, _, _ -> },
@@ -477,6 +694,9 @@ class CloudflareAutoDeployTests {
     }
 
     @Test
+    fun autoDeploySheetRendersIdleLight() = renderAutoDeploy(uiStateWithDeploy(CloudflareAutoDeployUiState()), BootfiThemeMode.LIGHT)
+
+    @Test
     fun autoDeploySheetRendersRunningDark() {
         val stages = CloudflareProvisionStage.entries.map { stage ->
             when {
@@ -485,19 +705,7 @@ class CloudflareAutoDeployTests {
                 else -> ProvisionStageState(stage, ProvisionStepStatus.PENDING)
             }
         }
-        val state = uiStateWithDeploy(CloudflareAutoDeployUiState(inProgress = true, stages = stages))
-        composeRule.setContent {
-            BootfiTheme(themeMode = BootfiThemeMode.DARK) {
-                CloudflareAutoDeploySheet(
-                    state = state,
-                    onStartDeploy = { _, _, _, _, _, _, _, _ -> },
-                    onCancelDeploy = {},
-                    onOpenWorkerSettings = {},
-                    onDismiss = {},
-                )
-            }
-        }
-        composeRule.waitForIdle()
+        renderAutoDeploy(uiStateWithDeploy(CloudflareAutoDeployUiState(inProgress = true, stages = stages)), BootfiThemeMode.DARK)
     }
 
     @Test
@@ -509,55 +717,35 @@ class CloudflareAutoDeployTests {
                 else -> ProvisionStageState(stage, ProvisionStepStatus.PENDING)
             }
         }
-        val state = uiStateWithDeploy(
-            CloudflareAutoDeployUiState(
-                stages = stages,
-                availableAccounts = listOf(CloudflareAccountOption(testAccountId, "Main CF")),
-                selectedAccountId = testAccountId,
-                needsSubdomain = true,
+        renderAutoDeploy(
+            uiStateWithDeploy(
+                CloudflareAutoDeployUiState(
+                    stages = stages,
+                    availableAccounts = listOf(CloudflareAccountOption(testAccountId, "Main CF")),
+                    selectedAccountId = testAccountId,
+                    needsSubdomain = true,
+                ),
             ),
+            BootfiThemeMode.DARK,
         )
-        composeRule.setContent {
-            BootfiTheme(themeMode = BootfiThemeMode.DARK) {
-                CloudflareAutoDeploySheet(
-                    state = state,
-                    onStartDeploy = { _, _, _, _, _, _, _, _ -> },
-                    onCancelDeploy = {},
-                    onOpenWorkerSettings = {},
-                    onDismiss = {},
-                )
-            }
-        }
-        composeRule.waitForIdle()
     }
 
     @Test
     fun autoDeploySheetRendersSuccessLight() {
-        val stages = CloudflareProvisionStage.entries.map { stage ->
-            ProvisionStageState(stage, ProvisionStepStatus.DONE, "ok", 310L)
-        }
-        val state = uiStateWithDeploy(
-            CloudflareAutoDeployUiState(
-                stages = stages,
-                deployedUrl = "https://bootfi-personal-gateway.myedge.workers.dev",
-                deployedEdgeSummary = "DME · AS12389 · 42 ms",
-                deployedDiagOk = true,
-                kvCreated = true,
-                tokenClearedFromMemory = true,
+        val stages = CloudflareProvisionStage.entries.map { ProvisionStageState(it, ProvisionStepStatus.DONE, "ok", 310L) }
+        renderAutoDeploy(
+            uiStateWithDeploy(
+                CloudflareAutoDeployUiState(
+                    stages = stages,
+                    deployedUrl = "https://bootfi-personal-gateway.myedge.workers.dev",
+                    deployedEdgeSummary = "DME · AS12389 · 42 ms",
+                    deployedDiagOk = true,
+                    kvCreated = true,
+                    tokenClearedFromMemory = true,
+                ),
             ),
+            BootfiThemeMode.LIGHT,
         )
-        composeRule.setContent {
-            BootfiTheme(themeMode = BootfiThemeMode.LIGHT) {
-                CloudflareAutoDeploySheet(
-                    state = state,
-                    onStartDeploy = { _, _, _, _, _, _, _, _ -> },
-                    onCancelDeploy = {},
-                    onOpenWorkerSettings = {},
-                    onDismiss = {},
-                )
-            }
-        }
-        composeRule.waitForIdle()
     }
 
     @Test
@@ -568,24 +756,15 @@ class CloudflareAutoDeployTests {
                 else -> ProvisionStageState(stage, ProvisionStepStatus.PENDING)
             }
         }
-        val state = uiStateWithDeploy(
-            CloudflareAutoDeployUiState(
-                stages = stages,
-                failedStage = CloudflareProvisionStage.VERIFY_TOKEN,
-                errorMessage = "Invalid API token or missing permissions.",
+        renderAutoDeploy(
+            uiStateWithDeploy(
+                CloudflareAutoDeployUiState(
+                    stages = stages,
+                    failedStage = CloudflareProvisionStage.VERIFY_TOKEN,
+                    errorMessage = "Invalid API token or missing permissions.",
+                ),
             ),
+            BootfiThemeMode.DARK,
         )
-        composeRule.setContent {
-            BootfiTheme(themeMode = BootfiThemeMode.DARK) {
-                CloudflareAutoDeploySheet(
-                    state = state,
-                    onStartDeploy = { _, _, _, _, _, _, _, _ -> },
-                    onCancelDeploy = {},
-                    onOpenWorkerSettings = {},
-                    onDismiss = {},
-                )
-            }
-        }
-        composeRule.waitForIdle()
     }
 }

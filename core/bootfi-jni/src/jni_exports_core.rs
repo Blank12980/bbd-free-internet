@@ -16,6 +16,7 @@ use std::time::Duration;
 
 use crate::callbacks::*;
 use crate::diagnostics_handler::*;
+use crate::http_handler::*;
 use crate::runtime::*;
 use crate::session_handlers::*;
 
@@ -393,4 +394,60 @@ pub extern "system" fn Java_org_bootfi_android_nativebridge_NativeEngine_nativeR
     callbacks: JObject<'local>,
 ) -> JString<'local> {
     execute_diagnostics_jni(env, request_json, None, callbacks)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_bootfi_android_nativebridge_NativeEngine_nativeHttpRequest<
+    'local,
+>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    request_json: JString<'local>,
+    profile_json: JString<'local>,
+    secrets_json: JString<'local>,
+    callbacks: JObject<'local>,
+) -> JString<'local> {
+    let json = zeroize::Zeroizing::new(
+        catch_unwind(AssertUnwindSafe(|| -> Result<String, String> {
+            let req_str = read_secret_jstring(&mut env, &request_json)?;
+            let prof_str = read_jstring(&mut env, &profile_json)?;
+            let sec_str = read_secret_jstring(&mut env, &secrets_json)?;
+            let jvm = env.get_java_vm().map_err(|e| {
+                clear_jni_exception(&mut env);
+                format!("failed to get JavaVM: {e}")
+            })?;
+            let callback_ref = env.new_global_ref(callbacks).map_err(|e| {
+                clear_jni_exception(&mut env);
+                format!("failed to pin callbacks: {e}")
+            })?;
+            let protector: Arc<dyn SocketProtector> =
+                Arc::new(JniCallbacksBridge { jvm, callback_ref });
+            Ok(handle_native_http_request(
+                &req_str, &prof_str, &sec_str, protector,
+            ))
+        }))
+        .unwrap_or_else(|_| {
+            Ok(serde_json::json!({
+                "ok": false,
+                "status_code": 0,
+                "headers": {},
+                "body_b64": "",
+                "via": null,
+                "error": "native panic prevented in nativeHttpRequest"
+            })
+            .to_string())
+        })
+        .unwrap_or_else(|e| {
+            serde_json::json!({
+                "ok": false,
+                "status_code": 0,
+                "headers": {},
+                "body_b64": "",
+                "via": null,
+                "error": e
+            })
+            .to_string()
+        }),
+    );
+    new_jstring(&mut env, &json)
 }

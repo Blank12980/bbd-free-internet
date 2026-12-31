@@ -10,10 +10,13 @@ import org.bootfi.android.R
 import org.bootfi.android.data.BootfiJson
 import org.bootfi.android.data.CloudflareApiProvisioner
 import org.bootfi.android.data.CloudflareProvisionRequest
+import org.bootfi.android.data.NativeBootfiHttpTransport
 import org.bootfi.android.data.PersonalWorkerClient
 import org.bootfi.android.data.PersonalWorkerReconciler
 import org.bootfi.android.data.PersonalWorkerSyncCrypto
 import org.bootfi.android.data.PersonalWorkerUrlValidator
+import org.bootfi.android.data.UrlConnectionPersonalWorkerTransport
+import org.bootfi.android.service.BootfiVpnService
 import org.bootfi.android.model.AsnStrategyPriorDto
 import org.bootfi.android.model.CloudflareAutoDeployUiState
 import org.bootfi.android.model.CloudflareProvisionOutcome
@@ -26,8 +29,18 @@ import org.bootfi.android.ui.components.ToastTone
 import org.bootfi.android.ui.components.generateRelayToken
 import java.net.URI
 
+internal fun MainViewModel.resilientHttpTransport(): NativeBootfiHttpTransport =
+    NativeBootfiHttpTransport(
+        profileProvider = { BootfiVpnService.currentAppliedProfile() ?: _profile.value },
+        secretsExporter = { refs -> secretStore.exportForNative(refs) },
+    )
+
 internal fun MainViewModel.personalWorkerClient(): PersonalWorkerClient =
-    PersonalWorkerClient(appVersion = BuildConfig.VERSION_NAME)
+    PersonalWorkerClient(
+        transport = resilientHttpTransport(),
+        appVersion = BuildConfig.VERSION_NAME,
+        diagTransport = UrlConnectionPersonalWorkerTransport,
+    )
 
 internal fun MainViewModel.currentPersonalWorkerToken(cfg: PersonalWorkerConfig = personalWorkerStore.load()): String? =
     secretStore.getSecret(cfg.tokenSecretRef)?.trim()?.takeIf { it.isNotEmpty() }
@@ -549,7 +562,15 @@ internal fun MainViewModel.startCloudflareAutoDeployImpl(
             return@launch
         }
 
-        val provisioner = CloudflareApiProvisioner()
+        val transport = resilientHttpTransport()
+        val provisioner = CloudflareApiProvisioner(
+            transport = transport,
+            workerClient = PersonalWorkerClient(
+                transport = transport,
+                appVersion = BuildConfig.VERSION_NAME,
+                diagTransport = UrlConnectionPersonalWorkerTransport,
+            ),
+        )
         val req = CloudflareProvisionRequest(
             apiToken = ephemeralToken,
             scriptName = cleanScriptName,

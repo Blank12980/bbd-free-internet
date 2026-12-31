@@ -98,6 +98,13 @@ object NativeEngine {
 
     external fun nativeRegisterWarpAccount(callbacks: NativeCallbacks): String
 
+    external fun nativeHttpRequest(
+        requestJson: String,
+        profileJson: String,
+        secretsJson: String,
+        callbacks: NativeCallbacks,
+    ): String
+
     external fun nativeVerifySignedBootstrap(
         payloadUtf8: String,
         signatureHex: String,

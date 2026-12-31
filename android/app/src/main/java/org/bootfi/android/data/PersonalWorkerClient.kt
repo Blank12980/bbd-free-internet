@@ -55,6 +55,9 @@ object UrlConnectionPersonalWorkerTransport : PersonalWorkerHttpTransport {
             conn.readTimeout = timeoutMs
             conn.instanceFollowRedirects = false
             headers.forEach { (k, v) -> conn.setRequestProperty(k, v) }
+            if (headers.keys.none { it.equals("connection", ignoreCase = true) }) {
+                conn.setRequestProperty("Connection", "close")
+            }
             if (body != null) {
                 conn.doOutput = true
                 conn.setFixedLengthStreamingMode(body.size)
@@ -93,6 +96,7 @@ class PersonalWorkerClient(
     private val transport: PersonalWorkerHttpTransport = UrlConnectionPersonalWorkerTransport,
     private val appVersion: String = "bootfi",
     private val clockMs: () -> Long = { System.currentTimeMillis() },
+    private val diagTransport: PersonalWorkerHttpTransport = transport,
 ) {
     private fun baseHeaders(token: String?): MutableMap<String, String> {
         val map = linkedMapOf(
@@ -140,7 +144,7 @@ class PersonalWorkerClient(
         val normalized = PersonalWorkerUrlValidator.normalizeBaseUrl(baseUrl)
             ?: return PersonalWorkerDiagResultDto(ok = false, error = "invalid_url")
         val metaRes = runCatching {
-            transport.execute("GET", "$normalized/diag/meta", baseHeaders(token), null, timeoutMs)
+            diagTransport.execute("GET", "$normalized/diag/meta", baseHeaders(token), null, timeoutMs)
         }.getOrElse {
             return PersonalWorkerDiagResultDto(ok = false, error = it.message ?: "diag_meta_failed")
         }
@@ -158,7 +162,7 @@ class PersonalWorkerClient(
         val started = clockMs()
         val bodyRes = runCatching {
             val hdrs = baseHeaders(token).apply { put("Accept", "application/octet-stream") }
-            transport.execute("GET", "$normalized/diag/20kb", hdrs, null, timeoutMs)
+            diagTransport.execute("GET", "$normalized/diag/20kb", hdrs, null, timeoutMs)
         }.getOrElse {
             return PersonalWorkerDiagResultDto(
                 ok = false,
