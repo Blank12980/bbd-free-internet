@@ -52,6 +52,8 @@ pub enum DesyncStrategy {
     StmsTinySplit,
     DisorderEarlyTwoOob,
     HttpHostMicroSplit,
+    /// Stage 4.1: Full cloned ClientHello carrying a whitelisted SNI sent with measured low TTL.
+    FakeTtlWhitelist,
 }
 
 /// High-level evasion mechanism family used for adaptive multi-armed-bandit exploration.
@@ -115,7 +117,8 @@ pub fn strategy_family(strategy: DesyncStrategy) -> StrategyFamily {
         | DesyncStrategy::HostFakeSplit
         | DesyncStrategy::FakeTtl3TlsRecOob
         | DesyncStrategy::FakeTtlEarlyName
-        | DesyncStrategy::FakeTtlMicroSni => StrategyFamily::FakeTtl,
+        | DesyncStrategy::FakeTtlMicroSni
+        | DesyncStrategy::FakeTtlWhitelist => StrategyFamily::FakeTtl,
     }
 }
 
@@ -136,7 +139,9 @@ pub const WAVE1_STRATEGIES: [DesyncStrategy; 12] = [
 ];
 
 /// Wave 2 custom, hybrid & non-root fake-TTL strategies (tested only when Wave 1 fails).
-pub const WAVE2_STRATEGIES: [DesyncStrategy; 31] = [
+/// Includes Stage 4.1 (`FakeTtlWhitelist`) and Stage 4.3 (the 5 previously uncatalogued strategies).
+pub const WAVE2_STRATEGIES: [DesyncStrategy; 37] = [
+    DesyncStrategy::FakeTtlWhitelist,
     DesyncStrategy::EarlyTwoPaced,
     DesyncStrategy::EarlyFourPaced,
     DesyncStrategy::EarlyNamePaced,
@@ -168,11 +173,17 @@ pub const WAVE2_STRATEGIES: [DesyncStrategy; 31] = [
     DesyncStrategy::SniMicroLadder,
     DesyncStrategy::TlsRecVerFuzzSni,
     DesyncStrategy::HybridWinClampOob,
+    // Stage 4.3: five ready strategies placed at the end of their families.
+    DesyncStrategy::DisorderTlsRec,
+    DesyncStrategy::DisOobTlsRec,
+    DesyncStrategy::OobTlsRec,
+    DesyncStrategy::HybridDisorderMultiTlsRec,
+    DesyncStrategy::Ttl3DisorderOob,
 ];
 
-/// Ordered failover strategy chain used when `TcpDesyncMode::Auto` is active,
-/// combining proven Wave 1 core methods with top Wave 2 hybrid & non-root fake strategies.
-pub const AUTO_CHAIN: [DesyncStrategy; 36] = [
+/// Full failover strategy catalogue used when `TcpDesyncMode::Auto` is active,
+/// covering all 49 Wave 1 + Wave 2 strategies (Stages 1.4, 4.1, and 4.3).
+pub const AUTO_CHAIN: [DesyncStrategy; 49] = [
     DesyncStrategy::RawSplitSni,
     DesyncStrategy::EarlyTwo,
     DesyncStrategy::MultiSplitSniTlsRec,
@@ -194,6 +205,7 @@ pub const AUTO_CHAIN: [DesyncStrategy; 36] = [
     DesyncStrategy::StmsTinySplit,
     DesyncStrategy::TlsRecMicroSniOob,
     DesyncStrategy::DisorderSniHold,
+    DesyncStrategy::FakeTtlWhitelist,
     DesyncStrategy::FakeTtlEarlyName,
     DesyncStrategy::FakeTtlMicroSni,
     DesyncStrategy::HttpHostMicroSplit,
@@ -209,6 +221,19 @@ pub const AUTO_CHAIN: [DesyncStrategy; 36] = [
     DesyncStrategy::MssSplitSni,
     DesyncStrategy::HybridMssOob,
     DesyncStrategy::SniMicroLadder,
+    DesyncStrategy::RawMultiSplitSni,
+    DesyncStrategy::RawDisorderSni,
+    DesyncStrategy::HybridTlsRecOob,
+    DesyncStrategy::Ttl2DisorderMss,
+    DesyncStrategy::OobMultiSplit,
+    DesyncStrategy::TlsRecVerFuzzSni,
+    DesyncStrategy::HybridWinClampOob,
+    // Stage 4.3: five previously uncatalogued strategies at the tail of their families.
+    DesyncStrategy::DisorderTlsRec,
+    DesyncStrategy::DisOobTlsRec,
+    DesyncStrategy::OobTlsRec,
+    DesyncStrategy::HybridDisorderMultiTlsRec,
+    DesyncStrategy::Ttl3DisorderOob,
 ];
 
 /// Stable lowercase identifier for a concrete `DesyncStrategy`.
@@ -262,6 +287,7 @@ pub fn strategy_name(strategy: DesyncStrategy) -> &'static str {
         DesyncStrategy::StmsTinySplit => "stms_tiny_split",
         DesyncStrategy::DisorderEarlyTwoOob => "disorder_early_two_oob",
         DesyncStrategy::HttpHostMicroSplit => "http_host_micro_split",
+        DesyncStrategy::FakeTtlWhitelist => "fake_ttl_whitelist",
     }
 }
 
@@ -272,8 +298,10 @@ pub fn strategy_to_desync_mode(strategy: DesyncStrategy) -> TcpDesyncMode {
         DesyncStrategy::RawMultiSplitSni => TcpDesyncMode::RawMultiSplit,
         DesyncStrategy::MssSplitSni => TcpDesyncMode::MssSplit,
         DesyncStrategy::MultiSplitSniTlsRec => TcpDesyncMode::Split,
-        DesyncStrategy::RawOobSni | DesyncStrategy::OobTlsRec => TcpDesyncMode::Oob,
-        DesyncStrategy::RawDisorderSni | DesyncStrategy::DisorderTlsRec => TcpDesyncMode::Disorder,
+        DesyncStrategy::RawOobSni => TcpDesyncMode::Oob,
+        DesyncStrategy::OobTlsRec => TcpDesyncMode::OobTlsRec,
+        DesyncStrategy::RawDisorderSni => TcpDesyncMode::Disorder,
+        DesyncStrategy::DisorderTlsRec => TcpDesyncMode::DisorderTlsRec,
         DesyncStrategy::DisOobTlsRec => TcpDesyncMode::DisOob,
         DesyncStrategy::HybridTlsRecOob => TcpDesyncMode::HybridTlsRecOob,
         DesyncStrategy::HybridMssOob => TcpDesyncMode::HybridMssOob,
@@ -314,6 +342,7 @@ pub fn strategy_to_desync_mode(strategy: DesyncStrategy) -> TcpDesyncMode {
         DesyncStrategy::StmsTinySplit => TcpDesyncMode::StmsTinySplit,
         DesyncStrategy::DisorderEarlyTwoOob => TcpDesyncMode::DisorderEarlyTwoOob,
         DesyncStrategy::HttpHostMicroSplit => TcpDesyncMode::HttpHostMicroSplit,
+        DesyncStrategy::FakeTtlWhitelist => TcpDesyncMode::FakeTtlWhitelist,
     }
 }
 
@@ -354,7 +383,9 @@ pub fn resolve_strategy(
         TcpDesyncMode::MssSplit => DesyncStrategy::MssSplitSni,
         TcpDesyncMode::Split => DesyncStrategy::MultiSplitSniTlsRec,
         TcpDesyncMode::Oob => DesyncStrategy::RawOobSni,
+        TcpDesyncMode::OobTlsRec => DesyncStrategy::OobTlsRec,
         TcpDesyncMode::Disorder => DesyncStrategy::RawDisorderSni,
+        TcpDesyncMode::DisorderTlsRec => DesyncStrategy::DisorderTlsRec,
         TcpDesyncMode::DisOob => DesyncStrategy::DisOobTlsRec,
         TcpDesyncMode::HybridTlsRecOob => DesyncStrategy::HybridTlsRecOob,
         TcpDesyncMode::HybridMssOob => DesyncStrategy::HybridMssOob,
@@ -395,6 +426,7 @@ pub fn resolve_strategy(
         TcpDesyncMode::StmsTinySplit => DesyncStrategy::StmsTinySplit,
         TcpDesyncMode::DisorderEarlyTwoOob => DesyncStrategy::DisorderEarlyTwoOob,
         TcpDesyncMode::HttpHostMicroSplit => DesyncStrategy::HttpHostMicroSplit,
+        TcpDesyncMode::FakeTtlWhitelist => DesyncStrategy::FakeTtlWhitelist,
     }
 }
 

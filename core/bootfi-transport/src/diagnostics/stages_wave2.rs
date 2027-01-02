@@ -17,6 +17,7 @@ use tokio::task::JoinSet;
 
 use super::direct_helpers::*;
 use super::stages_init::{DiagRunCtx, Stage1State};
+use super::stages_waves::classify_target_failure_kind;
 use super::strategy_select::*;
 use super::targets::*;
 use super::telegram_probe::*;
@@ -39,6 +40,7 @@ pub(super) async fn run_stage4_wave2(
     let working_doh = &s1.working_doh;
     let base_internet_ok = s1.base_internet_ok;
     let _total_targets = s1.total_targets;
+    let flags = req.compat_profile.effective_search_flags();
     let tls_timeout = Duration::from_millis(if req.mode == AvailabilityDiagMode::Quick {
         1800
     } else {
@@ -53,15 +55,53 @@ pub(super) async fn run_stage4_wave2(
         emit_stage_progress(progress, "wave2", 64, started, None, None);
 
         let wave2_budget = wave2_rem.min(Duration::from_millis(7500));
+        let scores_snapshot = ctx.score_table.lock().clone();
+        let mut full_cat: Vec<DesyncStrategy> =
+            Vec::with_capacity(WAVE1_STRATEGIES.len() + WAVE2_STRATEGIES.len());
+        full_cat.extend_from_slice(&WAVE1_STRATEGIES);
+        for &s in &WAVE2_STRATEGIES {
+            if !full_cat.contains(&s) {
+                full_cat.push(s);
+            }
+        }
         let mut wave2_set = JoinSet::new();
         for &idx in pending_dpi_indices.iter() {
             if let Some((spec, out)) = outcomes[idx].as_ref() {
-                let wave2_list = order_wave2_by_family_health(
-                    &WAVE2_STRATEGIES,
-                    &out.report.strategies,
-                    &req.penalized_strategies,
-                    penalty_scope(spec),
-                );
+                let failure_kind = classify_target_failure_kind(out);
+                let already_tried: std::collections::HashSet<&str> = out
+                    .report
+                    .strategies
+                    .iter()
+                    .map(|r| r.strategy.as_str())
+                    .collect();
+                let wave2_list: Vec<DesyncStrategy> = if flags.bayesian_scoring {
+                    diverse_catalogue_ordered(
+                        &full_cat,
+                        &scores_snapshot,
+                        flags.failure_action_routing.then_some(failure_kind),
+                        req.compat_profile.tls_record_split,
+                    )
+                    .into_iter()
+                    .filter(|s| {
+                        !already_tried.contains(strategy_name(*s))
+                            && !is_strategy_penalized(
+                                &req.penalized_strategies,
+                                penalty_scope(spec),
+                                strategy_name(*s),
+                            )
+                    })
+                    .collect()
+                } else {
+                    order_wave2_by_family_health(
+                        &WAVE2_STRATEGIES,
+                        &out.report.strategies,
+                        &req.penalized_strategies,
+                        penalty_scope(spec),
+                    )
+                };
+                if wave2_list.is_empty() {
+                    continue;
+                }
                 let spec_c = spec.clone();
                 let primary_ip = out.resolved_ip;
                 let ws_eps = out.ws_endpoints.clone();
@@ -69,11 +109,19 @@ pub(super) async fn run_stage4_wave2(
                 let ws_path_c = out.ws_request_path.clone();
                 let ws_hdr_c = out.ws_target_hdr.clone();
                 let compat_c = req.compat_profile.clone();
+                let tcp_rtt_ms = out.report.tcp_rtt_ms;
                 let sem_c = Arc::clone(sem);
                 let prot_c = Arc::clone(protector);
                 let cancel_c = Arc::clone(cancel);
+                let opts = WaveRunOptions {
+                    tcp_rtt_ms,
+                    use_rtt_timeout: flags.rtt_adaptive_timeout,
+                    two_stage: flags.two_stage_verify,
+                    check_pq_hello: flags.pq_client_hello_probe,
+                    confirm_winner_twice: flags.two_stage_verify,
+                };
                 wave2_set.spawn(async move {
-                    let wres = run_target_strategy_wave(
+                    let wres = run_target_strategy_wave_ex(
                         super::wave::StrategyWaveReq {
                             spec: spec_c,
                             primary_ip,
@@ -89,10 +137,11 @@ pub(super) async fn run_stage4_wave2(
                             sem: sem_c,
                             cancel: cancel_c,
                         },
+                        opts,
                         prot_c,
                     )
                     .await;
-                    (idx, wres)
+                    (idx, failure_kind, wres)
                 });
             }
         }
@@ -100,8 +149,9 @@ pub(super) async fn run_stage4_wave2(
         let w2_total = pending_dpi_indices.len().max(1);
         let mut w2_done = 0usize;
         while let Some(res) = wave2_set.join_next().await {
-            if let Ok((idx, wres)) = res {
+            if let Ok((idx, failure_kind, wres)) = res {
                 w2_done += 1;
+                ctx.record_probe_outcomes(failure_kind, &wres.results);
                 if let Some((spec, out)) = outcomes[idx].as_mut() {
                     out.report.strategies.extend(wres.results);
                     out.report
@@ -184,6 +234,85 @@ pub(super) async fn run_stage4_wave2(
                         );
                     }
                 }
+            }
+        }
+    }
+
+    // Stage 3.5: Bounded numeric parameter exploration around a winner (AutoTune + research only).
+    if (req.research_exploration || flags.param_exploration)
+        && base_internet_ok
+        && !cancel.load(Ordering::Relaxed)
+    {
+        let exp_rem = hard_deadline.saturating_duration_since(tokio::time::Instant::now());
+        if exp_rem >= Duration::from_millis(1200) {
+            let mutator = crate::local_compat::LocalDesyncMutator::default();
+            let pacer = crate::local_compat::HandshakePacer::default();
+            let seed = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(1);
+            for slot in outcomes.iter_mut() {
+                if cancel.load(Ordering::Relaxed) {
+                    break;
+                }
+                let rem = hard_deadline.saturating_duration_since(tokio::time::Instant::now());
+                if rem < Duration::from_millis(900) {
+                    break;
+                }
+                let Some((spec, out)) = slot.as_mut() else {
+                    continue;
+                };
+                if out.report.status != ServiceCheckStatus::OkWithDesync || !spec.is_tls {
+                    continue;
+                }
+                let Some(ip) = out.resolved_ip else {
+                    continue;
+                };
+                let Some(best_name) = out.report.best_desync.as_deref() else {
+                    continue;
+                };
+                let Some(best_strat) = crate::diag_l7::parse_desync_strategy_name(best_name) else {
+                    continue;
+                };
+                // Generate an exploration Strategy IR candidate + bounded numeric parameter mutation.
+                let _ir_cand = super::telemetry::select_exploration_ir_candidate(
+                    Some(best_name),
+                    bootfi_model::IrProtocolContext::Tls,
+                    seed,
+                    100, // always evaluate one bounded mutation per winning target in research mode
+                );
+                let (mutated, wait) = mutator.next_mutation(&spec.host, &pacer, Instant::now());
+                if !wait.is_zero() {
+                    tokio::time::sleep(wait.min(Duration::from_millis(250))).await;
+                }
+                let mut mutated_compat = req.compat_profile.clone();
+                mutated_compat.tcp_split_pos = Some(mutated.split_offset);
+                mutated_compat.split_delay_ms = mutated.split_delay_ms as u16;
+                let probe_out = probe_single_strategy(
+                    StrategyProbeReq {
+                        ip,
+                        port: out.port_override.unwrap_or(spec.port),
+                        host: spec.host.clone(),
+                        compat: mutated_compat,
+                        strategy: best_strat,
+                        do_body_probe: spec.check_body_probe,
+                        do_ws_upgrade: spec.check_ws_upgrade,
+                        l7_spec: spec.l7_spec.clone(),
+                        ws_request_path: out.ws_request_path.clone(),
+                        ws_target_hdr: out.ws_target_hdr.clone(),
+                        timeout: tls_timeout.min(rem),
+                        sem: Arc::clone(sem),
+                    },
+                    Arc::clone(protector),
+                )
+                .await;
+                if probe_out.probe.ok
+                    && probe_out.probe.tls_rtt_ms.unwrap_or(u32::MAX)
+                        < out.report.tls_rtt_ms.unwrap_or(u32::MAX)
+                {
+                    out.report.tls_rtt_ms = probe_out.probe.tls_rtt_ms;
+                }
+                break; // Bound exploration to at most 1 extra probe per AutoTune run.
             }
         }
     }

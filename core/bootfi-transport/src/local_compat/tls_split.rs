@@ -280,15 +280,36 @@ pub(super) fn split_http_host_chunks(data: &[u8], mix_case: bool) -> Option<Vec<
 
 /// Builds a randomized TLS 1.3 decoy ClientHello (`ya.ru` SNI) padded or trimmed to `exact_len`.
 pub fn build_fake_tls_client_hello(exact_len: usize) -> Vec<u8> {
+    build_fake_tls_client_hello_for_host(exact_len, "ya.ru")
+}
+
+/// Builds a randomized TLS 1.3 decoy ClientHello carrying `host_str` SNI, padded or trimmed to `exact_len`.
+pub fn build_fake_tls_client_hello_for_host(exact_len: usize, host_str: &str) -> Vec<u8> {
     if exact_len == 0 {
         return Vec::new();
     }
-    let host = b"ya.ru";
-    let sni_list_len = 3 + host.len(); // 8
-    let sni_ext_payload = 2 + sni_list_len; // 10 (total SNI ext = 14)
+    let clean = host_str.trim().trim_end_matches('.');
+    let host_bytes = if clean.is_empty() || clean.len() > 200 {
+        b"ya.ru".as_slice()
+    } else {
+        clean.as_bytes()
+    };
+    let sni_list_len = 3 + host_bytes.len();
+    let sni_ext_payload = 2 + sni_list_len;
     let sv_ext_total = 9usize; // supported_versions 0x002b: 4 + 5 bytes
-    let base_body = 43usize + 4 + sni_ext_payload + sv_ext_total; // 66
-    let min_full_len = 9 + base_body; // 75 bytes
+    let base_body = 43usize + 4 + sni_ext_payload + sv_ext_total;
+    let min_full_len = 9 + base_body;
+    // If the requested host does not fit in exact_len, fall back to shortest whitelisted host "ya.ru".
+    let (host, sni_list_len, sni_ext_payload, min_full_len) =
+        if exact_len < min_full_len && host_bytes.len() > 5 {
+            let h = b"ya.ru".as_slice();
+            let l = 3 + h.len();
+            let p = 2 + l;
+            let b = 43 + 4 + p + sv_ext_total;
+            (h, l, p, 9 + b)
+        } else {
+            (host_bytes, sni_list_len, sni_ext_payload, min_full_len)
+        };
 
     let mut random_bytes = [0u8; 32];
     rand::thread_rng().fill_bytes(&mut random_bytes);

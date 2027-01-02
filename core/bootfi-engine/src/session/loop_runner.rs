@@ -390,6 +390,34 @@ pub(super) async fn run_session_loop(
                             }
                         }
                     }
+                    TelemetryMsg::ServiceBoundaryStallSuspected {
+                        epoch,
+                        service_category,
+                        strategy_name,
+                    } => {
+                        if epoch != (state.network.generation, state.policy_version) {
+                            continue;
+                        }
+                        let entry = state
+                            .service_health
+                            .entry(service_category.to_string())
+                            .or_default();
+                        entry.suspected_boundary_stall_count =
+                            entry.suspected_boundary_stall_count.saturating_add(1);
+                        if let Some(sn) = strategy_name {
+                            entry.last_failed_strategy = Some(sn);
+                        }
+                        let now = state.clock.now_ms();
+                        let last_emit = state.last_health_event_ms.get(service_category).copied();
+                        let throttle_ok =
+                            last_emit.is_none_or(|prev| now.saturating_sub(prev) >= 5_000);
+                        if throttle_ok && !service_category.ends_with(".voice") {
+                            state
+                                .last_health_event_ms
+                                .insert(service_category.to_string(), now);
+                            state.emit_event(EngineEventKind::ServiceHealthChanged);
+                        }
+                    }
                     TelemetryMsg::ServiceHealthUpdate {
                         epoch,
                         service_category,

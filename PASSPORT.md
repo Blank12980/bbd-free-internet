@@ -21,6 +21,7 @@
 ├── .cargo/config.toml          # Линкер-флаги 16 KB ELF для 64-битных Android-целей
 ├── .github/workflows/
 │   ├── ci.yml                  # Непрерывная интеграция (гигиена, Rust, NDK, Debug/Release R8, аудит)
+│   ├── nightly-search.yml      # Ночной прогон 49 стратегий, dpi_lab_suite, Linux netns DPI и holdout Nano vs Bayesian
 │   └── release.yml             # Сборка подписанного APK и публикация GitHub Release по тегу v*
 ├── core/
 │   ├── bootfi-plugin-api/      # Контракт плагинов ABI v1 (`bootfi.plugin/v1`), манифест, 19 capabilities, 11 хуков, `BootfiPlugin`

@@ -6,3 +6,4 @@ mod health_network;
 mod power_sleep;
 mod routing_cache;
 mod session_e2e;
+mod strategy_search;

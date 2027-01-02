@@ -25,7 +25,7 @@
 
 * Бюджеты: `op_count <= 8`, суммарный `DELAY_MS <= 250` мс, суммарные повторы `FAKE_DECOY <= 4`, `MSS_CLAMP >= 88` Б, `WINDOW_CLAMP >= 64` Б.
 * Контекст `BinaryNoise` (WhatsApp Noise `WA\x06\x03`, порт 5222, MTProto Raw): запрещены `OOB`, `TLSREC_*`, `SNI_*`, `HTTP_MANGLE`, `FAKE_DECOY` и `MSS_CLAMP < 536` Б.
-* Совместимость: `TLSREC_SPLIT` обязан стоять строго до L4 TCP-сегментации; `OOB` несовместим с `MULTI_SPLIT > 4`; pre-connect опции не дублируются; при неизвестном `estimated_hops` эвристика `auto_ttl_delta` безопасно деградирует до `abs_ttl = 3` (исключается утечка decoy-пакетов с системным `TTL=64`).
+* Совместимость: `TLSREC_SPLIT` обязан стоять строго до L4 TCP-сегментации; `OOB` несовместим с `MULTI_SPLIT > 4`; pre-connect опции не дублируются; при известной оценке хопов из `DesyncStrategyCache` (`ttl_probe`) в `IrExecutionContext.estimated_hops` передаётся измеренное число хопов, а при неизвестном — `auto_ttl_delta` безопасно деградирует до `abs_ttl = 3` (при `< 4` хопах `FakeTtlWhitelist` отключается, чтобы decoy не дошёл до сервера).
 
 ## 2. Telemetry v2
 
@@ -36,3 +36,6 @@
 ## 3. Sim-to-Real и модели BootFI-Base / BootFI-Nano
 
 Пайплайн `scripts/ai/sim2real_pipeline.py` генерирует многопровайдерные (multi-ASN) синтетические эпизоды барьеров ТСПУ, обучает 3-головую модель **BootFI-Base** (`root_cause`, `next_probe`, `strategy_ir`), дистиллирует легковесную **BootFI-Nano**, квантирует её в `int8` (~4–300 КиБ) и экспортирует чистый Rust-модуль `core/bootfi-model/src/nano_model.rs` с нулевыми внешними ML-зависимостями.
+
+* **Состояние в живом трафике:** в `InBandOrchestrator` подключены реальные признаки `ch_bytes` и `has_pq_or_ech` (вместо заглушек `517`/`false`) и точная атрибуция `record_failure_of`/`record_success_of`, однако влияние Nano на выбор стратегии в живом трафике (`AUTO` и явный режим) по умолчанию отключено (`LocalCompatProfile.search_flags.nano_live_enabled = false`) в пользу байесовского ранжирования с 24-часовым затуханием.
+* **Критерий включения:** скрипт `scripts/ai/compare_nano_vs_bayesian.py` сравнивает BootFI-Nano с байесовской формулой на отложенной (holdout) выборке; повторное включение Nano в продакшене допускается только при подтверждённом преимуществе на реальных данных.

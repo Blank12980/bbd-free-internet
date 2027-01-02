@@ -123,6 +123,8 @@ data class AutoTuneRuntimeOverlay(
     @SerialName("network_key") val networkKey: String? = null,
     @SerialName("resolved_service_strategies") val resolvedServiceStrategies: Map<String, ResolvedDomainStrategy> = emptyMap(),
     @SerialName("working_smart_dns") val workingSmartDns: List<String> = emptyList(),
+    @SerialName("verified_quic_services") val verifiedQuicServices: List<String> = emptyList(),
+    @SerialName("recommended_fake_sni") val recommendedFakeSni: String? = null,
     @kotlinx.serialization.Transient val preferredAddresses: Map<String, List<String>> = emptyMap(),
 )
 
@@ -163,6 +165,9 @@ data class NetworkKnowledgeEntryV2(
     @SerialName("working_smart_dns") val workingSmartDns: List<String> = emptyList(),
     val confidence: NetworkConfidence = NetworkConfidence.SIMILAR_HYPOTHESIS,
     @SerialName("tuning_context") val tuningContext: String? = null,
+    @SerialName("strategy_stats") val strategyStats: Map<String, List<Int>> = emptyMap(),
+    @SerialName("verified_quic_services") val verifiedQuicServices: List<String> = emptyList(),
+    @SerialName("recommended_fake_sni") val recommendedFakeSni: String? = null,
 )
 
 @Serializable

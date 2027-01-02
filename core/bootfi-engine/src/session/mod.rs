@@ -14,6 +14,7 @@ mod state;
 mod tcp_compat_auto;
 mod tcp_compat_explicit;
 mod tcp_compat_flow;
+mod tcp_compat_race;
 mod tcp_compat_tg_wa;
 mod tcp_domain;
 mod tcp_domain_exec;

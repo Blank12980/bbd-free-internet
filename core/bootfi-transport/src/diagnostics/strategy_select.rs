@@ -17,6 +17,10 @@ use std::time::{Duration, Instant};
 use tokio::sync::Semaphore;
 
 use super::http_probe::*;
+use super::pq_hello::{
+    build_browser_pq_client_hello, build_short_client_hello, probe_server_hello_only,
+    ServerHelloProbeOutcome,
+};
 
 pub(super) struct StrategyAttemptOutcome {
     pub(super) probe: StrategyProbeResult,
@@ -24,6 +28,8 @@ pub(super) struct StrategyAttemptOutcome {
     pub(super) http_status: Option<u16>,
     pub(super) retry_after: Option<String>,
     pub(super) strategy: DesyncStrategy,
+    pub(super) timed_out_silently: bool,
+    pub(super) server_tls_alert: bool,
 }
 
 pub(super) struct StrategyProbeReq {
@@ -39,6 +45,81 @@ pub(super) struct StrategyProbeReq {
     pub(super) ws_target_hdr: Option<String>,
     pub(super) timeout: Duration,
     pub(super) sem: Arc<Semaphore>,
+}
+
+pub(super) struct StageAProbeReq<'a> {
+    pub(super) ip: IpAddr,
+    pub(super) port: u16,
+    pub(super) host: &'a str,
+    pub(super) compat: &'a LocalCompatProfile,
+    pub(super) strategy: DesyncStrategy,
+    pub(super) timeout: Duration,
+    pub(super) check_pq: bool,
+    pub(super) sem: &'a Arc<Semaphore>,
+}
+
+/// Stage 2.3 + 2.5 fast Stage A probe: tests whether `strategy` elicits a valid TLS ServerHello
+/// for a short ClientHello and (optionally) a ~1940-byte browser-like PQ ML-KEM-768 ClientHello.
+pub(super) async fn probe_stage_a_server_hello(
+    req: StageAProbeReq<'_>,
+    protector: &SharedProtector,
+) -> (bool, Option<u32>, Option<bool>, bool, bool) {
+    let StageAProbeReq {
+        ip,
+        port,
+        host,
+        compat,
+        strategy,
+        timeout,
+        check_pq,
+        sem,
+    } = req;
+    let _permit = sem.acquire().await.ok();
+    let mss = strategy_tcp_mss(strategy, compat);
+    let win_clamp = strategy_tcp_window_clamp(strategy);
+    let Ok(mut tcp) = connect_tcp_protected_with_opts(
+        SocketAddr::new(ip, port),
+        timeout,
+        protector.as_ref(),
+        true,
+        mss,
+        win_clamp,
+    )
+    .await
+    else {
+        return (false, None, None, true, false);
+    };
+    let short_ch = build_short_client_hello(host);
+    match probe_server_hello_only(&mut tcp, &short_ch, compat, strategy, timeout).await {
+        ServerHelloProbeOutcome::ServerHello { rtt_ms } => {
+            if !check_pq {
+                return (true, Some(rtt_ms), None, false, false);
+            }
+            // Test browser-like ~1940-byte PQ ClientHello on a second socket so SNI-in-packet-2
+            // incompatibilities are caught before Stage B.
+            let Ok(mut tcp_pq) = connect_tcp_protected_with_opts(
+                SocketAddr::new(ip, port),
+                timeout,
+                protector.as_ref(),
+                true,
+                mss,
+                win_clamp,
+            )
+            .await
+            else {
+                return (true, Some(rtt_ms), Some(false), false, false);
+            };
+            let pq_ch = build_browser_pq_client_hello(host);
+            let pq_ok = matches!(
+                probe_server_hello_only(&mut tcp_pq, &pq_ch, compat, strategy, timeout).await,
+                ServerHelloProbeOutcome::ServerHello { .. }
+            );
+            (true, Some(rtt_ms), Some(pq_ok), false, false)
+        }
+        ServerHelloProbeOutcome::ServerTlsAlert => (false, None, None, false, true),
+        ServerHelloProbeOutcome::Timeout => (false, None, None, true, false),
+        ServerHelloProbeOutcome::ResetOrEof(_) => (false, None, None, false, false),
+    }
 }
 
 pub(super) async fn probe_single_strategy(
@@ -76,6 +157,8 @@ pub(super) async fn probe_single_strategy(
     {
         Ok(s) => s,
         Err(e) => {
+            let err_str = e.to_string();
+            let timed_out = err_str.to_ascii_lowercase().contains("timed out");
             return StrategyAttemptOutcome {
                 probe: StrategyProbeResult {
                     strategy: sname,
@@ -84,12 +167,16 @@ pub(super) async fn probe_single_strategy(
                     ttfb_ms: None,
                     throughput_kbps: None,
                     body_ok: None,
-                    error: Some(e.to_string()),
+                    body_verified_64kb: None,
+                    pq_hello_ok: None,
+                    error: Some(err_str),
                 },
                 l7_root_cause: None,
                 http_status: None,
                 retry_after: None,
                 strategy,
+                timed_out_silently: timed_out,
+                server_tls_alert: false,
             };
         }
     };
@@ -97,11 +184,13 @@ pub(super) async fn probe_single_strategy(
         alpn_http11: do_ws_upgrade || host.eq_ignore_ascii_case(crate::gateway::HOST),
         ..TlsClientProfile::default()
     };
+    let verify_64kb = compat.effective_search_flags().verify_body_64kb;
     let wrapped = DesyncFirstWriteStream::with_strategy(tcp, compat, strategy);
     match connect_tls_stream(wrapped, &host, &tls_profile, timeout).await {
         Ok(mut tls) => {
             let tls_ms = started.elapsed().as_millis() as u32;
             let mut body_ok = None;
+            let mut body_verified_64kb = None;
             let mut l7_root_cause = None;
             let mut http_status = None;
             let mut retry_after = None;
@@ -111,13 +200,19 @@ pub(super) async fn probe_single_strategy(
             let mut throughput_kbps = None;
 
             if let Some(ref l7) = l7_spec {
+                // Stage 2.4: On Stage B verification, read up to 64 KB for EVERY target when enabled.
+                let mut eff_l7 = l7.clone();
+                if verify_64kb && !do_ws_upgrade {
+                    eff_l7.check_body_20kb = true;
+                }
                 let l7_out =
-                    probe_tls_http_l7(&mut tls, &host, l7, Duration::from_millis(2200)).await;
+                    probe_tls_http_l7(&mut tls, &host, &eff_l7, Duration::from_millis(2600)).await;
                 http_status = l7_out.http_status;
                 retry_after = l7_out.retry_after;
                 ttfb_ms = l7_out.ttfb_ms;
                 throughput_kbps = l7_out.throughput_kbps;
-                if l7.check_body_20kb {
+                body_verified_64kb = l7_out.body_verified_64kb;
+                if eff_l7.check_body_20kb {
                     body_ok = Some(
                         !l7_out.stalled_16k
                             && l7_out.root_cause != BlockRootCause::PathDpi16kThrottle,
@@ -128,12 +223,20 @@ pub(super) async fn probe_single_strategy(
                     l7_root_cause = Some(l7_out.root_cause);
                     err_msg = Some(l7_out.detail);
                 }
-            } else if do_body_probe {
-                let (ok, _) =
-                    probe_tls_body_20kb(&mut tls, &host, Duration::from_millis(2200)).await;
+            } else if do_body_probe || (verify_64kb && !do_ws_upgrade) {
+                let (ok, kb) =
+                    probe_tls_body_20kb(&mut tls, &host, Duration::from_millis(2600)).await;
                 body_ok = Some(ok);
+                body_verified_64kb = if !ok {
+                    Some(false)
+                } else if kb >= 64 {
+                    Some(true)
+                } else {
+                    None
+                };
                 if !ok {
-                    err_msg = Some("16-20 KB body stalled".to_string());
+                    err_msg = Some(format!("Body stalled after {kb} KB"));
+                    l7_root_cause = Some(BlockRootCause::PathDpi16kThrottle);
                 }
             }
 
@@ -175,29 +278,43 @@ pub(super) async fn probe_single_strategy(
                     ttfb_ms,
                     throughput_kbps,
                     body_ok,
+                    body_verified_64kb,
+                    pq_hello_ok: None,
                     error: if full_ok { None } else { err_msg },
                 },
                 l7_root_cause,
                 http_status,
                 retry_after,
                 strategy,
+                timed_out_silently: false,
+                server_tls_alert: false,
             }
         }
-        Err(e) => StrategyAttemptOutcome {
-            probe: StrategyProbeResult {
-                strategy: sname,
-                ok: false,
-                tls_rtt_ms: None,
-                ttfb_ms: None,
-                throughput_kbps: None,
-                body_ok: None,
-                error: Some(e.to_string()),
-            },
-            l7_root_cause: None,
-            http_status: None,
-            retry_after: None,
-            strategy,
-        },
+        Err(e) => {
+            let err_str = e.to_string();
+            let lower = err_str.to_ascii_lowercase();
+            let timed_out = lower.contains("timed out") || lower.contains("timeout");
+            let tls_alert = lower.contains("received fatal alert");
+            StrategyAttemptOutcome {
+                probe: StrategyProbeResult {
+                    strategy: sname,
+                    ok: false,
+                    tls_rtt_ms: None,
+                    ttfb_ms: None,
+                    throughput_kbps: None,
+                    body_ok: None,
+                    body_verified_64kb: None,
+                    pq_hello_ok: None,
+                    error: Some(err_str),
+                },
+                l7_root_cause: None,
+                http_status: None,
+                retry_after: None,
+                strategy,
+                timed_out_silently: timed_out,
+                server_tls_alert: tls_alert,
+            }
+        }
     }
 }
 
@@ -216,6 +333,7 @@ pub(super) fn strategy_order_rank(name: &str) -> usize {
         "fake_ttl3_tlsrec_oob" => 10,
         "fake_ttl_tlsrec" => 11,
         "fake_ttl_oob" => 12,
+        "fake_ttl_whitelist" => 9,
         "multi_disorder_sni" => 13,
         "winclamp_mss_disorder" => 14,
         "oob_pos1" => 15,
@@ -497,6 +615,7 @@ pub(super) fn canonical_strategy_info(name: &str) -> Option<(DesyncStrategy, &'s
         "oob_pos1" => Some((DesyncStrategy::OobPos1, "oob_pos1", 1)),
         "fake_ttl_tlsrec" => Some((DesyncStrategy::FakeTtlTlsRec, "fake_ttl_tlsrec", 2)),
         "fake_ttl_oob" => Some((DesyncStrategy::FakeTtlOob, "fake_ttl_oob", 2)),
+        "fake_ttl_whitelist" => Some((DesyncStrategy::FakeTtlWhitelist, "fake_ttl_whitelist", 3)),
         "hybrid_tlsrec_oob" => Some((DesyncStrategy::HybridTlsRecOob, "hybrid_tlsrec_oob", 2)),
         "hybrid_mss_oob" => Some((DesyncStrategy::HybridMssOob, "hybrid_mss_oob", 2)),
         "hybrid_disorder_tlsrec" => Some((

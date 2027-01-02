@@ -186,12 +186,44 @@ pub(crate) async fn send_fake_chunk_async(
     pause_after: Duration,
     kept_memfds: &mut Vec<FakeMemfdState>,
 ) -> io::Result<()> {
+    send_fake_chunk_async_with_override(
+        stream,
+        real_data,
+        fake_ttl,
+        fake_kind,
+        None,
+        pause_after,
+        kept_memfds,
+    )
+    .await
+}
+
+pub(crate) async fn send_fake_chunk_async_with_override(
+    stream: &mut TcpStream,
+    real_data: &[u8],
+    fake_ttl: u32,
+    fake_kind: FakePayloadKind,
+    fake_override: Option<Vec<u8>>,
+    pause_after: Duration,
+    kept_memfds: &mut Vec<FakeMemfdState>,
+) -> io::Result<()> {
     let is_loopback = stream.peer_addr().is_ok_and(|sa| is_loopback_ip(sa.ip()));
     #[cfg(any(target_os = "linux", target_os = "android"))]
     if !is_loopback && !real_data.is_empty() {
-        let fake = match fake_kind {
-            FakePayloadKind::FullTlsHello => build_fake_tls_client_hello(real_data.len()),
-            FakePayloadKind::MidSniDecoy => build_fake_sni_slice(real_data.len()),
+        let fake: std::borrow::Cow<'_, [u8]> = match fake_kind {
+            FakePayloadKind::WhitelistedClientHello => fake_override
+                .as_deref()
+                .filter(|p| p.len() == real_data.len())
+                .map(std::borrow::Cow::Borrowed)
+                .unwrap_or_else(|| {
+                    std::borrow::Cow::Owned(build_fake_tls_client_hello(real_data.len()))
+                }),
+            FakePayloadKind::FullTlsHello => {
+                std::borrow::Cow::Owned(build_fake_tls_client_hello(real_data.len()))
+            }
+            FakePayloadKind::MidSniDecoy => {
+                std::borrow::Cow::Owned(build_fake_sni_slice(real_data.len()))
+            }
         };
         if let Some(orig_ttl) = set_tcp_ttl(stream, fake_ttl) {
             let ttl_guard = TcpTtlRestoreGuard {
@@ -267,7 +299,14 @@ pub(crate) async fn send_fake_chunk_async(
             drop(ttl_guard);
         }
     }
-    let _ = (fake_ttl, fake_kind, pause_after, is_loopback, kept_memfds);
+    let _ = (
+        fake_ttl,
+        fake_kind,
+        fake_override,
+        pause_after,
+        is_loopback,
+        kept_memfds,
+    );
     stream.write_all(real_data).await?;
     stream.flush().await
 }
@@ -282,16 +321,18 @@ pub async fn write_tcp_initial_with_strategy(
 ) -> io::Result<()> {
     let _ = stream.set_nodelay(true);
     let strategy = resolve_strategy(profile.desync_mode, strategy_override);
+    super::record_test_attempt(stream.local_addr().ok(), strategy, payload.len());
     let chunks = build_desync_chunks(payload, profile, strategy);
     let mut kept_memfds = Vec::new();
 
     for chunk in chunks {
         if let Some((fake_ttl, fake_kind)) = chunk.use_fake_tls_ttl {
-            send_fake_chunk_async(
+            send_fake_chunk_async_with_override(
                 stream,
                 &chunk.data,
                 fake_ttl,
                 fake_kind,
+                chunk.fake_payload,
                 chunk.pause_after,
                 &mut kept_memfds,
             )

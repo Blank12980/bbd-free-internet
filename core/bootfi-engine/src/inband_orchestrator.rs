@@ -43,6 +43,10 @@ pub struct InBandContext {
     pub fail_or_ttfb_ms: f32,
     pub tcp_retrans: u32,
     pub bytes_recv: u64,
+    /// Stage 3.4: Actual ClientHello byte length observed on the flow.
+    pub ch_bytes: u16,
+    /// Stage 3.4: Whether the ClientHello carries post-quantum key_share or ECH.
+    pub has_pq_or_ech: bool,
 }
 
 impl Default for InBandContext {
@@ -56,8 +60,24 @@ impl Default for InBandContext {
             fail_or_ttfb_ms: 120.0,
             tcp_retrans: 0,
             bytes_recv: 0,
+            ch_bytes: 517,
+            has_pq_or_ech: false,
         }
     }
+}
+
+/// Detects whether a TLS ClientHello carries post-quantum `X25519MLKEM768` (`0x11ec` / `0x6399`)
+/// or Encrypted Client Hello (`0xfe0d`) extensions, or is browser-sized (> 900 bytes).
+pub fn detect_pq_or_ech_in_client_hello(initial: &[u8]) -> bool {
+    if initial.len() < 43 || initial[0] != 0x16 {
+        return false;
+    }
+    if initial.len() > 900 {
+        return true;
+    }
+    initial
+        .windows(2)
+        .any(|w| w == [0xfe, 0x0d] || w == [0x11, 0xec] || w == [0x63, 0x99])
 }
 
 /// Active per-host strategy selection returned to the session data path.
@@ -130,6 +150,20 @@ impl InBandOrchestrator {
         ctx: InBandContext,
         now_ms: u64,
     ) -> Option<ActiveHostStrategy> {
+        self.record_failure_of(host, signal, None, ctx, now_ms)
+    }
+
+    /// Stage 1.3 attributed failure recording: advances Nano's circular pointer ONLY when
+    /// `failed_strategy` matches the currently pinned Nano strategy (or when `failed_strategy` is
+    /// `None`), preventing unrelated loser attempts in a race from silently skipping Nano's choice.
+    pub fn record_failure_of(
+        &self,
+        host: &str,
+        signal: InBandFailureSignal,
+        failed_strategy: Option<&str>,
+        ctx: InBandContext,
+        now_ms: u64,
+    ) -> Option<ActiveHostStrategy> {
         let key = (normalize_host_key(host)?, ctx.protocol);
         let mut map = self.hosts.lock();
 
@@ -137,6 +171,20 @@ impl InBandOrchestrator {
             if now_ms.saturating_sub(entry.last_updated_ms) <= HOST_ENTRY_TTL_MS
                 && !entry.candidates.is_empty()
             {
+                let matches_pinned = failed_strategy.is_none_or(|name| {
+                    let pinned = entry.candidates[entry.nstrategy].0.as_str();
+                    pinned.eq_ignore_ascii_case(name.trim())
+                });
+                if !matches_pinned {
+                    let (legacy_name, canonical_ir, ir) = &entry.candidates[entry.nstrategy];
+                    return Some(ActiveHostStrategy {
+                        strategy_ir: ir.clone(),
+                        canonical_ir: canonical_ir.clone(),
+                        legacy_name: legacy_name.clone(),
+                        strategy_index: entry.nstrategy,
+                        attempt_index: entry.fail_streak,
+                    });
+                }
                 entry.fail_streak = entry.fail_streak.saturating_add(1);
                 entry.success_streak = 0;
                 entry.nstrategy = (entry.nstrategy + 1) % entry.candidates.len();
@@ -217,15 +265,43 @@ impl InBandOrchestrator {
 
     /// Pins the currently active strategy for `(host, protocol)` on live connection success and resets `fail_streak`.
     pub fn record_success_for(&self, host: &str, protocol: IrProtocolContext, now_ms: u64) {
+        self.record_success_of(host, protocol, None, now_ms);
+    }
+
+    /// Stage 1.3 attributed success recording: pins `winning_strategy` if it appears in Nano's
+    /// top-K candidates, or removes Nano's override when a strategy outside top-K actually won
+    /// (preventing Nano from re-promoting a broken strategy over a real winner).
+    pub fn record_success_of(
+        &self,
+        host: &str,
+        protocol: IrProtocolContext,
+        winning_strategy: Option<&str>,
+        now_ms: u64,
+    ) {
         let Some(host_key) = normalize_host_key(host) else {
             return;
         };
         let key = (host_key, protocol);
         let mut map = self.hosts.lock();
         if let Some(entry) = map.get_mut(&key) {
-            entry.fail_streak = 0;
-            entry.success_streak = entry.success_streak.saturating_add(1);
-            entry.last_updated_ms = now_ms;
+            if let Some(winner) = winning_strategy.map(str::trim).filter(|s| !s.is_empty()) {
+                if let Some(pos) = entry
+                    .candidates
+                    .iter()
+                    .position(|(name, _, _)| name.eq_ignore_ascii_case(winner))
+                {
+                    entry.nstrategy = pos;
+                    entry.fail_streak = 0;
+                    entry.success_streak = entry.success_streak.saturating_add(1);
+                    entry.last_updated_ms = now_ms;
+                } else {
+                    map.remove(&key);
+                }
+            } else {
+                entry.fail_streak = 0;
+                entry.success_streak = entry.success_streak.saturating_add(1);
+                entry.last_updated_ms = now_ms;
+            }
         }
     }
 
@@ -336,8 +412,8 @@ fn build_nano_features(signal: InBandFailureSignal, ctx: InBandContext) -> NanoS
         is_ipv6: ctx.is_ipv6,
         mtu: ctx.mtu,
         protocol: ctx.protocol,
-        ch_bytes: 517,
-        has_pq_or_ech: false,
+        ch_bytes: ctx.ch_bytes,
+        has_pq_or_ech: ctx.has_pq_or_ech,
         syn_ok: !matches!(signal, InBandFailureSignal::ConnectTimeout),
         syn_rtt_ms: ctx.syn_rtt_ms,
         fail_or_ttfb_ms: ctx.fail_or_ttfb_ms,

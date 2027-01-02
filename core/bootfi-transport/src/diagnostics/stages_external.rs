@@ -416,6 +416,8 @@ pub(super) async fn run_stage5_external_and_report(
         working_smart_dns_labels,
         &req.penalized_strategies,
     );
+    summary.strategy_stats_delta = ctx.stats_delta.lock().clone();
+    summary.recommended_fake_sni = ctx.recommended_fake_sni.lock().clone();
     if was_cancelled {
         summary.verdict_code = "cancelled".to_string();
     }

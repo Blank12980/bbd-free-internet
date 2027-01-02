@@ -89,6 +89,7 @@ async fn local_compat_strategies_and_udp_loopback_preserve_payload_and_cache() {
                 | DesyncStrategy::Split1OobSni
                 | DesyncStrategy::OobPos1
                 | DesyncStrategy::FakeTtlOob
+                | DesyncStrategy::FakeTtlWhitelist
                 | DesyncStrategy::Split1DisorderSni
                 | DesyncStrategy::HostFakeSplit
                 | DesyncStrategy::MultiDisorderSni

@@ -186,7 +186,7 @@ impl SessionState {
                                         &mut to_upstream_rx,
                                         &from_upstream_tx,
                                         &netstack_wake,
-                                        compat.as_ref(),
+                                        compat.as_deref(),
                                     )
                                     .await
                                 }

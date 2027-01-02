@@ -1,8 +1,10 @@
 use bootfi_model::{FailureClass, PolicyVersion, QualityProfile, SessionId, TransportProto};
+use bootfi_policy::{Clock, SystemClock};
 use bootfi_transport::{
     restore_tcp_window_clamp, write_tcp_initial_with_compat, MtprotoAbridgedSplitter,
     TelegramWsEvent, TelegramWsStream,
 };
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -11,6 +13,96 @@ use tokio::sync::{mpsc, Notify};
 use super::external_dial::*;
 use super::tcp_compat_flow::*;
 use super::types::*;
+
+/// Stage 1.1: Incremental 5-byte TLS record framing cursor (no decryption required).
+/// Tracks whether downstream bytes currently end in the middle of an incomplete TLS record.
+#[derive(Debug, Clone)]
+pub(super) struct TlsRecordCursor {
+    enabled: bool,
+    hdr: [u8; 5],
+    hdr_pos: usize,
+    remaining: usize,
+}
+
+impl TlsRecordCursor {
+    pub(super) fn new(enabled: bool) -> Self {
+        Self {
+            enabled,
+            hdr: [0u8; 5],
+            hdr_pos: 0,
+            remaining: 0,
+        }
+    }
+
+    pub(super) fn feed(&mut self, mut data: &[u8]) {
+        if !self.enabled {
+            return;
+        }
+        while !data.is_empty() {
+            if self.remaining > 0 {
+                let take = data.len().min(self.remaining);
+                self.remaining -= take;
+                data = &data[take..];
+                continue;
+            }
+            let need = 5 - self.hdr_pos;
+            let take = data.len().min(need);
+            self.hdr[self.hdr_pos..self.hdr_pos + take].copy_from_slice(&data[..take]);
+            self.hdr_pos += take;
+            data = &data[take..];
+            if self.hdr_pos == 5 {
+                let content_type = self.hdr[0];
+                let major = self.hdr[1];
+                let minor = self.hdr[2];
+                let len = u16::from_be_bytes([self.hdr[3], self.hdr[4]]) as usize;
+                // Valid TLS record types: ChangeCipherSpec(20), Alert(21), Handshake(22), AppData(23).
+                if !(20..=23).contains(&content_type) || major != 3 || minor > 4 || len > 18_432 {
+                    self.enabled = false;
+                    self.hdr_pos = 0;
+                    self.remaining = 0;
+                    return;
+                }
+                self.hdr_pos = 0;
+                self.remaining = len;
+            }
+        }
+    }
+
+    pub(super) fn mid_record(&self) -> bool {
+        self.enabled && (self.hdr_pos > 0 || self.remaining > 0)
+    }
+}
+
+/// Exact exit classification for Stage 1.1 three-outcome attribution.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PumpExitReason {
+    CleanServerEof,
+    MidRecordStall,
+    UnansweredRequestStall,
+    BoundaryStallSuspected,
+    NetworkOutageSilence,
+    ClientCancelled,
+    NetworkError,
+    IdleTimeout,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(super) struct TcpPumpReport {
+    pub(super) up_bytes: u64,
+    pub(super) down_bytes: u64,
+    pub(super) failure: Option<FailureClass>,
+    pub(super) midstream_stall: bool,
+    pub(super) exit_reason: PumpExitReason,
+}
+
+pub(super) struct TcpDetailedPumpCtx<'a> {
+    pub(super) down_prefix: &'a [u8],
+    pub(super) is_tls: bool,
+    pub(super) tcp_rtt_ms: Option<u32>,
+    pub(super) traffic_monitor: Option<&'a Arc<SessionTrafficMonitor>>,
+    pub(super) first_down_sample: Option<&'a mut Vec<u8>>,
+    pub(super) stall_timeout_override: Option<Duration>,
+}
 
 pub(super) struct InitialPumpNodeArgs<'a> {
     pub(super) dial: ExternalDialArgs<'a>,
@@ -252,8 +344,40 @@ pub(super) async fn pump_tcp_stream_inner_sampled(
     from_upstream: &mpsc::Sender<Vec<u8>>,
     wake: &Notify,
     opts: TcpPumpOpts<'_>,
-    mut first_down_sample: Option<&mut Vec<u8>>,
+    first_down_sample: Option<&mut Vec<u8>>,
 ) -> (u64, u64, Option<FailureClass>, bool) {
+    let report = pump_tcp_stream_detailed(
+        stream,
+        to_upstream,
+        from_upstream,
+        wake,
+        opts,
+        TcpDetailedPumpCtx {
+            down_prefix: &[],
+            is_tls: false,
+            tcp_rtt_ms: None,
+            traffic_monitor: None,
+            first_down_sample,
+            stall_timeout_override: None,
+        },
+    )
+    .await;
+    (
+        report.up_bytes,
+        report.down_bytes,
+        report.failure,
+        report.midstream_stall,
+    )
+}
+
+pub(super) async fn pump_tcp_stream_detailed(
+    stream: &mut TcpStream,
+    to_upstream: &mut mpsc::Receiver<Vec<u8>>,
+    from_upstream: &mpsc::Sender<Vec<u8>>,
+    wake: &Notify,
+    opts: TcpPumpOpts<'_>,
+    ctx: TcpDetailedPumpCtx<'_>,
+) -> TcpPumpReport {
     let TcpPumpOpts {
         compat,
         mut first_write,
@@ -264,15 +388,64 @@ pub(super) async fn pump_tcp_stream_inner_sampled(
         idle_timeout,
         is_video_quality,
     } = opts;
+    let TcpDetailedPumpCtx {
+        down_prefix,
+        is_tls,
+        tcp_rtt_ms,
+        traffic_monitor,
+        mut first_down_sample,
+        stall_timeout_override,
+    } = ctx;
+
+    let mut cursor = TlsRecordCursor::new(is_tls);
+    if !down_prefix.is_empty() {
+        cursor.feed(down_prefix);
+    }
     let mut up_bytes = initial_up;
     let mut down_bytes = initial_down;
     let mut client_done = false;
     let mut rx_buf = vec![0u8; 16_384];
     let mut last_down_at = Instant::now();
+    let mut last_down_wall_ms = if initial_down > 0 {
+        SystemClock.now_ms()
+    } else {
+        0
+    };
+    let flow_guard = traffic_monitor.map(|m| m.register_flow(last_down_wall_ms));
     let mut last_activity_at = Instant::now();
     let mut unanswered_up_since: Option<Instant> = None;
+
+    // Stage 1.1: RTT-aware mid-record stall limit = max(4.5 s, 4 * RTT), capped at 15 s.
+    let mid_record_limit = stall_timeout_override.unwrap_or_else(|| {
+        let rtt_4x = u64::from(tcp_rtt_ms.unwrap_or(0)).saturating_mul(4);
+        Duration::from_millis(4_500u64.max(rtt_4x).min(15_000))
+    });
+    let req_stall_limit = stall_timeout_override.unwrap_or_else(|| {
+        if is_video_quality {
+            Duration::from_millis(4_500)
+        } else {
+            Duration::from_secs(12)
+        }
+    });
+    let mid_record_limit_ms = mid_record_limit.as_millis() as u64;
+    let req_stall_limit_ms = req_stall_limit.as_millis() as u64;
+
     let sleep = tokio::time::sleep(idle_timeout);
     tokio::pin!(sleep);
+
+    let check_network_alive = |last_ms: u64, window_ms: u64| -> bool {
+        flow_guard
+            .as_ref()
+            .is_none_or(|g| g.is_network_alive_for_stall(last_ms, window_ms))
+    };
+    let is_boundary_stall_candidate =
+        |cur: &TlsRecordCursor, down: u64, last_at: Instant| -> bool {
+            enable_16k_stall_watchdog
+                && is_tls
+                && !cur.mid_record()
+                && (12_288..=40_960).contains(&down)
+                && last_at.elapsed() >= mid_record_limit
+        };
 
     loop {
         let idle_limit = if client_done {
@@ -287,14 +460,17 @@ pub(super) async fn pump_tcp_stream_inner_sampled(
                 next_deadline = bh;
             }
         }
-        let stall_limit = if is_video_quality {
-            Duration::from_millis(4_500)
-        } else {
-            Duration::from_secs(12)
-        };
-        if enable_16k_stall_watchdog && (8_192..=24_576).contains(&down_bytes) && !client_done {
+        // Trigger 1 (Stage 1.1): silence >= max(4.5s, 4*RTT) mid-TLS-record with >= 10 KB received.
+        if enable_16k_stall_watchdog && is_tls && cursor.mid_record() && down_bytes >= 10_240 {
+            let mid_dl = last_down_at + mid_record_limit;
+            if mid_dl < next_deadline {
+                next_deadline = mid_dl;
+            }
+        }
+        // Trigger 2 (Stage 1.1): client sent data, no server reply for 4.5-12s at 8-40 KB.
+        if enable_16k_stall_watchdog && (8_192..=40_960).contains(&down_bytes) && !client_done {
             if let Some(since) = unanswered_up_since {
-                let stall_dl = since + stall_limit;
+                let stall_dl = since + req_stall_limit;
                 if stall_dl < next_deadline {
                     next_deadline = stall_dl;
                 }
@@ -340,8 +516,19 @@ pub(super) async fn pump_tcp_stream_inner_sampled(
                             let _ = from_upstream.send(Vec::new()).await;
                             wake.notify_one();
                             let mid_stall = enable_16k_stall_watchdog
-                                && (8_192..=24_576).contains(&down_bytes);
-                            return (up_bytes, down_bytes, Some(FailureClass::Network), mid_stall);
+                                && ((is_tls && cursor.mid_record() && down_bytes >= 10_240)
+                                    || (8_192..=40_960).contains(&down_bytes));
+                            return TcpPumpReport {
+                                up_bytes,
+                                down_bytes,
+                                failure: Some(FailureClass::Network),
+                                midstream_stall: mid_stall,
+                                exit_reason: if mid_stall {
+                                    PumpExitReason::MidRecordStall
+                                } else {
+                                    PumpExitReason::NetworkError
+                                },
+                            };
                         }
                     }
                     None => {
@@ -355,10 +542,32 @@ pub(super) async fn pump_tcp_stream_inner_sampled(
                     Ok(0) => {
                         let _ = from_upstream.send(Vec::new()).await;
                         wake.notify_one();
-                        return (up_bytes, down_bytes, None, false);
+                        // Server FIN right in the middle of an incomplete TLS record at >= 10 KB is a
+                        // hard midstream truncation, NOT a clean server EOF!
+                        if enable_16k_stall_watchdog
+                            && is_tls
+                            && cursor.mid_record()
+                            && down_bytes >= 10_240
+                        {
+                            return TcpPumpReport {
+                                up_bytes,
+                                down_bytes,
+                                failure: Some(FailureClass::BlackholeZeroDownstream),
+                                midstream_stall: true,
+                                exit_reason: PumpExitReason::MidRecordStall,
+                            };
+                        }
+                        return TcpPumpReport {
+                            up_bytes,
+                            down_bytes,
+                            failure: None,
+                            midstream_stall: false,
+                            exit_reason: PumpExitReason::CleanServerEof,
+                        };
                     }
                     Ok(n) => {
                         down_bytes = down_bytes.saturating_add(n as u64);
+                        cursor.feed(&rx_buf[..n]);
                         if let Some(sample) = first_down_sample.as_deref_mut() {
                             if sample.len() < 2048 {
                                 let take = n.min(2048 - sample.len());
@@ -373,27 +582,71 @@ pub(super) async fn pump_tcp_stream_inner_sampled(
                         }
                         unanswered_up_since = None;
                         last_down_at = Instant::now();
+                        last_down_wall_ms = SystemClock.now_ms();
+                        if let Some(ref g) = flow_guard {
+                            g.record_down(last_down_wall_ms);
+                        }
                         last_activity_at = Instant::now();
                         let send_err = from_upstream.send(rx_buf[..n].to_vec()).await.is_err();
                         wake.notify_one();
                         if send_err {
-                            return (up_bytes, down_bytes, Some(FailureClass::ClientCancelled), false);
+                            return TcpPumpReport {
+                                up_bytes,
+                                down_bytes,
+                                failure: Some(FailureClass::ClientCancelled),
+                                midstream_stall: false,
+                                exit_reason: PumpExitReason::ClientCancelled,
+                            };
                         }
                     }
                     Err(_) => {
                         let _ = from_upstream.send(Vec::new()).await;
                         wake.notify_one();
-                        let mid_stall = enable_16k_stall_watchdog
-                            && (8_192..=24_576).contains(&down_bytes)
+                        let mid_rec = enable_16k_stall_watchdog
+                            && is_tls
+                            && cursor.mid_record()
+                            && down_bytes >= 10_240;
+                        let req_stall = enable_16k_stall_watchdog
+                            && (8_192..=40_960).contains(&down_bytes)
                             && unanswered_up_since.is_some();
+                        let mid_stall = mid_rec || req_stall;
                         let fc = if mid_stall {
                             FailureClass::BlackholeZeroDownstream
                         } else {
                             FailureClass::Network
                         };
-                        return (up_bytes, down_bytes, Some(fc), mid_stall);
+                        return TcpPumpReport {
+                            up_bytes,
+                            down_bytes,
+                            failure: Some(fc),
+                            midstream_stall: mid_stall,
+                            exit_reason: if mid_rec {
+                                PumpExitReason::MidRecordStall
+                            } else if req_stall {
+                                PumpExitReason::UnansweredRequestStall
+                            } else {
+                                PumpExitReason::NetworkError
+                            },
+                        };
                     }
                 }
+            }
+            _ = from_upstream.closed() => {
+                // Client closed local TUN flow while awaiting server response.
+                let reason = if is_boundary_stall_candidate(&cursor, down_bytes, last_down_at)
+                    && check_network_alive(last_down_wall_ms, mid_record_limit_ms)
+                {
+                    PumpExitReason::BoundaryStallSuspected
+                } else {
+                    PumpExitReason::ClientCancelled
+                };
+                return TcpPumpReport {
+                    up_bytes,
+                    down_bytes,
+                    failure: Some(FailureClass::ClientCancelled),
+                    midstream_stall: false,
+                    exit_reason: reason,
+                };
             }
             _ = &mut sleep => {
                 if up_bytes >= BLACKHOLE_WATCHDOG_BYTES
@@ -402,17 +655,64 @@ pub(super) async fn pump_tcp_stream_inner_sampled(
                 {
                     let _ = from_upstream.send(Vec::new()).await;
                     wake.notify_one();
-                    return (up_bytes, down_bytes, Some(FailureClass::BlackholeZeroDownstream), false);
+                    return TcpPumpReport {
+                        up_bytes,
+                        down_bytes,
+                        failure: Some(FailureClass::BlackholeZeroDownstream),
+                        midstream_stall: false,
+                        exit_reason: PumpExitReason::NetworkError,
+                    };
                 }
+                // Trigger 1: mid-TLS-record silence >= max(4.5s, 4*RTT) with >= 10 KB received.
                 if enable_16k_stall_watchdog
-                    && (8_192..=24_576).contains(&down_bytes)
-                    && !client_done
-                    && unanswered_up_since
-                        .is_some_and(|since| since.elapsed() >= stall_limit)
+                    && is_tls
+                    && cursor.mid_record()
+                    && down_bytes >= 10_240
+                    && last_down_at.elapsed() >= mid_record_limit
                 {
                     let _ = from_upstream.send(Vec::new()).await;
                     wake.notify_one();
-                    return (up_bytes, down_bytes, Some(FailureClass::BlackholeZeroDownstream), true);
+                    if !check_network_alive(last_down_wall_ms, mid_record_limit_ms) {
+                        return TcpPumpReport {
+                            up_bytes,
+                            down_bytes,
+                            failure: Some(FailureClass::Network),
+                            midstream_stall: false,
+                            exit_reason: PumpExitReason::NetworkOutageSilence,
+                        };
+                    }
+                    return TcpPumpReport {
+                        up_bytes,
+                        down_bytes,
+                        failure: Some(FailureClass::BlackholeZeroDownstream),
+                        midstream_stall: true,
+                        exit_reason: PumpExitReason::MidRecordStall,
+                    };
+                }
+                // Trigger 2: unanswered client request silence at 8-40 KB.
+                if enable_16k_stall_watchdog
+                    && (8_192..=40_960).contains(&down_bytes)
+                    && !client_done
+                    && unanswered_up_since.is_some_and(|since| since.elapsed() >= req_stall_limit)
+                {
+                    let _ = from_upstream.send(Vec::new()).await;
+                    wake.notify_one();
+                    if !check_network_alive(last_down_wall_ms, req_stall_limit_ms) {
+                        return TcpPumpReport {
+                            up_bytes,
+                            down_bytes,
+                            failure: Some(FailureClass::Network),
+                            midstream_stall: false,
+                            exit_reason: PumpExitReason::NetworkOutageSilence,
+                        };
+                    }
+                    return TcpPumpReport {
+                        up_bytes,
+                        down_bytes,
+                        failure: Some(FailureClass::BlackholeZeroDownstream),
+                        midstream_stall: true,
+                        exit_reason: PumpExitReason::UnansweredRequestStall,
+                    };
                 }
                 let idle_limit = if client_done {
                     TCP_HALF_CLOSE_TIMEOUT
@@ -422,7 +722,22 @@ pub(super) async fn pump_tcp_stream_inner_sampled(
                 if last_activity_at.elapsed() >= idle_limit {
                     let _ = from_upstream.send(Vec::new()).await;
                     wake.notify_one();
-                    return (up_bytes, down_bytes, None, false);
+                    // Level 2 suspicion: connection timed out at 12-40 KB on a TLS record boundary
+                    // without clean server EOF while network is alive.
+                    let reason = if is_boundary_stall_candidate(&cursor, down_bytes, last_down_at)
+                        && check_network_alive(last_down_wall_ms, mid_record_limit_ms)
+                    {
+                        PumpExitReason::BoundaryStallSuspected
+                    } else {
+                        PumpExitReason::IdleTimeout
+                    };
+                    return TcpPumpReport {
+                        up_bytes,
+                        down_bytes,
+                        failure: None,
+                        midstream_stall: false,
+                        exit_reason: reason,
+                    };
                 }
             }
         }

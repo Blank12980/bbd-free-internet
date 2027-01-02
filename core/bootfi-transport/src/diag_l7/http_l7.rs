@@ -50,6 +50,9 @@ pub struct L7ProbeOutcome {
     pub ok: bool,
     pub http_status: Option<u16>,
     pub body_kb: u32,
+    /// Stage 2.4: `Some(true)` if >= 64 KiB received cleanly, `Some(false)` if truncated/stalled,
+    /// `None` if response completed cleanly with < 64 KiB (freeze resistance unverified).
+    pub body_verified_64kb: Option<bool>,
     pub ttfb_ms: Option<u32>,
     pub throughput_kbps: Option<u32>,
     pub stalled_16k: bool,
@@ -71,6 +74,7 @@ pub fn classify_l7_http_response(
             ok: false,
             http_status: None,
             body_kb: 0,
+            body_verified_64kb: None,
             ttfb_ms: None,
             throughput_kbps: None,
             stalled_16k: false,
@@ -115,6 +119,7 @@ pub fn classify_l7_http_response(
             ok: false,
             http_status: status,
             body_kb,
+            body_verified_64kb: None,
             ttfb_ms: None,
             throughput_kbps: None,
             stalled_16k: false,
@@ -142,6 +147,7 @@ pub fn classify_l7_http_response(
             ok: false,
             http_status: status,
             body_kb,
+            body_verified_64kb: None,
             ttfb_ms: None,
             throughput_kbps: None,
             stalled_16k: false,
@@ -204,6 +210,7 @@ pub fn classify_l7_http_response(
             ok: false,
             http_status: status,
             body_kb,
+            body_verified_64kb: None,
             ttfb_ms: None,
             throughput_kbps: None,
             stalled_16k: false,
@@ -228,6 +235,7 @@ pub fn classify_l7_http_response(
             ok: false,
             http_status: status,
             body_kb,
+            body_verified_64kb: None,
             ttfb_ms: None,
             throughput_kbps: None,
             stalled_16k: false,
@@ -247,6 +255,7 @@ pub fn classify_l7_http_response(
             ok: false,
             http_status: status,
             body_kb,
+            body_verified_64kb: None,
             ttfb_ms: None,
             throughput_kbps: None,
             stalled_16k: false,
@@ -261,13 +270,24 @@ pub fn classify_l7_http_response(
     }
     let complete = !spec.check_body_20kb
         || evaluate_http_body_probe_completion(raw, L7_PROBE_CAP_BYTES, eof_or_close) == Some(true);
-    let stalled_16k = !complete
-        && ((15_360..=17_408).contains(&raw.len()) || (15_360..=17_408).contains(&body_len));
+    // Stage 2.4: Any incomplete body with silence/reset after headers (not just 15–17 KB) is a stall.
+    let stalled_16k = !complete && body_len >= 4_096;
+    let body_verified_64kb = if !spec.check_body_20kb {
+        None
+    } else if !complete {
+        Some(false)
+    } else if raw.len() >= L7_PROBE_CAP_BYTES {
+        Some(true)
+    } else {
+        // Response finished cleanly but was shorter than 64 KiB -> freeze resistance not verified.
+        None
+    };
     L7ProbeOutcome {
         retry_after: None,
         ok: complete,
         http_status: status,
         body_kb,
+        body_verified_64kb,
         ttfb_ms: None,
         throughput_kbps: None,
         stalled_16k,
@@ -280,7 +300,16 @@ pub fn classify_l7_http_response(
             BlockRootCause::Inconclusive
         },
         detail: if complete {
-            format!("L7 HTTP {} OK", status.unwrap_or_default())
+            if body_verified_64kb == Some(true) {
+                format!("L7 HTTP {} OK (64 KB verified)", status.unwrap_or_default())
+            } else if spec.check_body_20kb {
+                format!(
+                    "L7 HTTP {} OK ({body_kb} KB, 64 KB not verified)",
+                    status.unwrap_or_default()
+                )
+            } else {
+                format!("L7 HTTP {} OK", status.unwrap_or_default())
+            }
         } else {
             format!("Incomplete HTTP body after {body_len} bytes")
         },
@@ -341,6 +370,7 @@ where
                 ttfb_ms: None,
                 throughput_kbps: None,
                 stalled_16k: false,
+                body_verified_64kb: None,
                 http_dpi_redirect: false,
                 root_cause: BlockRootCause::Inconclusive,
                 detail: "HTTP request write timed out".to_string(),
@@ -355,6 +385,7 @@ where
                 ttfb_ms: None,
                 throughput_kbps: None,
                 stalled_16k: false,
+                body_verified_64kb: None,
                 http_dpi_redirect: false,
                 root_cause: BlockRootCause::Inconclusive,
                 detail: format!("HTTP request write failed: {e}"),
@@ -399,6 +430,7 @@ where
                     ttfb_ms: None,
                     throughput_kbps: None,
                     stalled_16k: false,
+                    body_verified_64kb: None,
                     http_dpi_redirect: false,
                     root_cause: BlockRootCause::Inconclusive,
                     detail: "L7 HTTP response timed out".to_string(),
@@ -431,6 +463,7 @@ where
                         ttfb_ms: None,
                         throughput_kbps: None,
                         stalled_16k: false,
+                        body_verified_64kb: None,
                         http_dpi_redirect: false,
                         root_cause: BlockRootCause::Inconclusive,
                         detail: format!("L7 read failed ({e})"),
@@ -450,6 +483,7 @@ where
                         ttfb_ms: None,
                         throughput_kbps: None,
                         stalled_16k: false,
+                        body_verified_64kb: None,
                         http_dpi_redirect: false,
                         root_cause: BlockRootCause::Inconclusive,
                         detail: "L7 HTTP read timed out".to_string(),
@@ -486,6 +520,7 @@ where
     if outcome.ok && spec.check_body_20kb && throughput_kbps.is_some_and(|k| k < 80) {
         outcome.ok = false;
         outcome.stalled_16k = true;
+        outcome.body_verified_64kb = Some(false);
         outcome.root_cause = BlockRootCause::PathDpi16kThrottle;
         outcome.detail = format!(
             "Severely throttled body ({} kbps, TTFB {} ms)",

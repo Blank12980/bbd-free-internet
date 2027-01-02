@@ -5,7 +5,8 @@ use bootfi_model::{
 use std::collections::HashSet;
 use std::net::Ipv4Addr;
 
-pub(super) const BODY_PROBE_CAP_BYTES: usize = 20_480;
+/// Stage 2.4: Check response bodies up to 64 KiB so freezes at 16–34 KiB are always caught.
+pub(super) const BODY_PROBE_CAP_BYTES: usize = 65_536;
 
 #[derive(Clone, Copy)]
 pub(super) struct TargetSpec {

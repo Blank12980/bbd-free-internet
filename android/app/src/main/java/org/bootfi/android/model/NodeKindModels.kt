@@ -14,6 +14,24 @@ import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
 
 @Serializable
+data class StrategySearchFlagsDto(
+    @SerialName("freeze_detection") val freezeDetection: Boolean = true,
+    @SerialName("shared_host_search") val sharedHostSearch: Boolean = true,
+    @SerialName("explicit_shared_claim") val explicitSharedClaim: Boolean = true,
+    @SerialName("cooperative_autotune") val cooperativeAutotune: Boolean = true,
+    @SerialName("rtt_adaptive_timeout") val rttAdaptiveTimeout: Boolean = true,
+    @SerialName("two_stage_verify") val twoStageVerify: Boolean = true,
+    @SerialName("body_probe_64kb") val bodyProbe64kb: Boolean = true,
+    @SerialName("pq_client_hello_probe") val pqClientHelloProbe: Boolean = true,
+    @SerialName("failure_action_routing") val failureActionRouting: Boolean = true,
+    @SerialName("bayesian_scoring") val bayesianScoring: Boolean = true,
+    @SerialName("nano_live_enabled") val nanoLiveEnabled: Boolean = false,
+    @SerialName("fake_ttl_whitelist_enabled") val fakeTtlWhitelistEnabled: Boolean = true,
+    @SerialName("quic_fake_crypto_enabled") val quicFakeCryptoEnabled: Boolean = true,
+    @SerialName("quic_auto_allow_h3") val quicAutoAllowH3: Boolean = false,
+)
+
+@Serializable
 sealed class NodeKind {
     @Serializable
     @SerialName("direct")
@@ -45,6 +63,15 @@ sealed class NodeKind {
         @SerialName("telegram_cf_proxy_enabled") val telegramCfProxyEnabled: Boolean = true,
         @SerialName("telegram_cf_proxy_ws80") val telegramCfProxyWs80: Boolean = true,
         @SerialName("telegram_cf_proxy_domains") val telegramCfProxyDomains: List<String> = emptyList(),
+        @OptIn(ExperimentalSerializationApi::class)
+        @EncodeDefault(EncodeDefault.Mode.NEVER)
+        @SerialName("quic_fake_crypto") val quicFakeCrypto: Boolean = false,
+        @OptIn(ExperimentalSerializationApi::class)
+        @EncodeDefault(EncodeDefault.Mode.NEVER)
+        @SerialName("fake_sni_whitelist") val fakeSniWhitelist: List<String> = emptyList(),
+        @OptIn(ExperimentalSerializationApi::class)
+        @EncodeDefault(EncodeDefault.Mode.NEVER)
+        @SerialName("search_flags") val searchFlags: StrategySearchFlagsDto? = null,
     ) : NodeKind()
 
     @Serializable

@@ -302,6 +302,7 @@ impl SessionState {
     }
 
     pub(super) fn snapshot(&self) -> DiagnosticSnapshot {
+        let search_metrics = self.desync_cache.metrics_snapshot();
         DiagnosticSnapshot {
             session_id: self.session_id,
             active: true,
@@ -332,6 +333,10 @@ impl SessionState {
             queue_drop_tun_rx: self.tun_handle.ingress_drops(),
             dns_failed_flows: self.dns_failed_flows.load(Ordering::Relaxed),
             service_health: self.service_health.clone(),
+            false_success_truncated_count: search_metrics.false_success_truncated_count,
+            max_handshakes_per_host_10s: search_metrics.max_handshakes_per_host_10s,
+            revoked_winners_count: search_metrics.revoked_winners_count,
+            last_first_working_answer_ms: search_metrics.last_first_working_answer_ms,
         }
     }
 

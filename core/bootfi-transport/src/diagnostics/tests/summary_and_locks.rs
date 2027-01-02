@@ -107,6 +107,8 @@ fn summary_preserves_blocked_youtube_sibling_and_promotes_per_host_wave2_mode() 
                 ttfb_ms: None,
                 throughput_kbps: None,
                 body_ok: None,
+                body_verified_64kb: None,
+                pq_hello_ok: None,
                 error: None,
             }],
         ),
@@ -124,6 +126,8 @@ fn summary_preserves_blocked_youtube_sibling_and_promotes_per_host_wave2_mode() 
                     ttfb_ms: None,
                     throughput_kbps: None,
                     body_ok: None,
+                    body_verified_64kb: None,
+                    pq_hello_ok: None,
                     error: Some("reset".to_string()),
                 },
                 StrategyProbeResult {
@@ -133,6 +137,8 @@ fn summary_preserves_blocked_youtube_sibling_and_promotes_per_host_wave2_mode() 
                     ttfb_ms: None,
                     throughput_kbps: None,
                     body_ok: None,
+                    body_verified_64kb: None,
+                    pq_hello_ok: None,
                     error: None,
                 },
             ],
@@ -201,6 +207,8 @@ fn summary_preserves_blocked_youtube_sibling_and_promotes_per_host_wave2_mode() 
             ttfb_ms: None,
             throughput_kbps: None,
             body_ok: None,
+            body_verified_64kb: None,
+            pq_hello_ok: None,
             error: None,
         }],
     )];
@@ -228,6 +236,8 @@ fn penalty_and_oob_ranking_avoid_failing_oob_without_sacrificing_sole_oob_winner
             ttfb_ms: None,
             throughput_kbps: None,
             body_ok: Some(true),
+            body_verified_64kb: None,
+            pq_hello_ok: None,
             error: None,
         },
         StrategyProbeResult {
@@ -237,6 +247,8 @@ fn penalty_and_oob_ranking_avoid_failing_oob_without_sacrificing_sole_oob_winner
             ttfb_ms: None,
             throughput_kbps: None,
             body_ok: Some(true),
+            body_verified_64kb: None,
+            pq_hello_ok: None,
             error: None,
         },
     ];
@@ -256,6 +268,8 @@ fn penalty_and_oob_ranking_avoid_failing_oob_without_sacrificing_sole_oob_winner
             ttfb_ms: None,
             throughput_kbps: None,
             body_ok: Some(true),
+            body_verified_64kb: None,
+            pq_hello_ok: None,
             error: None,
         },
         StrategyProbeResult {
@@ -265,6 +279,8 @@ fn penalty_and_oob_ranking_avoid_failing_oob_without_sacrificing_sole_oob_winner
             ttfb_ms: None,
             throughput_kbps: None,
             body_ok: Some(true),
+            body_verified_64kb: None,
+            pq_hello_ok: None,
             error: None,
         },
     ];
@@ -281,6 +297,8 @@ fn penalty_and_oob_ranking_avoid_failing_oob_without_sacrificing_sole_oob_winner
         ttfb_ms: None,
         throughput_kbps: None,
         body_ok: Some(true),
+        body_verified_64kb: None,
+        pq_hello_ok: None,
         error: None,
     }];
     assert_eq!(
@@ -477,6 +495,8 @@ fn order_wave2_prioritizes_unfailed_strategy_families() {
             strategy: "raw_oob".to_string(),
             ok: false,
             body_ok: Some(false),
+            body_verified_64kb: None,
+            pq_hello_ok: None,
             tls_rtt_ms: None,
             ttfb_ms: None,
             throughput_kbps: None,
@@ -486,6 +506,8 @@ fn order_wave2_prioritizes_unfailed_strategy_families() {
             strategy: "split1_oob_sni".to_string(),
             ok: false,
             body_ok: Some(false),
+            body_verified_64kb: None,
+            pq_hello_ok: None,
             tls_rtt_ms: None,
             ttfb_ms: None,
             throughput_kbps: None,
@@ -524,6 +546,8 @@ fn ttfb_and_throughput_rank_above_raw_tls_rtt_and_partial_report_preserves_targe
         ttfb_ms: Some(1600),
         throughput_kbps: Some(180),
         body_ok: Some(true),
+        body_verified_64kb: None,
+        pq_hello_ok: None,
         error: None,
     };
     let balanced_fast_ttfb = StrategyProbeResult {
@@ -533,6 +557,8 @@ fn ttfb_and_throughput_rank_above_raw_tls_rtt_and_partial_report_preserves_targe
         ttfb_ms: Some(210),
         throughput_kbps: Some(1400),
         body_ok: Some(true),
+        body_verified_64kb: None,
+        pq_hello_ok: None,
         error: None,
     };
     let score_slow = effective_probe_rank_score_ms(&fast_tls_slow_ttfb, false);
@@ -553,6 +579,8 @@ fn ttfb_and_throughput_rank_above_raw_tls_rtt_and_partial_report_preserves_targe
         ttfb_ms: Some(2700),
         throughput_kbps: Some(90),
         body_ok: Some(true),
+        body_verified_64kb: None,
+        pq_hello_ok: None,
         error: None,
     };
     let modest_clean = StrategyProbeResult {
@@ -562,6 +590,8 @@ fn ttfb_and_throughput_rank_above_raw_tls_rtt_and_partial_report_preserves_targe
         ttfb_ms: Some(350),
         throughput_kbps: Some(900),
         body_ok: Some(true),
+        body_verified_64kb: None,
+        pq_hello_ok: None,
         error: None,
     };
     assert_eq!(

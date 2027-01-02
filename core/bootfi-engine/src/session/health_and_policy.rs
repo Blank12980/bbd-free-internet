@@ -3,9 +3,9 @@ use bootfi_model::{
     FailureClass, NetworkGeneration, NodeKind, PolicyVersion, ProfileConfig, ServiceRuntimeHealth,
     TcpDesyncMode, TransportProto,
 };
-use bootfi_transport::{
-    classify_sni_category, is_telegram_dc_ip, DesyncStrategy, SocketProtector, AUTO_CHAIN,
-};
+use bootfi_transport::{classify_sni_category, is_telegram_dc_ip, SocketProtector};
+#[cfg(test)]
+use bootfi_transport::{DesyncStrategy, AUTO_CHAIN};
 use std::collections::BTreeMap;
 use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
@@ -165,6 +165,23 @@ pub(super) struct EmitServiceHealthInput {
     pub(super) failure: Option<FailureClass>,
 }
 
+pub(super) async fn emit_boundary_stall_suspicion(
+    tel_tx: &mpsc::Sender<TelemetryMsg>,
+    epoch: (NetworkGeneration, PolicyVersion),
+    service_category: Option<&'static str>,
+    strategy_name: Option<String>,
+) {
+    if let Some(cat) = service_category {
+        let _ = tel_tx
+            .send(TelemetryMsg::ServiceBoundaryStallSuspected {
+                epoch,
+                service_category: cat,
+                strategy_name,
+            })
+            .await;
+    }
+}
+
 pub(super) async fn emit_service_health_update(
     tel_tx: &mpsc::Sender<TelemetryMsg>,
     req: EmitServiceHealthInput,
@@ -299,8 +316,11 @@ pub(super) fn parse_plugin_desync_mode(raw: &str) -> Option<TcpDesyncMode> {
         "raw_multisplit" | "raw_multi_split" => Some(TcpDesyncMode::RawMultiSplit),
         "mss_split" => Some(TcpDesyncMode::MssSplit),
         "disorder" => Some(TcpDesyncMode::Disorder),
+        "disorder_tlsrec" => Some(TcpDesyncMode::DisorderTlsRec),
         "oob" => Some(TcpDesyncMode::Oob),
+        "oob_tlsrec" => Some(TcpDesyncMode::OobTlsRec),
         "dis_oob" => Some(TcpDesyncMode::DisOob),
+        "fake_ttl_whitelist" => Some(TcpDesyncMode::FakeTtlWhitelist),
         "hybrid_tlsrec_oob" => Some(TcpDesyncMode::HybridTlsRecOob),
         "hybrid_mss_oob" => Some(TcpDesyncMode::HybridMssOob),
         "hybrid_disorder_tlsrec" => Some(TcpDesyncMode::HybridDisorderTlsRec),
@@ -462,6 +482,7 @@ pub(super) fn resolve_flow_domain_for_policy(
     domain_ip_cache.lookup(dst_ip, now_ms)
 }
 
+#[cfg(test)]
 pub(super) fn promote_inband_strategy(
     attempt_plan: &mut Vec<(Option<usize>, Option<DesyncStrategy>)>,
     inband: &crate::inband_orchestrator::InBandOrchestrator,
@@ -497,6 +518,7 @@ pub(super) fn promote_inband_strategy(
     }
 }
 
+#[cfg(test)]
 pub(super) fn build_auto_attempt_plan(
     start_idx: usize,
     is_tls_hello: bool,

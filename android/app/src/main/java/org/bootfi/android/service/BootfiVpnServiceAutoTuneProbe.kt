@@ -160,7 +160,20 @@ internal fun BootfiVpnService.launchAutonomousProbe(launch: SchedulerEffect.Laun
                 runtimeHealth.snapshot(launch.context, SystemClock.elapsedRealtime())
             }
             val controlMode = profileRepo.getStrategyControlMode()
-            val probe = AutoTuneProbe(profile, consents, learned, penalties, launch, netKey, controlMode, SystemClock::elapsedRealtime)
+            val providerPriors = BootfiSharedStores.personalWorkerStore(applicationContext)
+                .cachedProviderPriors(nowMs)
+            val probe = AutoTuneProbe(
+                profile = profile,
+                consents = consents,
+                learned = learned,
+                penalties = penalties,
+                launch = launch,
+                networkKey = netKey,
+                controlMode = controlMode,
+                nowMono = SystemClock::elapsedRealtime,
+                providerPriors = providerPriors,
+                researchExploration = org.bootfi.android.BuildConfig.DEFAULT_TELEMETRY_ENABLED,
+            )
             val previous = BootfiVpnService.globalState.value.autoTune.takeIf { it.networkKey == netKey } ?: AutoTuneSnapshot()
             beforeProbe = previous
             val started = SystemClock.elapsedRealtime()
@@ -445,6 +458,9 @@ internal fun BootfiVpnService.saveLearnedStrategy(netKey: String, learned: Learn
             resolvedServiceStrategies = learned.resolvedServiceStrategies,
             workingSmartDns = learned.workingSmartDns,
             confidence = NetworkConfidence.CONTINUOUS_LINK,
+            strategyStats = learned.strategyStats,
+            verifiedQuicServices = learned.verifiedQuicServices,
+            recommendedFakeSni = learned.recommendedFakeSni,
         ),
         rememberPersistent = remember,
         nowMs = learned.updatedAtMs,

@@ -181,7 +181,9 @@ pub(super) async fn probe_direct_tls_and_l7(
                 body_ok = ok;
                 body_probe_kb = Some(kb);
                 if !ok {
-                    l7_root_cause = if (15..=17).contains(&kb) {
+                    // Stage 2.4: Any mid-body cutoff (>= 4 KB) indicates a hosting/DPI stall,
+                    // not only the legacy 15–17 KB slice.
+                    l7_root_cause = if kb >= 4 {
                         BlockRootCause::PathDpi16kThrottle
                     } else {
                         BlockRootCause::Inconclusive

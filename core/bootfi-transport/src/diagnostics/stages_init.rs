@@ -31,6 +31,41 @@ pub(super) struct DiagRunCtx<'a> {
     pub(super) started: Instant,
     pub(super) sem: Arc<Semaphore>,
     pub(super) partial_state: Arc<parking_lot::Mutex<super::DiagPartialState>>,
+    pub(super) score_table: Arc<parking_lot::Mutex<crate::local_compat::StrategyScoreTable>>,
+    pub(super) stats_delta: Arc<parking_lot::Mutex<std::collections::BTreeMap<String, [u32; 2]>>>,
+    pub(super) recommended_fake_sni: Arc<parking_lot::Mutex<Option<String>>>,
+    pub(super) measured_ttls:
+        Arc<parking_lot::Mutex<std::collections::HashMap<String, Option<u8>>>>,
+}
+
+impl DiagRunCtx<'_> {
+    pub(super) fn record_probe_outcomes(
+        &self,
+        failure_kind: crate::local_compat::ObservedFailureKind,
+        results: &[bootfi_model::StrategyProbeResult],
+    ) {
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let mut table = self.score_table.lock();
+        let mut delta = self.stats_delta.lock();
+        for r in results {
+            if let Some(strat) = crate::diag_l7::parse_desync_strategy_name(&r.strategy) {
+                table.record_outcome(failure_kind, strat, r.ok, now_ms);
+                let key = format!(
+                    "{}:{}",
+                    failure_kind.as_token(),
+                    crate::local_compat::strategy_name(strat)
+                );
+                let entry = delta.entry(key).or_insert([0, 0]);
+                entry[1] = entry[1].saturating_add(1);
+                if r.ok {
+                    entry[0] = entry[0].saturating_add(1);
+                }
+            }
+        }
+    }
 }
 
 pub(super) struct Stage1State {

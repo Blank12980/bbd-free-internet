@@ -1,0 +1,48 @@
+name: BootFI Nightly Strategy Search
+
+permissions:
+  contents: read
+
+on:
+  schedule:
+    # Run daily at 03:15 UTC.
+    - cron: "15 3 * * *"
+  workflow_dispatch:
+
+jobs:
+  full-catalogue-search:
+    name: Full 49-Strategy Catalogue Sweep
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Run full 49-strategy live catalogue sweep
+        run: cargo test -p bootfi-engine stage0_full_49_catalogue_sweep_scheduled -- --ignored --nocapture
+      - name: Run dpi_lab_suite full verification
+        run: cargo test -p bootfi-bench --test dpi_lab_suite
+
+  netns-multihop-dpi:
+    name: Linux Multi-Hop netns TTL & OOB Harness
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Pre-compile bootfi-transport tests
+        run: cargo test -p bootfi-transport --features bootfi-transport/test-hooks --no-run
+      - name: Run multi-hop netns TTL/DPI harness
+        run: |
+          chmod +x scripts/netns_dpi_test.sh
+          sudo -E bash scripts/netns_dpi_test.sh
+
+  nano-vs-bayesian-holdout:
+    name: BootFI-Nano vs Bayesian Holdout Benchmark
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Run holdout comparison (Stage 3.4)
+        run: python -B scripts/ai/compare_nano_vs_bayesian.py --episodes 2000 --seed 42

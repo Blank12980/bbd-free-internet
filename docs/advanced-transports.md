@@ -46,8 +46,10 @@
 
 ## 5. Адаптивный выбор стратегий и DPI-лаборатория
 
-- `DesyncStrategyCache` (`local_compat.rs`) хранит UCB1 multi-armed bandit статистику по `(net_gen, StrategyFamily)` (`ucb1_family_score`, `ucb1_rank_families`), комбинируя её с `LocalDesyncMutator` (ограниченные мутации offset/delay/micro-record с соблюдением `HandshakePacer`).
-- `quic_probe.rs` включает `probe_quic_ooo_crypto` (два out-of-order CRYPTO-фрейма), заполняя `QuicEvidence.ooo_crypto_ok` при отсутствии ответа на обычный QUIC Initial.
+- `DesyncStrategyCache` (`local_compat/cache_pacer.rs` + `local_compat/scoring.rs`) координирует общий поиск по хосту с RAII-guard `in_flight`, разделением `provisional`/`confirmed` победителей, пределом `<= 10` рукопожатий за 10 с (`<= 2` активных поисковика + `Notify`) и байесовским ранжированием семейств/стратегий с периодом полураспада 24 ч и мягкими приорами (вес внешних приоров `/v2/priors` ограничен `<= 6`). По умолчанию `BootFI-Nano` отключён в живом трафике (`search_flags.nano_live_enabled = false`) до подтверждения на holdout-выборке.
+- `LocalDesyncMutator` и мутатор `StrategyIr` (`select_exploration_ir_candidate`) используются в исследовательском режиме AutoTune (`research_exploration = true`) для ограниченного перебора параметров после провала стандартного каталога.
+- Каталог `LocalCompat` покрывает все 49 стратегий (`WAVE1_STRATEGIES` 12 + `WAVE2_STRATEGIES` 37 = `AUTO_CHAIN` 49), включая `FakeTtlWhitelist` (`local_compat/ttl_probe.rs`: полный клон ClientHello с разрешённым SNI, измеренный `TTL = clamp(hops - 2, 2, 16)` с проверкой асимметричного маршрута, пропуском при `< 4` хопах и отказом от старых заглушек `< 75` Б).
+- `quic_probe.rs` и `quic_sni.rs` поддерживают независимую проверку `probe_quic_ooo_crypto`, `probe_quic_decoy_v2` и `probe_quic_fake_crypto` (`rewrite_quic_initial_with_fake_crypto`: подмена хвостового `PADDING` в пределах MTU, сохранение сцепленных пакетов, детерминированный байт-поток по DCID в пределах буфера 4096 Б RFC 9000 §7.5), заполняя `QuicEvidence.{ooo_crypto_ok, decoy_v2_ok, fake_crypto_ok}`.
 - `bootfi-bench::dpi_lab` дополнен профилем `DpiProfile::StrictWhitelist`, симулятором потерь/перестановки `LossyUdpPipe` и метриками скрытности `shannon_entropy`, `mean_popcount` и `ml_surrogate_auc` (Mann-Whitney U / ROC-AUC).
 
 ## 6. Смежные руководства

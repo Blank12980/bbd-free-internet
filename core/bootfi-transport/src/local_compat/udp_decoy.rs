@@ -71,6 +71,10 @@ pub async fn send_udp_with_compat(
     let is_quic_v1_initial = payload.len() >= 120
         && (payload[0] & 0xf0) == 0xc0
         && payload[1..5] == [0x00, 0x00, 0x00, 0x01];
+    let is_quic_v2_initial = payload.len() >= 120
+        && (payload[0] & 0xf0) == 0xd0
+        && payload[1..5] == [0x6b, 0x33, 0x43, 0xcf];
+    let is_quic_initial = is_quic_v1_initial || is_quic_v2_initial;
     let is_voice_handshake = profile.udp_voice_compat && is_voice_discovery_udp(payload);
     let decoy_count = profile.udp_decoy_count.min(8);
     let need_decoys = (profile.quic_upgrade_v2 && is_quic_v1_initial)
@@ -106,15 +110,24 @@ pub async fn send_udp_with_compat(
         }
     }
 
+    // Stage 4.2: Optional high-offset fake CRYPTO frame rewrite (preserves MTU & coalesced tail).
+    let rewritten_opt = if profile.quic_fake_crypto && is_quic_initial {
+        crate::quic_sni::rewrite_quic_initial_with_fake_crypto(payload, 1280)
+    } else {
+        None
+    };
+    let effective_payload = rewritten_opt.as_deref().unwrap_or(payload);
+
     if is_quic_v1_initial
         && profile.udplen_padding > 0
-        && payload.len() + (profile.udplen_padding as usize) <= 1350
+        && effective_payload.len() + (profile.udplen_padding as usize) <= 1350
     {
-        let mut padded = Vec::with_capacity(payload.len() + profile.udplen_padding as usize);
-        padded.extend_from_slice(payload);
-        padded.resize(payload.len() + profile.udplen_padding as usize, 0);
+        let mut padded =
+            Vec::with_capacity(effective_payload.len() + profile.udplen_padding as usize);
+        padded.extend_from_slice(effective_payload);
+        padded.resize(effective_payload.len() + profile.udplen_padding as usize, 0);
         sock.send_to(&padded, target).await
     } else {
-        sock.send_to(payload, target).await
+        sock.send_to(effective_payload, target).await
     }
 }

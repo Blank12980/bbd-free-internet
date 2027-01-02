@@ -56,10 +56,12 @@ internal class AutoTuneHealth {
                 sample.failureCount < old.failureCount || sample.successCount < old.successCount ||
                     sample.fallbackCount < old.fallbackCount ||
                     sample.fallbackSuccessCount < old.fallbackSuccessCount ||
-                    sample.stallCount < old.stallCount
+                    sample.stallCount < old.stallCount ||
+                    sample.suspectedBoundaryStallCount < old.suspectedBoundaryStallCount
                 )
             val prevStalls = if (reset) 0L else old?.stallCount ?: 0L
-            sample.stallCount > prevStalls
+            val prevSuspected = if (reset) 0L else old?.suspectedBoundaryStallCount ?: 0L
+            sample.stallCount > prevStalls || sample.suspectedBoundaryStallCount > prevSuspected
         }.keys
         val delta = AutonomousStrategyPlanner.evaluateServiceHealthDeltas(previous, health)
         streaks.keys.retainAll(health.keys)
@@ -127,7 +129,8 @@ internal class AutoTuneHealth {
         // Voice transport quality is handled by the UDP route selector. A TLS sweep
         // cannot establish whether an encrypted call is healthy.
         val affected = delta.degradedCategories.filter { role ->
-            !suppressed(role) && !role.endsWith(".voice") && ((streaks[role] ?: 0) >= 2 || role in stalls)
+            !suppressed(role) && !role.endsWith(".voice") &&
+                ((streaks[role] ?: 0) >= 2 || role in stalls || role in delta.suspectedBoundaryStallRoles)
         }.toSet()
         for (role in affected) {
             degradedRoles.add(role)

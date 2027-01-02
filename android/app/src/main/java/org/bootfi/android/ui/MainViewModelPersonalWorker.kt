@@ -307,6 +307,24 @@ internal fun MainViewModel.fetchPersonalWorkerAsnPriorsImpl() {
         )
         withContext(Dispatchers.Main) {
             res.onSuccess { dto ->
+                // Stage 3.3: automatically persist provider priors so AutoTune uses them as
+                // soft Bayesian priors (capped <= 6 weight on the Rust side) without manual taps.
+                val compactPriors = linkedMapOf<String, List<Int>>()
+                for (entries in dto.priors.values) {
+                    for (item in entries) {
+                        val name = item.legacyName?.trim()?.lowercase()?.takeIf { it.isNotEmpty() } ?: continue
+                        val prev = compactPriors[name]
+                        val ok = (prev?.getOrNull(0) ?: 0) + item.okCount.coerceAtLeast(0)
+                        val total = (prev?.getOrNull(1) ?: 0) +
+                            (item.okCount.coerceAtLeast(0) + item.failCount.coerceAtLeast(0))
+                        if (total > 0) {
+                            compactPriors[name] = listOf(ok, total)
+                        }
+                    }
+                }
+                if (compactPriors.isNotEmpty()) {
+                    personalWorkerStore.saveProviderPriors(compactPriors)
+                }
                 _personalWorkerState.value = _personalWorkerState.value.copy(
                     priorsLoading = false,
                     lastPriors = dto,

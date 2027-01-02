@@ -2,6 +2,23 @@
 
 Все заметные изменения проекта **BootFI** фиксируются в этом файле. Формат основан на [Keep a Changelog](https://keepachangelog.com/ru/1.1.0/), нумерация версий следует [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Добавлено и изменено
+- **Умный поиск стратегий в живом трафике (Этап 1):**
+  - Добавлен двухуровневый детектор зависаний (`TlsRecordCursor` + `SessionTrafficMonitor` в `pumps.rs` / `types.rs`): точное обнаружение обрыва посреди TLS-записи (`max(4.5 с, 4 × RTT)`, `>= 10 КиБ`) и безответного запроса (`8–40 КиБ`), отделение потери сети по активности соседних потоков, 3 исхода вместо 2 (подтверждение только при `>= 64 КиБ` или чистом серверном EOF), а также уровень 2 подозрений на границе TLS-записи (3 подряд на 12–40 КиБ без 64 КиБ отзывают предварительного победителя и запускают адресную проверку AutoTune без преждевременного штрафа).
+  - Переведён выбор стратегий на общий по хосту координатор `DesyncStrategyCache::wait_and_claim_next` с RAII-guard `in_flight`, немедленной публикацией `provisional`-победителя при первом ответе сервера, жёстким лимитом `<= 10` рукопожатий на хост за 10 с и координацией `<= 2` поисковиков + `Notify`.
+  - Вынесена общая функция гонки `tcp_compat_race.rs` с записью проигравших с обеих сторон, исправлена атрибуция `InBandOrchestrator` (`record_failure_of`/`record_success_of`), расширена `AUTO_CHAIN` до всех 49 стратегий волн, а явный режим (`tcp_compat_explicit.rs`) переведён на общий `wait_and_claim_next` с удалением фиксированного списка из 10 стратегий.
+- **Ускорение и точность AutoTune (Этап 2):**
+  - Добавлено кооперативное разбиение каталога между целями одной группы `(failure_kind, ipv6, cdn)` с перепроверкой победителя, RTT-адаптивные таймауты (`650–2100 мс` + запас семейства + запасной круг при тихих таймаутах), двухступенчатый отбор (Stage A ServerHello → Stage B L7/64 КиБ + 2× подтверждение), проверка тела до 64 КиБ (включая YouTube, Discord, WhatsApp, Telegram; убран узкий интервал 15–17 КиБ; разделены достижимость короткого API и `body_verified_64kb`) и проба ~1940 Б браузерного PQ ML-KEM-768 ClientHello (`pq_hello.rs`).
+- **Матрица отказов, байесовское ранжирование и обучение (Этап 3):**
+  - Реализована матрица `ObservedFailureKind` → `FailureAction` (`scoring.rs`), байесовский скоринг с 24-часовым полураспадом и хранением `strategy_stats` в `NetworkKnowledgeStore` (в пределах 64 КиБ для 16 сетей), автоматическая загрузка внешних приоров `/v2/priors` с ограничением веса `<= 6` + встроенные стартовые приоры.
+  - Отключён `BootFI-Nano` в живом трафике по умолчанию (`StrategySearchFlags.nano_live_enabled = false`), подключены реальные признаки `ch_bytes` и `has_pq_or_ech`, добавлен holdout-скрипт `scripts/ai/compare_nano_vs_bayesian.py` и ограниченный перебор параметров (`LocalDesyncMutator` + `select_exploration_ir_candidate`) в исследовательском режиме AutoTune.
+- **Новые стратегии для 16–34 КБ и QUIC (Этап 4):**
+  - Добавлена стратегия `FakeTtlWhitelist` (`ttl_probe.rs`: полный клон ClientHello с разрешённым SNI, измеренный `TTL = clamp(hops - 2, 2, 16)` с проверкой асимметричного маршрута и пропуском при `< 4` хопах, проброс `estimated_hops` в `IrExecutionContext`), переписывание QUIC Initial с детерминированным ложным CRYPTO-фреймом (`rewrite_quic_initial_with_fake_crypto` + `probe_quic_decoy_v2`/`probe_quic_fake_crypto` + исследовательский флаг `quic_auto_allow_h3` во временном оверлее), а также 5 ранее отсутствовавших стратегий в `WAVE2_STRATEGIES` и `AUTO_CHAIN` (`DisorderTlsRec`, `OobTlsRec`, `DisOobTlsRec`, `HybridDisorderMultiTlsRec`, `Ttl3DisorderOob`).
+- **Тестовый стенд, метрики и выключатели отката (Этапы 0 и 5):**
+  - Добавлены постоянные тесты поиска в `bootfi-engine` и `bootfi-transport` через Cargo-feature `test-hooks` (только dev-зависимость), Linux multi-hop `netns` тест `scripts/netns_dpi_test.sh`, ночной workflow `.github/workflows/nightly-search.yml`, локальные метрики качества поиска в `DiagnosticSnapshot` и 14 выключателей отката `StrategySearchFlags` с обратной совместимостью профилей.
+
 ## [1.7.5] - 2027-01-02
 
 ### Исправлено и добавлено

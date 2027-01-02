@@ -15,6 +15,10 @@ pub enum AvailabilityDiagMode {
     VerifyOnly,
 }
 
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
 /// Request payload passed from Kotlin UI through JNI into the native diagnostics runner.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct AvailabilityDiagRequest {
@@ -37,6 +41,18 @@ pub struct AvailabilityDiagRequest {
     pub cached_desync_hint: Option<TcpDesyncMode>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub penalized_strategies: BTreeMap<String, Vec<String>>,
+    /// Stage 3.2: Per-network strategy counters `[wins, attempts]` keyed by `<failure_kind>:<strategy>` (no hostnames).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub strategy_stats: BTreeMap<String, [u32; 2]>,
+    /// Timestamp (ms since epoch) when `strategy_stats` were last updated (for 24h half-life decay).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strategy_stats_updated_ms: Option<u64>,
+    /// Stage 3.3: Provider priors `[wins, attempts]` keyed by strategy name (weight capped <= 6).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub provider_priors: BTreeMap<String, [u32; 2]>,
+    /// Stage 3.5: Enables bounded parameter exploration around AutoTune winners (research flavor).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub research_exploration: bool,
 }
 
 /// High-level diagnostic verdict for an individual probed domain or IP target.
@@ -74,6 +90,12 @@ pub struct StrategyProbeResult {
     pub throughput_kbps: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub body_ok: Option<bool>,
+    /// Stage 2.4: `Some(true)` if >= 64 KB transferred cleanly, `Some(false)` if truncated/stalled, `None` if response < 64 KB.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body_verified_64kb: Option<bool>,
+    /// Stage 2.5: Whether browser-like PQ ML-KEM-768 long ClientHello also elicited a valid ServerHello.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pq_hello_ok: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
@@ -88,6 +110,12 @@ pub struct QuicEvidence {
     pub http_status: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ooo_crypto_ok: Option<bool>,
+    /// Stage 4.2: Whether QUIC v2 upgrade decoy + v1 Initial passed TLS/H3 verification.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decoy_v2_ok: Option<bool>,
+    /// Stage 4.2: Whether high-offset fake CRYPTO frame Initial rewrite passed TLS/H3 verification.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fake_crypto_ok: Option<bool>,
 }
 
 /// Layered diagnostic report (DNS -> TCP Ping -> HTTP/80 -> TLS -> 20 KB body -> QUIC -> Desync matrix)
@@ -187,6 +215,15 @@ pub struct AvailabilityDiagSummary {
     pub resolved_service_strategies: BTreeMap<String, ResolvedDomainStrategy>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub working_smart_dns: Vec<String>,
+    /// Stage 3.2: Observed `[wins, attempts]` counter deltas keyed by `<failure_kind>:<strategy>` (no hostnames).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub strategy_stats_delta: BTreeMap<String, [u32; 2]>,
+    /// Stage 4.2: Services whose HTTP/3 QUIC probe succeeded with a verified HTTP status.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub verified_quic_services: Vec<String>,
+    /// Stage 4.1: Whitelisted SNI domain that succeeded for `FakeTtlWhitelist` on this network.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recommended_fake_sni: Option<String>,
 }
 
 /// Real-time diagnostic progress event streamed via `onEngineEvent` during autonomous probing.
@@ -275,6 +312,9 @@ mod tests {
                 verdict_code: "desync_recommended".to_string(),
                 resolved_service_strategies: BTreeMap::new(),
                 working_smart_dns: Vec::new(),
+                strategy_stats_delta: BTreeMap::new(),
+                verified_quic_services: Vec::new(),
+                recommended_fake_sni: None,
             },
             targets: vec![ServiceTargetReport {
                 id: "youtube_web".to_string(),
@@ -307,6 +347,8 @@ mod tests {
                     ttfb_ms: Some(140),
                     throughput_kbps: Some(420),
                     body_ok: Some(true),
+                    body_verified_64kb: Some(true),
+                    pq_hello_ok: Some(true),
                     error: None,
                 }],
                 detail: Some("split bypassed TLS DPI".to_string()),

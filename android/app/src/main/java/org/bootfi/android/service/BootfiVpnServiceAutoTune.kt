@@ -149,6 +149,9 @@ internal fun BootfiVpnService.loadLearnedForNetwork(
             serviceStatuses = it.serviceStatuses,
             resolvedServiceStrategies = it.resolvedServiceStrategies,
             workingSmartDns = it.workingSmartDns,
+            strategyStats = it.strategyStats,
+            verifiedQuicServices = it.verifiedQuicServices,
+            recommendedFakeSni = it.recommendedFakeSni,
         )
     } ?: if (consents.rememberNetworkStrategies) {
         profileRepo.loadLearnedNetworkStrategy(netKey)?.takeIf {

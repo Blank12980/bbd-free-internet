@@ -21,6 +21,8 @@ pub const WIN_CLAMP_RESTORE_BYTES: usize = 6144;
 pub(crate) enum FakePayloadKind {
     FullTlsHello,
     MidSniDecoy,
+    /// Stage 4.1: Cloned real ClientHello with whitelisted SNI (uses `DesyncChunk.fake_payload`).
+    WhitelistedClientHello,
 }
 
 pub(super) struct DesyncChunk {
@@ -28,7 +30,21 @@ pub(super) struct DesyncChunk {
     pub(super) ttl: Option<u32>,
     pub(super) use_oob: bool,
     pub(super) use_fake_tls_ttl: Option<(u32, FakePayloadKind)>,
+    pub(super) fake_payload: Option<Vec<u8>>,
     pub(super) pause_after: Duration,
+}
+
+impl DesyncChunk {
+    pub(super) fn plain(data: Vec<u8>, ttl: Option<u32>, pause_after: Duration) -> Self {
+        Self {
+            data,
+            ttl,
+            use_oob: false,
+            use_fake_tls_ttl: None,
+            fake_payload: None,
+            pause_after,
+        }
+    }
 }
 
 #[cfg_attr(not(any(target_os = "linux", target_os = "android")), allow(dead_code))]
@@ -233,6 +249,11 @@ impl DesyncFirstWriteStream {
                     let is_loopback = inner.peer_addr().is_ok_and(|sa| is_loopback_ip(sa.ip()));
                     if !is_loopback && !front.data.is_empty() {
                         let fake = match fake_kind {
+                            FakePayloadKind::WhitelistedClientHello => front
+                                .fake_payload
+                                .take()
+                                .filter(|p| p.len() == front.data.len())
+                                .unwrap_or_else(|| build_fake_tls_client_hello(front.data.len())),
                             FakePayloadKind::FullTlsHello => {
                                 build_fake_tls_client_hello(front.data.len())
                             }
@@ -458,6 +479,7 @@ impl AsyncWrite for DesyncFirstWriteStream {
                 if buf.is_empty() {
                     return Poll::Ready(Ok(0));
                 }
+                super::record_test_attempt(self.inner.local_addr().ok(), self.strategy, buf.len());
                 let chunks = build_desync_chunks(buf, &self.compat, self.strategy);
                 self.phase = FirstWritePhase::Writing {
                     chunks,

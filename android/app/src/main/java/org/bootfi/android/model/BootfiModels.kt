@@ -462,11 +462,17 @@ enum class TcpDesyncMode {
     @SerialName("disorder")
     DISORDER,
 
+    @SerialName("disorder_tlsrec")
+    DISORDER_TLSREC,
+
     @SerialName("split")
     SPLIT,
 
     @SerialName("oob")
     OOB,
+
+    @SerialName("oob_tlsrec")
+    OOB_TLSREC,
 
     @SerialName("dis_oob")
     DIS_OOB,
@@ -587,6 +593,9 @@ enum class TcpDesyncMode {
 
     @SerialName("http_host_micro_split")
     HTTP_HOST_MICRO_SPLIT,
+
+    @SerialName("fake_ttl_whitelist")
+    FAKE_TTL_WHITELIST,
     ;
 
     fun wireName(): String = when (this) {
@@ -605,7 +614,10 @@ enum class TcpDesyncMode {
                 "raw_multisplit", "raw_multi_split" -> RAW_MULTI_SPLIT
                 "dis_oob", "disoob" -> DIS_OOB
                 "oob", "raw_oob" -> OOB
+                "oob_tlsrec" -> OOB_TLSREC
                 "disorder", "raw_disorder" -> DISORDER
+                "disorder_tlsrec" -> DISORDER_TLSREC
+                "fake_ttl_whitelist" -> FAKE_TTL_WHITELIST
                 "geneva_composite" -> FAKE_TTL_TLSREC
                 "sni_padding_split" -> SNI_MICRO_LADDER
                 else -> entries.firstOrNull { it.wireName() == norm }

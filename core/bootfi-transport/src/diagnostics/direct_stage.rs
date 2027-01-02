@@ -341,11 +341,18 @@ pub(super) async fn probe_target_direct_stage(
         && supports_quic;
     let probe_quic_on_tcp_block =
         is_full && spec.is_tls && spec.check_quic && spec.port == 443 && supports_quic;
+    let probe_quic_variants = compat.effective_search_flags().quic_fake_crypto_probe;
     let (ip, ip_str, tcp_stream, tcp_rtt_ms) = match tcp_connected {
         Some((cand_ip, s, rtt)) => (cand_ip, cand_ip.to_string(), s, Some(rtt)),
         None => {
             let quic_probes = if probe_quic_on_tcp_block && base_internet_ok {
-                crate::quic_probe::compare(&spec.host, first_ip, protector.as_ref()).await
+                crate::quic_probe::compare_with_options(
+                    &spec.host,
+                    first_ip,
+                    probe_quic_variants,
+                    protector.as_ref(),
+                )
+                .await
             } else {
                 Vec::new()
             };
@@ -431,6 +438,7 @@ pub(super) async fn probe_target_direct_stage(
         tcp_timeout,
         tls_timeout,
         probe_quic,
+        probe_quic_variants,
         selected_port_override,
         used_gfe_fallback,
         used_wa_vip_fallback,

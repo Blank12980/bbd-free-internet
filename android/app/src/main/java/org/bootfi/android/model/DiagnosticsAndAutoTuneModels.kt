@@ -36,6 +36,18 @@ data class AvailabilityDiagRequestDto(
     @SerialName("allow_smart_dns") val allowSmartDns: Boolean = false,
     @SerialName("cached_desync_hint") val cachedDesyncHint: TcpDesyncMode? = null,
     @SerialName("penalized_strategies") val penalizedStrategies: Map<String, List<String>> = emptyMap(),
+    @OptIn(ExperimentalSerializationApi::class)
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    @SerialName("strategy_stats") val strategyStats: Map<String, List<Int>> = emptyMap(),
+    @OptIn(ExperimentalSerializationApi::class)
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    @SerialName("strategy_stats_updated_ms") val strategyStatsUpdatedMs: Long? = null,
+    @OptIn(ExperimentalSerializationApi::class)
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    @SerialName("provider_priors") val providerPriors: Map<String, List<Int>> = emptyMap(),
+    @OptIn(ExperimentalSerializationApi::class)
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    @SerialName("research_exploration") val researchExploration: Boolean = false,
 )
 
 @OptIn(ExperimentalSerializationApi::class)
@@ -96,6 +108,8 @@ data class StrategyProbeResultDto(
     @SerialName("ttfb_ms") val ttfbMs: Int? = null,
     @SerialName("throughput_kbps") val throughputKbps: Int? = null,
     @SerialName("body_ok") val bodyOk: Boolean? = null,
+    @SerialName("body_verified_64kb") val bodyVerified64kb: Boolean? = null,
+    @SerialName("pq_hello_ok") val pqHelloOk: Boolean? = null,
     val error: String? = null,
 )
 
@@ -107,6 +121,8 @@ data class QuicEvidenceDto(
     @SerialName("verified_ms") val verifiedMs: Long? = null,
     @SerialName("http_status") val httpStatus: Int? = null,
     @SerialName("ooo_crypto_ok") val oooCryptoOk: Boolean? = null,
+    @SerialName("decoy_v2_ok") val decoyV2Ok: Boolean? = null,
+    @SerialName("fake_crypto_ok") val fakeCryptoOk: Boolean? = null,
 )
 
 @Serializable
@@ -164,6 +180,9 @@ data class AvailabilityDiagSummaryDto(
     @SerialName("verdict_code") val verdictCode: String = "",
     @SerialName("resolved_service_strategies") val resolvedServiceStrategies: Map<String, ResolvedDomainStrategy> = emptyMap(),
     @SerialName("working_smart_dns") val workingSmartDns: List<String> = emptyList(),
+    @SerialName("strategy_stats_delta") val strategyStatsDelta: Map<String, List<Int>> = emptyMap(),
+    @SerialName("verified_quic_services") val verifiedQuicServices: List<String> = emptyList(),
+    @SerialName("recommended_fake_sni") val recommendedFakeSni: String? = null,
 )
 
 @Serializable

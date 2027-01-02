@@ -146,6 +146,8 @@ data class PersonalWorkerConfig(
     @SerialName("last_sync_at_ms") val lastSyncAtMs: Long? = null,
     @SerialName("managed_script_name") val managedScriptName: String? = null,
     @SerialName("managed_account_id") val managedAccountId: String? = null,
+    @SerialName("cached_provider_priors") val cachedProviderPriors: Map<String, List<Int>> = emptyMap(),
+    @SerialName("cached_provider_priors_at_ms") val cachedProviderPriorsAtMs: Long = 0L,
 ) {
     fun isConfigured(): Boolean = baseUrl.isNotBlank()
 

@@ -18,6 +18,7 @@ mod direct_stage_probes;
 mod direct_stage_ws;
 mod doh;
 mod http_probe;
+mod pq_hello;
 mod stages_direct;
 mod stages_external;
 mod stages_init;
@@ -34,11 +35,16 @@ pub use http_probe::{
     build_minimal_quic_initial, classify_http80_response, evaluate_http_body_probe_completion,
     probe_tls_body_20kb,
 };
+pub use pq_hello::{
+    build_browser_pq_client_hello, build_short_client_hello, probe_server_hello_only,
+    ServerHelloProbeOutcome,
+};
 pub(crate) use strategy_select::is_strategy_penalized;
 pub use summary::build_summary;
 pub use telemetry::{
     report_to_telemetry_v2_events, select_exploration_ir_candidate, DEFAULT_EXPLORATION_RATE_PCT,
 };
+pub use wave::{compute_rtt_strategy_timeout, diverse_catalogue_ordered};
 
 use stages_direct::run_stage2_direct;
 use stages_external::run_stage5_external_and_report;
@@ -259,6 +265,17 @@ async fn run_diagnostic_stages(
     hard_deadline: tokio::time::Instant,
     partial_state: Arc<parking_lot::Mutex<DiagPartialState>>,
 ) -> AvailabilityDiagReport {
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let mut initial_scores = crate::local_compat::StrategyScoreTable::new();
+    initial_scores.import_provider_priors(&req.provider_priors);
+    initial_scores.import_persisted_stats(
+        &req.strategy_stats,
+        req.strategy_stats_updated_ms,
+        now_ms,
+    );
     let ctx = DiagRunCtx {
         req,
         secrets,
@@ -269,6 +286,10 @@ async fn run_diagnostic_stages(
         started: Instant::now(),
         sem: Arc::new(Semaphore::new(MAX_PARALLEL_PROBES)),
         partial_state,
+        score_table: Arc::new(parking_lot::Mutex::new(initial_scores)),
+        stats_delta: Arc::new(parking_lot::Mutex::new(std::collections::BTreeMap::new())),
+        recommended_fake_sni: Arc::new(parking_lot::Mutex::new(None)),
+        measured_ttls: Arc::new(parking_lot::Mutex::new(std::collections::HashMap::new())),
     };
     let s1 = match run_stage1_doh_and_targets(&ctx).await {
         Ok(s) => s,

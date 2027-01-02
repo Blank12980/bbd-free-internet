@@ -35,6 +35,8 @@ internal fun LearnedNetworkStrategy.overlay(
     networkKey = networkKey,
     resolvedServiceStrategies = resolvedServiceStrategies,
     workingSmartDns = workingSmartDns,
+    verifiedQuicServices = verifiedQuicServices,
+    recommendedFakeSni = recommendedFakeSni,
     preferredAddresses = if (source == AutoTuneOverlaySource.MEASURED_NOW) preferredAddresses else emptyMap(),
 )
 
@@ -48,6 +50,8 @@ internal class AutoTuneProbe(
     networkKey: String?,
     controlMode: StrategyControlMode = StrategyControlMode.AUTONOMOUS,
     private val nowMono: () -> Long = { 0L },
+    private val providerPriors: Map<String, List<Int>> = emptyMap(),
+    private val researchExploration: Boolean = false,
 ) {
     private val effective = EffectiveConfigurationResolver.resolve(
         userProfile = profile,
@@ -67,7 +71,16 @@ internal class AutoTuneProbe(
         fun pass(mode: AvailabilityDiagMode): AutoTuneResult? {
             if (!isCurrent()) return null
             val request = AutonomousStrategyPlanner.buildDiagnosticsRequest(
-                effective, consents, compat, mode, learned?.desyncMode, penalties,
+                profile = effective,
+                consents = consents,
+                compat = compat,
+                mode = mode,
+                cachedHint = learned?.desyncMode,
+                penalizedStrategies = penalties,
+                strategyStats = learned?.strategyStats.orEmpty(),
+                strategyStatsUpdatedMs = learned?.updatedAtMs?.takeIf { it > 0L },
+                providerPriors = providerPriors,
+                researchExploration = researchExploration,
             )
             val selected = ProbeLimits.shared.select(request, launch.scope, nowMono())
                 ?: return AutoTuneResult.from(AvailabilityDiagReportDto(mode = mode, error = "no_selected_targets"), mode)
@@ -184,6 +197,9 @@ internal class AutoTuneResult private constructor(
                 serviceStatuses = if (scope.host == null) baseline.serviceStatuses + measured.serviceStatuses
                     else baseline.serviceStatuses,
                 elapsedMs = report.elapsedMs,
+                strategyStats = mergeStrategyStats(baseline.strategyStats, measured.strategyStats),
+                verifiedQuicServices = (baseline.verifiedQuicServices + measured.verifiedQuicServices).distinct(),
+                recommendedFakeSni = measured.recommendedFakeSni ?: baseline.recommendedFakeSni,
             )
         }
         if (outcome == ProbeOutcome.VERIFIED) {
@@ -241,6 +257,9 @@ internal class AutoTuneResult private constructor(
                 bypassOkCount = report.summary.bypassOkCount,
                 blockedCount = 0,
                 serviceStatuses = prior.serviceStatuses + AutonomousStrategyPlanner.summarizeCategoryStatuses(report),
+                strategyStats = mergeStrategyStats(prior.strategyStats, measured.strategyStats),
+                verifiedQuicServices = (prior.verifiedQuicServices + measured.verifiedQuicServices).distinct(),
+                recommendedFakeSni = measured.recommendedFakeSni ?: prior.recommendedFakeSni,
             )
         }
         if (previous == null) return measured
@@ -308,7 +327,33 @@ internal class AutoTuneResult private constructor(
             serviceStatuses = keptStatuses + measured.serviceStatuses,
             tcpMss = measured.tcpMss ?: previous.tcpMss.takeIf { keep.isNotEmpty() },
             telegramDcIps = if ("telegram" in services) previous.telegramDcIps + measured.telegramDcIps else measured.telegramDcIps,
+            strategyStats = mergeStrategyStats(previous.strategyStats, measured.strategyStats),
+            verifiedQuicServices = (previous.verifiedQuicServices + measured.verifiedQuicServices).distinct(),
+            recommendedFakeSni = measured.recommendedFakeSni ?: previous.recommendedFakeSni,
         )
+    }
+
+    private fun mergeStrategyStats(
+        existing: Map<String, List<Int>>,
+        delta: Map<String, List<Int>>,
+    ): Map<String, List<Int>> {
+        if (delta.isEmpty()) return existing
+        if (existing.isEmpty()) return delta
+        val out = linkedMapOf<String, List<Int>>()
+        out.putAll(existing)
+        for ((k, v) in delta) {
+            if (v.size < 2) continue
+            val prev = out[k]
+            if (prev != null && prev.size >= 2) {
+                out[k] = listOf(
+                    (prev[0] + v[0]).coerceAtMost(1_000_000),
+                    (prev[1] + v[1]).coerceAtMost(1_000_000),
+                )
+            } else {
+                out[k] = listOf(v[0], v[1])
+            }
+        }
+        return out
     }
 
     companion object {

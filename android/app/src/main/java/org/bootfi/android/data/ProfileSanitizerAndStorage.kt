@@ -192,6 +192,9 @@ data class LearnedNetworkStrategy(
     @SerialName("layered_unlock_count") val layeredUnlockCount: Int = 0,
     @kotlinx.serialization.Transient val preferredAddresses: Map<String, List<String>> = emptyMap(),
     @SerialName("tuning_context") val tuningContext: String? = null,
+    @SerialName("strategy_stats") val strategyStats: Map<String, List<Int>> = emptyMap(),
+    @SerialName("verified_quic_services") val verifiedQuicServices: List<String> = emptyList(),
+    @SerialName("recommended_fake_sni") val recommendedFakeSni: String? = null,
 )
 
 /**

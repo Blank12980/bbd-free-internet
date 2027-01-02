@@ -291,6 +291,7 @@ data class ServiceRuntimeHealthDto(
     @SerialName("active_strategy") val activeStrategy: String? = null,
     @SerialName("last_failed_strategy") val lastFailedStrategy: String? = null,
     @SerialName("fallback_success_count") val fallbackSuccessCount: Long = 0L,
+    @SerialName("suspected_boundary_stall_count") val suspectedBoundaryStallCount: Long = 0L,
 )
 
 @Serializable
@@ -322,6 +323,10 @@ data class DiagnosticSnapshotDto(
     @SerialName("queue_drop_tun_rx") val queueDropTunRx: Long = 0L,
     @SerialName("dns_failed_flows") val dnsFailedFlows: Long = 0L,
     @SerialName("service_health") val serviceHealth: Map<String, ServiceRuntimeHealthDto> = emptyMap(),
+    @SerialName("false_success_truncated_count") val falseSuccessTruncatedCount: Long = 0L,
+    @SerialName("max_handshakes_per_host_10s") val maxHandshakesPerHost10s: Int = 0,
+    @SerialName("revoked_winners_count") val revokedWinnersCount: Long = 0L,
+    @SerialName("last_first_working_answer_ms") val lastFirstWorkingAnswerMs: Int? = null,
 )
 
 @Serializable

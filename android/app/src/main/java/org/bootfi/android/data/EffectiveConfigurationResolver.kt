@@ -35,16 +35,23 @@ object EffectiveConfigurationResolver {
                 strat.rootCause == BlockRootCause.NONE
         }
 
-    private fun DomainServiceRule.bind(profileId: String, overlay: AutoTuneRuntimeOverlay): DomainServiceRule {
+    private fun DomainServiceRule.bind(
+        profileId: String,
+        overlay: AutoTuneRuntimeOverlay,
+        allowQuicH3Unlock: Boolean,
+    ): DomainServiceRule {
         if (action != DomainRouteAction.Auto) return this
         val key = "$profileId:$id"
         val prefix = "$key@"
         val byHost = overlay.resolvedServiceStrategies.entries
             .filter { it.key.startsWith(prefix) }
             .associate { (k, v) -> k.substringAfter('@').trim().lowercase() to v }
+        val quicVerified = allowQuicH3Unlock &&
+            (id in overlay.verifiedQuicServices || key in overlay.verifiedQuicServices)
         return copy(
             resolvedBinding = overlay.resolvedServiceStrategies[key] ?: resolvedBinding,
             resolvedByHost = resolvedByHost + byHost,
+            blockQuic443 = if (quicVerified) false else blockQuic443,
         )
     }
 
@@ -95,6 +102,8 @@ object EffectiveConfigurationResolver {
 
         // Only allowlisted LocalCompat parameters are overlaid; scope/dns/killSwitch/rules/CF-consent stay untouched.
         val isolateMessengers = !messengersNeedOverride(validOverlay)
+        val allowQuicH3Unlock = firstCompat?.searchFlags?.quicAutoAllowH3 == true &&
+            validOverlay.verifiedQuicServices.isNotEmpty()
         val mergedNodes = consentMasked.nodes.map { node ->
             val compat = node.kind as? NodeKind.LocalCompat ?: return@map node
             val nodeCat = AutonomousStrategyPlanner.dedicatedCategoryForNode(node.id)
@@ -102,6 +111,11 @@ object EffectiveConfigurationResolver {
             val keepNodeAutoForDirect = (nodeCat != null && isCategoryConfirmedDirect(nodeCat, validOverlay)) ||
                 (isMessengers && isolateMessengers)
             val nextSniMap = mergeSniStrategyMap(compat.sniStrategyMap, validOverlay.categoryModes)
+            val nextFakeSni = if (compat.fakeSniWhitelist.isEmpty() && !validOverlay.recommendedFakeSni.isNullOrBlank()) {
+                listOf(validOverlay.recommendedFakeSni)
+            } else {
+                compat.fakeSniWhitelist
+            }
             node.copy(
                 kind = compat.copy(
                     desyncMode = if (keepNodeAutoForDirect) TcpDesyncMode.AUTO else validOverlay.desyncMode,
@@ -114,14 +128,16 @@ object EffectiveConfigurationResolver {
                     } else {
                         compat.telegramDcIps
                     },
+                    quicFakeCrypto = compat.quicFakeCrypto || allowQuicH3Unlock,
+                    fakeSniWhitelist = nextFakeSni,
                 ),
             )
         }
 
-        val mergedDomainProfiles = if (validOverlay.resolvedServiceStrategies.isNotEmpty()) {
+        val mergedDomainProfiles = if (validOverlay.resolvedServiceStrategies.isNotEmpty() || allowQuicH3Unlock) {
             consentMasked.domainProfiles.map { dp ->
                 dp.copy(
-                    rules = dp.rules.map { it.bind(dp.id, validOverlay) },
+                    rules = dp.rules.map { it.bind(dp.id, validOverlay, allowQuicH3Unlock) },
                 )
             }
         } else {
@@ -218,7 +234,7 @@ object EffectiveConfigurationResolver {
         val updatedDomainProfiles = if (overlay.resolvedServiceStrategies.isNotEmpty()) {
             userProfile.domainProfiles.map { dp ->
                 dp.copy(
-                    rules = dp.rules.map { it.bind(dp.id, overlay) },
+                    rules = dp.rules.map { it.bind(dp.id, overlay, allowQuicH3Unlock = false) },
                 )
             }
         } else {

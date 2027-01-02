@@ -507,6 +507,8 @@ fn summary_upgrades_direct_service_binding_when_sibling_target_needs_desync() {
                 ttfb_ms: None,
                 throughput_kbps: None,
                 body_ok: None,
+                body_verified_64kb: None,
+                pq_hello_ok: None,
                 error: None,
             }],
             detail: Some("Bypassed with raw_split".to_string()),

@@ -123,6 +123,9 @@ pub struct ServiceRuntimeHealth {
     pub failure_count: u64,
     #[serde(default)]
     pub stall_count: u64,
+    /// Stage 1.1 Level 2: Consecutive 12–40 KB record-boundary stall suspicions triggering targeted 64 KB probe.
+    #[serde(default)]
+    pub suspected_boundary_stall_count: u64,
     #[serde(default)]
     pub fallback_count: u64,
     #[serde(default)]
@@ -179,4 +182,16 @@ pub struct DiagnosticSnapshot {
     pub dns_failed_flows: u64,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub service_health: BTreeMap<String, ServiceRuntimeHealth>,
+    /// Stage 5 metric: count of truncated (< 64 KB) flows mistakenly recorded as strategy success (target: 0).
+    #[serde(default)]
+    pub false_success_truncated_count: u64,
+    /// Stage 5 metric: peak observed handshakes to any single host within a 10 s sliding window (target: <= 10).
+    #[serde(default)]
+    pub max_handshakes_per_host_10s: u32,
+    /// Stage 5 metric: count of provisional/confirmed host winners revoked after failure or stall suspicion.
+    #[serde(default)]
+    pub revoked_winners_count: u64,
+    /// Stage 5 metric: latency (ms) to first working server reply on the latest blocked-host discovery.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_first_working_answer_ms: Option<u32>,
 }

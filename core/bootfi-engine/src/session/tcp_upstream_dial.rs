@@ -15,7 +15,7 @@ use super::dns_proxy::*;
 use super::health_and_policy::*;
 
 pub(super) enum UpstreamConn {
-    Tcp(TcpStream, Option<bootfi_model::LocalCompatProfile>),
+    Tcp(TcpStream, Option<Box<bootfi_model::LocalCompatProfile>>),
     Dyn(Box<dyn AsyncReadWriteUnpin>),
 }
 
@@ -60,7 +60,7 @@ pub(super) async fn dial_upstream_conn(
         NodeKind::LocalCompat(c) => {
             connect_tcp_protected(dst_sa, attempt_timeout, protector.as_ref(), true)
                 .await
-                .map(|s| UpstreamConn::Tcp(s, Some(c.clone())))
+                .map(|s| UpstreamConn::Tcp(s, Some(Box::new(c.clone()))))
         }
         NodeKind::Socks5(s5) => {
             match resolve_host_port(

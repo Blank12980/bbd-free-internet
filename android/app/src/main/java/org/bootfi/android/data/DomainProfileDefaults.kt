@@ -135,6 +135,7 @@ object DomainProfileDefaults {
                         host = "web.telegram.org",
                         httpPath = "/",
                         okHttpStatuses = listOf(200, 301, 302),
+                        checkBody20kb = true,
                     ),
                 ),
             ),
@@ -162,6 +163,12 @@ object DomainProfileDefaults {
                         httpPath = "/api/v9/experiments",
                         okHttpStatuses = listOf(200, 301, 302, 401, 403),
                         checkQuic = true,
+                    ),
+                    DomainProbeSpec(
+                        host = "discord.com",
+                        httpPath = "/",
+                        okHttpStatuses = listOf(200, 301, 302, 403),
+                        checkBody20kb = true,
                     ),
                     DomainProbeSpec(
                         host = "gateway.discord.gg",

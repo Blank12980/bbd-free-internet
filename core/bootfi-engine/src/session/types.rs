@@ -13,12 +13,99 @@ use bootfi_transport::{
 use parking_lot::Mutex;
 use std::collections::{BTreeMap, HashMap};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
 
 use super::loop_runner::*;
+
+/// Stage 1.1 session-wide downstream activity monitor used to distinguish a single-flow DPI
+/// freeze from a full device/network connectivity loss (e.g. elevator, Wi-Fi drop).
+#[derive(Debug, Default)]
+pub(super) struct SessionTrafficMonitor {
+    next_flow_id: AtomicU64,
+    last_any_down_ms: AtomicU64,
+    active_flows: Mutex<HashMap<u64, u64>>,
+}
+
+pub(super) struct ActiveTrafficFlowGuard {
+    monitor: Arc<SessionTrafficMonitor>,
+    flow_id: u64,
+}
+
+impl ActiveTrafficFlowGuard {
+    pub(super) fn record_down(&self, now_ms: u64) {
+        self.monitor.record_down(self.flow_id, now_ms);
+    }
+
+    pub(super) fn is_network_alive_for_stall(
+        &self,
+        flow_last_down_ms: u64,
+        stall_window_ms: u64,
+    ) -> bool {
+        self.monitor
+            .is_network_alive_for_stall(self.flow_id, flow_last_down_ms, stall_window_ms)
+    }
+}
+
+impl Drop for ActiveTrafficFlowGuard {
+    fn drop(&mut self) {
+        self.monitor.active_flows.lock().remove(&self.flow_id);
+    }
+}
+
+impl SessionTrafficMonitor {
+    pub(super) fn register_flow(self: &Arc<Self>, initial_down_ms: u64) -> ActiveTrafficFlowGuard {
+        let flow_id = self.next_flow_id.fetch_add(1, Ordering::Relaxed) + 1;
+        let mut map = self.active_flows.lock();
+        if map.len() >= 1024 {
+            map.clear();
+        }
+        map.insert(flow_id, initial_down_ms);
+        if initial_down_ms > 0 {
+            self.last_any_down_ms
+                .fetch_max(initial_down_ms, Ordering::Relaxed);
+        }
+        ActiveTrafficFlowGuard {
+            monitor: Arc::clone(self),
+            flow_id,
+        }
+    }
+
+    pub(super) fn record_down(&self, flow_id: u64, now_ms: u64) {
+        self.last_any_down_ms.fetch_max(now_ms, Ordering::Relaxed);
+        if let Some(slot) = self.active_flows.lock().get_mut(&flow_id) {
+            *slot = now_ms;
+        }
+    }
+
+    /// Returns `true` when the stall looks isolated to this flow (other flows still receive data,
+    /// or no sibling flows were simultaneously active right before the silence). Returns `false`
+    /// when sibling recently-active flows went completely silent during the exact same window.
+    pub(super) fn is_network_alive_for_stall(
+        &self,
+        flow_id: u64,
+        flow_last_down_ms: u64,
+        stall_window_ms: u64,
+    ) -> bool {
+        let map = self.active_flows.lock();
+        let mut sibling_recently_active = false;
+        for (&other_id, &other_last_ms) in map.iter() {
+            if other_id == flow_id || other_last_ms == 0 {
+                continue;
+            }
+            if other_last_ms > flow_last_down_ms {
+                // Another flow received bytes AFTER this flow stalled -> network is alive.
+                return true;
+            }
+            if flow_last_down_ms.saturating_sub(other_last_ms) <= stall_window_ms {
+                sibling_recently_active = true;
+            }
+        }
+        !sibling_recently_active
+    }
+}
 
 #[derive(Debug, Default)]
 pub(super) struct RuntimeVipFailover {
@@ -32,6 +119,7 @@ pub(super) struct RuntimeVipFailover {
     pub(super) plugin_attachments:
         Arc<parking_lot::RwLock<Vec<bootfi_model::PluginAttachmentConfig>>>,
     pub(super) site_tracker: Arc<super::site_tracker::SiteActivityTracker>,
+    pub(super) traffic_monitor: Arc<SessionTrafficMonitor>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -320,6 +408,12 @@ pub(super) enum TelemetryMsg {
         midstream_stall: bool,
         used_fallback: bool,
         failure: Option<FailureClass>,
+    },
+    /// Stage 1.1 Level 2: 3 consecutive 12-40 KB boundary stalls without any 64 KB transfer.
+    ServiceBoundaryStallSuspected {
+        epoch: (NetworkGeneration, PolicyVersion),
+        service_category: &'static str,
+        strategy_name: Option<String>,
     },
     UdpNatClosed {
         key: FlowKey,

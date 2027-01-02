@@ -24,6 +24,259 @@ const QUIC_V2_INITIAL_SALT: [u8; 20] = [
 /// Maximum CRYPTO reassembly buffer we accept from a single Initial datagram (DoS cap).
 const MAX_CRYPTO_REASM_BYTES: usize = 16_384;
 
+/// RFC 9000 Section 7.5 mandatory minimum out-of-order CRYPTO buffer size supported by QUIC servers.
+pub const RFC9000_MIN_CRYPTO_BUFFER_BYTES: usize = 4096;
+
+fn encode_quic_varint(val: u64, out: &mut Vec<u8>) -> Option<()> {
+    if val < 64 {
+        out.push(val as u8);
+        Some(())
+    } else if val < 16_384 {
+        let v = (val as u16) | 0x4000;
+        out.extend_from_slice(&v.to_be_bytes());
+        Some(())
+    } else if val < 1_073_741_824 {
+        let v = (val as u32) | 0x8000_0000;
+        out.extend_from_slice(&v.to_be_bytes());
+        Some(())
+    } else {
+        None
+    }
+}
+
+/// Scans decrypted QUIC Initial plaintext returning `(max_crypto_end, trailing_padding_bytes)`.
+fn scan_initial_crypto_and_padding(plaintext: &[u8]) -> Option<(usize, usize)> {
+    let mut pos = 0usize;
+    let mut max_crypto_end = 0usize;
+    let mut last_non_padding_end = 0usize;
+    while pos < plaintext.len() {
+        let frame_type = read_quic_varint(plaintext, &mut pos)?;
+        match frame_type {
+            0x00 => {
+                // PADDING: do not advance `last_non_padding_end`.
+            }
+            0x01 => {
+                last_non_padding_end = pos;
+            }
+            0x02 | 0x03 => {
+                let _largest = read_quic_varint(plaintext, &mut pos)?;
+                let _delay = read_quic_varint(plaintext, &mut pos)?;
+                let range_count = read_quic_varint(plaintext, &mut pos)?;
+                if range_count > 64 {
+                    return None;
+                }
+                let _first_range = read_quic_varint(plaintext, &mut pos)?;
+                for _ in 0..range_count {
+                    let _gap = read_quic_varint(plaintext, &mut pos)?;
+                    let _ack_range = read_quic_varint(plaintext, &mut pos)?;
+                }
+                if frame_type == 0x03 {
+                    let _ect0 = read_quic_varint(plaintext, &mut pos)?;
+                    let _ect1 = read_quic_varint(plaintext, &mut pos)?;
+                    let _ecn_ce = read_quic_varint(plaintext, &mut pos)?;
+                }
+                last_non_padding_end = pos;
+            }
+            0x06 => {
+                let offset = usize::try_from(read_quic_varint(plaintext, &mut pos)?).ok()?;
+                let len = usize::try_from(read_quic_varint(plaintext, &mut pos)?).ok()?;
+                let end = offset.checked_add(len)?;
+                if end > MAX_CRYPTO_REASM_BYTES || plaintext.len().checked_sub(pos)? < len {
+                    return None;
+                }
+                pos += len;
+                if end > max_crypto_end {
+                    max_crypto_end = end;
+                }
+                last_non_padding_end = pos;
+            }
+            _ => {
+                // Preserve unknown frames untouched; no trailing padding after them.
+                last_non_padding_end = plaintext.len();
+                break;
+            }
+        }
+    }
+    let trailing_padding = plaintext.len().saturating_sub(last_non_padding_end);
+    Some((max_crypto_end, trailing_padding))
+}
+
+/// Stage 4.2: Rewrites a QUIC v1/v2 Initial packet in-place by prepending a deterministic
+/// high-offset fake `CRYPTO` frame (within the RFC 9000 §7.5 mandatory 4096-byte buffer limit)
+/// before the real `CRYPTO` frame, preserving packet number, CIDs, token, and any trailing
+/// coalesced packets (e.g. 0-RTT).
+///
+/// - Replaces trailing `PADDING` (`0x00`) bytes first so standard 1-packet Initials keep exact
+///   length with zero MTU growth.
+/// - For full packets without padding (e.g. 2-packet post-quantum Initial), enforces `mtu_cap`
+///   and returns `None` rather than overflowing cellular/IPv6 MTU.
+/// - Uses deterministic bytes derived from DCID so retransmitted Initial packets never carry
+///   conflicting bytes at the same CRYPTO offset.
+pub fn rewrite_quic_initial_with_fake_crypto(datagram: &[u8], mtu_cap: usize) -> Option<Vec<u8>> {
+    if datagram.len() < 40 {
+        return None;
+    }
+    let first = datagram[0];
+    if (first & 0xC0) != 0xC0 {
+        return None;
+    }
+    let version = u32::from_be_bytes([datagram[1], datagram[2], datagram[3], datagram[4]]);
+    let pkt_type = (first >> 4) & 0x03;
+    let is_initial = match version {
+        QUIC_V1 => pkt_type == 0x00,
+        QUIC_V2 => pkt_type == 0x01,
+        _ => return None,
+    };
+    if !is_initial {
+        return None;
+    }
+
+    let mut pos = 5usize;
+    let dcid_len = usize::from(*datagram.get(pos)?);
+    pos += 1;
+    if dcid_len > 20 || datagram.len().checked_sub(pos)? < dcid_len {
+        return None;
+    }
+    let dcid = &datagram[pos..pos + dcid_len];
+    pos += dcid_len;
+
+    let scid_len = usize::from(*datagram.get(pos)?);
+    pos += 1;
+    if scid_len > 20 || datagram.len().checked_sub(pos)? < scid_len {
+        return None;
+    }
+    pos += scid_len;
+
+    let token_len = usize::try_from(read_quic_varint(datagram, &mut pos)?).ok()?;
+    if datagram.len().checked_sub(pos)? < token_len {
+        return None;
+    }
+    pos += token_len;
+    let payload_len_offset = pos;
+
+    let payload_len = usize::try_from(read_quic_varint(datagram, &mut pos)?).ok()?;
+    let pn_offset = pos;
+    let packet_end = pn_offset.checked_add(payload_len)?;
+    if packet_end > datagram.len() || payload_len < 20 {
+        return None;
+    }
+    let trailing_coalesced = &datagram[packet_end..];
+
+    let sample_start = pn_offset.checked_add(4)?;
+    let sample_end = sample_start.checked_add(16)?;
+    if sample_end > packet_end {
+        return None;
+    }
+    let sample: &[u8; 16] = datagram[sample_start..sample_end].try_into().ok()?;
+
+    let keys = derive_client_initial_keys(version, dcid)?;
+    let hp_key = aead::quic::HeaderProtectionKey::new(&aead::quic::AES_128, &keys.hp).ok()?;
+    let mask = hp_key.new_mask(sample).ok()?;
+
+    let unmasked_first = first ^ (mask[0] & 0x0F);
+    let pn_len = usize::from((unmasked_first & 0x03) + 1);
+    if payload_len <= pn_len + 16 {
+        return None;
+    }
+
+    let mut orig_header = datagram[..pn_offset + pn_len].to_vec();
+    orig_header[0] = unmasked_first;
+    let mut pn: u64 = 0;
+    for i in 0..pn_len {
+        orig_header[pn_offset + i] ^= mask[1 + i];
+        pn = (pn << 8) | u64::from(orig_header[pn_offset + i]);
+    }
+    let pn_bytes = orig_header[pn_offset..pn_offset + pn_len].to_vec();
+
+    let mut nonce_bytes = keys.iv;
+    let pn_be = pn.to_be_bytes();
+    for i in 0..8 {
+        nonce_bytes[4 + i] ^= pn_be[i];
+    }
+
+    let mut ciphertext = datagram[pn_offset + pn_len..packet_end].to_vec();
+    let unbound = UnboundKey::new(&AES_128_GCM, &keys.key).ok()?;
+    let aead_key = LessSafeKey::new(unbound);
+    let plaintext = aead_key
+        .open_in_place(
+            Nonce::assume_unique_for_key(nonce_bytes),
+            Aad::from(orig_header.as_slice()),
+            &mut ciphertext,
+        )
+        .ok()?;
+
+    let (max_crypto_end, trailing_padding) = scan_initial_crypto_and_padding(plaintext)?;
+    if max_crypto_end == 0 {
+        return None;
+    }
+
+    // Choose a deterministic high offset within RFC 9000 §7.5 mandatory 4096-byte buffer.
+    let fake_data = [
+        dcid.first().copied().unwrap_or(0x42) ^ 0x5a,
+        dcid.last().copied().unwrap_or(0x24) ^ 0xa5,
+    ];
+    let preferred_offset = (max_crypto_end + 128).max(2048);
+    let fake_offset = if preferred_offset + fake_data.len() <= RFC9000_MIN_CRYPTO_BUFFER_BYTES {
+        preferred_offset
+    } else if max_crypto_end + 32 + fake_data.len() <= RFC9000_MIN_CRYPTO_BUFFER_BYTES {
+        RFC9000_MIN_CRYPTO_BUFFER_BYTES - fake_data.len()
+    } else {
+        return None;
+    };
+
+    let mut fake_frame = Vec::with_capacity(8);
+    fake_frame.push(0x06); // CRYPTO
+    encode_quic_varint(fake_offset as u64, &mut fake_frame)?;
+    encode_quic_varint(fake_data.len() as u64, &mut fake_frame)?;
+    fake_frame.extend_from_slice(&fake_data);
+
+    let strip_pad = trailing_padding.min(fake_frame.len());
+    let keep_pt_len = plaintext.len().saturating_sub(strip_pad);
+    let mut new_pt = Vec::with_capacity(fake_frame.len() + keep_pt_len);
+    new_pt.extend_from_slice(&fake_frame);
+    new_pt.extend_from_slice(&plaintext[..keep_pt_len]);
+
+    let mut new_header = Vec::with_capacity(payload_len_offset + 4 + pn_len);
+    new_header.push(unmasked_first);
+    new_header.extend_from_slice(&datagram[1..payload_len_offset]);
+    let new_payload_len = pn_len + new_pt.len() + 16;
+    encode_quic_varint(new_payload_len as u64, &mut new_header)?;
+    let new_pn_offset = new_header.len();
+    new_header.extend_from_slice(&pn_bytes);
+
+    let new_total_len = new_header.len() + new_pt.len() + 16 + trailing_coalesced.len();
+    if new_total_len > datagram.len() && new_total_len > mtu_cap {
+        // Packet grew (no trailing PADDING) and would exceed safe cellular/IPv6 MTU -> skip.
+        return None;
+    }
+
+    aead_key
+        .seal_in_place_append_tag(
+            Nonce::assume_unique_for_key(nonce_bytes),
+            Aad::from(new_header.as_slice()),
+            &mut new_pt,
+        )
+        .ok()?;
+
+    let mut out = Vec::with_capacity(new_total_len);
+    out.extend_from_slice(&new_header);
+    out.extend_from_slice(&new_pt);
+
+    let new_sample_start = new_pn_offset.checked_add(4)?;
+    let new_sample_end = new_sample_start.checked_add(16)?;
+    if new_sample_end > out.len() {
+        return None;
+    }
+    let new_sample: [u8; 16] = out[new_sample_start..new_sample_end].try_into().ok()?;
+    let new_mask = hp_key.new_mask(&new_sample).ok()?;
+    out[0] ^= new_mask[0] & 0x0F;
+    for i in 0..pn_len {
+        out[new_pn_offset + i] ^= new_mask[1 + i];
+    }
+    out.extend_from_slice(trailing_coalesced);
+    Some(out)
+}
+
 #[derive(Clone, Copy)]
 struct FixedKeyLen(usize);
 
@@ -554,5 +807,77 @@ mod tests {
         assert!(extract_sni_from_tls_handshake(&bad_ch).is_none());
         let dash_ch = build_tls_client_hello("---");
         assert!(extract_sni_from_tls_handshake(&dash_ch).is_none());
+    }
+
+    #[test]
+    fn rewrites_quic_initial_preserving_sni_length_coalesced_tail_and_mtu() {
+        let dcid = [0x83, 0x94, 0xc8, 0xf0, 0x3e, 0x51, 0x57, 0x08];
+        let mut pkt = build_encrypted_quic_initial(QUIC_V1, &dcid, "youtube.com", false);
+        // Append a fake coalesced 0-RTT packet after the Initial packet.
+        let coalesced_tail = [0xd5u8; 42];
+        let initial_len = pkt.len();
+        pkt.extend_from_slice(&coalesced_tail);
+
+        let rewritten =
+            rewrite_quic_initial_with_fake_crypto(&pkt, 1280).expect("rewrite v1 initial");
+        // Coalesced tail is preserved verbatim at the end!
+        assert_eq!(
+            &rewritten[rewritten.len() - coalesced_tail.len()..],
+            &coalesced_tail
+        );
+        // Rewritten packet still decrypts cleanly and yields the intact ClientHello SNI.
+        let info = inspect_quic_initial(&rewritten).expect("decrypt rewritten");
+        assert_eq!(info.version, QUIC_V1);
+        assert_eq!(info.sni, "youtube.com");
+        // Deterministic on identical input (retransmit safety).
+        let rewritten2 =
+            rewrite_quic_initial_with_fake_crypto(&pkt, 1280).expect("rewrite deterministic");
+        assert_eq!(rewritten, rewritten2);
+        // With plenty of padding, rewriting does not grow the packet length.
+        let _ = initial_len;
+        let big_padded = {
+            let ch = build_tls_client_hello("discord.com");
+            let mut pt = vec![0x06, 0x00];
+            encode_varint(ch.len() as u64, &mut pt);
+            pt.extend_from_slice(&ch);
+            pt.resize(1100, 0x00); // trailing PADDING like real Chrome Initial
+            let keys = derive_client_initial_keys(QUIC_V1, &dcid).unwrap();
+            let pn_bytes = [0x00u8, 0x01u8];
+            let mut hdr = vec![0xC1];
+            hdr.extend_from_slice(&QUIC_V1.to_be_bytes());
+            hdr.push(dcid.len() as u8);
+            hdr.extend_from_slice(&dcid);
+            hdr.push(0);
+            hdr.push(0);
+            encode_varint((pn_bytes.len() + pt.len() + 16) as u64, &mut hdr);
+            let pn_off = hdr.len();
+            hdr.extend_from_slice(&pn_bytes);
+            let mut nonce = keys.iv;
+            nonce[11] ^= 1;
+            let aead = LessSafeKey::new(UnboundKey::new(&AES_128_GCM, &keys.key).unwrap());
+            aead.seal_in_place_append_tag(
+                Nonce::assume_unique_for_key(nonce),
+                Aad::from(hdr.as_slice()),
+                &mut pt,
+            )
+            .unwrap();
+            let mut out = hdr;
+            out.extend_from_slice(&pt);
+            let sample: [u8; 16] = out[pn_off + 4..pn_off + 20].try_into().unwrap();
+            let hp = aead::quic::HeaderProtectionKey::new(&aead::quic::AES_128, &keys.hp).unwrap();
+            let mask = hp.new_mask(&sample).unwrap();
+            out[0] ^= mask[0] & 0x0F;
+            out[pn_off] ^= mask[1];
+            out[pn_off + 1] ^= mask[2];
+            out
+        };
+        let rw_padded =
+            rewrite_quic_initial_with_fake_crypto(&big_padded, 1280).expect("rewrite padded");
+        assert_eq!(
+            rw_padded.len(),
+            big_padded.len(),
+            "padded Initial must not grow in size"
+        );
+        assert_eq!(inspect_quic_initial(&rw_padded).unwrap().sni, "discord.com");
     }
 }

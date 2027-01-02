@@ -380,19 +380,106 @@ async fn probe(
     evidence
 }
 
-pub(super) async fn compare(
+/// Stage 4.2: Probes QUIC v1 Initial rewritten with a high-offset fake CRYPTO frame on a fresh
+/// ephemeral source port (avoiding the 420 s per-4-tuple QUIC block) and verifies TLS + HTTP/3.
+pub async fn probe_quic_fake_crypto(
+    host: &str,
+    ip: IpAddr,
+    version: Version,
+    protector: &dyn SocketProtector,
+) -> QuicEvidence {
+    let mut evidence = QuicEvidence {
+        version: if matches!(version, Version::V1) { 1 } else { 2 },
+        ..Default::default()
+    };
+    let attempt = async {
+        let bind = if ip.is_ipv4() {
+            SocketAddr::from(([0; 4], 0))
+        } else {
+            SocketAddr::from(([0; 16], 0))
+        };
+        let sock = bind_udp_protected(bind, protector).ok()?;
+        sock.connect(SocketAddr::new(ip, 443)).await.ok()?;
+        let (client, raw_initial) = Client::start(host, version, &TlsClientProfile::default())?;
+        let rewritten = crate::quic_sni::rewrite_quic_initial_with_fake_crypto(&raw_initial, 1280)
+            .unwrap_or(raw_initial);
+        client
+            .exchange(&sock, host, &rewritten, &mut evidence)
+            .await
+    };
+    let _ = tokio::time::timeout(Duration::from_millis(1500), attempt).await;
+    evidence
+}
+
+/// Stage 4.2: Probes QUIC v1 preceded by a QUIC v2 upgrade decoy on a fresh ephemeral source port.
+pub async fn probe_quic_decoy_v2(
     host: &str,
     ip: IpAddr,
     protector: &dyn SocketProtector,
+) -> QuicEvidence {
+    let mut evidence = QuicEvidence {
+        version: 1,
+        ..Default::default()
+    };
+    let attempt = async {
+        let bind = if ip.is_ipv4() {
+            SocketAddr::from(([0; 4], 0))
+        } else {
+            SocketAddr::from(([0; 16], 0))
+        };
+        let sock = bind_udp_protected(bind, protector).ok()?;
+        sock.connect(SocketAddr::new(ip, 443)).await.ok()?;
+        let (client, raw_initial) = Client::start(host, Version::V1, &TlsClientProfile::default())?;
+        if let Some(decoy) = crate::local_compat::build_quic_v2_upgrade_decoy(&raw_initial) {
+            let _ = sock.send(&decoy).await;
+        }
+        client
+            .exchange(&sock, host, &raw_initial, &mut evidence)
+            .await
+    };
+    let _ = tokio::time::timeout(Duration::from_millis(1500), attempt).await;
+    evidence
+}
+
+pub(super) async fn compare_with_options(
+    host: &str,
+    ip: IpAddr,
+    probe_evasion_variants: bool,
+    protector: &dyn SocketProtector,
 ) -> Vec<QuicEvidence> {
+    // Each probe binds a fresh ephemeral source port so a 420 s 4-tuple ban never taints siblings.
     let (mut v1, v2) = tokio::join!(
         probe(host, ip, Version::V1, protector),
         probe(host, ip, Version::V2, protector)
     );
-    if v1.verified_ms.is_none() && !v1.udp_reply {
-        v1.ooo_crypto_ok = Some(probe_quic_ooo_crypto(host, ip, Version::V1, protector).await);
+    if probe_evasion_variants && v1.verified_ms.is_none() && !v1.udp_reply {
+        let (ooo_ok, decoy_ev, fake_ev) = tokio::join!(
+            probe_quic_ooo_crypto(host, ip, Version::V1, protector),
+            probe_quic_decoy_v2(host, ip, protector),
+            probe_quic_fake_crypto(host, ip, Version::V1, protector),
+        );
+        v1.ooo_crypto_ok = Some(ooo_ok);
+        v1.decoy_v2_ok = Some(decoy_ev.verified_ms.is_some());
+        v1.fake_crypto_ok = Some(fake_ev.verified_ms.is_some());
+        // Promote verified HTTP/3 status & latency from a passing QUIC evasion probe.
+        if let Some(best) = [fake_ev, decoy_ev]
+            .into_iter()
+            .find(|e| e.http_status.is_some() && e.verified_ms.is_some())
+        {
+            v1.verified_ms = best.verified_ms;
+            v1.http_status = best.http_status;
+            v1.udp_reply = true;
+        }
     }
     vec![v1, v2]
+}
+
+#[cfg(test)]
+pub(crate) fn build_test_initial_packet(host: &str) -> Vec<u8> {
+    match Client::start(host, Version::V1, &TlsClientProfile::default()) {
+        Some((_client, pkt)) => pkt,
+        None => panic!("Client::start failed for test host {host}"),
+    }
 }
 
 #[cfg(test)]

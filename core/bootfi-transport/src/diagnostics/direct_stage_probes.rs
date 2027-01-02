@@ -29,6 +29,7 @@ pub(super) struct ConnectedTargetCtx {
     pub(super) tcp_timeout: Duration,
     pub(super) tls_timeout: Duration,
     pub(super) probe_quic: bool,
+    pub(super) probe_quic_variants: bool,
     pub(super) selected_port_override: Option<u16>,
     pub(super) used_gfe_fallback: bool,
     pub(super) used_wa_vip_fallback: bool,
@@ -54,6 +55,7 @@ pub(super) async fn probe_connected_target_stage(ctx: ConnectedTargetCtx) -> Dir
         tcp_timeout,
         tls_timeout,
         probe_quic,
+        probe_quic_variants,
         selected_port_override,
         used_gfe_fallback,
         used_wa_vip_fallback,
@@ -158,7 +160,13 @@ pub(super) async fn probe_connected_target_stage(ctx: ConnectedTargetCtx) -> Dir
     };
     let quic_fut = async {
         if probe_quic && !tls_l7.cert_mitm {
-            crate::quic_probe::compare(&spec.host, ip, protector.as_ref()).await
+            crate::quic_probe::compare_with_options(
+                &spec.host,
+                ip,
+                probe_quic_variants,
+                protector.as_ref(),
+            )
+            .await
         } else {
             Vec::new()
         }

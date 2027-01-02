@@ -21,6 +21,29 @@ class PersonalWorkerStore(private val storage: ProfileStorage) {
         storage.putString(KEY_PERSONAL_WORKER_V1, "")
     }
 
+    fun cachedProviderPriors(nowMs: Long = System.currentTimeMillis()): Map<String, List<Int>> = synchronized(lock) {
+        val cfg = load()
+        if (!cfg.enabled || !cfg.roles.enableTelemetryAndPriors || cfg.cachedProviderPriors.isEmpty()) {
+            return emptyMap()
+        }
+        val ageMs = nowMs - cfg.cachedProviderPriorsAtMs
+        if (cfg.cachedProviderPriorsAtMs <= 0L || ageMs !in 0L..PROVIDER_PRIORS_TTL_MS) {
+            return emptyMap()
+        }
+        cfg.cachedProviderPriors
+    }
+
+    fun saveProviderPriors(priors: Map<String, List<Int>>, nowMs: Long = System.currentTimeMillis()) = synchronized(lock) {
+        val cfg = load()
+        if (!cfg.isConfigured()) return
+        save(
+            cfg.copy(
+                cachedProviderPriors = priors,
+                cachedProviderPriorsAtMs = nowMs,
+            ),
+        )
+    }
+
     fun liveSecretRefs(): Set<String> = synchronized(lock) {
         val cfg = load()
         if (!cfg.isConfigured()) return emptySet()
@@ -33,5 +56,6 @@ class PersonalWorkerStore(private val storage: ProfileStorage) {
 
     companion object {
         const val KEY_PERSONAL_WORKER_V1 = "personal_worker_v1"
+        const val PROVIDER_PRIORS_TTL_MS = 7L * 24L * 60L * 60L * 1000L
     }
 }

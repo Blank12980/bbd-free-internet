@@ -627,9 +627,14 @@ pub(super) async fn continue_local_compat_tcp_with_initial(args: InitialCompatAr
                     )
                     .await
                     {
+                        let estimated_hops = st
+                            .desync_cache
+                            .measured_ttl_for(st.ngen, st.dst_sa.ip())
+                            .map(|(h, _)| h);
                         let ir_ctx = bootfi_transport::IrExecutionContext {
                             protocol: inband_proto,
                             dst_port: Some(st.dst_sa.port()),
+                            estimated_hops,
                             ..bootfi_transport::IrExecutionContext::default()
                         };
                         if bootfi_transport::execute_strategy_ir_tcp(

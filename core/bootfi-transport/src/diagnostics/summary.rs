@@ -639,6 +639,21 @@ pub(super) fn build_summary_with_context(
     }
     .to_string();
 
+    // Stage 4.2: Collect services where at least one QUIC probe confirmed HTTP/3 status.
+    let mut verified_quic_services: Vec<String> = Vec::new();
+    for t in targets {
+        if !t.category.is_empty()
+            && t.category != "reference"
+            && t.quic_probes
+                .iter()
+                .any(|p| p.verified_ms.is_some() && p.http_status.is_some())
+            && !verified_quic_services.contains(&t.category)
+        {
+            verified_quic_services.push(t.category.clone());
+        }
+    }
+    verified_quic_services.sort();
+
     AvailabilityDiagSummary {
         base_internet_ok: effective_base_internet_ok,
         whitelist_active,
@@ -656,5 +671,8 @@ pub(super) fn build_summary_with_context(
         verdict_code,
         resolved_service_strategies,
         working_smart_dns,
+        strategy_stats_delta: BTreeMap::new(),
+        verified_quic_services,
+        recommended_fake_sni: None,
     }
 }

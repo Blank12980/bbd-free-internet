@@ -8,6 +8,7 @@ publish = false
 
 [features]
 test-loopback = []
+test-hooks = []
 
 [lints]
 workspace = true

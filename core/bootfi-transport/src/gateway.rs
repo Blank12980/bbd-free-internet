@@ -181,6 +181,7 @@ pub(crate) async fn probe<S: AsyncRead + AsyncWrite + Unpin>(
         ttfb_ms: None,
         throughput_kbps: None,
         stalled_16k: false,
+        body_verified_64kb: None,
         http_dpi_redirect: false,
     }
 }

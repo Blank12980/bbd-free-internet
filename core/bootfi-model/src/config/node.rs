@@ -118,8 +118,12 @@ pub enum TcpDesyncMode {
     RawMultiSplit,
     MssSplit,
     Disorder,
+    #[serde(rename = "disorder_tlsrec")]
+    DisorderTlsRec,
     Split,
     Oob,
+    #[serde(rename = "oob_tlsrec")]
+    OobTlsRec,
     DisOob,
     #[serde(rename = "hybrid_tlsrec_oob")]
     HybridTlsRecOob,
@@ -199,6 +203,80 @@ pub enum TcpDesyncMode {
     DisorderEarlyTwoOob,
     #[serde(rename = "http_host_micro_split")]
     HttpHostMicroSplit,
+    #[serde(rename = "fake_ttl_whitelist")]
+    FakeTtlWhitelist,
+}
+
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
+/// Kill switches and rollout toggles for strategy search, stall detection, and new evasion probes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StrategySearchFlags {
+    /// Stage 1.1: TLS record framing stall detector + three-outcome accounting.
+    #[serde(default = "default_true")]
+    pub stall_detection_v2: bool,
+    /// Stage 1.2: Shared per-host claim_next, provisional winners, and 10/10s handshake budget.
+    #[serde(default = "default_true")]
+    pub shared_host_search: bool,
+    /// Stage 3.1: Explicit failure-kind action routing (e.g. skip splits on 16–34 KB stalls).
+    #[serde(default = "default_true")]
+    pub failure_action_routing: bool,
+    /// Stage 3.2/3.3: Smoothed Bayesian scoring with 24h decay and provider priors.
+    #[serde(default = "default_true")]
+    pub bayesian_scoring: bool,
+    /// Stage 3.4: Enable BootFI-Nano in live traffic (disabled by default until retrained).
+    #[serde(default)]
+    pub nano_live_enabled: bool,
+    /// Stage 2.1: Split strategy catalogue across blocked targets in AutoTune.
+    #[serde(default = "default_true")]
+    pub cooperative_autotune: bool,
+    /// Stage 2.2: RTT-adaptive strategy timeouts with full-timeout second round.
+    #[serde(default = "default_true")]
+    pub rtt_adaptive_timeout: bool,
+    /// Stage 2.3: Two-stage ServerHello filter + 2x winner confirmation.
+    #[serde(default = "default_true")]
+    pub two_stage_verify: bool,
+    /// Stage 2.4: Verify up to 64 KB response body across all AutoTune targets.
+    #[serde(default = "default_true")]
+    pub verify_body_64kb: bool,
+    /// Stage 2.5: Probe both short and browser-like PQ ML-KEM-768 ClientHello in Stage A.
+    #[serde(default = "default_true")]
+    pub pq_client_hello_probe: bool,
+    /// Stage 4.1: Allow whitelisted-SNI FakeTtl strategy with measured hop TTL.
+    #[serde(default = "default_true")]
+    pub whitelisted_fake_ttl: bool,
+    /// Stage 4.2: Probe QUIC fake CRYPTO frame and decoy variants in AutoTune.
+    #[serde(default = "default_true")]
+    pub quic_fake_crypto_probe: bool,
+    /// Stage 4.2 (research): Auto-allow QUIC for a service once HTTP/3 probe passes.
+    #[serde(default)]
+    pub quic_auto_allow_h3: bool,
+    /// Stage 3.5 (research): Bounded parameter exploration around AutoTune winners.
+    #[serde(default)]
+    pub param_exploration: bool,
+}
+
+impl Default for StrategySearchFlags {
+    fn default() -> Self {
+        Self {
+            stall_detection_v2: true,
+            shared_host_search: true,
+            failure_action_routing: true,
+            bayesian_scoring: true,
+            nano_live_enabled: false,
+            cooperative_autotune: true,
+            rtt_adaptive_timeout: true,
+            two_stage_verify: true,
+            verify_body_64kb: true,
+            pq_client_hello_probe: true,
+            whitelisted_fake_ttl: true,
+            quic_fake_crypto_probe: true,
+            quic_auto_allow_h3: false,
+            param_exploration: false,
+        }
+    }
 }
 
 fn default_fake_ttl() -> u8 {
@@ -282,6 +360,22 @@ pub struct LocalCompatProfile {
     pub telegram_cf_proxy_ws80: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub telegram_cf_proxy_domains: Vec<String>,
+    /// Stage 4.2: Rewrite outbound QUIC Initial packets with a deterministic high-offset fake CRYPTO frame.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub quic_fake_crypto: bool,
+    /// Stage 4.1: Optional custom whitelisted SNI domains for FakeTtl decoys (empty = release bundle).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fake_sni_whitelist: Vec<String>,
+    /// Rollout kill switches for strategy search stages (None = safe production defaults).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub search_flags: Option<StrategySearchFlags>,
+}
+
+impl LocalCompatProfile {
+    /// Returns effective strategy search flags, falling back to production defaults.
+    pub fn effective_search_flags(&self) -> StrategySearchFlags {
+        self.search_flags.clone().unwrap_or_default()
+    }
 }
 
 impl Default for LocalCompatProfile {
@@ -308,6 +402,9 @@ impl Default for LocalCompatProfile {
             telegram_cf_proxy_enabled: true,
             telegram_cf_proxy_ws80: true,
             telegram_cf_proxy_domains: Vec::new(),
+            quic_fake_crypto: false,
+            fake_sni_whitelist: Vec::new(),
+            search_flags: None,
         }
     }
 }

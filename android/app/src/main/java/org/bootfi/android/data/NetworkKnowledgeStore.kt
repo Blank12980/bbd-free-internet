@@ -27,35 +27,67 @@ class NetworkKnowledgeStore(
             entry
         }
 
+        val trimmedStats = if (sanitized.strategyStats.size > MAX_STRATEGY_STATS_PER_NETWORK) {
+            sanitized.strategyStats.entries
+                .sortedByDescending { it.value.getOrNull(1) ?: 0 }
+                .take(MAX_STRATEGY_STATS_PER_NETWORK)
+                .associate { it.key to it.value }
+        } else {
+            sanitized.strategyStats
+        }
+        val normalized = if (trimmedStats !== sanitized.strategyStats) {
+            sanitized.copy(strategyStats = trimmedStats)
+        } else {
+            sanitized
+        }
+
         if (!rememberPersistent) {
-            sessionEntries.remove(sanitized.networkKey)
-            sessionEntries[sanitized.networkKey] = sanitized
+            sessionEntries.remove(normalized.networkKey)
+            sessionEntries[normalized.networkKey] = normalized
             pruneMap(sessionEntries, nowMs)
             storage.remove(KEY_NETWORK_KNOWLEDGE_V2)
             return
         }
 
         val persisted = loadPersistedMap(nowMs).toMutableMap()
-        persisted.remove(sanitized.networkKey)
-        persisted[sanitized.networkKey] = sanitized
+        persisted.remove(normalized.networkKey)
+        persisted[normalized.networkKey] = normalized
         val pruned = linkedMapOf<String, NetworkKnowledgeEntryV2>()
         persisted.forEach { (k, v) -> pruned[k] = v }
         pruneMap(pruned, nowMs)
 
         var encoded = BootfiJson.encodeToString(NetworkKnowledgeEnvelopeV2(entries = pruned))
+        if (encoded.toByteArray(Charsets.UTF_8).size > MAX_BYTES) {
+            // Compact strategyStats across entries first so all 16 networks stay comfortably inside 64 KiB.
+            for ((k, v) in pruned.toList()) {
+                if (v.strategyStats.size > COMPACT_STRATEGY_STATS_PER_NETWORK) {
+                    pruned[k] = v.copy(
+                        strategyStats = v.strategyStats.entries
+                            .sortedByDescending { it.value.getOrNull(1) ?: 0 }
+                            .take(COMPACT_STRATEGY_STATS_PER_NETWORK)
+                            .associate { it.key to it.value },
+                    )
+                }
+            }
+            encoded = BootfiJson.encodeToString(NetworkKnowledgeEnvelopeV2(entries = pruned))
+        }
         while (encoded.toByteArray(Charsets.UTF_8).size > MAX_BYTES && pruned.size > 1) {
             val oldestKey = pruned.keys.firstOrNull() ?: break
             pruned.remove(oldestKey)
             encoded = BootfiJson.encodeToString(NetworkKnowledgeEnvelopeV2(entries = pruned))
         }
-        if (encoded.toByteArray(Charsets.UTF_8).size > MAX_BYTES && sanitized.networkKey in pruned) {
-            val current = pruned.getValue(sanitized.networkKey)
+        if (encoded.toByteArray(Charsets.UTF_8).size > MAX_BYTES && normalized.networkKey in pruned) {
+            val current = pruned.getValue(normalized.networkKey)
             val compacted = current.copy(
                 resolvedServiceStrategies = current.resolvedServiceStrategies.mapValues { (_, v) ->
                     v.copy(detail = null)
                 },
+                strategyStats = current.strategyStats.entries
+                    .sortedByDescending { it.value.getOrNull(1) ?: 0 }
+                    .take(12)
+                    .associate { it.key to it.value },
             )
-            pruned[sanitized.networkKey] = compacted
+            pruned[normalized.networkKey] = compacted
             encoded = BootfiJson.encodeToString(NetworkKnowledgeEnvelopeV2(entries = pruned))
         }
         if (encoded.toByteArray(Charsets.UTF_8).size <= MAX_BYTES) {
@@ -65,8 +97,8 @@ class NetworkKnowledgeStore(
         } else {
             // Keep existing persisted state untouched if the compacted single entry still overflows.
             // Update only in-memory cache for the active session without clobbering disk.
-            sessionEntries.remove(sanitized.networkKey)
-            sessionEntries[sanitized.networkKey] = sanitized
+            sessionEntries.remove(normalized.networkKey)
+            sessionEntries[normalized.networkKey] = normalized
             pruneMap(sessionEntries, nowMs)
         }
     }
@@ -180,6 +212,8 @@ class NetworkKnowledgeStore(
         const val KEY_NETWORK_KNOWLEDGE_V2 = "network_knowledge_v2"
         const val MAX_ENTRIES = 16
         const val MAX_BYTES = 64 * 1024
+        const val MAX_STRATEGY_STATS_PER_NETWORK = 48
+        const val COMPACT_STRATEGY_STATS_PER_NETWORK = 24
         const val PERSISTENT_MAX_AGE_MS = 7L * 24L * 60L * 60L * 1000L
         const val MAX_FUTURE_CLOCK_SKEW_MS = 60_000L
     }

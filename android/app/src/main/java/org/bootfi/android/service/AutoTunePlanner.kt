@@ -82,6 +82,7 @@ object AutonomousStrategyPlanner {
         val confirmedRecoveredRoles: Set<String> = emptySet(),
         val successCountByRole: Map<String, Int> = emptyMap(),
         val reserveRoles: Set<String> = emptySet(),
+        val suspectedBoundaryStallRoles: Set<String> = emptySet(),
     )
 
     fun evaluateServiceHealthDeltas(
@@ -94,6 +95,7 @@ object AutonomousStrategyPlanner {
         val failures = linkedMapOf<String, Int>()
         val successCounts = linkedMapOf<String, Int>()
         val reserveRoles = linkedSetOf<String>()
+        val suspectedBoundaryRoles = linkedSetOf<String>()
         var totalCleanSuccess = 0L
 
         for ((cat, cur) in curHealth) {
@@ -103,30 +105,42 @@ object AutonomousStrategyPlanner {
                 cur.failureCount >= it.failureCount && cur.stallCount >= it.stallCount &&
                     cur.fallbackCount >= it.fallbackCount &&
                     cur.fallbackSuccessCount >= it.fallbackSuccessCount &&
-                    cur.successCount >= it.successCount
+                    cur.successCount >= it.successCount &&
+                    cur.suspectedBoundaryStallCount >= it.suspectedBoundaryStallCount
             } ?: ServiceRuntimeHealthDto()
             val reserves = (cur.fallbackSuccessCount - prev.fallbackSuccessCount).coerceAtLeast(0L)
             if (reserves > 0L) reserveRoles.add(cat)
             val dStall = (cur.stallCount - prev.stallCount).coerceAtLeast(0L)
+            val dSuspected = (cur.suspectedBoundaryStallCount - prev.suspectedBoundaryStallCount)
+                .coerceAtLeast(0L)
+            if (dSuspected > 0L) {
+                suspectedBoundaryRoles.add(cat)
+            }
             val dBad = maxOf(
                 cur.failureCount - prev.failureCount,
                 dStall,
             )
             val dCleanSucc = (cur.successCount - prev.successCount).coerceAtLeast(0L)
             val dSucc = dCleanSucc + reserves
-            val isDegraded = dBad > 0L && (
+            val isDegraded = (dBad > 0L && (
                 dStall > 0L ||
                     dBad / 2 >= dSucc ||
                     cur.consecutiveFailures >= AutoTuneScheduler.DEGRADATION_FAILURE_THRESHOLD
-                )
+                )) || dSuspected > 0L
             if (isDegraded) {
                 degraded.add(cat)
-                val badTok = cur.lastFailedStrategy?.takeIf { it.isNotBlank() }
-                    ?: cur.activeStrategy?.takeIf { it.isNotBlank() }
-                if (badTok != null) {
-                    penalized.getOrPut(cat) { mutableListOf() }.add(badTok)
+                // Stage 1.1 Level 2: boundary-stall suspicion triggers targeted 64 KB AutoTune
+                // verification WITHOUT prematurely penalizing the strategy.
+                if (dBad > 0L) {
+                    val badTok = cur.lastFailedStrategy?.takeIf { it.isNotBlank() }
+                        ?: cur.activeStrategy?.takeIf { it.isNotBlank() }
+                    if (badTok != null) {
+                        penalized.getOrPut(cat) { mutableListOf() }.add(badTok)
+                    }
+                    failures[cat] = dBad.coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+                } else {
+                    failures[cat] = dSuspected.coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
                 }
-                failures[cat] = dBad.coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
             } else {
                 if (reserves > 0L) {
                     cur.lastFailedStrategy?.takeIf { it.isNotBlank() }?.let { badTok ->
@@ -153,6 +167,7 @@ object AutonomousStrategyPlanner {
             failuresByCategory = failures,
             successCountByRole = successCounts,
             reserveRoles = reserveRoles,
+            suspectedBoundaryStallRoles = suspectedBoundaryRoles,
             schedulerFailures = failures.values.maxOrNull() ?: 0,
             schedulerSuccesses = if (degraded.isNotEmpty()) 0 else totalCleanSuccess.toInt(),
         )
@@ -230,6 +245,10 @@ object AutonomousStrategyPlanner {
         mode: AvailabilityDiagMode,
         cachedHint: TcpDesyncMode? = null,
         penalizedStrategies: Map<String, List<String>> = emptyMap(),
+        strategyStats: Map<String, List<Int>> = emptyMap(),
+        strategyStatsUpdatedMs: Long? = null,
+        providerPriors: Map<String, List<Int>> = emptyMap(),
+        researchExploration: Boolean = false,
     ): AvailabilityDiagRequestDto {
         val consentMaskedProfile = ProfileSanitizer.applyConsentMask(profile, consents)
         val gatedProfile = DomainProfileDefaults.enforceExternalNodeGate(consentMaskedProfile)
@@ -245,6 +264,10 @@ object AutonomousStrategyPlanner {
             allowSmartDns = false,
             cachedDesyncHint = cachedHint,
             penalizedStrategies = penalizedStrategies,
+            strategyStats = strategyStats,
+            strategyStatsUpdatedMs = strategyStatsUpdatedMs,
+            providerPriors = providerPriors,
+            researchExploration = researchExploration,
         )
     }
 
@@ -513,6 +536,9 @@ object AutonomousStrategyPlanner {
             whitelistActive = summary.whitelistActive,
             layeredUnlockCount = summary.layeredUnlockCount,
             preferredAddresses = verifiedAddresses(report),
+            strategyStats = summary.strategyStatsDelta,
+            verifiedQuicServices = summary.verifiedQuicServices,
+            recommendedFakeSni = summary.recommendedFakeSni,
         )
         return nextNodes to learned
     }

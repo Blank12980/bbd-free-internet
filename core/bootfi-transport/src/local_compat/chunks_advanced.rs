@@ -6,6 +6,7 @@ use super::sni_inspect::*;
 use super::strategy::*;
 use super::stream::{DesyncChunk, FakePayloadKind};
 use super::tls_split::*;
+use super::ttl_probe::{clone_client_hello_with_whitelisted_sni, effective_whitelisted_snis};
 
 pub(super) fn push_oob_chunk(
     q: &mut VecDeque<DesyncChunk>,
@@ -21,6 +22,7 @@ pub(super) fn push_oob_chunk(
         ttl,
         use_oob: true,
         use_fake_tls_ttl: None,
+        fake_payload: None,
         pause_after: pause,
     });
 }
@@ -36,6 +38,64 @@ pub(super) fn try_build_advanced_desync_chunks(
 ) -> bool {
     let push_oob = push_oob_chunk;
     match strategy {
+        DesyncStrategy::FakeTtlWhitelist => {
+            if let Some(exp) =
+                tls_client_hello_expected_len(payload).filter(|&e| e <= payload.len())
+            {
+                let snis = effective_whitelisted_snis(&profile.fake_sni_whitelist);
+                let allowed = snis.first().map(String::as_str).unwrap_or("ya.ru");
+                let fake_ttl = u32::from(profile.fake_ttl.clamp(2, 16));
+                let sni_end_wire = find_tls_sni_bounds(&payload[5..exp])
+                    .map(|(_, _, e)| 5 + e)
+                    .unwrap_or(payload.len());
+                let min_fake_prefix = (sni_end_wire.max(96)).min(payload.len());
+                if payload.len().saturating_sub(min_fake_prefix) >= 16 {
+                    let prefix = &payload[..min_fake_prefix];
+                    let fake_prefix = build_fake_tls_client_hello_for_host(prefix.len(), allowed);
+                    chunks.push_back(DesyncChunk {
+                        data: prefix.to_vec(),
+                        ttl: None,
+                        use_oob: false,
+                        use_fake_tls_ttl: Some((fake_ttl, FakePayloadKind::WhitelistedClientHello)),
+                        fake_payload: Some(fake_prefix),
+                        pause_after: Duration::from_millis(6),
+                    });
+                    let tail = &payload[min_fake_prefix..];
+                    let parts = 4usize.min(tail.len());
+                    let mut prev = 0usize;
+                    for part_idx in 0..parts {
+                        let next = if part_idx + 1 == parts {
+                            tail.len()
+                        } else {
+                            ((part_idx + 1) * tail.len()) / parts
+                        };
+                        if next > prev {
+                            chunks.push_back(DesyncChunk::plain(
+                                tail[prev..next].to_vec(),
+                                None,
+                                if part_idx + 1 < parts {
+                                    Duration::from_millis(2)
+                                } else {
+                                    Duration::ZERO
+                                },
+                            ));
+                            prev = next;
+                        }
+                    }
+                } else {
+                    let cloned = clone_client_hello_with_whitelisted_sni(payload, allowed);
+                    chunks.push_back(DesyncChunk {
+                        data: payload.to_vec(),
+                        ttl: None,
+                        use_oob: false,
+                        use_fake_tls_ttl: Some((fake_ttl, FakePayloadKind::WhitelistedClientHello)),
+                        fake_payload: Some(cloned),
+                        pause_after: Duration::from_millis(6),
+                    });
+                }
+                return true;
+            }
+        }
         DesyncStrategy::EarlyTwo
         | DesyncStrategy::EarlyFour
         | DesyncStrategy::EarlyName
@@ -51,6 +111,7 @@ pub(super) fn try_build_advanced_desync_chunks(
                             ttl: None,
                             use_oob: false,
                             use_fake_tls_ttl: None,
+                            fake_payload: None,
                             pause_after: if paced && index + 1 < count {
                                 step_delay
                             } else {
@@ -81,6 +142,7 @@ pub(super) fn try_build_advanced_desync_chunks(
                                 ttl: None,
                                 use_oob: false,
                                 use_fake_tls_ttl: None,
+                                fake_payload: None,
                                 pause_after: pause,
                             });
                         }
@@ -99,6 +161,7 @@ pub(super) fn try_build_advanced_desync_chunks(
                             ttl: None,
                             use_oob: false,
                             use_fake_tls_ttl: None,
+                            fake_payload: None,
                             pause_after: if index + 1 < count {
                                 step_delay
                             } else {
@@ -121,6 +184,7 @@ pub(super) fn try_build_advanced_desync_chunks(
                             ttl: None,
                             use_oob: false,
                             use_fake_tls_ttl: None,
+                            fake_payload: None,
                             pause_after: if index + 1 < count {
                                 Duration::from_millis(jitter_ms)
                             } else {
@@ -149,6 +213,7 @@ pub(super) fn try_build_advanced_desync_chunks(
                             ttl: None,
                             use_oob: false,
                             use_fake_tls_ttl: None,
+                            fake_payload: None,
                             pause_after: pause,
                         });
                     }
@@ -168,6 +233,7 @@ pub(super) fn try_build_advanced_desync_chunks(
                             use_oob: false,
                             use_fake_tls_ttl: (index == oob_idx)
                                 .then_some((fake_ttl, FakePayloadKind::FullTlsHello)),
+                            fake_payload: None,
                             pause_after: if index == oob_idx {
                                 Duration::from_millis(4)
                             } else if index + 1 < count {
@@ -192,6 +258,7 @@ pub(super) fn try_build_advanced_desync_chunks(
                                 ttl: None,
                                 use_oob: false,
                                 use_fake_tls_ttl: None,
+                                fake_payload: None,
                                 pause_after: Duration::from_millis(4),
                             });
                             chunks.push_back(DesyncChunk {
@@ -199,6 +266,7 @@ pub(super) fn try_build_advanced_desync_chunks(
                                 ttl: None,
                                 use_oob: false,
                                 use_fake_tls_ttl: None,
+                                fake_payload: None,
                                 pause_after: Duration::from_millis(6),
                             });
                             chunks.push_back(DesyncChunk {
@@ -206,6 +274,7 @@ pub(super) fn try_build_advanced_desync_chunks(
                                 ttl: None,
                                 use_oob: false,
                                 use_fake_tls_ttl: None,
+                                fake_payload: None,
                                 pause_after: Duration::from_millis(8),
                             });
                         } else {
@@ -214,6 +283,7 @@ pub(super) fn try_build_advanced_desync_chunks(
                                 ttl: None,
                                 use_oob: false,
                                 use_fake_tls_ttl: None,
+                                fake_payload: None,
                                 pause_after: if idx + 1 < total {
                                     Duration::from_millis(5)
                                 } else {
@@ -235,6 +305,7 @@ pub(super) fn try_build_advanced_desync_chunks(
                         ttl: None,
                         use_oob: false,
                         use_fake_tls_ttl: None,
+                        fake_payload: None,
                         pause_after: if idx + 1 < total {
                             Duration::from_millis(4)
                         } else {
@@ -252,6 +323,7 @@ pub(super) fn try_build_advanced_desync_chunks(
                         ttl: None,
                         use_oob: false,
                         use_fake_tls_ttl: None,
+                        fake_payload: None,
                         pause_after: if idx + 1 < total {
                             Duration::from_millis(4)
                         } else {
@@ -289,6 +361,7 @@ pub(super) fn try_build_advanced_desync_chunks(
                             ttl: None,
                             use_oob: false,
                             use_fake_tls_ttl: None,
+                            fake_payload: None,
                             pause_after,
                         });
                     }
@@ -309,6 +382,7 @@ pub(super) fn try_build_advanced_desync_chunks(
                             use_oob: false,
                             use_fake_tls_ttl: (index == fake_idx)
                                 .then_some((fake_ttl, FakePayloadKind::FullTlsHello)),
+                            fake_payload: None,
                             pause_after: if index == fake_idx {
                                 Duration::from_millis(4)
                             } else if index + 1 < count {
@@ -332,6 +406,7 @@ pub(super) fn try_build_advanced_desync_chunks(
                             ttl: None,
                             use_oob: false,
                             use_fake_tls_ttl: None,
+                            fake_payload: None,
                             pause_after: if index + 1 < count {
                                 step_delay
                             } else {
@@ -361,6 +436,7 @@ pub(super) fn try_build_advanced_desync_chunks(
                                 ttl: None,
                                 use_oob: false,
                                 use_fake_tls_ttl: None,
+                                fake_payload: None,
                                 pause_after: pause,
                             });
                         }
@@ -380,6 +456,7 @@ pub(super) fn try_build_advanced_desync_chunks(
                         ttl: Some(1),
                         use_oob: false,
                         use_fake_tls_ttl: None,
+                        fake_payload: None,
                         pause_after: Duration::from_millis(3),
                     });
                     chunks.push_back(DesyncChunk {
@@ -387,6 +464,7 @@ pub(super) fn try_build_advanced_desync_chunks(
                         ttl: None,
                         use_oob: false,
                         use_fake_tls_ttl: None,
+                        fake_payload: None,
                         pause_after: Duration::from_millis(80),
                     });
                     chunks.push_back(DesyncChunk {
@@ -394,6 +472,7 @@ pub(super) fn try_build_advanced_desync_chunks(
                         ttl: None,
                         use_oob: false,
                         use_fake_tls_ttl: None,
+                        fake_payload: None,
                         pause_after: Duration::ZERO,
                     });
                     return true;
@@ -418,6 +497,7 @@ pub(super) fn try_build_advanced_desync_chunks(
                                 ttl: None,
                                 use_oob: false,
                                 use_fake_tls_ttl: None,
+                                fake_payload: None,
                                 pause_after: pause,
                             });
                         }
@@ -436,6 +516,7 @@ pub(super) fn try_build_advanced_desync_chunks(
                             ttl: if idx == 0 { Some(1) } else { None },
                             use_oob: false,
                             use_fake_tls_ttl: None,
+                            fake_payload: None,
                             pause_after: if idx + 1 < total {
                                 step_delay
                             } else {
@@ -458,6 +539,7 @@ pub(super) fn try_build_advanced_desync_chunks(
                                 ttl: None,
                                 use_oob: false,
                                 use_fake_tls_ttl: None,
+                                fake_payload: None,
                                 pause_after: step_delay,
                             });
                             chunks.push_back(DesyncChunk {
@@ -465,6 +547,7 @@ pub(super) fn try_build_advanced_desync_chunks(
                                 ttl: None,
                                 use_oob: false,
                                 use_fake_tls_ttl: None,
+                                fake_payload: None,
                                 pause_after: if idx + 1 < total {
                                     step_delay
                                 } else {
@@ -477,6 +560,7 @@ pub(super) fn try_build_advanced_desync_chunks(
                                 ttl: None,
                                 use_oob: false,
                                 use_fake_tls_ttl: None,
+                                fake_payload: None,
                                 pause_after: if idx + 1 < total {
                                     step_delay
                                 } else {
@@ -498,6 +582,7 @@ pub(super) fn try_build_advanced_desync_chunks(
                         ttl: None,
                         use_oob: false,
                         use_fake_tls_ttl: None,
+                        fake_payload: None,
                         pause_after: if idx + 1 < total {
                             step_delay
                         } else {
@@ -521,6 +606,7 @@ pub(super) fn try_build_advanced_desync_chunks(
                         ttl: None,
                         use_oob: false,
                         use_fake_tls_ttl: None,
+                        fake_payload: None,
                         pause_after: step_delay,
                     });
                     push_oob(
@@ -535,6 +621,7 @@ pub(super) fn try_build_advanced_desync_chunks(
                             ttl: None,
                             use_oob: false,
                             use_fake_tls_ttl: None,
+                            fake_payload: None,
                             pause_after: step_delay,
                         });
                         chunks.push_back(DesyncChunk {
@@ -542,6 +629,7 @@ pub(super) fn try_build_advanced_desync_chunks(
                             ttl: None,
                             use_oob: false,
                             use_fake_tls_ttl: None,
+                            fake_payload: None,
                             pause_after: Duration::ZERO,
                         });
                     } else {
@@ -550,6 +638,7 @@ pub(super) fn try_build_advanced_desync_chunks(
                             ttl: None,
                             use_oob: false,
                             use_fake_tls_ttl: None,
+                            fake_payload: None,
                             pause_after: Duration::ZERO,
                         });
                     }
