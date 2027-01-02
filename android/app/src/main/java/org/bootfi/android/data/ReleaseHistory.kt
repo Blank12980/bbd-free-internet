@@ -26,11 +26,32 @@ data class ReleaseHistoryEntry(
 object BootfiReleaseHistory {
     val BUNDLED_RELEASES: List<ReleaseHistoryEntry> = listOf(
         ReleaseHistoryEntry(
-            tag = "v1.7.4",
-            date = "2026-12-31",
+            tag = "v1.7.5",
+            date = "2027-01-02",
             badgeRu = "Текущая",
             badgeEn = "Current",
             isCurrent = true,
+            notesRu = listOf(
+                "Обход VPN для банковских приложений: встроенный каталог (`exclude_banking_apps = true`), пресет `preset_services_allowlist` («Только сервисы — банки вне VPN»), быстрая пауза VPN на 5 минут из уведомления и с Главной, опциональная автопауза при открытии банка с 4-секундным дебаунсом для SMS-OTP.",
+                "Устойчивость против отключения через ~6 часов: бессрочный backoff переподключения `[5, 15, 45, 120, 300] с`, `android:stopWithTask=\"false\"`, безопасное восстановление `START_STICKY`, обработчик API 35 `onTimeout`, охлаждение фоновых проб при нехватке памяти, запись причин последнего выхода (`ApplicationExitInfo`) и переиспользуемый `DIAG_RUNTIME`.",
+                "Отказоустойчивость первичной настройки, диагностики и AutoTune: частичные отчёты (`DiagPartialState`, `partial = true`), изоляция `JoinError` отдельного таргета, параллельная гонка DoH + desync-DoH + DoT 853 (2.5 с), per-SNI пауза 180 мс, per-run отмена диагностики и автоповтор при сбое во время онбординга.",
+                "Ускорение TTFB (включая YouTube Shorts) и точность диагностики: keep-alive пул DoH, stale-while-revalidate DNS, иерархический кэш стратегий (`exact → suffix → category → ip → net`), хеджирование 2-й стратегии (500 мс), буферы 256 KiB и watchdog 4.5 с для видео, метрики `ttfb_ms` и `throughput_kbps` (64 KiB) и удаление глобальной утечки `TCP_MAXSEG = 88`.",
+                "Безопасный zero-socket Cloudflare Worker (`index_service.js`, `http_utils.js`, `relay_tg_ws.js`, `telemetry_do.js`): нулевой импорт `cloudflare:sockets` и прокси-модулей по умолчанию, нейтральное имя `edge-sync-<6hex>`, строгий `STRICT_AUTH`/`TG_REQUIRE_SECRET` с нейтральным `404 Not Found` и шаблон контейнерного релея `workers/container-relay/` (Node 22).",
+            ),
+            notesEn = listOf(
+                "Banking app VPN bypass: built-in catalog (`exclude_banking_apps = true`), `preset_services_allowlist` AllowList preset, 5-minute quick pause from notification and Home, and optional auto-pause on bank launch with a 4s SMS-OTP debounce.",
+                "Long-running stability past ~6 hours: indefinite capped reconnect backoff `[5, 15, 45, 120, 300]s`, `android:stopWithTask=\"false\"`, safe `START_STICKY` recovery, API 35 `onTimeout`, low-memory probe cooldown, `ApplicationExitInfo` exit summaries, and shared `DIAG_RUNTIME`.",
+                "Fault-tolerant onboarding, diagnostics, and AutoTune: incremental partial reports (`DiagPartialState`, `partial = true`), per-target `JoinError` isolation, concurrent DoH + desync-DoH + DoT 853 race (2.5s), 180ms per-SNI stagger, per-run cancellation, and automatic onboarding retry on transient flaps.",
+                "Faster TTFB (notably YouTube Shorts) and sharper diagnostics: DoH keep-alive pooling, stale-while-revalidate DNS, hierarchical desync cache (`exact → suffix → category → ip → net`), 500ms hedged 2nd candidate, 256 KiB Video buffers and 4.5s stall watchdog, `ttfb_ms`/`throughput_kbps` ranking (64 KiB body), and removal of global `TCP_MAXSEG = 88` leakage.",
+                "Clean zero-socket Cloudflare Worker (`index_service.js`, `http_utils.js`, `relay_tg_ws.js`, `telemetry_do.js`): default deploy excludes `cloudflare:sockets` and proxy modules, uses randomized `edge-sync-<6hex>` name, forces `STRICT_AUTH`/`TG_REQUIRE_SECRET` with neutral `404 Not Found`, and adds a Node 22 `workers/container-relay/` template.",
+            ),
+        ),
+        ReleaseHistoryEntry(
+            tag = "v1.7.4",
+            date = "2026-12-31",
+            badgeRu = "Обход 16 КБ",
+            badgeEn = "16 KB Bypass",
+            isCurrent = false,
             notesRu = listOf(
                 "Layer A — обход self-exclusion VPN при автодеплое Cloudflare Worker: добавлен защищённый Rust HTTPS-клиент (`bootfi_transport::execute_resilient_http_request`) и JNI `NativeEngine.nativeHttpRequest` (`Zeroizing<String>`), направляющий запросы через активные внешние узлы профиля и каскад `LocalCompat` DPI-desync.",
                 "Layer B — автоматический обход лимита 16 КБ на стадии 4 (`CloudflareKvStagedInstaller`): при сетевом обрыве загрузки `~84 KiB` модули отправляются чанками по `6 KiB` в KV (`expiration_ttl=600`), собираются временным `~2.3 KiB` воркером на edge Cloudflare и удаляются в `finally`.",

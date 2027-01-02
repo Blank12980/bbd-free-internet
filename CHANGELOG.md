@@ -2,7 +2,7 @@
 
 Все заметные изменения проекта **BootFI** фиксируются в этом файле. Формат основан на [Keep a Changelog](https://keepachangelog.com/ru/1.1.0/), нумерация версий следует [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [1.7.5] - 2027-01-02
 
 ### Исправлено и добавлено
 - **Обход VPN для банковских приложений, быстрая пауза и автопауза (`BankingAppsCatalog.kt`, `BankingAutoPauseMonitor.kt`, `DefaultPresets.kt`, `PolicyDryRunEvaluator.kt`, `BootfiVpnServiceTun.kt`, `ProtectionScreen.kt`, `HomeScreen.kt`):**
@@ -19,7 +19,7 @@
   - Реализован keep-alive пул DoH-соединений (`DohConnectionPool`), stale-while-revalidate DNS (`get_with_stale`), иерархический `DesyncStrategyCache` (`exact → suffix → category → ip → net`) и 500 мс Happy-Eyeballs хеджирование второй стратегии.
   - Убрана утечка глобального `TCP_MAXSEG = 88` на стратегии без MSS-сплита, увеличены буферы `smoltcp` для `Video`/`Files` (256 KiB, канал 16) и ускорен watchdog зависания 16 КБ до 4.5 с для `Video`.
   - В диагностику добавлены `ttfb_ms`, `throughput_kbps` (лимит тела 64 KiB), ранжирование с учётом TTFB/скорости, проверка `redirector.googlevideo.com` + `sddefault.jpg` и предупреждение «Медленно · TTFB X мс» в UI.
-- **Безопасный zero-socket Cloudflare Worker и шаблон контейнерного релея (`workers/personal-gateway/src/index_service.js`, `http_utils.js`, `relay_tg_ws.js`, `CloudflareApiProvisioner.kt`, `CloudflareAutoDeploySheet.kt`, `workers/container-relay/`):**
+- **Безопасный zero-socket Cloudflare Worker и шаблон контейнерного релея (`workers/personal-gateway/src/index_service.js`, `http_utils.js`, `relay_tg_ws.js`, `telemetry_do.js`, `CloudflareApiProvisioner.kt`, `CloudflareAutoDeploySheet.kt`, `workers/container-relay/`):**
   - Автодеплой по умолчанию загружает чистый сервис-воркер `index_service.js` (без `cloudflare:sockets`, `net_guard.js`, `relay_vless.js`, `/tunnel`, `/vless`), генерирует случайное нейтральное имя (`edge-sync-<6hex>`), принудительно выставляет `STRICT_AUTH=true` и `TG_REQUIRE_SECRET=true` и отвечает нейтральным `404 Not Found` на любые неаутентифицированные запросы.
   - Добавлен zero-dependency Node.js 22 контейнерный шаблон `workers/container-relay/` (Cloud Run / IBM Code Engine / Render / VPS) для полного WSS TCP-туннелирования.
 
