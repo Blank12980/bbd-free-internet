@@ -26,11 +26,32 @@ data class ReleaseHistoryEntry(
 object BootfiReleaseHistory {
     val BUNDLED_RELEASES: List<ReleaseHistoryEntry> = listOf(
         ReleaseHistoryEntry(
-            tag = "v1.7.5",
+            tag = "v1.7.6",
             date = "2027-01-02",
             badgeRu = "Текущая",
             badgeEn = "Current",
             isCurrent = true,
+            notesRu = listOf(
+                "Умный поиск стратегий в живом трафике: двухуровневый детектор зависаний (`TlsRecordCursor` + `SessionTrafficMonitor`), 3 исхода подтверждения (`>= 64 КиБ` или чистый EOF сервера), координатор `wait_and_claim_next` с лимитом `<= 10` рукопожатий/10 с и `<= 2` искателями, общая хеджированная гонка `tcp_compat_race.rs` с атрибуцией проигравших и единый поиск для AUTO/явного режимов по всем 49 стратегиям.",
+                "Ускорение и точность AutoTune: кооперативное разбиение каталога по группам `(failure_kind, ipv6, cdn)`, RTT-адаптивные таймауты (`650–2100 мс`), двухступенчатый отбор (`ServerHello → L7 / >= 64 КиБ` + 2× подтверждение) и проба постквантового браузерного ClientHello ~1940 Б (ML-KEM-768).",
+                "Матрица отказов и байесовское обучение: `ObservedFailureKind → FailureAction`, байесовский скоринг с 24-часовым полураспадом в `NetworkKnowledgeStore` (`<= 64 КиБ`), автоприменение `/v2/priors` (вес `<= 6`) и встроенные приоры, отключение `BootFI-Nano` по умолчанию (`nano_live_enabled = false`) и ограниченный перебор параметров в research AutoTune.",
+                "Новые стратегии для зависаний 16–34 КиБ и QUIC: `FakeTtlWhitelist` (полный клон ClientHello с разрешённым SNI, измеренный `TTL = clamp(hops - 2, 2, 16)` при `>= 4` хопах), детерминированный ложный CRYPTO-фрейм в QUIC Initial с контролем MTU, пробы `probe_quic_decoy_v2`/`probe_quic_fake_crypto` и 5 дополнительных стратегий в `WAVE2_STRATEGIES`/`AUTO_CHAIN`.",
+                "Тестовый стенд, метрики и выключатели: постоянные тесты поиска (`test-hooks`), Linux `netns` DPI-стенд и ночной CI (`nightly-search.yml`), локальные метрики качества поиска в `DiagnosticSnapshot` и 14 независимых выключателей отката `StrategySearchFlags`.",
+            ),
+            notesEn = listOf(
+                "Smarter live strategy search: two-level stall detector (`TlsRecordCursor` + `SessionTrafficMonitor`), 3-outcome verification (`>= 64 KiB` or clean server EOF), shared `wait_and_claim_next` coordinator (`<= 10` handshakes/10s, `<= 2` active searchers), unified hedged race (`tcp_compat_race.rs`) with full loser attribution, and unified 49-strategy search across AUTO and explicit modes.",
+                "Faster and more accurate AutoTune: cooperative catalog sharding per `(failure_kind, ipv6, cdn)` group, RTT-adaptive timeouts (`650–2100 ms`), two-stage selection (`ServerHello → L7 / >= 64 KiB` + 2× confirmation), and ~1940 B post-quantum ML-KEM-768 ClientHello probing.",
+                "Failure-action matrix and Bayesian ranking: `ObservedFailureKind → FailureAction`, 24h-decayed Bayesian scoring persisted in `NetworkKnowledgeStore` (`<= 64 KiB`), automatic `/v2/priors` ingestion (capped at weight `<= 6`) plus bundled defaults, `BootFI-Nano` disabled in live traffic by default (`nano_live_enabled = false`), and bounded parameter exploration in research AutoTune.",
+                "New 16–34 KiB stall and QUIC evasion strategies: `FakeTtlWhitelist` (full cloned ClientHello with whitelisted SNI and measured `TTL = clamp(hops - 2, 2, 16)` for `>= 4` hops), deterministic MTU-safe QUIC Initial fake CRYPTO framing, `probe_quic_decoy_v2`/`probe_quic_fake_crypto`, and 5 previously unwired strategies added to `WAVE2_STRATEGIES`/`AUTO_CHAIN`.",
+                "Test harness, metrics, and kill switches: permanent search test suites (`test-hooks`), Linux multi-hop `netns` DPI script and nightly CI (`nightly-search.yml`), local search-quality metrics in `DiagnosticSnapshot`, and 14 backward-compatible `StrategySearchFlags` rollback switches.",
+            ),
+        ),
+        ReleaseHistoryEntry(
+            tag = "v1.7.5",
+            date = "2027-01-02",
+            badgeRu = "Банки / Стабильность",
+            badgeEn = "Banking / Stability",
+            isCurrent = false,
             notesRu = listOf(
                 "Обход VPN для банковских приложений: встроенный каталог (`exclude_banking_apps = true`), пресет `preset_services_allowlist` («Только сервисы — банки вне VPN»), быстрая пауза VPN на 5 минут из уведомления и с Главной, опциональная автопауза при открытии банка с 4-секундным дебаунсом для SMS-OTP.",
                 "Устойчивость против отключения через ~6 часов: бессрочный backoff переподключения `[5, 15, 45, 120, 300] с`, `android:stopWithTask=\"false\"`, безопасное восстановление `START_STICKY`, обработчик API 35 `onTimeout`, охлаждение фоновых проб при нехватке памяти, запись причин последнего выхода (`ApplicationExitInfo`) и переиспользуемый `DIAG_RUNTIME`.",
