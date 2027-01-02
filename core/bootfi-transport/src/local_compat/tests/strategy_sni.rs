@@ -558,3 +558,78 @@ fn handshake_pacer_delays_only_rapid_bursts_for_same_host() {
         Duration::ZERO
     );
 }
+
+#[test]
+fn hierarchical_desync_cache_suffix_fallback_and_strategy_tcp_mss() {
+    assert_eq!(
+        parent_domain_suffix("rr4---sn-a5mekn6z.googlevideo.com").as_deref(),
+        Some("googlevideo.com")
+    );
+    assert_eq!(parent_domain_suffix("googlevideo.com"), None);
+    assert_eq!(parent_domain_suffix("142.250.74.14"), None);
+    assert_eq!(
+        parent_domain_suffix("cdn.sub.example.co.uk").as_deref(),
+        Some("example.co.uk")
+    );
+
+    let cache = DesyncStrategyCache::default();
+    let ip1 = IpAddr::from([142, 250, 1, 1]);
+    let ip2 = IpAddr::from([142, 250, 99, 99]);
+
+    // Hierarchical lookup: exact -> suffix -> category -> ip
+    cache.record_success_with_category(
+        1,
+        ip1,
+        Some("rr4---sn-a.googlevideo.com"),
+        Some("youtube"),
+        3,
+    );
+    assert_eq!(
+        cache.preferred_for_flow_hierarchical(
+            1,
+            ip2,
+            Some("rr9---sn-z.googlevideo.com"),
+            Some("other"),
+            true
+        ),
+        3
+    );
+    assert_eq!(
+        cache.preferred_for_flow_hierarchical(1, ip2, Some("i.ytimg.com"), Some("youtube"), true),
+        3
+    );
+    assert_eq!(
+        cache.preferred_for_flow_hierarchical(1, ip2, Some("example.org"), Some("other"), true),
+        0
+    );
+
+    // Explicit fallback reuses parent suffix across dynamic CDN subdomains & IPs.
+    cache.record_explicit_fallback(
+        1,
+        "rr4---sn-a.googlevideo.com|1.2.3.4|MssSplit",
+        Some(DesyncStrategy::FakeTtlTlsRec),
+    );
+    assert_eq!(
+        cache.explicit_fallback(1, "rr9---sn-b.googlevideo.com|9.9.9.9|MssSplit"),
+        Some(Some(DesyncStrategy::FakeTtlTlsRec))
+    );
+    cache.clear_explicit_fallback(1, "rr4---sn-a.googlevideo.com|1.2.3.4|MssSplit");
+    assert_eq!(
+        cache.explicit_fallback(1, "rr9---sn-b.googlevideo.com|9.9.9.9|MssSplit"),
+        None
+    );
+
+    // Non-MSS strategy must ignore profile.tcp_mss even when set.
+    let profile = LocalCompatProfile {
+        tcp_mss: Some(88),
+        ..LocalCompatProfile::default()
+    };
+    assert_eq!(
+        strategy_tcp_mss(DesyncStrategy::RawSplitSni, &profile),
+        None
+    );
+    assert_eq!(
+        strategy_tcp_mss(DesyncStrategy::MssSplitSni, &profile),
+        Some(88)
+    );
+}

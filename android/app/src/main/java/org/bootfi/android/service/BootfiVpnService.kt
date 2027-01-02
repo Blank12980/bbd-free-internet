@@ -113,6 +113,7 @@ class BootfiVpnService : VpnService() {
     internal lateinit var knowledgeStore: NetworkKnowledgeStore
     internal lateinit var historyStore: QualityHistoryStore
     internal lateinit var telemetryCollector: org.bootfi.android.data.TelemetryCollector
+    internal lateinit var bankingAutoPauseMonitor: BankingAutoPauseMonitor
 
     @Volatile
     internal var networkMonitor: NetworkMonitor? = null
@@ -164,12 +165,53 @@ class BootfiVpnService : VpnService() {
     internal val diagWakeChannel = Channel<Unit>(Channel.CONFLATED)
     internal val reconnectAttempts = AtomicInteger(0)
     @Volatile internal var reconnectJob: Job? = null
+    internal val userPausedRef = AtomicBoolean(false)
+    @Volatile internal var pauseUntilEpochMs: Long? = null
+    @Volatile internal var pauseReason: String? = null
+    @Volatile internal var pauseResumeJob: Job? = null
+    @Volatile internal var tunReconcileDebounceJob: Job? = null
+    @Volatile internal var lastLowMemoryMonoMs: Long = 0L
     @Volatile internal var powerSave = false
     @Volatile internal var isDeviceIdle = false
     @Volatile internal var isScreenOff = false
     @Volatile internal var pendingAutoTuneOnWake = false
     @Volatile internal var pendingTunReconcileOnWake = false
     @Volatile internal var waitingForUserUnlock = false
+
+    internal fun isUserPaused(): Boolean = userPausedRef.get()
+
+    internal fun buildExitSummarySafe(): String? {
+        val parts = mutableListOf<String>()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            runCatching {
+                val am = getSystemService(Context.ACTIVITY_SERVICE) as? android.app.ActivityManager
+                val reasons = am?.getHistoricalProcessExitReasons(packageName, 0, 3).orEmpty()
+                val latest = reasons.firstOrNull { it.reason != android.app.ApplicationExitInfo.REASON_EXIT_SELF }
+                    ?: reasons.firstOrNull()
+                if (latest != null) {
+                    val label = when (latest.reason) {
+                        android.app.ApplicationExitInfo.REASON_LOW_MEMORY -> "LOW_MEMORY"
+                        android.app.ApplicationExitInfo.REASON_CRASH -> "CRASH"
+                        android.app.ApplicationExitInfo.REASON_CRASH_NATIVE -> "CRASH_NATIVE"
+                        android.app.ApplicationExitInfo.REASON_ANR -> "ANR"
+                        android.app.ApplicationExitInfo.REASON_USER_REQUESTED -> "USER_REQUESTED"
+                        android.app.ApplicationExitInfo.REASON_USER_STOPPED -> "USER_STOPPED"
+                        android.app.ApplicationExitInfo.REASON_EXCESSIVE_RESOURCE_USAGE -> "EXCESSIVE_RESOURCE_USAGE"
+                        android.app.ApplicationExitInfo.REASON_FREEZER -> "FREEZER"
+                        android.app.ApplicationExitInfo.REASON_SIGNALED -> "SIGNALED"
+                        android.app.ApplicationExitInfo.REASON_OTHER -> "OTHER"
+                        else -> "REASON_${latest.reason}"
+                    }
+                    val desc = latest.description?.takeIf { it.isNotBlank() }?.let { " ($it)" }.orEmpty()
+                    parts += "$label$desc"
+                }
+            }
+        }
+        profileRepo.getLastLifecycleBreadcrumb()?.let { bc ->
+            parts += "bc=$bc"
+        }
+        return parts.takeIf { it.isNotEmpty() }?.joinToString(" · ")
+    }
     internal val powerSaveReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             val action = intent?.action ?: return
@@ -289,13 +331,21 @@ class BootfiVpnService : VpnService() {
             }
             else -> applyTracker.onRecoveryRequired()
         }
-        updateGlobalState { it.copy(applyStatus = applyTracker.snapshot()) }
+        updateGlobalState {
+            it.copy(
+                applyStatus = applyTracker.snapshot(),
+                lastExitSummary = buildExitSummarySafe(),
+            )
+        }
+        profileRepo.recordLifecycleBreadcrumb("service_onCreate")
 
         commandActorJob = serviceScope.launch {
             for (cmd in commandChannel) {
                 when (cmd) {
                     is VpnCommand.Start -> handleStartCommand(cmd)
                     is VpnCommand.Stop -> handleStopCommand(cmd)
+                    is VpnCommand.Pause -> handlePauseCommand(cmd)
+                    is VpnCommand.Resume -> handleResumeCommand(cmd)
                     is VpnCommand.ApplyAutoTune -> {
                         if (cmd.result.isActive && !heldForSession &&
                             isCurrentProbe(cmd.launch, cmd.candidate.networkKey, cmd.sequence)
@@ -388,6 +438,37 @@ class BootfiVpnService : VpnService() {
             }
             monitor.start()
         }
+        bankingAutoPauseMonitor = BankingAutoPauseMonitor(
+            context = applicationContext,
+            scope = serviceScope,
+            isEnabled = {
+                val prof = activeSessionProfile ?: cachedUserProfileForHealth
+                    ?: (profileRepo.loadState(secretStore) as? ProfileLoadResult.Ready)?.activeProfile
+                prof?.powerSettings?.autoPauseOnBankApps == true &&
+                    profileRepo.isVpnDesiredRunning() &&
+                    !cancelPendingStart.get()
+            },
+            isScreenOff = { isScreenOff || isDeviceIdle },
+            customBankPackages = {
+                val prof = activeSessionProfile ?: cachedUserProfileForHealth
+                    ?: (profileRepo.loadState(secretStore) as? ProfileLoadResult.Ready)?.activeProfile
+                prof?.powerSettings?.customBankPackages.orEmpty()
+            },
+            onPauseRequested = { bankPkg ->
+                if (activeSessionId != null && !isUserPaused()) {
+                    commandChannel.trySend(
+                        VpnCommand.Pause(commandSeq.incrementAndGet(), null, "bank_app:$bankPkg"),
+                    )
+                }
+            },
+            onResumeRequested = {
+                if (isUserPaused() && pauseReason?.startsWith("bank_app:") == true) {
+                    commandChannel.trySend(
+                        VpnCommand.Resume(commandSeq.incrementAndGet(), "bank_app_closed"),
+                    )
+                }
+            },
+        ).also { it.start() }
         syncAutoTuneSnapshotIdle()
     }
 
@@ -399,19 +480,37 @@ class BootfiVpnService : VpnService() {
                     latestStartId.set(startId)
                     cancelPendingStart.set(true)
                 }
+                userPausedRef.set(false)
+                pauseResumeJob?.cancel()
+                pauseUntilEpochMs = null
+                pauseReason = null
                 reconnectJob?.cancel()
                 reconnectAttempts.set(0)
                 waitingForUserUnlock = false
                 profileRepo.setVpnDesiredRunning(false)
+                profileRepo.recordLifecycleBreadcrumb("action_stop")
                 lifecycleState = VpnLifecycleStateMachine.onStopRequested(lifecycleState, cmdId, revokedBySystem = false)
                 updateGlobalState {
                     it.copy(
                         runState = lifecycleState.runState,
                         stopReason = lifecycleState.stopReason,
+                        isPaused = false,
+                        pauseUntilEpochMs = null,
+                        pauseReason = null,
                     )
                 }
                 requestTileRefresh()
                 commandChannel.trySend(VpnCommand.Stop(cmdId, revokedBySystem = false, startId = startId))
+            }
+            ACTION_PAUSE_VPN -> {
+                val rawDuration = intent.getLongExtra(EXTRA_PAUSE_DURATION_MS, DEFAULT_QUICK_PAUSE_MS)
+                val durationMs = rawDuration.takeIf { it > 0L }
+                val reason = intent.getStringExtra(EXTRA_PAUSE_REASON)?.takeIf { it.isNotBlank() } ?: "user_quick_pause"
+                commandChannel.trySend(VpnCommand.Pause(commandSeq.incrementAndGet(), durationMs, reason))
+            }
+            ACTION_RESUME_VPN -> {
+                val reason = intent.getStringExtra(EXTRA_PAUSE_REASON)?.takeIf { it.isNotBlank() } ?: "user_resume"
+                commandChannel.trySend(VpnCommand.Resume(commandSeq.incrementAndGet(), reason))
             }
             ACTION_RELOAD_POLICY -> {
                 commandChannel.trySend(VpnCommand.ReloadPolicy(commandSeq.incrementAndGet()))
@@ -454,7 +553,22 @@ class BootfiVpnService : VpnService() {
                 commandChannel.trySend(VpnCommand.RevertAutoTune(commandSeq.incrementAndGet(), activeSessionId))
             }
             ACTION_START, VpnService.SERVICE_INTERFACE, null -> {
-                profileRepo.setVpnDesiredRunning(true)
+                val isStickyRestart = intent == null
+                if (isStickyRestart) {
+                    if (!profileRepo.isVpnDesiredRunning() || VpnService.prepare(this) != null) {
+                        profileRepo.recordLifecycleBreadcrumb("restart_sticky_skipped")
+                        stopSelfSafely(startId)
+                        return START_NOT_STICKY
+                    }
+                    profileRepo.recordLifecycleBreadcrumb("restart_sticky_intent_null")
+                } else {
+                    profileRepo.setVpnDesiredRunning(true)
+                    profileRepo.recordLifecycleBreadcrumb("action_start")
+                }
+                userPausedRef.set(false)
+                pauseResumeJob?.cancel()
+                pauseUntilEpochMs = null
+                pauseReason = null
                 val promoted = synchronized(foregroundLock) {
                     latestStartId.set(startId)
                     cancelPendingStart.set(false)
@@ -484,11 +598,17 @@ class BootfiVpnService : VpnService() {
                         )
                     }
                 }
-                if (!promoted && intent == null) {
-                    stopSelfSafely(startId)
-                    return START_NOT_STICKY
+                if (!promoted && isStickyRestart) {
+                    Log.w("BootfiVpnService", "Deferred foreground promotion during sticky restart; scheduling recovery start")
+                    profileRepo.recordLifecycleBreadcrumb("restart_sticky_fgs_deferred")
                 }
-                commandChannel.trySend(VpnCommand.Start(commandSeq.incrementAndGet(), startId = startId))
+                commandChannel.trySend(
+                    VpnCommand.Start(
+                        commandSeq.incrementAndGet(),
+                        startId = startId,
+                        isRecovery = isStickyRestart,
+                    ),
+                )
             }
         }
         return START_STICKY
@@ -518,7 +638,18 @@ class BootfiVpnService : VpnService() {
         super.onTrimMemory(level)
         if (level >= TRIM_MEMORY_BACKGROUND || level >= TRIM_MEMORY_RUNNING_LOW) {
             uidPackageCache.clear()
+            lastLowMemoryMonoMs = SystemClock.elapsedRealtime()
+            profileRepo.recordLifecycleBreadcrumb("trim_memory:$level")
         }
+    }
+
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        Log.w("BootfiVpnService", "FGS timeout received (startId=$startId, fgsType=$fgsType)")
+        profileRepo.recordLifecycleBreadcrumb("fgs_timeout_$fgsType")
+        updateGlobalState {
+            it.copy(lastExitSummary = buildExitSummarySafe())
+        }
+        stopSelfSafely(startId)
     }
 
     override fun onTaskRemoved(rootIntent: Intent?) {
@@ -560,6 +691,11 @@ class BootfiVpnService : VpnService() {
         periodicHealthJob?.cancel()
         autoTuneJob?.cancel()
         retryTuneJob?.cancel()
+        pauseResumeJob?.cancel()
+        tunReconcileDebounceJob?.cancel()
+        if (::bankingAutoPauseMonitor.isInitialized) {
+            bankingAutoPauseMonitor.stop()
+        }
         networkMonitor?.stop()
         val stopCmdId = commandSeq.incrementAndGet()
         commandChannel.trySend(VpnCommand.Stop(stopCmdId, revokedBySystem = false))
@@ -673,7 +809,7 @@ class BootfiVpnService : VpnService() {
             .setOngoing(true)
             .build()
 
-        return NotificationCompat.Builder(this, CHANNEL_ID)
+        val builder = NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_bootfi_tile)
             .setContentTitle(getString(R.string.app_name))
             .setContentText(contentText)
@@ -682,6 +818,26 @@ class BootfiVpnService : VpnService() {
             .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
             .setPublicVersion(publicNotification)
             .setContentIntent(openIntent)
+        if (isUserPaused()) {
+            val resumePendingIntent = PendingIntent.getService(
+                this,
+                3,
+                Intent(this, BootfiVpnService::class.java).setAction(ACTION_RESUME_VPN),
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+            )
+            builder.addAction(0, getString(R.string.action_resume), resumePendingIntent)
+        } else if (!lockdown && activeSessionId != null) {
+            val pausePendingIntent = PendingIntent.getService(
+                this,
+                4,
+                Intent(this, BootfiVpnService::class.java)
+                    .setAction(ACTION_PAUSE_VPN)
+                    .putExtra(EXTRA_PAUSE_DURATION_MS, DEFAULT_QUICK_PAUSE_MS),
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+            )
+            builder.addAction(0, getString(R.string.action_pause_5m), pausePendingIntent)
+        }
+        return builder
             .addAction(0, getString(R.string.action_stop), stopPendingIntent)
             .build()
     }
@@ -689,6 +845,11 @@ class BootfiVpnService : VpnService() {
     companion object {
         const val ACTION_START = "org.bootfi.android.ACTION_START"
         const val ACTION_STOP = "org.bootfi.android.ACTION_STOP"
+        const val ACTION_PAUSE_VPN = "org.bootfi.android.ACTION_PAUSE_VPN"
+        const val ACTION_RESUME_VPN = "org.bootfi.android.ACTION_RESUME_VPN"
+        const val EXTRA_PAUSE_DURATION_MS = "pause.duration_ms"
+        const val EXTRA_PAUSE_REASON = "pause.reason"
+        const val DEFAULT_QUICK_PAUSE_MS = 5L * 60L * 1000L
         const val ACTION_RELOAD_POLICY = "org.bootfi.android.ACTION_RELOAD_POLICY"
         const val EXTRA_ROLE = "autotune.role"
         const val EXTRA_PACK = "autotune.pack"
@@ -733,6 +894,9 @@ class BootfiVpnService : VpnService() {
 
         fun protectSocketIfRunning(fd: Int): Boolean {
             val svc = activeInstance ?: return true
+            if (svc.activeSessionId == null || svc.ownedTun == null || svc.isUserPaused()) {
+                return true
+            }
             return runCatching { svc.protect(fd) }.getOrDefault(false)
         }
 

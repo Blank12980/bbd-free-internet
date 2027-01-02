@@ -95,6 +95,8 @@ fun HomeScreen(
     state: MainUiState,
     hasVpnConsent: Boolean = true,
     onToggleVpn: () -> Unit,
+    onPauseVpn: () -> Unit = {},
+    onResumeVpn: () -> Unit = {},
     onConfirmLockdownStop: () -> Unit = onToggleVpn,
     onOpenRecovery: () -> Unit = {},
     onProbeAllNodes: () -> Unit,
@@ -171,6 +173,7 @@ fun HomeScreen(
     val (statusLabel, tone) = when {
         projection.primaryAction == SurfacePrimaryAction.OPEN_RECOVERY ->
             stringResource(R.string.recovery_title) to SemanticTone.BLOCKED
+        state.service.isPaused -> stringResource(R.string.status_paused) to SemanticTone.WARNING
         isOffline -> stringResource(R.string.offline_title) to SemanticTone.BLOCKED
         state.service.runState == VpnRunState.RUNNING -> stringResource(R.string.status_running) to SemanticTone.PROTECTED
         state.service.runState == VpnRunState.DEGRADED_BLOCKING -> stringResource(R.string.status_degraded) to SemanticTone.WARNING
@@ -191,6 +194,12 @@ fun HomeScreen(
     val heroSubtitle = when {
         projection.primaryAction == SurfacePrimaryAction.OPEN_RECOVERY ->
             stringResource(R.string.error_recovery_required)
+        state.service.isPaused ->
+            if (state.service.pauseReason?.startsWith("bank_app:") == true) {
+                stringResource(R.string.notif_paused_bank)
+            } else {
+                stringResource(R.string.notif_paused_5m)
+            }
         isOffline -> stringResource(R.string.offline_body)
         state.service.runState == VpnRunState.RECONFIGURING -> stringResource(R.string.notif_reconfiguring)
         state.service.runState == VpnRunState.STOPPING -> stringResource(R.string.notif_stopping)
@@ -303,6 +312,22 @@ fun HomeScreen(
                             Text(stringResource(R.string.action_open_recovery))
                         }
                     }
+                    state.service.isPaused -> {
+                        Button(
+                            onClick = onResumeVpn,
+                            shape = RoundedCornerShape(999.dp),
+                            colors = ButtonDefaults.buttonColors(containerColor = colors.accent, contentColor = colors.onAccent),
+                            modifier = Modifier
+                                .widthIn(max = 280.dp)
+                                .fillMaxWidth()
+                                .heightIn(min = 48.dp)
+                                .devTouchTargetBorder(state.dev.debugTouchTargets),
+                        ) {
+                            Icon(Icons.Outlined.PowerSettingsNew, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(8.dp))
+                            Text(stringResource(R.string.action_resume))
+                        }
+                    }
                     state.service.isLockdownEnabled && isActive && !isBusyTransition -> {
                         HoldToStopButton(
                             label = if (isRussian) "Удерживайте, чтобы остановить" else "Hold to stop (Lockdown)",
@@ -348,6 +373,12 @@ fun HomeScreen(
                                     .semantics { contentDescription = stopVpnLabel }
                                     .devTouchTargetBorder(state.dev.debugTouchTargets),
                             )
+                            TextButton(
+                                onClick = onPauseVpn,
+                                modifier = Modifier.heightIn(min = 44.dp),
+                            ) {
+                                Text(stringResource(R.string.action_pause_bank_5m), color = colors.accentFg)
+                            }
                         }
                     }
                     else -> {
@@ -588,6 +619,18 @@ fun HomeScreen(
                         tone = SemanticTone.DEGRADED,
                         actionLabel = stringResource(R.string.prot_open_network_settings),
                         onAction = { safeStartActivity(context, Intent(Settings.ACTION_WIRELESS_SETTINGS)) },
+                    )
+                }
+            }
+
+            if ((isActive || state.service.lastExitSummary != null) && !isIgnoringBatteryOptimizationsSafe(context)) {
+                item(key = "battery_opt") {
+                    QuietAlertStrip(
+                        title = stringResource(R.string.home_battery_banner_title),
+                        body = stringResource(R.string.home_battery_banner_body),
+                        tone = SemanticTone.WARNING,
+                        actionLabel = stringResource(R.string.home_battery_banner_action),
+                        onAction = { openBatteryOptimizationSettings(context) },
                     )
                 }
             }

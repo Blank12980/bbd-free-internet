@@ -721,6 +721,15 @@ class ProfileRepository(
         storage.putBoolean(KEY_VPN_DESIRED_RUNNING, desired)
     }
 
+    fun recordLifecycleBreadcrumb(tag: String, nowMs: Long = System.currentTimeMillis()) {
+        val clean = tag.trim().take(120)
+        if (clean.isEmpty()) return
+        storage.putString(KEY_LAST_LIFECYCLE_BREADCRUMB, "$nowMs|$clean")
+    }
+
+    fun getLastLifecycleBreadcrumb(): String? =
+        storage.getString(KEY_LAST_LIFECYCLE_BREADCRUMB)?.trim()?.takeIf { it.isNotEmpty() }
+
     fun getCachedUpdateInfo(): AppUpdateInfo? {
         val raw = storage.getString(KEY_CACHED_UPDATE_INFO) ?: return null
         return runCatching { BootfiJson.decodeFromString<AppUpdateInfo>(raw) }.getOrNull()
@@ -758,6 +767,7 @@ class ProfileRepository(
         const val KEY_LEARNED_NET_STRATEGIES = "learned_net_strategies_v1"
         const val KEY_LAST_PROMPTED_UPDATE_TAG = "last_prompted_update_tag_v1"
         const val KEY_CACHED_UPDATE_INFO = "cached_update_info_v1"
+        const val KEY_LAST_LIFECYCLE_BREADCRUMB = "last_lifecycle_breadcrumb_v1"
         const val MAX_LEARNED_NET_STRATEGIES = 16
     }
 }

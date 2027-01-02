@@ -33,16 +33,28 @@ fn pure_runtime_cancel_registry_and_error_helpers() {
     let _ = registry();
     assert!(lookup_session(999_999_999).is_err());
 
-    let flag = Arc::new(AtomicBool::new(false));
-    let other = Arc::new(AtomicBool::new(false));
-    *diag_cancel_slot().lock() = Some(Arc::clone(&flag));
-    clear_diag_cancel_if_same(&other);
-    assert!(diag_cancel_slot().lock().is_some());
+    let flag1 = Arc::new(AtomicBool::new(false));
+    let flag2 = Arc::new(AtomicBool::new(false));
+    let run1 = register_diag_run(Arc::clone(&flag1));
+    assert!(active_diag_run_slot().lock().is_some());
+    // Clearing a different run_id must not clear the active run.
+    clear_diag_run_if_same(run1 + 999);
+    assert!(active_diag_run_slot().lock().is_some());
     {
-        let _guard = DiagCancelGuard(Arc::clone(&flag));
+        let _guard = DiagCancelGuard(run1);
+        // Simulate cancel arriving for run1 before run1 finishes.
+        if let Some((_, active)) = active_diag_run_slot().lock().as_ref() {
+            active.store(true, std::sync::atomic::Ordering::Release);
+        }
+        assert!(flag1.load(std::sync::atomic::Ordering::Acquire));
     }
-    assert!(diag_cancel_slot().lock().is_none());
-    let _ = pending_diag_cancel().lock().take();
+    assert!(active_diag_run_slot().lock().is_none());
+    // Starting run2 immediately after run1 was canceled must NOT inherit run1's cancel flag.
+    let run2 = register_diag_run(Arc::clone(&flag2));
+    assert_ne!(run1, run2);
+    assert!(!flag2.load(std::sync::atomic::Ordering::Acquire));
+    clear_diag_run_if_same(run2);
+    assert!(active_diag_run_slot().lock().is_none());
 
     let err_rep = diag_error_report(AvailabilityDiagMode::Quick, "boom");
     assert!(!err_rep.ok);

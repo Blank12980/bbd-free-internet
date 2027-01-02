@@ -319,6 +319,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun setAppRule(packageName: String, rule: AppRule?) = setAppRuleImpl(packageName, rule)
     fun setPowerSettings(settings: org.bootfi.android.model.PowerSettings) = setPowerSettingsImpl(settings)
     fun setAppPowerPolicy(packageName: String, policy: org.bootfi.android.model.AppPowerPolicy) = setAppPowerPolicyImpl(packageName, policy)
+    fun pauseVpnForBank(durationMs: Long = org.bootfi.android.service.BootfiVpnService.DEFAULT_QUICK_PAUSE_MS) {
+        controller.pauseVpn(durationMs = durationMs, reason = "user_quick_pause")
+    }
+    fun resumeVpnFromPause() {
+        controller.resumeVpn(reason = "user_resume")
+    }
     fun setKillSwitch(mode: KillSwitchMode) = setKillSwitchImpl(mode)
     fun setDns(dns: DnsConfig) = setDnsImpl(dns)
     fun setLanPolicy(policy: LanPolicy) = setLanPolicyImpl(policy)

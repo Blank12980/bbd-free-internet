@@ -118,12 +118,18 @@ data class ServiceSnapshot(
     val activeAutoOverride: AutoTuneRuntimeOverlay? = null,
     val effectiveDiffs: List<EffectiveFieldDiff> = emptyList(),
     val historySyncSeq: Long = 0L,
+    val isPaused: Boolean = false,
+    val pauseUntilEpochMs: Long? = null,
+    val pauseReason: String? = null,
+    val lastExitSummary: String? = null,
 )
 
 
 internal sealed class VpnCommand(val commandId: Long) {
-    class Start(commandId: Long, val startId: Int = 0) : VpnCommand(commandId)
+    class Start(commandId: Long, val startId: Int = 0, val isRecovery: Boolean = false) : VpnCommand(commandId)
     class Stop(commandId: Long, val revokedBySystem: Boolean, val startId: Int = 0) : VpnCommand(commandId)
+    class Pause(commandId: Long, val durationMs: Long?, val reason: String) : VpnCommand(commandId)
+    class Resume(commandId: Long, val reason: String) : VpnCommand(commandId)
     class ApplyAutoTune(
         commandId: Long,
         val candidate: AutoTuneRuntimeOverlay,

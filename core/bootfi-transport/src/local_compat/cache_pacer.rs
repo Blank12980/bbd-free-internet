@@ -73,6 +73,32 @@ pub(super) fn normalize_cache_key(key: &str) -> Option<String> {
     (!norm.is_empty()).then_some(norm)
 }
 
+/// Extracts the parent registrable domain suffix for dynamic CDN subdomains
+/// (e.g. `rr4---sn-a5mekn6z.googlevideo.com` -> `googlevideo.com`).
+pub fn parent_domain_suffix(host: &str) -> Option<String> {
+    let norm = normalize_cache_key(host)?;
+    if norm.parse::<IpAddr>().is_ok() {
+        return None;
+    }
+    let labels: Vec<&str> = norm.split('.').collect();
+    if labels.len() < 3 {
+        return None;
+    }
+    let last2 = format!("{}.{}", labels[labels.len() - 2], labels[labels.len() - 1]);
+    let is_multi_sld = matches!(
+        last2.as_str(),
+        "co.uk" | "org.uk" | "com.au" | "co.jp" | "com.br" | "net.ru" | "org.ru" | "com.ru"
+    );
+    let take = if is_multi_sld && labels.len() >= 4 {
+        3
+    } else if is_multi_sld {
+        return None;
+    } else {
+        2
+    };
+    Some(labels[labels.len() - take..].join("."))
+}
+
 impl DesyncStrategyCache {
     pub fn preferred(&self, net_gen: u64, ip: IpAddr) -> usize {
         self.preferred_for_flow(net_gen, ip, None)
@@ -89,6 +115,18 @@ impl DesyncStrategyCache {
         sni_key: Option<&str>,
         allow_tls_record_split: bool,
     ) -> usize {
+        self.preferred_for_flow_hierarchical(net_gen, ip, sni_key, None, allow_tls_record_split)
+    }
+
+    /// Hierarchical lookup: exact host -> parent domain suffix -> service category -> dst IP -> net winner.
+    pub fn preferred_for_flow_hierarchical(
+        &self,
+        net_gen: u64,
+        ip: IpAddr,
+        sni_key: Option<&str>,
+        category: Option<&str>,
+        allow_tls_record_split: bool,
+    ) -> usize {
         let first_eligible = |start: usize| -> usize {
             if allow_tls_record_split {
                 return start % AUTO_CHAIN.len();
@@ -101,14 +139,24 @@ impl DesyncStrategyCache {
             }
             0
         };
+        let is_v6 = ip.is_ipv6();
+        let sni_guard = self.sni_winners.lock();
         if let Some(key) = sni_key.and_then(normalize_cache_key) {
-            let start = self
-                .sni_winners
-                .lock()
-                .get(&(net_gen, ip.is_ipv6(), key))
-                .map_or(0, |history| history.primary);
-            return first_eligible(start);
+            if let Some(history) = sni_guard.get(&(net_gen, is_v6, key.clone())) {
+                return first_eligible(history.primary);
+            }
+            if let Some(suffix) = parent_domain_suffix(&key) {
+                if let Some(history) = sni_guard.get(&(net_gen, is_v6, suffix)) {
+                    return first_eligible(history.primary);
+                }
+            }
         }
+        if let Some(cat) = category.and_then(normalize_cache_key) {
+            if let Some(history) = sni_guard.get(&(net_gen, is_v6, format!("cat:{cat}"))) {
+                return first_eligible(history.primary);
+            }
+        }
+        drop(sni_guard);
         if let Some(idx) = self.winners.lock().get(&(net_gen, ip)).copied() {
             return first_eligible(idx);
         }
@@ -118,10 +166,19 @@ impl DesyncStrategyCache {
 
     pub fn reserve_for_flow(&self, net_gen: u64, ip: IpAddr, sni: Option<&str>) -> Option<usize> {
         let key = sni.and_then(normalize_cache_key)?;
-        self.sni_winners
-            .lock()
-            .get(&(net_gen, ip.is_ipv6(), key))?
-            .reserve
+        let guard = self.sni_winners.lock();
+        if let Some(res) = guard
+            .get(&(net_gen, ip.is_ipv6(), key.clone()))
+            .and_then(|h| h.reserve)
+        {
+            return Some(res);
+        }
+        if let Some(suffix) = parent_domain_suffix(&key) {
+            return guard
+                .get(&(net_gen, ip.is_ipv6(), suffix))
+                .and_then(|h| h.reserve);
+        }
+        None
     }
 
     pub fn record_success(&self, net_gen: u64, ip: IpAddr, idx: usize) {
@@ -135,29 +192,54 @@ impl DesyncStrategyCache {
         sni_key: Option<&str>,
         idx: usize,
     ) {
+        self.record_success_with_category(net_gen, ip, sni_key, None, idx);
+    }
+
+    pub fn record_success_with_category(
+        &self,
+        net_gen: u64,
+        ip: IpAddr,
+        sni_key: Option<&str>,
+        category: Option<&str>,
+        idx: usize,
+    ) {
         let wrapped = idx % AUTO_CHAIN.len();
-        if let Some(key) = sni_key.and_then(normalize_cache_key) {
+        let norm_sni = sni_key.and_then(normalize_cache_key);
+        let norm_cat = category.and_then(normalize_cache_key);
+        if norm_sni.is_some() || norm_cat.is_some() {
             let mut sni_guard = self.sni_winners.lock();
             if sni_guard.len() >= 1024 {
                 sni_guard.clear();
             }
-            let id = (net_gen, ip.is_ipv6(), key);
-            let previous = sni_guard.get(&id);
-            let reserve = previous.and_then(|history| {
-                if history.confirmed && history.primary != wrapped {
-                    Some(history.primary)
-                } else {
-                    history.reserve.filter(|idx| *idx != wrapped)
+            let is_v6 = ip.is_ipv6();
+            let mut insert_key = |k: String| {
+                let id = (net_gen, is_v6, k);
+                let previous = sni_guard.get(&id);
+                let reserve = previous.and_then(|history| {
+                    if history.confirmed && history.primary != wrapped {
+                        Some(history.primary)
+                    } else {
+                        history.reserve.filter(|r| *r != wrapped)
+                    }
+                });
+                sni_guard.insert(
+                    id,
+                    StrategyHistory {
+                        primary: wrapped,
+                        reserve,
+                        confirmed: true,
+                    },
+                );
+            };
+            if let Some(ref key) = norm_sni {
+                insert_key(key.clone());
+                if let Some(suffix) = parent_domain_suffix(key) {
+                    insert_key(suffix);
                 }
-            });
-            sni_guard.insert(
-                id,
-                StrategyHistory {
-                    primary: wrapped,
-                    reserve,
-                    confirmed: true,
-                },
-            );
+            }
+            if let Some(ref cat) = norm_cat {
+                insert_key(format!("cat:{cat}"));
+            }
             return;
         }
         {
@@ -251,10 +333,21 @@ impl DesyncStrategyCache {
         if key.is_empty() {
             return None;
         }
-        self.explicit_fallbacks
-            .lock()
-            .get(&(net_gen, key.to_string()))
-            .copied()
+        let guard = self.explicit_fallbacks.lock();
+        if let Some(hit) = guard.get(&(net_gen, key.to_string())).copied() {
+            return Some(hit);
+        }
+        // Fallback by parent domain suffix for dynamic CDN hosts (`host|ip|mode` -> `suffix|*|mode`).
+        let mut parts = key.splitn(3, '|');
+        if let (Some(host), Some(_ip), Some(mode)) = (parts.next(), parts.next(), parts.next()) {
+            if let Some(suffix) = parent_domain_suffix(host) {
+                let suffix_key = format!("{suffix}|*|{mode}");
+                if let Some(hit) = guard.get(&(net_gen, suffix_key)).copied() {
+                    return Some(hit);
+                }
+            }
+        }
+        None
     }
 
     pub fn record_explicit_fallback(&self, net_gen: u64, key: &str, strat: Option<DesyncStrategy>) {
@@ -266,15 +359,26 @@ impl DesyncStrategyCache {
             guard.clear();
         }
         guard.insert((net_gen, key.to_string()), strat);
+        let mut parts = key.splitn(3, '|');
+        if let (Some(host), Some(_ip), Some(mode)) = (parts.next(), parts.next(), parts.next()) {
+            if let Some(suffix) = parent_domain_suffix(host) {
+                guard.insert((net_gen, format!("{suffix}|*|{mode}")), strat);
+            }
+        }
     }
 
     pub fn clear_explicit_fallback(&self, net_gen: u64, key: &str) {
         if key.is_empty() {
             return;
         }
-        self.explicit_fallbacks
-            .lock()
-            .remove(&(net_gen, key.to_string()));
+        let mut guard = self.explicit_fallbacks.lock();
+        guard.remove(&(net_gen, key.to_string()));
+        let mut parts = key.splitn(3, '|');
+        if let (Some(host), Some(_ip), Some(mode)) = (parts.next(), parts.next(), parts.next()) {
+            if let Some(suffix) = parent_domain_suffix(host) {
+                guard.remove(&(net_gen, format!("{suffix}|*|{mode}")));
+            }
+        }
     }
 
     pub fn pace_handshake(&self, host: &str, now: std::time::Instant) -> Duration {

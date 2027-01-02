@@ -532,7 +532,8 @@ internal fun MainViewModel.startCloudflareAutoDeployImpl(
         generateRelayToken()
     }
     val cleanScriptName = scriptName.trim().lowercase().ifEmpty {
-        existingCfg.managedScriptName?.takeIf { it.isNotBlank() } ?: CloudflareApiProvisioner.DEFAULT_SCRIPT_NAME
+        existingCfg.managedScriptName?.takeIf { it.isNotBlank() }
+            ?: CloudflareApiProvisioner.generateNeutralScriptName()
     }
     val effectiveAccountId = selectedAccountId?.trim()?.takeIf { it.isNotEmpty() }
         ?: if (isUpdateMode) existingCfg.managedAccountId?.takeIf { it.isNotBlank() } else null
@@ -579,6 +580,7 @@ internal fun MainViewModel.startCloudflareAutoDeployImpl(
             createKvForSync = createKvForSync,
             accountId = effectiveAccountId,
             desiredSubdomain = desiredSubdomain?.trim()?.ifBlank { null },
+            enableTrafficRelay = roles?.enableTrafficRelay ?: false,
             modules = modules,
         )
 

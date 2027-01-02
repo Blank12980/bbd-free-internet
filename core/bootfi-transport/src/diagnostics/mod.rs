@@ -97,6 +97,23 @@ fn cached_strategy(req: &AvailabilityDiagRequest, spec: &DynTargetSpec) -> Optio
         })
 }
 
+pub(super) struct DiagPartialState {
+    pub(super) base_internet_ok: bool,
+    pub(super) whitelist_active: bool,
+    pub(super) working_doh_labels: Vec<String>,
+    pub(super) targets: Vec<bootfi_model::ServiceTargetReport>,
+}
+
+impl DiagPartialState {
+    pub(super) fn upsert_target(&mut self, report: bootfi_model::ServiceTargetReport) {
+        if let Some(pos) = self.targets.iter().position(|t| t.id == report.id) {
+            self.targets[pos] = report;
+        } else {
+            self.targets.push(report);
+        }
+    }
+}
+
 /// Full root-cause availability and strategy diagnostics with access to `SecretBundle` for WSS Relay / Proxy probing.
 pub async fn run_availability_diagnostics_with_secrets(
     req: &AvailabilityDiagRequest,
@@ -114,12 +131,74 @@ pub async fn run_availability_diagnostics_with_secrets(
         26
     });
     let hard_deadline = tokio::time::Instant::now() + hard_cap;
-    // Individual stages share the search budget. Allow one second to collect
-    // completed measurements, including when the last wave used its full budget.
-    let stages = run_diagnostic_stages(req, secrets, protector, progress, &cancel, hard_deadline);
-    match tokio::time::timeout_at(hard_deadline + Duration::from_secs(1), stages).await {
+    let partial_state = Arc::new(parking_lot::Mutex::new(DiagPartialState {
+        base_internet_ok: false,
+        whitelist_active: false,
+        working_doh_labels: Vec::new(),
+        targets: Vec::new(),
+    }));
+    // Reserve >= 600ms inside hard_deadline for summary synthesis so partial results are returned cleanly.
+    let stage_deadline = hard_deadline
+        .checked_sub(Duration::from_millis(600))
+        .unwrap_or(hard_deadline);
+    let stages = run_diagnostic_stages(
+        req,
+        secrets,
+        protector,
+        progress,
+        &cancel,
+        stage_deadline,
+        Arc::clone(&partial_state),
+    );
+    match tokio::time::timeout_at(hard_deadline + Duration::from_millis(400), stages).await {
         Ok(report) => report,
-        Err(_) => failed_diagnostics(req.mode, started, &cancel, "diagnostics_timeout"),
+        Err(_) => build_partial_diagnostics_report(req, started, &cancel, &partial_state),
+    }
+}
+
+fn build_partial_diagnostics_report(
+    req: &AvailabilityDiagRequest,
+    started: Instant,
+    cancel: &AtomicBool,
+    partial_state: &Arc<parking_lot::Mutex<DiagPartialState>>,
+) -> AvailabilityDiagReport {
+    let ps = partial_state.lock();
+    if ps.targets.is_empty() && !ps.base_internet_ok {
+        return failed_diagnostics(req.mode, started, cancel, "diagnostics_timeout");
+    }
+    let targets = ps.targets.clone();
+    let base_ok = ps.base_internet_ok;
+    let wl = ps.whitelist_active;
+    let doh_labels = ps.working_doh_labels.clone();
+    drop(ps);
+
+    let mut summary = summary::build_summary_with_context(
+        base_ok,
+        wl,
+        doh_labels,
+        false,
+        &targets,
+        Vec::new(),
+        &req.penalized_strategies,
+    );
+    let was_cancelled = cancel.load(Ordering::Relaxed);
+    if was_cancelled {
+        summary.verdict_code = "cancelled".to_owned();
+    } else if summary.verdict_code.is_empty() {
+        summary.verdict_code = "partial_results".to_owned();
+    }
+    AvailabilityDiagReport {
+        ok: !targets.is_empty() || base_ok,
+        mode: req.mode,
+        elapsed_ms: started.elapsed().as_millis() as u32,
+        summary,
+        targets,
+        partial: true,
+        error: if was_cancelled {
+            Some("cancelled".to_owned())
+        } else {
+            Some("diagnostics_timeout_partial".to_owned())
+        },
     }
 }
 
@@ -143,6 +222,7 @@ fn failed_diagnostics(
             ..AvailabilityDiagSummary::default()
         },
         targets: Vec::new(),
+        partial: false,
         error: Some(error.to_owned()),
     }
 }
@@ -177,6 +257,7 @@ async fn run_diagnostic_stages(
     progress: Option<DiagProgressSink>,
     cancel: &Arc<AtomicBool>,
     hard_deadline: tokio::time::Instant,
+    partial_state: Arc<parking_lot::Mutex<DiagPartialState>>,
 ) -> AvailabilityDiagReport {
     let ctx = DiagRunCtx {
         req,
@@ -187,6 +268,7 @@ async fn run_diagnostic_stages(
         hard_deadline,
         started: Instant::now(),
         sem: Arc::new(Semaphore::new(MAX_PARALLEL_PROBES)),
+        partial_state,
     };
     let s1 = match run_stage1_doh_and_targets(&ctx).await {
         Ok(s) => s,

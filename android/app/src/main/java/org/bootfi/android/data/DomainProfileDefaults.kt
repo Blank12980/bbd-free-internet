@@ -78,9 +78,15 @@ object DomainProfileDefaults {
                     ),
                     DomainProbeSpec(
                         host = "i.ytimg.com",
-                        httpPath = "/vi/dQw4w9WgXcQ/hqdefault.jpg",
+                        httpPath = "/vi/dQw4w9WgXcQ/sddefault.jpg",
                         okHttpStatuses = listOf(200, 304, 404),
                         checkBody20kb = true,
+                    ),
+                    DomainProbeSpec(
+                        host = "redirector.googlevideo.com",
+                        httpPath = "/generate_204",
+                        okHttpStatuses = listOf(200, 204, 301, 302, 303, 400, 403, 404),
+                        checkBody20kb = false,
                     ),
                 ),
             ),
@@ -547,33 +553,52 @@ object DomainProfileDefaults {
                 }
                 if (dp.id == PACK_BASE_ID && dp.builtin && nextRule.id == "youtube") {
                     val hasInnerTubeProbe = nextRule.probes.any { it.host == "youtubei.googleapis.com" }
+                    val hasGooglevideoProbe = nextRule.probes.any { it.host.equals("redirector.googlevideo.com", ignoreCase = true) }
+                    val hasLegacyHqThumb = nextRule.probes.any {
+                        it.host.equals("i.ytimg.com", ignoreCase = true) && it.httpPath.endsWith("/hqdefault.jpg")
+                    }
                     val missingYtDomains = listOf(
                         "jnn-pa.googleapis.com",
                         "youtubeembeddedplayer.googleapis.com",
                         "play.googleapis.com",
                     ).filter { d -> nextRule.domains.none { it.equals(d, ignoreCase = true) } }
-                    if (!hasInnerTubeProbe || missingYtDomains.isNotEmpty()) {
+                    if (!hasInnerTubeProbe || !hasGooglevideoProbe || hasLegacyHqThumb || missingYtDomains.isNotEmpty()) {
                         val updatedDomains = if (missingYtDomains.isEmpty()) {
                             nextRule.domains
                         } else {
                             nextRule.domains + missingYtDomains
                         }
-                        val updatedProbes = if (hasInnerTubeProbe) {
-                            nextRule.probes
-                        } else {
+                        val baseProbes = nextRule.probes.map { p ->
+                            if (p.host.equals("i.ytimg.com", ignoreCase = true) && p.httpPath.endsWith("/hqdefault.jpg")) {
+                                p.copy(httpPath = "/vi/dQw4w9WgXcQ/sddefault.jpg", checkBody20kb = true)
+                            } else {
+                                p
+                            }
+                        }.toMutableList()
+                        if (!hasInnerTubeProbe) {
                             val ytApiProbe = DomainProbeSpec(
                                 host = "youtubei.googleapis.com",
                                 httpPath = "/generate_204",
                                 okHttpStatuses = listOf(200, 204, 301, 302, 400, 403, 404),
                                 checkBody20kb = false,
                             )
-                            if (nextRule.probes.isEmpty()) {
-                                canonicalBase.rules.first { it.id == "youtube" }.probes
+                            if (baseProbes.isEmpty()) {
+                                baseProbes.addAll(canonicalBase.rules.first { it.id == "youtube" }.probes)
                             } else {
-                                listOf(nextRule.probes.first(), ytApiProbe) + nextRule.probes.drop(1)
+                                baseProbes.add(1, ytApiProbe)
                             }
                         }
-                        nextRule = nextRule.copy(domains = updatedDomains, probes = updatedProbes)
+                        if (!hasGooglevideoProbe) {
+                            baseProbes.add(
+                                DomainProbeSpec(
+                                    host = "redirector.googlevideo.com",
+                                    httpPath = "/generate_204",
+                                    okHttpStatuses = listOf(200, 204, 301, 302, 303, 400, 403, 404),
+                                    checkBody20kb = false,
+                                ),
+                            )
+                        }
+                        nextRule = nextRule.copy(domains = updatedDomains, probes = baseProbes)
                     }
                 }
                 if (dp.id == PACK_BASE_ID && dp.builtin && nextRule.id == "telegram") {

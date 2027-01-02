@@ -160,6 +160,14 @@ internal fun PowerSubSection(
             )
         }
 
+        BootfiCard(kicker = stringResource(R.string.power_last_exit_kicker)) {
+            Text(
+                text = state.service.lastExitSummary ?: stringResource(R.string.power_last_exit_unknown),
+                style = MaterialTheme.typography.bodySmall,
+                color = colors.fgMuted,
+            )
+        }
+
         BootfiCard(kicker = stringResource(R.string.power_mode_kicker)) {
             val modeItems = listOf(
                 PowerSaveMode.PERFORMANCE to stringResource(R.string.power_mode_perf),

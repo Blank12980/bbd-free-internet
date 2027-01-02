@@ -93,6 +93,8 @@ data class StrategyProbeResultDto(
     val strategy: String,
     val ok: Boolean,
     @SerialName("tls_rtt_ms") val tlsRttMs: Int? = null,
+    @SerialName("ttfb_ms") val ttfbMs: Int? = null,
+    @SerialName("throughput_kbps") val throughputKbps: Int? = null,
     @SerialName("body_ok") val bodyOk: Boolean? = null,
     val error: String? = null,
 )
@@ -122,6 +124,8 @@ data class ServiceTargetReportDto(
     @SerialName("tcp_rtt_ms") val tcpRttMs: Int? = null,
     @SerialName("tls_ok") val tlsOk: Boolean? = null,
     @SerialName("tls_rtt_ms") val tlsRttMs: Int? = null,
+    @SerialName("ttfb_ms") val ttfbMs: Int? = null,
+    @SerialName("throughput_kbps") val throughputKbps: Int? = null,
     @SerialName("http_status") val httpStatus: Int? = null,
     @SerialName("http_dpi_redirect") val httpDpiRedirect: Boolean = false,
     @SerialName("retry_after") val retryAfter: String? = null,
@@ -186,6 +190,7 @@ data class AvailabilityDiagReportDto(
     @SerialName("elapsed_ms") val elapsedMs: Int = 0,
     val summary: AvailabilityDiagSummaryDto = AvailabilityDiagSummaryDto(),
     val targets: List<ServiceTargetReportDto> = emptyList(),
+    val partial: Boolean = false,
     val error: String? = null,
 )
 
@@ -277,6 +282,8 @@ data class AutoTuneServiceBadge(
     val status: String,
     val strategy: String? = null,
     val rttMs: Int? = null,
+    val ttfbMs: Int? = null,
+    val throughputKbps: Int? = null,
     val isProbing: Boolean = false,
     val detail: String? = null,
     val gatewayIp: String? = null,

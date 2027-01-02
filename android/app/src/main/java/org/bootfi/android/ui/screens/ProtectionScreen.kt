@@ -71,6 +71,7 @@ fun ProtectionScreen(
     onSetLanPolicy: (LanPolicy) -> Unit,
     onSetStartOnBoot: (Boolean) -> Unit,
     onSetMandatoryTunnelDefault: (Boolean) -> Unit,
+    onUpdatePowerSettings: (org.bootfi.android.model.PowerSettings) -> Unit = {},
     onNavigateConnections: () -> Unit,
     onOpenManualApps: () -> Unit = {},
     onOpenPrivacyCenter: () -> Unit = {},
@@ -527,6 +528,104 @@ fun ProtectionScreen(
                 subtitle = stringResource(R.string.profiles_manual_apps_desc_fmt, state.profile.appRules.size),
                 onClick = onOpenManualApps,
                 showDivider = false,
+            )
+        }
+
+        // Card 3b: Banking Apps VPN Bypass & Auto-Pause
+        val bankSettings = state.profile.powerSettings
+        val installedBanksCount = remember(bankSettings.customBankPackages) {
+            org.bootfi.android.data.BankingAppsCatalog.resolveInstalledBankingPackages(
+                pm = context.packageManager,
+                customPackages = bankSettings.customBankPackages,
+                ownPackage = context.packageName,
+            ).size
+        }
+        var showAddBankDialog by remember { mutableStateOf(false) }
+        var customBankPkgInput by remember { mutableStateOf("") }
+        val hasUsage = remember { org.bootfi.android.data.UsageStatsCollector.hasUsageAccess(context) }
+        val hasA11y = org.bootfi.android.service.BootfiSiteAccessibilityService.serviceConnected
+
+        BootfiCard(title = stringResource(R.string.bank_card_kicker)) {
+            QuietSwitchRow(
+                title = stringResource(R.string.bank_exclude_title),
+                subtitle = stringResource(R.string.bank_exclude_sub_fmt, installedBanksCount),
+                checked = bankSettings.excludeBankingApps,
+                onCheckedChange = { checked ->
+                    onUpdatePowerSettings(bankSettings.copy(excludeBankingApps = checked))
+                },
+            )
+            QuietSwitchRow(
+                title = stringResource(R.string.bank_autopause_title),
+                subtitle = stringResource(R.string.bank_autopause_sub),
+                checked = bankSettings.autoPauseOnBankApps,
+                onCheckedChange = { checked ->
+                    onUpdatePowerSettings(bankSettings.copy(autoPauseOnBankApps = checked))
+                },
+            )
+            if (bankSettings.autoPauseOnBankApps && !hasUsage && !hasA11y) {
+                QuietAlertStrip(
+                    title = stringResource(R.string.bank_autopause_title),
+                    body = stringResource(R.string.bank_autopause_perm_hint),
+                    tone = SemanticTone.WARNING,
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    BootfiGhostButton(
+                        text = stringResource(R.string.bank_open_usage_settings),
+                        onClick = { safeStartActivity(context, Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS)) },
+                        modifier = Modifier.weight(1f).heightIn(min = 44.dp),
+                    )
+                    BootfiGhostButton(
+                        text = stringResource(R.string.bank_open_a11y_settings),
+                        onClick = { safeStartActivity(context, Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) },
+                        modifier = Modifier.weight(1f).heightIn(min = 44.dp),
+                    )
+                }
+            }
+            QuietRow(
+                title = stringResource(R.string.bank_add_custom_btn),
+                subtitle = stringResource(R.string.bank_custom_count_fmt, bankSettings.customBankPackages.size),
+                onClick = { showAddBankDialog = true },
+                showDivider = false,
+            )
+        }
+
+        if (showAddBankDialog) {
+            androidx.compose.material3.AlertDialog(
+                onDismissRequest = { showAddBankDialog = false },
+                title = { Text(stringResource(R.string.bank_add_custom_title)) },
+                text = {
+                    OutlinedTextField(
+                        value = customBankPkgInput,
+                        onValueChange = { customBankPkgInput = it },
+                        placeholder = { Text(stringResource(R.string.bank_add_custom_hint)) },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                },
+                confirmButton = {
+                    Button(
+                        onClick = {
+                            val norm = org.bootfi.android.data.BankingAppsCatalog.normalizePackage(customBankPkgInput)
+                            if (norm != null) {
+                                onUpdatePowerSettings(
+                                    bankSettings.copy(customBankPackages = bankSettings.customBankPackages + norm),
+                                )
+                            }
+                            customBankPkgInput = ""
+                            showAddBankDialog = false
+                        },
+                    ) {
+                        Text(stringResource(R.string.action_save))
+                    }
+                },
+                dismissButton = {
+                    OutlinedButton(onClick = { showAddBankDialog = false }) {
+                        Text(stringResource(R.string.action_cancel))
+                    }
+                },
             )
         }
 

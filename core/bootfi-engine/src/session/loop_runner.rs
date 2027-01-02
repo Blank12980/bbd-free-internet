@@ -9,11 +9,11 @@ use bootfi_policy::{
     Clock, FlowTransferStats, IngressStormSampler, RouteEngine, RouteOutcome, RouteSample,
 };
 use bootfi_transport::{
-    has_dns_rebinding_answer, parse_dns_question, DesyncStrategyCache, IsolatedDnsCache,
-    SharedProtector, TelegramWsFailCache, TransportError,
+    has_dns_rebinding_answer, parse_dns_question, DesyncStrategyCache, DohConnectionPool,
+    IsolatedDnsCache, SharedProtector, TelegramWsFailCache, TransportError,
 };
 use parking_lot::Mutex;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::Arc;
@@ -153,7 +153,9 @@ pub(super) async fn run_session_loop(
         udp_nat: HashMap::new(),
         next_udp_nat_id: 1,
         dns_cache: Arc::new(IsolatedDnsCache::default()),
+        dns_inflight_refresh: Arc::new(Mutex::new(HashSet::new())),
         doh_cache: Arc::new(DohWinnerCache::default()),
+        doh_pool: Arc::new(DohConnectionPool::new()),
         domain_ip_cache: Arc::new(DomainIpCache::default()),
         dns_status: Arc::new(Mutex::new(None)),
         desync_cache: Arc::new(DesyncStrategyCache::default()),

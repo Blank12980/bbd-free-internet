@@ -218,6 +218,7 @@ pub(super) async fn pump_tcp_stream(
             restore_clamp_at_bytes: None,
             enable_16k_stall_watchdog: true,
             idle_timeout: TCP_READ_IDLE_TIMEOUT,
+            is_video_quality: false,
         },
     )
     .await;
@@ -232,6 +233,7 @@ pub(super) struct TcpPumpOpts<'a> {
     pub(super) restore_clamp_at_bytes: Option<u64>,
     pub(super) enable_16k_stall_watchdog: bool,
     pub(super) idle_timeout: Duration,
+    pub(super) is_video_quality: bool,
 }
 
 pub(super) async fn pump_tcp_stream_inner(
@@ -260,6 +262,7 @@ pub(super) async fn pump_tcp_stream_inner_sampled(
         mut restore_clamp_at_bytes,
         enable_16k_stall_watchdog,
         idle_timeout,
+        is_video_quality,
     } = opts;
     let mut up_bytes = initial_up;
     let mut down_bytes = initial_down;
@@ -284,9 +287,14 @@ pub(super) async fn pump_tcp_stream_inner_sampled(
                 next_deadline = bh;
             }
         }
+        let stall_limit = if is_video_quality {
+            Duration::from_millis(4_500)
+        } else {
+            Duration::from_secs(12)
+        };
         if enable_16k_stall_watchdog && (8_192..=24_576).contains(&down_bytes) && !client_done {
             if let Some(since) = unanswered_up_since {
-                let stall_dl = since + Duration::from_secs(12);
+                let stall_dl = since + stall_limit;
                 if stall_dl < next_deadline {
                     next_deadline = stall_dl;
                 }
@@ -400,7 +408,7 @@ pub(super) async fn pump_tcp_stream_inner_sampled(
                     && (8_192..=24_576).contains(&down_bytes)
                     && !client_done
                     && unanswered_up_since
-                        .is_some_and(|since| since.elapsed() >= Duration::from_secs(12))
+                        .is_some_and(|since| since.elapsed() >= stall_limit)
                 {
                     let _ = from_upstream.send(Vec::new()).await;
                     wake.notify_one();

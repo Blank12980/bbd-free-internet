@@ -1,5 +1,5 @@
 import { verifyBearerToken } from "./auth.js";
-import { readBoundedBytes, safeJsonResponse } from "./net_guard.js";
+import { readBoundedBytes, safeJsonResponse } from "./http_utils.js";
 
 const MAX_BODY_BYTES = 98_304;
 const MAX_EVENTS = 100;

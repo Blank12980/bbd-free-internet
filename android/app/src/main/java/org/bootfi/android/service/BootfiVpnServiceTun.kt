@@ -207,8 +207,24 @@ internal fun BootfiVpnService.handleNetworkTunReconcile() {
             notifyNativeNetworkChangeIfNewer(sid, net, "reconcile_deferred_doze")
             return
         }
-        handleReloadCommand()
+        tunReconcileDebounceJob?.cancel()
+        tunReconcileDebounceJob = serviceScope.launch {
+            delay(1_500L)
+            if (!isActive || activeSessionId != sid || isUserPaused()) return@launch
+            val latestProf = (profileRepo.loadState(secretStore) as? ProfileLoadResult.Ready)?.activeProfile ?: return@launch
+            val currentSig = activeTunSignature ?: return@launch
+            val stableSig = TunSignatureHash.buildCanonicalSignature(
+                profile = latestProf,
+                effectiveTunMtu = computeEffectiveTunMtu(latestProf),
+                effectiveIpv6 = computeEffectiveIpv6(latestProf),
+                apiLevel = Build.VERSION.SDK_INT,
+            )
+            if (stableSig != currentSig) {
+                commandChannel.trySend(VpnCommand.ReloadPolicy(commandSeq.incrementAndGet()))
+            }
+        }
     } else {
+        tunReconcileDebounceJob?.cancel()
         if (appliedOverlayActiveInRust && currentAutoOverlay == null) {
             handleReloadCommand(automatic = true)
         }
@@ -271,6 +287,23 @@ internal fun BootfiVpnService.establishTun(profile: ProfileConfig): ParcelFileDe
 
     val excludeSystemConnectivity = VpnNetworkPolicy.shouldExcludeSystemConnectivityPackages(profile)
     val ecoExcluded = VpnPowerPolicy.ecoExcludedPackages(profile, packageName)
+    val bankExcluded = if (profile.powerSettings.excludeBankingApps &&
+        profile.scope !is ScopeConfig.AllowList &&
+        profile.killSwitch != KillSwitchMode.STRICT
+    ) {
+        val protectedByUserRule = profile.appRules.filterValues { rule ->
+            rule.kind == org.bootfi.android.model.AppRuleKind.MANDATORY_NODE ||
+                rule.kind == org.bootfi.android.model.AppRuleKind.MANDATORY_TUNNEL ||
+                rule.kind == org.bootfi.android.model.AppRuleKind.BLOCKED
+        }.keys
+        org.bootfi.android.data.BankingAppsCatalog.resolveInstalledBankingPackages(
+            pm = packageManager,
+            customPackages = profile.powerSettings.customBankPackages,
+            ownPackage = packageName,
+        ).filterNotTo(linkedSetOf()) { it in protectedByUserRule }
+    } else {
+        emptySet()
+    }
     var missingCount = 0
     when (val scope = profile.scope) {
         ScopeConfig.AllApps -> {
@@ -280,7 +313,7 @@ internal fun BootfiVpnService.establishTun(profile: ProfileConfig): ParcelFileDe
                     runCatching { builder.addDisallowedApplication(pkg) }
                 }
             }
-            ecoExcluded.forEach { pkg ->
+            (ecoExcluded + bankExcluded).forEach { pkg ->
                 runCatching { builder.addDisallowedApplication(pkg) }
             }
         }
@@ -291,7 +324,7 @@ internal fun BootfiVpnService.establishTun(profile: ProfileConfig): ParcelFileDe
                     runCatching { builder.addDisallowedApplication(pkg) }
                 }
             }
-            (scope.packages + ecoExcluded).filter { it != packageName }.forEach { pkg ->
+            (scope.packages + ecoExcluded + bankExcluded).filter { it != packageName }.forEach { pkg ->
                 if (runCatching { builder.addDisallowedApplication(pkg) }.isFailure) {
                     missingCount += 1
                 }
@@ -360,6 +393,19 @@ internal fun BootfiVpnService.handleNetworkUpdate(dto: NetworkStateDto) {
     }
     if (sid == null) {
         syncAutoTuneSnapshotIdle()
+        if (!cancelPendingStart.get() && !isUserPaused() && profileRepo.isVpnDesiredRunning() &&
+            dto.transport != "none" && !dto.captivePortal && (dto.hasIpv4 || dto.hasIpv6) &&
+            VpnService.prepare(this) == null
+        ) {
+            reconnectJob?.cancel()
+            commandChannel.trySend(
+                VpnCommand.Start(
+                    commandSeq.incrementAndGet(),
+                    startId = latestStartId.get(),
+                    isRecovery = true,
+                ),
+            )
+        }
         return
     }
     networkSettleJob?.cancel()

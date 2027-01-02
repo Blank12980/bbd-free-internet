@@ -272,6 +272,7 @@ async fn doh_backup_endpoints_race_in_parallel_when_primary_stalls(
         net_gen: 1,
         policy_ver: 1,
         doh_cache: &DohWinnerCache::default(),
+        doh_pool: None,
         pool_caches: &Arc::new(Mutex::new(HashMap::new())),
         plugin_registry: &empty_plugins,
         live_epoch: &AtomicU64::new(1),

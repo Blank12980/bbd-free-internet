@@ -101,7 +101,8 @@ class PowerAndStabilityTests {
         assertEquals(15_000L, VpnPowerPolicy.reconnectDelayMs(1))
         assertEquals(45_000L, VpnPowerPolicy.reconnectDelayMs(2))
         assertEquals(120_000L, VpnPowerPolicy.reconnectDelayMs(3))
-        assertEquals(120_000L, VpnPowerPolicy.reconnectDelayMs(99))
+        assertEquals(300_000L, VpnPowerPolicy.reconnectDelayMs(4))
+        assertEquals(300_000L, VpnPowerPolicy.reconnectDelayMs(99))
 
         assertTrue(VpnPowerPolicy.shouldDeferAutoTuneProbes(isDeviceIdle = true, isScreenOff = false, pauseProbesOnScreenOff = false))
         assertTrue(VpnPowerPolicy.shouldDeferAutoTuneProbes(isDeviceIdle = false, isScreenOff = true, pauseProbesOnScreenOff = true))

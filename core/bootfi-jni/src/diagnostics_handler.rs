@@ -12,7 +12,7 @@ use bootfi_transport::{
 use jni::objects::{JObject, JString};
 use jni::JNIEnv;
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -70,6 +70,7 @@ pub(super) fn diag_error_report(
             ..AvailabilityDiagSummary::default()
         },
         targets: Vec::new(),
+        partial: false,
         error: Some(msg.into()),
     }
 }
@@ -106,12 +107,9 @@ pub(super) fn handle_run_diagnostics_with_plugins(
     };
     let plugins_str_opt = plug_str.filter(|s| !s.trim().is_empty());
     let mode = req.mode;
-    let Ok(rt) = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .enable_all()
-        .build()
-    else {
-        return diag_error_report(mode, "Diagnostics runtime init failed");
+    let rt = match diag_runtime() {
+        Ok(rt) => rt,
+        Err(msg) => return diag_error_report(mode, msg),
     };
     let flag_for_run = Arc::clone(&cancel_flag);
     let report = rt.block_on(async move {
@@ -223,7 +221,6 @@ pub(super) fn handle_run_diagnostics_with_plugins(
         }
         rep
     });
-    rt.shutdown_timeout(Duration::from_millis(250));
     report
 }
 
@@ -235,18 +232,8 @@ pub(super) fn execute_diagnostics_with_plugins_jni<'local>(
     callbacks: JObject<'local>,
 ) -> JString<'local> {
     let cancel_flag = Arc::new(AtomicBool::new(false));
-    {
-        let mut slot = diag_cancel_slot().lock();
-        if let Some(ts) = pending_diag_cancel().lock().take() {
-            if ts.elapsed() <= Duration::from_secs(1) {
-                cancel_flag.store(true, Ordering::Relaxed);
-            }
-        }
-        if let Some(prev) = slot.replace(Arc::clone(&cancel_flag)) {
-            prev.store(true, Ordering::Relaxed);
-        }
-    }
-    let _cancel_guard = DiagCancelGuard(Arc::clone(&cancel_flag));
+    let run_id = register_diag_run(Arc::clone(&cancel_flag));
+    let _cancel_guard = DiagCancelGuard(run_id);
     let res = catch_unwind(AssertUnwindSafe(|| -> AvailabilityDiagReport {
         let Ok(req_str) = read_jstring(&mut env, &request_json) else {
             return diag_error_report(AvailabilityDiagMode::Quick, "Invalid request JSON string");

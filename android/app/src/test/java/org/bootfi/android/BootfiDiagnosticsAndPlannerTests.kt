@@ -478,8 +478,9 @@ class BootfiDiagnosticsAndPlannerTests {
             report = report,
             nowMs = 1_700_000_000_500L,
         )
-        // HYBRID_MSS_OOB in youtube requires MSS 88, which is stricter than TTL2_DISORDER_MSS (104).
-        assertEquals(88, learned.tcpMss)
+        // Global learned MSS follows the global fallback (TTL2_DISORDER_MSS -> 104) and does not leak
+        // youtube's 88-byte clamp globally; the dedicated video node still gets 88.
+        assertEquals(104, learned.tcpMss)
         assertEquals(mapOf(2 to "149.154.167.220", 4 to "149.154.167.220"), learned.telegramDcIps)
         val firstCompat = nodes.first().kind as NodeKind.LocalCompat
         assertEquals("149.154.167.220", firstCompat.telegramDcIps[2])

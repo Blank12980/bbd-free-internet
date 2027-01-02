@@ -1325,4 +1325,43 @@
     <string name="cf_auto_wiz_card_sub">Создайте разовый токен по готовой ссылке — BootFI сам создаст KV, зальёт 10 модулей + DO, запишет RELAY_TOKEN и проверит связь.</string>
     <string name="cf_auto_wiz_card_btn">Запустить автодеплой</string>
     <string name="cf_auto_footer_update_btn">Обновить код воркера через API</string>
+
+    <!-- Stability, Banking Bypass, TTFB & Clean Cloudflare Mode -->
+    <string name="action_pause_5m">Пауза 5м</string>
+    <string name="action_pause_bank_5m">Пауза для банка (5м)</string>
+    <string name="action_resume">Возобновить</string>
+    <string name="status_paused">На паузе</string>
+    <string name="notif_paused_bank">На паузе (открыт банк) · Возобновить</string>
+    <string name="notif_paused_5m">Пауза 5 мин · Возобновить</string>
+    <string name="notif_public_paused">BootFI на паузе</string>
+    <string name="home_battery_banner_title">Чтобы BootFI не выключался через 6 часов</string>
+    <string name="home_battery_banner_body">Энергосбережение Android может останавливать фоновый VPN через несколько часов. Выберите «Без ограничений».</string>
+    <string name="home_battery_banner_action">Настроить</string>
+    <string name="power_last_exit_kicker">Последняя остановка сервиса</string>
+    <string name="power_last_exit_unknown">Неожиданных остановок не зафиксировано</string>
+    <string name="bank_card_kicker">Банковские приложения</string>
+    <string name="bank_exclude_title">Исключить банковские приложения из VPN</string>
+    <string name="bank_exclude_sub_fmt">Обходит TUN для %1$d найденных банков и госсервисов, чтобы они не жаловались на VPN</string>
+    <string name="bank_autopause_title">Автопауза VPN при открытии банка</string>
+    <string name="bank_autopause_sub">Временно убирает tun0 для строгих банков, проверяющих все сетевые интерфейсы. Возобновляется через 4 с после выхода.</string>
+    <string name="bank_autopause_perm_hint">Включите доступ к статистике использования или спецвозможности, чтобы BootFI видел активный банк.</string>
+    <string name="bank_add_custom_btn">Добавить пакет клона банка</string>
+    <string name="bank_add_custom_title">Добавить пакет банковского приложения</string>
+    <string name="bank_add_custom_hint">например, com.example.sbol</string>
+    <string name="bank_custom_count_fmt">Своих пакетов: %1$d</string>
+    <string name="bank_open_usage_settings">Статистика</string>
+    <string name="bank_open_a11y_settings">Спецвозможности</string>
+    <string name="preset_services_allowlist_name">Только сервисы (банки вне VPN)</string>
+    <string name="preset_services_allowlist_desc">Пускает через BootFI только YouTube, мессенджеры и браузеры. Банки и их клоны вообще не видят VPN.</string>
+    <string name="service_slow_ttfb_fmt">Медленно · TTFB %1$d мс</string>
+    <string name="service_ttfb_metric_fmt">TTFB %1$d мс</string>
+    <string name="service_throughput_metric_fmt">%1$d кбит/с</string>
+    <string name="cf_clean_mode_title">Безопасный режим Cloudflare (рекомендуем)</string>
+    <string name="cf_clean_mode_sub">Деплоит чистый сервис-воркер без cloudflare:sockets и VLESS (DoH, Telegram WS, E2EE-синк, Diag Beacon, TURN) со строгой авторизацией и нейтральным именем.</string>
+    <string name="cf_abuse_warn_title">Почему TCP/VLESS-прокси отключён для workers.dev</string>
+    <string name="cf_abuse_warn_body">Cloudflare Trust &amp; Safety автоматически банит скрипты с cloudflare:sockets и VLESS на *.workers.dev. Для полного туннелирования используйте свой домен или шаблон workers/container-relay на Cloud Run, IBM Code Engine, Render или VPS.</string>
+    <string name="cf_enable_relay_risk_toggle">Включить полный TCP/VLESS-релей (свой домен / на свой риск)</string>
+    <string name="cf_enable_relay_ack_checkbox">Понимаю, что *.workers.dev может получить авто-жалобу Cloudflare за TCP/VLESS-прокси</string>
+    <string name="cf_script_name_neutral_hint">Случайное нейтральное имя (например, edge-sync-a7c3f1)</string>
+    <string name="onb_partial_ok_note">Базовая настройка сохранена — автоподбор донастроит детали в фоне после подключения.</string>
 </resources>

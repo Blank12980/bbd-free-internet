@@ -17,8 +17,8 @@ import org.bootfi.android.model.ProfileConfig
 import org.bootfi.android.nativebridge.NativeEngine
 
 internal object VpnPowerPolicy {
-    private val RECONNECT_BACKOFF_MS = longArrayOf(5_000L, 15_000L, 45_000L, 120_000L)
-    const val MAX_RECONNECT_ATTEMPTS = 6
+    private val RECONNECT_BACKOFF_MS = longArrayOf(5_000L, 15_000L, 45_000L, 120_000L, 300_000L)
+    const val LOW_MEMORY_PROBE_COOLDOWN_MS = 10L * 60L * 1000L
 
     fun reconnectDelayMs(attemptIndex: Int): Long {
         val idx = attemptIndex.coerceIn(0, RECONNECT_BACKOFF_MS.lastIndex)
@@ -124,26 +124,24 @@ internal fun BootfiVpnService.onPowerOrScreenStateChanged(wasSleeping: Boolean) 
 }
 
 internal fun BootfiVpnService.scheduleResilientReconnect(reason: String, immediate: Boolean = false) {
-    if (cancelPendingStart.get() || !profileRepo.isVpnDesiredRunning()) return
+    if (cancelPendingStart.get() || isUserPaused() || !profileRepo.isVpnDesiredRunning()) return
     if (VpnService.prepare(this) != null) {
         Log.w("BootfiVpnService", "Skipping reconnect ($reason): VPN consent revoked")
-        return
-    }
-    val attempt = reconnectAttempts.getAndIncrement()
-    if (attempt >= VpnPowerPolicy.MAX_RECONNECT_ATTEMPTS && !immediate) {
-        Log.e("BootfiVpnService", "Max reconnect attempts reached after $reason")
-        lifecycleState = VpnLifecycleStateMachine.onStartOrReconfigureError(lifecycleState, VpnStopReason.ERROR)
+        lifecycleState = VpnLifecycleStateMachine.onStartOrReconfigureError(lifecycleState, VpnStopReason.REVOKED_BY_SYSTEM)
         BootfiVpnService.updateGlobalState {
             it.copy(
-                runState = VpnRunState.ERROR,
-                stopReason = VpnStopReason.ERROR,
-                lastError = getString(R.string.error_tun_establish),
+                runState = VpnRunState.AWAITING_PERMISSION,
+                stopReason = VpnStopReason.REVOKED_BY_SYSTEM,
+                lastError = getString(R.string.error_vpn_revoked),
             )
         }
         requestTileRefresh()
+        stopSelfSafely(latestStartId.get())
         return
     }
+    val attempt = reconnectAttempts.getAndIncrement()
     val delayMs = if (immediate) 250L else VpnPowerPolicy.reconnectDelayMs(attempt)
+    profileRepo.recordLifecycleBreadcrumb("reconnect_scheduled:$reason#$attempt")
     reconnectJob?.cancel()
     lifecycleState = lifecycleState.copy(runState = VpnRunState.RECONFIGURING)
     BootfiVpnService.updateGlobalState {
@@ -157,9 +155,20 @@ internal fun BootfiVpnService.scheduleResilientReconnect(reason: String, immedia
     requestTileRefresh()
     reconnectJob = serviceScope.launch {
         delay(delayMs)
-        if (!isActive || cancelPendingStart.get() || activeSessionId != null) return@launch
+        if (!isActive || cancelPendingStart.get() || isUserPaused() || activeSessionId != null) return@launch
+        if (!profileRepo.isVpnDesiredRunning()) return@launch
+        if (VpnService.prepare(this@scheduleResilientReconnect) != null) {
+            Log.w("BootfiVpnService", "Aborting scheduled reconnect: VPN consent revoked")
+            return@launch
+        }
         Log.i("BootfiVpnService", "Attempting resilient reconnect #$attempt ($reason)")
-        commandChannel.trySend(VpnCommand.Start(commandSeq.incrementAndGet(), startId = latestStartId.get()))
+        commandChannel.trySend(
+            VpnCommand.Start(
+                commandSeq.incrementAndGet(),
+                startId = latestStartId.get(),
+                isRecovery = true,
+            ),
+        )
     }
 }
 

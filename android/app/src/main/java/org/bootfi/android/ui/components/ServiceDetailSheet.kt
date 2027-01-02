@@ -76,9 +76,16 @@ internal fun serviceLabel(badge: AutoTuneServiceBadge, role: String? = badge.rol
     return badge.label + " · " + stringResource(part)
 }
 
+internal fun isSlowServiceBadge(badge: AutoTuneServiceBadge): Boolean =
+    badge.confirmed && (
+        (badge.ttfbMs != null && badge.ttfbMs > 1500) ||
+            (badge.throughputKbps != null && badge.throughputKbps < 150)
+        )
+
 internal fun serviceTone(badge: AutoTuneServiceBadge): SemanticTone = when {
     badge.isProbing -> SemanticTone.DIRECT
     badge.runtimeDegraded -> SemanticTone.WARNING
+    isSlowServiceBadge(badge) -> SemanticTone.WARNING
     badge.confirmed -> SemanticTone.PROTECTED
     badge.status in WarningBadgeStatuses ||
         badge.status.contains("block") ||
@@ -87,7 +94,12 @@ internal fun serviceTone(badge: AutoTuneServiceBadge): SemanticTone = when {
 }
 
 @Composable
-internal fun serviceMessage(badge: AutoTuneServiceBadge): String = stringResource(
+internal fun serviceMessage(badge: AutoTuneServiceBadge): String {
+    if (isSlowServiceBadge(badge)) {
+        val ttfb = badge.ttfbMs ?: badge.rttMs ?: 0
+        return stringResource(R.string.service_slow_ttfb_fmt, ttfb)
+    }
+    return stringResource(
     when {
         badge.isProbing -> R.string.autotune_svc_probing
         badge.runtimeDegraded -> R.string.tune_problem
@@ -106,7 +118,8 @@ internal fun serviceMessage(badge: AutoTuneServiceBadge): String = stringResourc
         badge.status.contains("block") || badge.status.startsWith("dpi_") -> R.string.tune_problem
         else -> R.string.tune_unchecked
     },
-)
+    )
+}
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable

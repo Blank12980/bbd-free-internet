@@ -165,7 +165,87 @@ internal fun BootfiVpnService.handleStartCommand(cmd: VpnCommand.Start) {
         return
     }
 
-    startSessionInternal(cmd.commandId, profile, secJson, isReconfigure = false, startId = cmd.startId)
+    startSessionInternal(
+        commandId = cmd.commandId,
+        profile = profile,
+        secJson = secJson,
+        isReconfigure = false,
+        startId = cmd.startId,
+        isRecovery = cmd.isRecovery,
+    )
+}
+
+internal fun BootfiVpnService.handlePauseCommand(cmd: VpnCommand.Pause) {
+    if (cancelPendingStart.get() || !profileRepo.isVpnDesiredRunning()) return
+    pauseResumeJob?.cancel()
+    userPausedRef.set(true)
+    pauseReason = cmd.reason
+    pauseUntilEpochMs = cmd.durationMs?.takeIf { it > 0L }?.let { System.currentTimeMillis() + it }
+    reconnectJob?.cancel()
+    profileRepo.recordLifecycleBreadcrumb("pause:${cmd.reason}")
+    stopSessionInternal(
+        revokedBySystem = false,
+        stopServiceAfter = false,
+        isReconfigure = true,
+        stopStartId = latestStartId.get(),
+    )
+    val notifText = if (cmd.reason.startsWith("bank_app:")) {
+        getString(R.string.notif_paused_bank)
+    } else {
+        getString(R.string.notif_paused_5m)
+    }
+    promoteToForegroundSafely(
+        contentText = notifText,
+        publicSummaryText = getString(R.string.notif_public_paused),
+        lockdown = isLockdownEnabled,
+    )
+    BootfiVpnService.updateGlobalState {
+        it.copy(
+            runState = VpnRunState.STOPPED,
+            sessionId = null,
+            isPaused = true,
+            pauseUntilEpochMs = pauseUntilEpochMs,
+            pauseReason = cmd.reason,
+            lastError = null,
+            diagnostics = DiagnosticSnapshotDto(active = false),
+        )
+    }
+    requestTileRefresh()
+    val dur = cmd.durationMs
+    if (dur != null && dur > 0L) {
+        pauseResumeJob = serviceScope.launch {
+            delay(dur)
+            if (isActive && isUserPaused() && !cancelPendingStart.get() && profileRepo.isVpnDesiredRunning()) {
+                commandChannel.trySend(VpnCommand.Resume(commandSeq.incrementAndGet(), "pause_timer_expired"))
+            }
+        }
+    }
+}
+
+internal fun BootfiVpnService.handleResumeCommand(cmd: VpnCommand.Resume) {
+    pauseResumeJob?.cancel()
+    pauseResumeJob = null
+    if (!isUserPaused() && activeSessionId != null) return
+    userPausedRef.set(false)
+    pauseUntilEpochMs = null
+    pauseReason = null
+    profileRepo.recordLifecycleBreadcrumb("resume:${cmd.reason}")
+    BootfiVpnService.updateGlobalState {
+        it.copy(
+            isPaused = false,
+            pauseUntilEpochMs = null,
+            pauseReason = null,
+        )
+    }
+    if (!cancelPendingStart.get() && profileRepo.isVpnDesiredRunning()) {
+        handleStartCommand(
+            VpnCommand.Start(
+                commandId = cmd.commandId,
+                startId = latestStartId.get(),
+                isRecovery = true,
+            ),
+        )
+    }
 }
 
 internal fun BootfiVpnService.startSessionInternal(
@@ -175,6 +255,7 @@ internal fun BootfiVpnService.startSessionInternal(
     isReconfigure: Boolean,
     canonicalProfileForRollback: ProfileConfig = profile,
     startId: Int = latestStartId.get(),
+    isRecovery: Boolean = false,
 ): Boolean {
     // Ensure initial NetworkMonitor snapshot completed before reading MTU/IPv6/transport on cold start.
     networkMonitor?.refreshNow()
@@ -216,7 +297,7 @@ internal fun BootfiVpnService.startSessionInternal(
     val pfd = establishTun(profile)
     if (pfd == null) {
         applyTracker.onApplyFailed(attempt, "tun_establish_failed", previousInterfaceStillAlive = false)
-        if (isReconfigure && !cancelPendingStart.get() && profileRepo.isVpnDesiredRunning()) {
+        if ((isReconfigure || isRecovery) && !cancelPendingStart.get() && !isUserPaused() && profileRepo.isVpnDesiredRunning()) {
             scheduleResilientReconnect("tun_establish_failed")
             return false
         }
@@ -435,7 +516,7 @@ internal fun BootfiVpnService.startSessionInternal(
             isRussianUi(),
         )
         applyTracker.onApplyFailed(attempt, resp?.error ?: "native_startup_failed", previousInterfaceStillAlive = false)
-        if (isReconfigure && !cancelPendingStart.get() && profileRepo.isVpnDesiredRunning()) {
+        if ((isReconfigure || isRecovery) && !cancelPendingStart.get() && !isUserPaused() && profileRepo.isVpnDesiredRunning()) {
             scheduleResilientReconnect("native_startup_failed")
             return false
         }

@@ -470,7 +470,8 @@ class BootfiUnitTests {
     @Test
     fun defaultPresets_coverYoutubeTelegramDiscordWhatsappWithoutProxies() {
         val presets = BootfiDefaultPresets.allPresets()
-        assertEquals(3, presets.size)
+        assertEquals(4, presets.size)
+        assertTrue(presets.any { it.id == BootfiDefaultPresets.PRESET_ALLOWLIST_ID })
 
         for (spec in presets) {
             val nodes = spec.profile.nodes

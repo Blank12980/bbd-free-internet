@@ -9,7 +9,7 @@ import {
   refreshProxyPoolScheduled,
 } from "./diag_updates_turn.js";
 import { handleDoh } from "./doh.js";
-import { safeJsonResponse } from "./net_guard.js";
+import { neutralNotFoundResponse, safeJsonResponse } from "./http_utils.js";
 import { handleVlessWs } from "./relay_vless.js";
 import { handleTelegramWs, handleWssTunnel } from "./relay_wss.js";
 import { handleXdrive, handleXhttp } from "./relay_xhttp.js";
@@ -66,11 +66,16 @@ export default {
   async fetch(request, env, _ctx) {
     const url = new URL(request.url);
     const path = url.pathname;
+    const strictAuth = String(env?.STRICT_AUTH || "").toLowerCase() === "true";
 
     if (request.method === "GET" && path === "/health") {
+      if (strictAuth) {
+        const auth = await verifyBearerToken(request, env);
+        if (!auth.ok) return neutralNotFoundResponse();
+      }
       return safeJsonResponse({
         ok: true,
-        service: "bootfi-personal-gateway",
+        service: strictAuth ? "edge-relay-service" : "bootfi-personal-gateway",
         version: "1.0.0",
         do_bound: Boolean(env?.SESSION_DO),
         r2_bound: Boolean(env?.GATEWAY_BUCKET),
@@ -82,7 +87,9 @@ export default {
     if (request.method === "GET" && path === "/capabilities") {
       const auth = await verifyBearerToken(request, env);
       if (!auth.ok) {
-        return safeJsonResponse({ ok: false, error: auth.error }, auth.status);
+        return strictAuth
+          ? neutralNotFoundResponse()
+          : safeJsonResponse({ ok: false, error: auth.error }, auth.status);
       }
       return safeJsonResponse(buildCapabilitiesPayload(request, env));
     }
@@ -114,6 +121,10 @@ export default {
       return handleDoh(request, url, env);
     }
     if (path.startsWith("/diag/")) {
+      if (strictAuth) {
+        const auth = await verifyBearerToken(request, env);
+        if (!auth.ok) return neutralNotFoundResponse();
+      }
       return handleDiag(request, url, env);
     }
     if (path.startsWith("/updates/")) {
@@ -126,22 +137,38 @@ export default {
       return handleProfileSync(request, env);
     }
     if (path === "/bootstrap/latest") {
+      if (strictAuth) {
+        const auth = await verifyBearerToken(request, env);
+        if (!auth.ok) return neutralNotFoundResponse();
+      }
       return handleBootstrap(env);
     }
     if (path === "/proxy-pool") {
+      if (strictAuth) {
+        const auth = await verifyBearerToken(request, env);
+        if (!auth.ok) return neutralNotFoundResponse();
+      }
       return handleProxyPool(env);
     }
     if (path === "/v1/telemetry" || path === "/v2/telemetry") {
       return handleTelemetryIngest(request, env);
     }
     if (request.method === "GET" && path === "/v2/coverage") {
+      if (strictAuth) {
+        const auth = await verifyBearerToken(request, env);
+        if (!auth.ok) return neutralNotFoundResponse();
+      }
       return handleTelemetryCoverage(env);
     }
     if (request.method === "GET" && path === "/v2/priors") {
+      if (strictAuth) {
+        const auth = await verifyBearerToken(request, env);
+        if (!auth.ok) return neutralNotFoundResponse();
+      }
       return handleTelemetryPriors(request, url, env);
     }
 
-    return safeJsonResponse({ ok: false, error: "not_found" }, 404);
+    return strictAuth ? neutralNotFoundResponse() : safeJsonResponse({ ok: false, error: "not_found" }, 404);
   },
 
   async scheduled(_controller, env, ctx) {

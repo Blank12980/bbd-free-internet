@@ -100,14 +100,18 @@ fun CloudflareAutoDeploySheet(
     var apiToken by remember { mutableStateOf("") }
     var showToken by remember { mutableStateOf(false) }
     var scriptName by remember(pwCfg.managedScriptName) {
-        mutableStateOf(pwCfg.managedScriptName?.takeIf { it.isNotBlank() } ?: CloudflareApiProvisioner.DEFAULT_SCRIPT_NAME)
+        mutableStateOf(
+            pwCfg.managedScriptName?.takeIf { it.isNotBlank() }
+                ?: CloudflareApiProvisioner.generateNeutralScriptName(),
+        )
     }
     var proxyIp by remember(pwCfg.proxyIpFallback) { mutableStateOf(pwCfg.proxyIpFallback.orEmpty()) }
     var createKv by remember { mutableStateOf(true) }
     var chosenAccountId by remember(deploy.selectedAccountId) { mutableStateOf(deploy.selectedAccountId) }
     var desiredSubdomain by remember { mutableStateOf("") }
 
-    var enableRelay by remember { mutableStateOf(pwCfg.roles.enableTrafficRelay) }
+    var enableRelay by remember { mutableStateOf(false) }
+    var relayRiskAccepted by remember { mutableStateOf(false) }
     var enableTg by remember { mutableStateOf(pwCfg.roles.enableTelegramWs) }
     var enableDoh by remember { mutableStateOf(pwCfg.roles.enablePrivateDoh) }
     var enableTelemetry by remember { mutableStateOf(pwCfg.roles.enableTelemetryAndPriors) }
@@ -145,8 +149,8 @@ fun CloudflareAutoDeploySheet(
         null
     } else {
         PersonalWorkerRoles(
-            enableTrafficRelay = enableRelay,
-            autoEnableSocialAndAiPacks = enableSocialAi,
+            enableTrafficRelay = enableRelay && relayRiskAccepted,
+            autoEnableSocialAndAiPacks = enableSocialAi && enableRelay && relayRiskAccepted,
             enableTelegramWs = enableTg,
             enablePrivateDoh = enableDoh,
             enableTelemetryAndPriors = enableTelemetry,
@@ -359,6 +363,16 @@ fun CloudflareAutoDeploySheet(
                         showDivider = !effectiveUpdate,
                     )
                     if (!effectiveUpdate) {
+                        QuietAlertStrip(
+                            title = stringResource(R.string.cf_clean_mode_title),
+                            body = stringResource(R.string.cf_clean_mode_sub),
+                            tone = SemanticTone.PROTECTED,
+                        )
+                        QuietAlertStrip(
+                            title = stringResource(R.string.cf_abuse_warn_title),
+                            body = stringResource(R.string.cf_abuse_warn_body),
+                            tone = SemanticTone.WARNING,
+                        )
                         Text(
                             text = stringResource(R.string.cf_auto_starter_roles_label),
                             style = MaterialTheme.typography.labelMedium,
@@ -368,12 +382,26 @@ fun CloudflareAutoDeploySheet(
                             horizontalArrangement = Arrangement.spacedBy(6.dp),
                             verticalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
-                            QuietChip(stringResource(R.string.cf_auto_chip_relay), enableRelay, enabled = !deploy.inProgress) { enableRelay = !enableRelay }
                             QuietChip("Telegram WS", enableTg, enabled = !deploy.inProgress) { enableTg = !enableTg }
                             QuietChip("DoH", enableDoh, enabled = !deploy.inProgress) { enableDoh = !enableDoh }
                             QuietChip(stringResource(R.string.cf_auto_chip_priors), enableTelemetry, enabled = !deploy.inProgress) { enableTelemetry = !enableTelemetry }
                             QuietChip(stringResource(R.string.cf_auto_chip_updates), enableUpdates, enabled = !deploy.inProgress) { enableUpdates = !enableUpdates }
-                            QuietChip(stringResource(R.string.cf_auto_chip_social_ai), enableSocialAi, enabled = !deploy.inProgress) { enableSocialAi = !enableSocialAi }
+                            QuietChip(stringResource(R.string.cf_auto_chip_relay), enableRelay, enabled = !deploy.inProgress) {
+                                enableRelay = !enableRelay
+                                if (!enableRelay) relayRiskAccepted = false
+                            }
+                            if (enableRelay && relayRiskAccepted) {
+                                QuietChip(stringResource(R.string.cf_auto_chip_social_ai), enableSocialAi, enabled = !deploy.inProgress) { enableSocialAi = !enableSocialAi }
+                            }
+                        }
+                        if (enableRelay) {
+                            QuietSwitchRow(
+                                title = stringResource(R.string.cf_enable_relay_risk_toggle),
+                                subtitle = stringResource(R.string.cf_enable_relay_ack_checkbox),
+                                checked = relayRiskAccepted,
+                                onCheckedChange = { if (!deploy.inProgress) relayRiskAccepted = it },
+                                showDivider = false,
+                            )
                         }
                     }
 

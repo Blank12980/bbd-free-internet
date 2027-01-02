@@ -21,6 +21,26 @@ class ServiceController(private val context: Context) {
         )
     }
 
+    fun pauseVpn(
+        durationMs: Long = BootfiVpnService.DEFAULT_QUICK_PAUSE_MS,
+        reason: String = "user_quick_pause",
+    ) {
+        context.startService(
+            Intent(context, BootfiVpnService::class.java)
+                .setAction(BootfiVpnService.ACTION_PAUSE_VPN)
+                .putExtra(BootfiVpnService.EXTRA_PAUSE_DURATION_MS, durationMs)
+                .putExtra(BootfiVpnService.EXTRA_PAUSE_REASON, reason),
+        )
+    }
+
+    fun resumeVpn(reason: String = "user_resume") {
+        context.startService(
+            Intent(context, BootfiVpnService::class.java)
+                .setAction(BootfiVpnService.ACTION_RESUME_VPN)
+                .putExtra(BootfiVpnService.EXTRA_PAUSE_REASON, reason),
+        )
+    }
+
     fun reloadPolicy() {
         if (BootfiVpnService.globalState.value.sessionId != null) {
             context.startService(

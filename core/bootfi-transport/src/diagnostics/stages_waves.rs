@@ -195,6 +195,11 @@ pub(super) async fn run_stage3_wave1(
                 }
             }
         }
+        for &idx in pending_dpi_indices.iter() {
+            if let Some((_, out)) = outcomes[idx].as_ref() {
+                ctx.partial_state.lock().upsert_target(out.report.clone());
+            }
+        }
         *pending_dpi_indices = still_blocked;
     }
 

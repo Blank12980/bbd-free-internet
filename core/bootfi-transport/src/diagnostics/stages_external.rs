@@ -434,6 +434,7 @@ pub(super) async fn run_stage5_external_and_report(
         elapsed_ms: started.elapsed().as_millis() as u32,
         summary,
         targets,
+        partial: false,
         error: if was_cancelled {
             Some("cancelled".to_string())
         } else {

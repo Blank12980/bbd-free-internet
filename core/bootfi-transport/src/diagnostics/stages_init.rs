@@ -30,6 +30,7 @@ pub(super) struct DiagRunCtx<'a> {
     pub(super) hard_deadline: tokio::time::Instant,
     pub(super) started: Instant,
     pub(super) sem: Arc<Semaphore>,
+    pub(super) partial_state: Arc<parking_lot::Mutex<super::DiagPartialState>>,
 }
 
 pub(super) struct Stage1State {
@@ -64,26 +65,34 @@ pub(super) async fn run_stage1_doh_and_targets(
         Some("Checking protected DoH and base link"),
     );
 
-    // Stage 1: probe primary DoH resolvers concurrently, falling back to secondary ASNs + TLS-desynced DoH.
-    let mut working_doh =
-        probe_doh_batch(PRIMARY_DOH_ENDPOINTS, phase1_timeout, false, protector).await;
-    if working_doh.len() < 2 && !cancel.load(Ordering::Relaxed) {
-        let secondary =
-            probe_doh_batch(SECONDARY_DOH_ENDPOINTS, phase1_timeout, false, protector).await;
-        if !cancel.load(Ordering::Relaxed) {
-            let primary_desync =
-                probe_doh_batch(PRIMARY_DOH_ENDPOINTS, phase1_timeout, true, protector).await;
-            for candidate in secondary.into_iter().chain(primary_desync) {
-                if !working_doh
-                    .iter()
-                    .any(|existing| existing.addr == candidate.addr)
-                {
-                    working_doh.push(candidate);
-                }
-            }
+    // Stage 1: race primary DoH, secondary DoH, desync-DoH, and DoT (853) concurrently
+    // inside a single bounded 2.5s window so censored/slow resolvers never burn ~5s sequentially.
+    let stage1_timeout = Duration::from_millis(2500);
+    let (primary_res, secondary_res, primary_desync_res, dot_res) =
+        tokio::time::timeout(stage1_timeout, async {
+            tokio::join!(
+                probe_doh_batch(PRIMARY_DOH_ENDPOINTS, phase1_timeout, false, protector),
+                probe_doh_batch(SECONDARY_DOH_ENDPOINTS, phase1_timeout, false, protector),
+                probe_doh_batch(PRIMARY_DOH_ENDPOINTS, phase1_timeout, true, protector),
+                probe_dot_fallback(phase1_timeout, protector),
+            )
+        })
+        .await
+        .unwrap_or_else(|_| (Vec::new(), Vec::new(), Vec::new(), None));
+    let mut working_doh = primary_res;
+    for candidate in secondary_res
+        .into_iter()
+        .chain(primary_desync_res)
+        .chain(dot_res)
+    {
+        if !working_doh
+            .iter()
+            .any(|existing| existing.addr == candidate.addr)
+        {
+            working_doh.push(candidate);
         }
     }
-    working_doh.sort_by_key(|d| (d.use_desync, d.rtt_ms));
+    working_doh.sort_by_key(|d| (d.addr.port() == 853, d.use_desync, d.rtt_ms));
     let working_doh_labels: Vec<String> = working_doh
         .iter()
         .map(|d| {
@@ -108,6 +117,7 @@ pub(super) async fn run_stage1_doh_and_targets(
                 ..AvailabilityDiagSummary::default()
             },
             targets: Vec::new(),
+            partial: false,
             error: Some("cancelled".to_string()),
         }));
     }
@@ -160,6 +170,12 @@ pub(super) async fn run_stage1_doh_and_targets(
     };
     let whitelist_active = !foreign_ok && (yaru_ok || domestic_tcp_ok);
     let base_internet_ok = foreign_ok || yaru_ok || domestic_tcp_ok;
+    {
+        let mut ps = ctx.partial_state.lock();
+        ps.base_internet_ok = base_internet_ok;
+        ps.whitelist_active = whitelist_active;
+        ps.working_doh_labels = working_doh_labels.clone();
+    }
     if whitelist_active {
         emit_stage_progress(
             progress,
@@ -226,6 +242,7 @@ pub(super) async fn run_stage1_doh_and_targets(
                 ..AvailabilityDiagSummary::default()
             },
             targets: Vec::new(),
+            partial: false,
             error: Some("cancelled".to_string()),
         }));
     }

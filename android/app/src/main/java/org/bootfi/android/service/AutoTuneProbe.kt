@@ -327,7 +327,9 @@ internal class AutoTuneResult private constructor(
             }
             val outcome = when {
                 report.error == "cancelled" -> ProbeOutcome.CANCELLED
-                report.mode != expected || report.error != null -> ProbeOutcome.ERROR
+                report.mode != expected -> ProbeOutcome.ERROR
+                report.partial && hasWorkingTarget -> ProbeOutcome.PARTIAL
+                report.error != null -> ProbeOutcome.ERROR
                 else -> when (AutonomousStrategyPlanner.evaluateVerifyReport(report, blocked)) {
                     VerifyOutcome.DEVICE_OFFLINE -> ProbeOutcome.OFFLINE
                     VerifyOutcome.INCONCLUSIVE -> ProbeOutcome.ERROR

@@ -1,6 +1,13 @@
 # BootFI Universal Personal Cloudflare Worker (`personal-gateway`)
 
-Единый персональный шлюз на Cloudflare Workers (**deploy once → manage all roles in BootFI**). Пользователь разворачивает один Worker в своём аккаунте, добавляет URL и `RELAY_TOKEN` в BootFI, после чего включает и выключает нужные функции прямо в шторке **«Настройки Cloudflare Worker»**.
+Единый персональный шлюз на Cloudflare Workers (**deploy once → manage all roles in BootFI**).
+
+> **Важно (Cloudflare Trust & Safety):** на бесплатных поддоменах `*.workers.dev` автоматические фильтры Cloudflare помечают скрипты с `cloudflare:sockets` и VLESS-прокси жалобами `Network abuse received regarding your site`.
+> Поэтому **режим по умолчанию в автодеплое BootFI** использует чистый zero-socket модуль [`src/index_service.js`](./src/index_service.js):
+> - **ZERO** `cloudflare:sockets`, `net_guard.js`, `relay_vless.js`, `/tunnel`, `/vless`, `/xhttp`.
+> - Только безопасные функции: DoH (`/dns-query/<subtoken>`), Telegram WS (`/apiws/<subtoken>` с обязательным `TG_REQUIRE_SECRET=true`), E2EE-синхронизация (`/sync/profile`), Diag Beacon (`/diag/*`), ASN priors (`/v2/*`), зеркало обновлений (`/updates/*`) и TURN (`/turn/credentials`).
+> - Строгая авторизация (`STRICT_AUTH=true`) и нейтральный `404 Not Found` на `/`, `/health` и все неаутентифицированные запросы + случайное нейтральное имя `edge-sync-<6hex>`.
+> - Для полного TCP/WSS-туннелирования используйте свой домен (Custom Domain) или zero-dependency шаблон [`workers/container-relay/`](../container-relay/README.md) (Google Cloud Run, IBM Cloud Code Engine, Render или VPS).
 
 ## Возможности (эндпоинты)
 

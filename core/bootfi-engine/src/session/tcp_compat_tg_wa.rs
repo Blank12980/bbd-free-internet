@@ -367,6 +367,7 @@ pub(super) async fn try_tg_connectivity_or_wa(args: InitialCompatArgs) -> Option
                         restore_clamp_at_bytes: None,
                         enable_16k_stall_watchdog: false,
                         idle_timeout: TCP_READ_IDLE_TIMEOUT,
+                        is_video_quality: false,
                     },
                 )
                 .await;
@@ -649,6 +650,7 @@ pub(super) async fn try_tg_connectivity_or_wa(args: InitialCompatArgs) -> Option
                     restore_clamp_at_bytes: None,
                     enable_16k_stall_watchdog: false,
                     idle_timeout: TCP_CHAT_IDLE_TIMEOUT,
+                    is_video_quality: false,
                 },
             )
             .await;

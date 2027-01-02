@@ -303,7 +303,8 @@ class AutoTuneParityAndPolicyTests {
         val (_, learnedMss) = org.bootfi.android.service.AutonomousStrategyPlanner.buildLearnedAndNodesFromReport(
             profile, reportCatMss, nowMs = 20_000L,
         )
-        assertEquals(88, learnedMss.tcpMss)
+        // Category-only MSS clamp must not leak onto the global fallback when global mode is AUTO.
+        assertEquals(null, learnedMss.tcpMss)
     }
 
     @Test

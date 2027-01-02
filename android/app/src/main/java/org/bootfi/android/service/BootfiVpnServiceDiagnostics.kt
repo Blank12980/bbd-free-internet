@@ -155,6 +155,11 @@ internal fun BootfiVpnService.startPeriodicHealthMonitor() {
             val netKey = NetworkStrategyKey.fromNetworkState(net.transport, net.dnsServers)
             val nowMs = System.currentTimeMillis()
             val nowMono = SystemClock.elapsedRealtime()
+            val underMemoryPressure = lastLowMemoryMonoMs > 0L &&
+                (nowMono - lastLowMemoryMonoMs) < VpnPowerPolicy.LOW_MEMORY_PROBE_COOLDOWN_MS
+            if (powerSave || underMemoryPressure) {
+                continue
+            }
             val suppressedByRegistry = netKey != null && profile != null &&
                 BootfiVpnService.partialCooldownRegistry.activeEntry(
                     NetworkPartialCooldownRegistry.Key(netKey, profile.profileId, profile.revision, consents.consentRevision),
@@ -171,7 +176,13 @@ internal fun BootfiVpnService.startPeriodicHealthMonitor() {
                 !schedulerState.retryScheduled && (schedulerState.retriesInWindow > 0 ||
                     schedulerState.degradedFailureStreak >= AutoTuneScheduler.DEGRADATION_FAILURE_THRESHOLD)
             }
-            if (needsRecovery || learned == null || AutonomousStrategyPlanner.shouldRefreshCachedStrategy(learned, nowMs)) {
+            val diagNow = BootfiVpnService.globalState.value.diagnostics
+            val trafficFlowingHealthy = diagNow.active &&
+                (diagNow.totalDownBytes + diagNow.totalUpBytes) > 0L &&
+                diagNow.serviceHealth.values.none { it.consecutiveFailures > 0L }
+            if (needsRecovery || learned == null ||
+                (!trafficFlowingHealthy && AutonomousStrategyPlanner.shouldRefreshCachedStrategy(learned, nowMs))
+            ) {
                 scheduleAutonomousTune(forceProbe = false)
             }
         }

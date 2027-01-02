@@ -347,12 +347,9 @@ pub extern "system" fn Java_org_bootfi_android_nativebridge_NativeEngine_nativeC
     _class: JClass<'local>,
 ) {
     let _ = catch_unwind(AssertUnwindSafe(|| {
-        let slot = diag_cancel_slot().lock();
-        if let Some(flag) = slot.as_ref() {
-            flag.store(true, Ordering::Relaxed);
-        } else {
-            // Cancel arrived while JNI was still parsing request/secrets JSON before installing the flag.
-            *pending_diag_cancel().lock() = Some(std::time::Instant::now());
+        let slot = active_diag_run_slot().lock();
+        if let Some((_, flag)) = slot.as_ref() {
+            flag.store(true, Ordering::Release);
         }
     }));
 }

@@ -66,8 +66,13 @@ pub(super) async fn run_auto_desync_mode(
     );
     if prefer_direct || effective_mode == TcpDesyncMode::Auto {
         let allow_tls_rec = compat.tls_record_split && is_tls_hello;
-        let start_idx =
-            desync_cache.preferred_for_flow_filtered(ngen, dst_sa.ip(), cache_key, allow_tls_rec);
+        let start_idx = desync_cache.preferred_for_flow_hierarchical(
+            ngen,
+            dst_sa.ip(),
+            cache_key,
+            svc_cat,
+            allow_tls_rec,
+        );
         let mut attempt_plan = build_auto_attempt_plan(start_idx, is_tls_hello, allow_tls_rec);
         if !allow_tls_rec {
             attempt_plan
@@ -129,8 +134,12 @@ pub(super) async fn run_auto_desync_mode(
         }
         let total_planned = attempt_plan.len();
         let mut last_failure = Some(FailureClass::NodeUnavailable);
+        let mut attempt_idx = 0usize;
 
-        for (attempt, (strat_idx_opt, strat_opt)) in attempt_plan.into_iter().enumerate() {
+        while attempt_idx < attempt_plan.len() {
+            let attempt = attempt_idx;
+            let (strat_idx_opt, strat_opt) = attempt_plan[attempt];
+            attempt_idx += 1;
             if attempt >= 1 {
                 if let Some(host) = effective_host.as_deref() {
                     let pace_wait = desync_cache.pace_handshake(host, Instant::now());
@@ -238,6 +247,7 @@ pub(super) async fn run_auto_desync_mode(
                             } else {
                                 TCP_CHAT_IDLE_TIMEOUT
                             },
+                            is_video_quality: quality == bootfi_model::QualityProfile::Video,
                         },
                         is_plain_http.then_some(&mut first_down_sample),
                     )
@@ -274,7 +284,13 @@ pub(super) async fn run_auto_desync_mode(
                     }
                 } else if !midstream_stall && failure.is_none() && total_down > 0 {
                     if let Some(idx) = strat_idx_opt {
-                        desync_cache.record_success_for_flow(ngen, dst_sa.ip(), cache_key, idx);
+                        desync_cache.record_success_with_category(
+                            ngen,
+                            dst_sa.ip(),
+                            cache_key,
+                            svc_cat,
+                            idx,
+                        );
                     }
                     if let Some(strat) = strat_opt {
                         desync_cache.record_family_success(ngen, strat);
@@ -363,27 +379,158 @@ pub(super) async fn run_auto_desync_mode(
             } else {
                 Duration::from_millis(1400)
             };
-            let read_outcome = tokio::select! {
-                _ = from_upstream_tx.closed() => {
-                    let _ = tel_tx.send(TelemetryMsg::FlowOutcome {
-                        node_id: node.id,
-                        session_id: sid,
-                        net_gen: ngen,
-                        policy_ver: pver,
-                        proto: TransportProto::Tcp,
-                        family: eff_family,
-                        quality,
-                        rtt_ms: None,
-                        jitter_ms: None,
-                        up_bytes: pre_up_bytes,
-                        down_bytes: 0,
-                        is_one_way: false,
-                        failure: Some(FailureClass::ClientCancelled),
-                    }).await;
-                    return;
+            let mut active_strat_idx = strat_idx_opt;
+            let mut active_strat = strat_opt;
+            let mut active_win_clamp = win_clamp;
+            let read_outcome = if attempt == 0 && attempt_idx < attempt_plan.len() && is_tls_hello {
+                let hedge_wait = Duration::from_millis(500);
+                let first_phase = tokio::select! {
+                    _ = from_upstream_tx.closed() => {
+                        let _ = tel_tx.send(TelemetryMsg::FlowOutcome {
+                            node_id: node.id,
+                            session_id: sid,
+                            net_gen: ngen,
+                            policy_ver: pver,
+                            proto: TransportProto::Tcp,
+                            family: eff_family,
+                            quality,
+                            rtt_ms: None,
+                            jitter_ms: None,
+                            up_bytes: pre_up_bytes,
+                            down_bytes: 0,
+                            is_one_way: false,
+                            failure: Some(FailureClass::ClientCancelled),
+                        }).await;
+                        return;
+                    }
+                    res = tokio::time::timeout(hedge_wait, s.read(&mut first_rx)) => res,
+                };
+                match first_phase {
+                    Ok(inner) => Ok(inner),
+                    Err(_) => {
+                        // Primary did not reply within 500ms; launch a hedged 2nd candidate if pacer permits.
+                        let allow_hedge = effective_host.as_deref().is_none_or(|h| {
+                            desync_cache.pace_handshake(h, Instant::now()).is_zero()
+                        });
+                        if allow_hedge {
+                            let (idx2_opt, strat2_opt) = attempt_plan[attempt_idx];
+                            let mss2 = strat2_opt.and_then(|st| strategy_tcp_mss(st, &compat));
+                            let win_clamp2 = strat2_opt.and_then(strategy_tcp_window_clamp);
+                            let rem_timeout = server_hello_timeout.saturating_sub(hedge_wait);
+                            if let Ok(mut s2) = connect_tcp_with_fallbacks(TcpFallbackDialOpts {
+                                dst_sa,
+                                attempt_timeout: attempt_timeout.min(Duration::from_millis(900)),
+                                protector: &protector,
+                                tcp_mss: mss2,
+                                tcp_window_clamp: win_clamp2,
+                                is_tg_dc,
+                                sni_host: effective_host.as_deref(),
+                                gfe_cache: &gfe_cache,
+                                ngen,
+                            })
+                            .await
+                            {
+                                let wr2 = match strat2_opt {
+                                    Some(st) => {
+                                        write_tcp_initial_with_strategy(
+                                            &mut s2,
+                                            &initial,
+                                            &compat,
+                                            Some(st),
+                                        )
+                                        .await
+                                    }
+                                    None => s2.write_all(&initial).await,
+                                };
+                                if wr2.is_ok() {
+                                    if client_done {
+                                        let _ = s2.shutdown().await;
+                                    }
+                                    attempt_idx += 1;
+                                    let mut rx2 = vec![0u8; 16_384];
+                                    let is_good_reply = |r: &std::io::Result<usize>, buf: &[u8]| matches!(r, Ok(n) if *n > 0 && !(*n >= 7 && buf[0] == 0x15 && buf[5] == 0x02));
+                                    let race_res = tokio::select! {
+                                        _ = from_upstream_tx.closed() => None,
+                                        r1 = tokio::time::timeout(rem_timeout, s.read(&mut first_rx)) => Some((true, r1)),
+                                        r2 = tokio::time::timeout(rem_timeout, s2.read(&mut rx2)) => Some((false, r2)),
+                                    };
+                                    match race_res {
+                                        None => return,
+                                        Some((true, Ok(r1))) if is_good_reply(&r1, &first_rx) => {
+                                            Ok(r1)
+                                        }
+                                        Some((false, Ok(r2))) if is_good_reply(&r2, &rx2) => {
+                                            s = s2;
+                                            first_rx = rx2;
+                                            active_strat_idx = idx2_opt;
+                                            active_strat = strat2_opt;
+                                            active_win_clamp = win_clamp2;
+                                            Ok(r2)
+                                        }
+                                        Some((true, _)) => {
+                                            match tokio::time::timeout(
+                                                rem_timeout,
+                                                s2.read(&mut rx2),
+                                            )
+                                            .await
+                                            {
+                                                Ok(r2) if is_good_reply(&r2, &rx2) => {
+                                                    s = s2;
+                                                    first_rx = rx2;
+                                                    active_strat_idx = idx2_opt;
+                                                    active_strat = strat2_opt;
+                                                    active_win_clamp = win_clamp2;
+                                                    Ok(r2)
+                                                }
+                                                other => other,
+                                            }
+                                        }
+                                        Some((false, _)) => {
+                                            tokio::time::timeout(rem_timeout, s.read(&mut first_rx))
+                                                .await
+                                        }
+                                    }
+                                } else {
+                                    tokio::time::timeout(rem_timeout, s.read(&mut first_rx)).await
+                                }
+                            } else {
+                                tokio::time::timeout(rem_timeout, s.read(&mut first_rx)).await
+                            }
+                        } else {
+                            tokio::time::timeout(
+                                server_hello_timeout.saturating_sub(hedge_wait),
+                                s.read(&mut first_rx),
+                            )
+                            .await
+                        }
+                    }
                 }
-                res = tokio::time::timeout(server_hello_timeout, s.read(&mut first_rx)) => res,
+            } else {
+                tokio::select! {
+                    _ = from_upstream_tx.closed() => {
+                        let _ = tel_tx.send(TelemetryMsg::FlowOutcome {
+                            node_id: node.id,
+                            session_id: sid,
+                            net_gen: ngen,
+                            policy_ver: pver,
+                            proto: TransportProto::Tcp,
+                            family: eff_family,
+                            quality,
+                            rtt_ms: None,
+                            jitter_ms: None,
+                            up_bytes: pre_up_bytes,
+                            down_bytes: 0,
+                            is_one_way: false,
+                            failure: Some(FailureClass::ClientCancelled),
+                        }).await;
+                        return;
+                    }
+                    res = tokio::time::timeout(server_hello_timeout, s.read(&mut first_rx)) => res,
+                }
             };
+            let strat_idx_opt = active_strat_idx;
+            let strat_opt = active_strat;
+            let win_clamp = active_win_clamp;
 
             match read_outcome {
                 Ok(Ok(n)) if n > 0 => {
@@ -476,6 +623,7 @@ pub(super) async fn run_auto_desync_mode(
                             } else {
                                 TCP_CHAT_IDLE_TIMEOUT
                             },
+                            is_video_quality: quality == bootfi_model::QualityProfile::Video,
                         },
                     )
                     .await;
@@ -485,7 +633,13 @@ pub(super) async fn run_auto_desync_mode(
                         && total_down > n as u64
                     {
                         if let Some(idx) = strat_idx_opt {
-                            desync_cache.record_success_for_flow(ngen, dst_sa.ip(), cache_key, idx);
+                            desync_cache.record_success_with_category(
+                                ngen,
+                                dst_sa.ip(),
+                                cache_key,
+                                svc_cat,
+                                idx,
+                            );
                         }
                         if let Some(strat) = strat_opt {
                             desync_cache.record_family_success(ngen, strat);

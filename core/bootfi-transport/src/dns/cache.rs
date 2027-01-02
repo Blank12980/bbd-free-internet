@@ -4,6 +4,7 @@ use std::collections::HashMap;
 
 pub(super) const DEFAULT_MAX_DNS_CACHE_ENTRIES: usize = 2048;
 pub(super) const DEFAULT_MAX_DNS_CACHE_BYTES: usize = 2 * 1024 * 1024;
+pub const DEFAULT_DNS_STALE_TTL_MS: u64 = 60_000;
 
 #[derive(Debug, Clone)]
 pub(super) struct CacheEntry {
@@ -135,6 +136,37 @@ impl IsolatedDnsCache {
         Some(out)
     }
 
+    /// Looks up a cached response, optionally returning a recently expired entry (`is_stale = true`)
+    /// up to `max_stale_ms` past expiration for stale-while-revalidate serving. Entries inserted with
+    /// `ttl_secs == 0` are never stored and therefore never returned.
+    pub fn get_with_stale(
+        &self,
+        key: &DnsCacheKey,
+        now_ms: u64,
+        query_id: u16,
+        max_stale_ms: u64,
+    ) -> Option<(Vec<u8>, bool)> {
+        let mut guard = self.state.lock();
+        let (is_stale, too_stale) = {
+            let entry = guard.entries.get(key)?;
+            let stale = now_ms >= entry.expires_at_ms;
+            let too_old = now_ms >= entry.expires_at_ms.saturating_add(max_stale_ms);
+            (stale, too_old)
+        };
+        if too_stale {
+            if let Some(removed) = guard.entries.remove(key) {
+                guard.total_bytes = guard.total_bytes.saturating_sub(removed.approx_bytes);
+            }
+            return None;
+        }
+        let entry = guard.entries.get(key)?;
+        let mut out = entry.response.clone();
+        if out.len() >= 2 {
+            out[0..2].copy_from_slice(&query_id.to_be_bytes());
+        }
+        Some((out, is_stale))
+    }
+
     pub fn insert(&self, key: DnsCacheKey, response: Vec<u8>, ttl_secs: u32, now_ms: u64) {
         // B06: Never cache zero-TTL records, and never extend expiration via reads.
         if ttl_secs == 0 {
@@ -154,10 +186,10 @@ impl IsolatedDnsCache {
             guard.total_bytes = guard.total_bytes.saturating_sub(prev.approx_bytes);
         }
 
-        // Purge expired entries first.
+        // Purge entries well past stale-while-revalidate window first.
         let mut removed_bytes = 0usize;
         guard.entries.retain(|_, v| {
-            if now_ms < v.expires_at_ms {
+            if now_ms < v.expires_at_ms.saturating_add(DEFAULT_DNS_STALE_TTL_MS) {
                 true
             } else {
                 removed_bytes = removed_bytes.saturating_add(v.approx_bytes);

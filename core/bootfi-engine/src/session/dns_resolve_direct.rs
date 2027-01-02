@@ -26,6 +26,7 @@ pub(super) struct DirectDnsArgs<'a> {
     pub(super) net_gen: NetworkGeneration,
     pub(super) policy_ver: PolicyVersion,
     pub(super) doh_cache: &'a DohWinnerCache,
+    pub(super) doh_pool: Option<&'a Arc<bootfi_transport::DohConnectionPool>>,
     pub(super) live_epoch: &'a AtomicU64,
     pub(super) expected_epoch: u64,
     pub(super) allow_ipv6: bool,
@@ -48,6 +49,7 @@ pub(super) async fn resolve_dns_direct_or_compat(args: DirectDnsArgs<'_>) -> Dns
         net_gen,
         policy_ver,
         doh_cache,
+        doh_pool,
         live_epoch,
         expected_epoch,
         allow_ipv6,
@@ -72,31 +74,60 @@ pub(super) async fn resolve_dns_direct_or_compat(args: DirectDnsArgs<'_>) -> Dns
 
     if matches!(dns_cfg, DnsConfig::DoH { .. }) {
         if let Some(cached) = doh_cache.get(net_gen, policy_ver, node_cache_key, dns_fp) {
-            let cached_res = if cached.use_desync {
-                resolve_dns_doh_desync(
-                    bootfi_transport::DohDesyncQuery {
-                        server: cached.addr,
-                        host_header: &cached.host,
-                        path: &cached.path,
+            let cached_res = match (doh_pool, cached.use_desync) {
+                (Some(pool), true) => {
+                    pool.resolve_doh(
+                        cached.addr,
+                        &cached.host,
+                        &cached.path,
                         query,
-                        tls_profile: tls,
-                        compat: &local_compat,
-                        timeout: per_try_timeout,
-                    },
-                    prot_ref,
-                )
-                .await
-            } else {
-                resolve_dns_doh(
-                    cached.addr,
-                    &cached.host,
-                    &cached.path,
-                    query,
-                    tls,
-                    per_try_timeout,
-                    prot_ref,
-                )
-                .await
+                        tls,
+                        Some(&local_compat),
+                        per_try_timeout,
+                        prot_ref,
+                    )
+                    .await
+                }
+                (Some(pool), false) => {
+                    pool.resolve_doh(
+                        cached.addr,
+                        &cached.host,
+                        &cached.path,
+                        query,
+                        tls,
+                        None,
+                        per_try_timeout,
+                        prot_ref,
+                    )
+                    .await
+                }
+                (None, true) => {
+                    resolve_dns_doh_desync(
+                        bootfi_transport::DohDesyncQuery {
+                            server: cached.addr,
+                            host_header: &cached.host,
+                            path: &cached.path,
+                            query,
+                            tls_profile: tls,
+                            compat: &local_compat,
+                            timeout: per_try_timeout,
+                        },
+                        prot_ref,
+                    )
+                    .await
+                }
+                (None, false) => {
+                    resolve_dns_doh(
+                        cached.addr,
+                        &cached.host,
+                        &cached.path,
+                        query,
+                        tls,
+                        per_try_timeout,
+                        prot_ref,
+                    )
+                    .await
+                }
             };
             match cached_res {
                 Ok(resp) => {
@@ -227,6 +258,7 @@ pub(super) async fn resolve_dns_direct_or_compat(args: DirectDnsArgs<'_>) -> Dns
                         &local_compat,
                         per_try_timeout,
                         prot_ref,
+                        doh_pool.map(Arc::as_ref),
                     )
                     .await;
                     match res {
@@ -457,6 +489,7 @@ pub(super) async fn resolve_dns_direct_or_compat(args: DirectDnsArgs<'_>) -> Dns
                 let tls_c = tls.clone();
                 let lc_c = local_compat.clone();
                 let prot_c = Arc::clone(protector);
+                let pool_c = doh_pool.cloned();
                 race.spawn(async move {
                     let (res, used_desync) = try_single_doh_endpoint(
                         DohTarget {
@@ -469,6 +502,7 @@ pub(super) async fn resolve_dns_direct_or_compat(args: DirectDnsArgs<'_>) -> Dns
                         &lc_c,
                         per_try_timeout,
                         prot_c.as_ref(),
+                        pool_c.as_deref(),
                     )
                     .await;
                     (addr, host, path, used_desync, res)

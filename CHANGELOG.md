@@ -2,6 +2,27 @@
 
 Все заметные изменения проекта **BootFI** фиксируются в этом файле. Формат основан на [Keep a Changelog](https://keepachangelog.com/ru/1.1.0/), нумерация версий следует [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Исправлено и добавлено
+- **Обход VPN для банковских приложений, быстрая пауза и автопауза (`BankingAppsCatalog.kt`, `BankingAutoPauseMonitor.kt`, `DefaultPresets.kt`, `PolicyDryRunEvaluator.kt`, `BootfiVpnServiceTun.kt`, `ProtectionScreen.kt`, `HomeScreen.kt`):**
+  - Добавлен встроенный каталог и эвристика банковских/гос. приложений с исключением из TUN по умолчанию (`PowerSettings.exclude_banking_apps = true`, синхронизировано в Rust и Kotlin), с уважением к явным `app_rules` (`MANDATORY_NODE`/`MANDATORY_TUNNEL`/`BLOCKED`) и `KillSwitchMode.STRICT`.
+  - Добавлен пресет `preset_services_allowlist` («Только сервисы — банки вне VPN») на базе `ScopeConfig.AllowList`.
+  - Добавлены быстрая пауза VPN на 5 минут из уведомления и с главной экрана (с полным закрытием `tun0` и мгновенным возобновлением) и опциональная автопауза при открытии банка с дебаунсом выхода 4 с для SMS-OTP.
+- **Устойчивость против самопроизвольного отключения через ~6 часов (`BootfiVpnService.kt`, `BootfiVpnServicePower.kt`, `BootfiVpnServiceSession.kt`, `BootfiVpnServiceTun.kt`, `BootfiVpnServiceDiagnostics.kt`, `core/bootfi-jni/src/runtime.rs`):**
+  - Исправлен разрыв цепочки автопереподключения (`VpnCommand.Start(isRecovery = true)` + бессрочный backoff `[5, 15, 45, 120, 300] с` вместо остановки после 6 попыток), добавлено автовосстановление при возврате сети, безопасная обработка `START_STICKY` (`intent == null`), `android:stopWithTask="false"`, обработчик API 35 `onTimeout`, запись причин последнего выхода (`ApplicationExitInfo` + breadcrumbs).
+  - Переведён JNI-раннер диагностики на ленивый переиспользуемый `DIAG_RUNTIME` (2 потока), добавлено откладывание фонового AutoTune при низком заряде/нехватке памяти/здоровом активном трафике и баннеры отключения оптимизации батареи на Главной и в онбординге.
+- **Отказоустойчивость первичной настройки, диагностики и AutoTune (`diagnostics/mod.rs`, `stages_direct.rs`, `stages_init.rs`, `doh.rs`, `wave.rs`, `diagnostics_handler.rs`, `MainViewModelDomains.kt`, `AutoTuneProbe.kt`):**
+  - Добавлено инкрементальное сохранение частичных результатов диагностики (`DiagPartialState`, флаг `partial = true`) и изоляция `JoinError` отдельного таргета; параллельная гонка DoH + desync-DoH + DoT 853 (2.5 с) с DoT-фоллбэком; per-SNI пауза 180 мс и лимит 2 одновременных рукопожатий на хост.
+  - Заменён глобальный 1-секундный флаг `pending_diag_cancel` на per-run `(run_id, cancel_flag)`, исправлен `protectSocketIfRunning` при неактивном TUN, добавлены сохранение результатов онбординга и 1 автоповтор при переходном сбое сети.
+- **Ускорение TTFB (включая YouTube Shorts) и точность диагностики (`dns/pool.rs`, `dns/cache.rs`, `cache_pacer.rs`, `strategy.rs`, `netstack.rs`, `pumps.rs`, `tcp_compat_auto.rs`, `tcp_compat_explicit.rs`, `http_l7.rs`, `DomainProfileDefaults.kt`, `AutoTunePlanner.kt`, `ServiceDetailSheet.kt`):**
+  - Реализован keep-alive пул DoH-соединений (`DohConnectionPool`), stale-while-revalidate DNS (`get_with_stale`), иерархический `DesyncStrategyCache` (`exact → suffix → category → ip → net`) и 500 мс Happy-Eyeballs хеджирование второй стратегии.
+  - Убрана утечка глобального `TCP_MAXSEG = 88` на стратегии без MSS-сплита, увеличены буферы `smoltcp` для `Video`/`Files` (256 KiB, канал 16) и ускорен watchdog зависания 16 КБ до 4.5 с для `Video`.
+  - В диагностику добавлены `ttfb_ms`, `throughput_kbps` (лимит тела 64 KiB), ранжирование с учётом TTFB/скорости, проверка `redirector.googlevideo.com` + `sddefault.jpg` и предупреждение «Медленно · TTFB X мс» в UI.
+- **Безопасный zero-socket Cloudflare Worker и шаблон контейнерного релея (`workers/personal-gateway/src/index_service.js`, `http_utils.js`, `relay_tg_ws.js`, `CloudflareApiProvisioner.kt`, `CloudflareAutoDeploySheet.kt`, `workers/container-relay/`):**
+  - Автодеплой по умолчанию загружает чистый сервис-воркер `index_service.js` (без `cloudflare:sockets`, `net_guard.js`, `relay_vless.js`, `/tunnel`, `/vless`), генерирует случайное нейтральное имя (`edge-sync-<6hex>`), принудительно выставляет `STRICT_AUTH=true` и `TG_REQUIRE_SECRET=true` и отвечает нейтральным `404 Not Found` на любые неаутентифицированные запросы.
+  - Добавлен zero-dependency Node.js 22 контейнерный шаблон `workers/container-relay/` (Cloud Run / IBM Code Engine / Render / VPS) для полного WSS TCP-туннелирования.
+
 ## [1.7.4] - 2026-12-31
 
 ### Исправлено

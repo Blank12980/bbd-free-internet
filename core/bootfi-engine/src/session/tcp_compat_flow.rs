@@ -416,6 +416,7 @@ pub(super) async fn run_local_compat_tcp_flow(args: LocalCompatFlowArgs) {
                             restore_clamp_at_bytes: None,
                             enable_16k_stall_watchdog: false,
                             idle_timeout: TCP_CHAT_IDLE_TIMEOUT,
+                            is_video_quality: quality == bootfi_model::QualityProfile::Video,
                         },
                     )
                     .await;
@@ -654,6 +655,8 @@ pub(super) async fn continue_local_compat_tcp_with_initial(args: InitialCompatAr
                                     restore_clamp_at_bytes: None,
                                     enable_16k_stall_watchdog: false,
                                     idle_timeout: TCP_READ_IDLE_TIMEOUT,
+                                    is_video_quality: st.quality
+                                        == bootfi_model::QualityProfile::Video,
                                 },
                             )
                             .await;

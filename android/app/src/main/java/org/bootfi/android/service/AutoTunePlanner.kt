@@ -461,7 +461,9 @@ object AutonomousStrategyPlanner {
             tunedCategories < directOnlyCategories.size -> TcpDesyncMode.AUTO
             else -> summary.recommendedDesyncMode ?: TcpDesyncMode.AUTO
         }
-        val nextMss = (listOfNotNull(requiredTcpMssForMode(nextGlobal)) + nextCats.values.mapNotNull(::requiredTcpMssForMode)).minOrNull()
+        // Never leak an MSS clamp (e.g. 88) from an unrelated category onto nodes whose own
+        // strategy does not require MSS clamping.
+        val globalMss = requiredTcpMssForMode(nextGlobal)
         val discoveredTgIps = summary.recommendedTelegramDcIps
 
         val nextNodes = profile.nodes.map { node ->
@@ -471,11 +473,20 @@ object AutonomousStrategyPlanner {
             val messengersNeedOverride = nextCats.containsKey("whatsapp") || nextCats.containsKey("telegram")
             val keepNodeAutoForDirect = (nodeCat != null && nodeCat in directOnlyCategories) ||
                 (isMessengersNode && !messengersNeedOverride)
+            val nodeMss = when {
+                keepNodeAutoForDirect -> null
+                nodeCat != null -> nextCats[nodeCat]?.let(::requiredTcpMssForMode)
+                isMessengersNode -> listOfNotNull(
+                    nextCats["whatsapp"]?.let(::requiredTcpMssForMode),
+                    nextCats["telegram"]?.let(::requiredTcpMssForMode),
+                ).minOrNull()
+                else -> globalMss
+            }
             node.copy(
                 kind = compat.copy(
                     desyncMode = if (keepNodeAutoForDirect) TcpDesyncMode.AUTO else nextGlobal,
                     sniStrategyMap = nextCats,
-                    tcpMss = if (keepNodeAutoForDirect) null else nextMss,
+                    tcpMss = nodeMss,
                     telegramWsBridge = compat.telegramWsBridge,
                     telegramDcIps = if (discoveredTgIps.isNotEmpty()) {
                         compat.telegramDcIps + discoveredTgIps
@@ -489,7 +500,7 @@ object AutonomousStrategyPlanner {
         val learned = LearnedNetworkStrategy(
             desyncMode = nextGlobal,
             categoryModes = nextCats,
-            tcpMss = nextMss,
+            tcpMss = globalMss,
             telegramDcIps = discoveredTgIps,
             updatedAtMs = nowMs,
             elapsedMs = report.elapsedMs,

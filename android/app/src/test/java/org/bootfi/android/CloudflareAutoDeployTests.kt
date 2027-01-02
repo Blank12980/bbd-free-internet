@@ -95,13 +95,14 @@ class CloudflareAutoDeployTests {
     @Test
     fun multipartBuilderIncludesMetadataBindingsMigrationAndAllTenModules() {
         val modules = fakeModules()
-        assertEquals(10, modules.size)
+        assertEquals(14, modules.size)
 
         val (ctWithMig, bytesWithMig) = CloudflareApiProvisioner.buildWorkerUploadMultipart(
             modules = modules,
             kvNamespaceId = "kv-12345",
             proxyIpFallback = "1.2.3.4:8443",
             includeInitialSqliteMigration = true,
+            enableTrafficRelay = true,
             boundary = "TESTBOUNDARY",
         )
         assertEquals("multipart/form-data; boundary=TESTBOUNDARY", ctWithMig)
@@ -113,6 +114,8 @@ class CloudflareAutoDeployTests {
         assertTrue(bodyWithMig.contains(""""name":"SESSION_DO","class_name":"GatewaySessionDO""""))
         assertTrue(bodyWithMig.contains(""""type":"kv_namespace","name":"GATEWAY_KV","namespace_id":"kv-12345""""))
         assertTrue(bodyWithMig.contains(""""name":"DEFAULT_PROXYIP","text":"1.2.3.4:8443""""))
+        assertTrue(bodyWithMig.contains(""""name":"STRICT_AUTH","text":"true""""))
+        assertTrue(bodyWithMig.contains(""""name":"TG_REQUIRE_SECRET","text":"true""""))
         assertTrue(bodyWithMig.contains(""""migrations":{"new_tag":"v1","new_sqlite_classes":["GatewaySessionDO"]}"""))
         for (file in CloudflareApiProvisioner.BUNDLED_MODULE_FILES) {
             assertTrue("Missing part for $file", bodyWithMig.contains("""name="$file"; filename="$file""""))
@@ -120,15 +123,20 @@ class CloudflareAutoDeployTests {
         }
 
         val (_, bytesNoMig) = CloudflareApiProvisioner.buildWorkerUploadMultipart(
-            modules = modules,
+            modules = modules.filterKeys { it in CloudflareApiProvisioner.SAFE_SERVICE_MODULE_FILES },
             kvNamespaceId = null,
             proxyIpFallback = null,
             includeInitialSqliteMigration = false,
+            enableTrafficRelay = false,
             boundary = "TESTBOUNDARY",
         )
         val bodyNoMig = String(bytesNoMig, Charsets.UTF_8)
+        assertTrue(bodyNoMig.contains(""""main_module":"index_service.js""""))
+        assertTrue(bodyNoMig.contains(""""name":"SERVICE_PROFILE","text":"clean""""))
         assertFalse(bodyNoMig.contains(""""migrations":"""))
         assertFalse(bodyNoMig.contains(""""GATEWAY_KV""""))
+        assertFalse(bodyNoMig.contains("""name="relay_vless.js""""))
+        assertFalse(bodyNoMig.contains("""name="net_guard.js""""))
     }
 
     @Test
@@ -196,6 +204,7 @@ class CloudflareAutoDeployTests {
         val outcome = provisioner.provision(
             req = CloudflareProvisionRequest(
                 apiToken = testApiToken,
+                scriptName = CloudflareApiProvisioner.DEFAULT_SCRIPT_NAME,
                 relayToken = testRelayToken,
                 proxyIpFallback = "1.2.3.4:443",
                 createKvForSync = true,
@@ -254,7 +263,12 @@ class CloudflareAutoDeployTests {
             }
         }
         val out10061 = CloudflareApiProvisioner(transport = transport10061, delayMs = {}).provision(
-            CloudflareProvisionRequest(apiToken = testApiToken, relayToken = testRelayToken, modules = fakeModules()),
+            CloudflareProvisionRequest(
+                apiToken = testApiToken,
+                scriptName = CloudflareApiProvisioner.DEFAULT_SCRIPT_NAME,
+                relayToken = testRelayToken,
+                modules = fakeModules(),
+            ),
         )
         assertTrue(out10061 is CloudflareProvisionOutcome.Success)
         assertEquals(2, uploadBodies10061.size)
@@ -288,6 +302,7 @@ class CloudflareAutoDeployTests {
         val out10074 = CloudflareApiProvisioner(transport = transport10074, delayMs = {}).provision(
             CloudflareProvisionRequest(
                 apiToken = testApiToken,
+                scriptName = CloudflareApiProvisioner.DEFAULT_SCRIPT_NAME,
                 relayToken = testRelayToken,
                 createKvForSync = false,
                 modules = fakeModules(),
@@ -324,6 +339,7 @@ class CloudflareAutoDeployTests {
         val first = provisioner.provision(
             CloudflareProvisionRequest(
                 apiToken = testApiToken,
+                scriptName = CloudflareApiProvisioner.DEFAULT_SCRIPT_NAME,
                 relayToken = testRelayToken,
                 createKvForSync = false,
                 modules = fakeModules(),
@@ -337,6 +353,7 @@ class CloudflareAutoDeployTests {
         val resumed = provisioner.provision(
             CloudflareProvisionRequest(
                 apiToken = testApiToken,
+                scriptName = CloudflareApiProvisioner.DEFAULT_SCRIPT_NAME,
                 relayToken = testRelayToken,
                 createKvForSync = false,
                 accountId = testAccountId2,
@@ -374,6 +391,7 @@ class CloudflareAutoDeployTests {
         val first = provisioner.provision(
             CloudflareProvisionRequest(
                 apiToken = testApiToken,
+                scriptName = CloudflareApiProvisioner.DEFAULT_SCRIPT_NAME,
                 relayToken = testRelayToken,
                 createKvForSync = false,
                 modules = fakeModules(),
@@ -385,6 +403,7 @@ class CloudflareAutoDeployTests {
         val resumed = provisioner.provision(
             CloudflareProvisionRequest(
                 apiToken = testApiToken,
+                scriptName = CloudflareApiProvisioner.DEFAULT_SCRIPT_NAME,
                 relayToken = testRelayToken,
                 createKvForSync = false,
                 desiredSubdomain = "fresh-edge",
@@ -420,6 +439,7 @@ class CloudflareAutoDeployTests {
         val out = CloudflareApiProvisioner(transport = transport, delayMs = {}).provision(
             req = CloudflareProvisionRequest(
                 apiToken = testApiToken,
+                scriptName = CloudflareApiProvisioner.DEFAULT_SCRIPT_NAME,
                 relayToken = testRelayToken,
                 createKvForSync = true,
                 modules = fakeModules(),
@@ -530,8 +550,10 @@ class CloudflareAutoDeployTests {
         val outcome = CloudflareApiProvisioner(transport = transport, delayMs = {}).provision(
             req = CloudflareProvisionRequest(
                 apiToken = testApiToken,
+                scriptName = CloudflareApiProvisioner.DEFAULT_SCRIPT_NAME,
                 relayToken = testRelayToken,
                 createKvForSync = true,
+                enableTrafficRelay = true,
                 modules = largeModules,
             ),
             onStageUpdate = { snapshots.add(it) },

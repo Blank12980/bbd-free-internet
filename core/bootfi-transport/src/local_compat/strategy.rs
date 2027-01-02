@@ -318,6 +318,8 @@ pub fn strategy_to_desync_mode(strategy: DesyncStrategy) -> TcpDesyncMode {
 }
 
 /// Returns the pre-connect `TCP_MAXSEG` MSS clamp to apply for a strategy/profile pair.
+/// Non-MSS strategies ignore `profile.tcp_mss` so a low MSS from another category never throttles
+/// normal splits to ~88-byte TCP segments.
 pub fn strategy_tcp_mss(strategy: DesyncStrategy, profile: &LocalCompatProfile) -> Option<u16> {
     match strategy {
         DesyncStrategy::MssSplitSni
@@ -326,7 +328,7 @@ pub fn strategy_tcp_mss(strategy: DesyncStrategy, profile: &LocalCompatProfile) 
         | DesyncStrategy::WinClampMssDisorder
         | DesyncStrategy::StmsTinySplit => Some(profile.tcp_mss.unwrap_or(88).clamp(88, 1460)),
         DesyncStrategy::Ttl2DisorderMss => Some(profile.tcp_mss.unwrap_or(104).clamp(88, 1460)),
-        _ => profile.tcp_mss.map(|m| m.clamp(88, 1460)),
+        _ => None,
     }
 }
 

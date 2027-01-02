@@ -617,11 +617,12 @@ impl SessionState {
 
         // 4d. TCP via smoltcp -> Domain-aware or standard upstream bridge.
         let (tcp_timeout_secs, tcp_keepalive_secs) = self.effective_tcp_power_params(&app_label);
-        let Some((to_up_rx, from_up_tx)) = self.netstack.open_flow_with_power(
+        let Some((to_up_rx, from_up_tx)) = self.netstack.open_flow_with_quality(
             flow_key.clone(),
             effective_node_id.clone(),
             tcp_timeout_secs,
             tcp_keepalive_secs,
+            quality,
         ) else {
             self.record_block_event(&app_label, DecisionReason::ResourceLimitExceeded, &pkt);
             return;

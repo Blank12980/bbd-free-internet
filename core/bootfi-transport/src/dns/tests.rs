@@ -5,6 +5,7 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use super::cache::*;
+use super::pool::exchange_keepalive_doh_over_stream;
 use super::resolvers::*;
 use super::wire::*;
 
@@ -431,4 +432,114 @@ async fn dns_udp_dot_and_doh_loopback_resolvers() {
     .await;
     assert_eq!(got_doh.ok(), Some(resp));
     let _ = doh_task.await;
+}
+
+#[tokio::test]
+async fn dns_cache_stale_while_revalidate_and_doh_keepalive_pool() {
+    let query = build_dns_query(0x2233, "video.example", 1).unwrap_or_default();
+    let resp = build_a_response(
+        0x2233,
+        "video.example",
+        &[Ipv4Addr::new(93, 184, 216, 34)],
+        10,
+    );
+
+    let cache = IsolatedDnsCache::with_limits(8, 4096);
+    let key = DnsCacheKey::new(1, 1, "video.example", 1);
+    cache.insert(key.clone(), resp.clone(), 0, 1_000);
+    assert_eq!(cache.get_with_stale(&key, 1_000, 0xaaaa, 60_000), None);
+
+    cache.insert(key.clone(), resp.clone(), 10, 1_000);
+    let fresh = cache.get_with_stale(&key, 5_000, 0xaaaa, 60_000);
+    assert_eq!(fresh.as_ref().map(|(_, s)| *s), Some(false));
+    assert_eq!(
+        fresh.as_ref().map(|(b, _)| &b[..2]),
+        Some(&[0xaa, 0xaa][..])
+    );
+
+    // After TTL expiry (11s) but within 60s stale window, stale hit returns immediately.
+    let stale = cache.get_with_stale(&key, 15_000, 0xbbbb, 60_000);
+    assert_eq!(stale.as_ref().map(|(_, s)| *s), Some(true));
+    assert_eq!(
+        stale.as_ref().map(|(b, _)| &b[..2]),
+        Some(&[0xbb, 0xbb][..])
+    );
+
+    // Past stale window, entry is purged and returns None.
+    assert_eq!(cache.get_with_stale(&key, 72_000, 0xcccc, 60_000), None);
+    assert_eq!(cache.len(), 0);
+
+    // Keep-alive exchange serves two sequential DoH requests on the exact same stream.
+    let (mut client, mut server) = tokio::io::duplex(4096);
+    let resp_c = resp.clone();
+    let srv = tokio::spawn(async move {
+        for req_idx in 0..2 {
+            let mut hdr_buf = Vec::new();
+            let mut b = [0u8; 1];
+            loop {
+                let n = server.read(&mut b).await.unwrap_or(0);
+                assert!(n > 0);
+                hdr_buf.push(b[0]);
+                if hdr_buf.ends_with(b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let hdr_str = String::from_utf8_lossy(&hdr_buf);
+            assert!(hdr_str.contains("Connection: keep-alive"));
+            let cl = hdr_str
+                .lines()
+                .find_map(|l| l.strip_prefix("Content-Length: "))
+                .and_then(|v| v.trim().parse::<usize>().ok())
+                .unwrap_or(0);
+            let mut qbuf = vec![0u8; cl];
+            let _ = server.read_exact(&mut qbuf).await;
+            let mut reply = resp_c.clone();
+            reply[0..2].copy_from_slice(&qbuf[0..2]);
+            let out_hdr = if req_idx == 0 {
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/dns-message\r\nContent-Length: {}\r\n\r\n",
+                    reply.len()
+                )
+            } else {
+                // Second response uses chunked transfer encoding + Connection: close.
+                "HTTP/1.1 200 OK\r\nContent-Type: application/dns-message\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+                    .to_string()
+            };
+            let _ = server.write_all(out_hdr.as_bytes()).await;
+            if req_idx == 0 {
+                let _ = server.write_all(&reply).await;
+            } else {
+                let chunk_hdr = format!("{:x}\r\n", reply.len());
+                let _ = server.write_all(chunk_hdr.as_bytes()).await;
+                let _ = server.write_all(&reply).await;
+                let _ = server.write_all(b"\r\n0\r\n\r\n").await;
+            }
+        }
+    });
+
+    let (w1, keep1) = exchange_keepalive_doh_over_stream(
+        &mut client,
+        "dns.example",
+        "/dns-query",
+        &query,
+        Duration::from_secs(2),
+    )
+    .await
+    .unwrap_or_else(|e| panic!("first keep-alive DoH failed: {e}"));
+    assert_eq!(w1, resp);
+    assert!(keep1);
+
+    let q2 = build_dns_query(0x4455, "video.example", 1).unwrap_or_default();
+    let (w2, keep2) = exchange_keepalive_doh_over_stream(
+        &mut client,
+        "dns.example",
+        "/dns-query",
+        &q2,
+        Duration::from_secs(2),
+    )
+    .await
+    .unwrap_or_else(|e| panic!("second keep-alive DoH failed: {e}"));
+    assert_eq!(&w2[..2], &[0x44, 0x55]);
+    assert!(!keep2);
+    let _ = srv.await;
 }

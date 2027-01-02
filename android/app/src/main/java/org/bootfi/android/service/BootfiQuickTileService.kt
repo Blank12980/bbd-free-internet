@@ -71,6 +71,18 @@ class BootfiQuickTileService : TileService() {
             loadRes is ProfileLoadResult.UnsupportedVersion ||
             loadRes is ProfileLoadResult.StorageUnavailable
 
+        when {
+            snap.isPaused && consentOk -> {
+                runCatching {
+                    startForegroundService(
+                        Intent(applicationContext, BootfiVpnService::class.java)
+                            .setAction(BootfiVpnService.ACTION_RESUME_VPN),
+                    )
+                }
+                syncTile()
+                return
+            }
+        }
         when (
             QuickTilePolicy.decide(
                 isRunning = projection.tileActive,

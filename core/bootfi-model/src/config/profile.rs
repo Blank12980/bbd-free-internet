@@ -66,6 +66,12 @@ pub struct PowerSettings {
     pub adaptive_sleep_enabled: bool,
     #[serde(default)]
     pub exclude_eco_apps_from_vpn: bool,
+    #[serde(default = "default_true")]
+    pub exclude_banking_apps: bool,
+    #[serde(default)]
+    pub auto_pause_on_bank_apps: bool,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub custom_bank_packages: BTreeSet<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub app_policies: BTreeMap<String, AppPowerPolicy>,
 }
@@ -81,6 +87,9 @@ impl Default for PowerSettings {
             pause_probes_on_screen_off: true,
             adaptive_sleep_enabled: true,
             exclude_eco_apps_from_vpn: false,
+            exclude_banking_apps: true,
+            auto_pause_on_bank_apps: false,
+            custom_bank_packages: BTreeSet::new(),
             app_policies: BTreeMap::new(),
         }
     }
@@ -206,5 +215,22 @@ impl Default for MtuConfig {
             tun_mtu: 1420,
             wireguard_mtu: 1280,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn power_settings_legacy_json_deserializes_with_banking_defaults() {
+        let legacy = r#"{"mode":"balanced","pause_probes_on_screen_off":true,"adaptive_sleep_enabled":true,"exclude_eco_apps_from_vpn":false}"#;
+        let parsed: PowerSettings = match serde_json::from_str(legacy) {
+            Ok(p) => p,
+            Err(e) => panic!("legacy PowerSettings parse failed: {e}"),
+        };
+        assert!(parsed.exclude_banking_apps);
+        assert!(!parsed.auto_pause_on_bank_apps);
+        assert!(parsed.custom_bank_packages.is_empty());
     }
 }

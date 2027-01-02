@@ -1,6 +1,6 @@
 use crate::dns::{
     build_dns_query, extract_dns_answers, resolve_dns_doh, resolve_dns_doh_desync,
-    resolve_dns_doh_with_desync_fallback,
+    resolve_dns_doh_with_desync_fallback, resolve_dns_dot, resolve_dns_dot_desync,
 };
 use crate::socket::{SharedProtector, SocketProtector};
 use crate::tls::TlsClientProfile;
@@ -301,8 +301,155 @@ pub(super) fn prioritize_paths(ips: &mut Vec<IpAddr>, hints: &[IpAddr]) {
     ips.truncate(6);
 }
 
+pub(super) const DOT_FALLBACK_ENDPOINTS: &[DohEndpoint] = &[
+    DohEndpoint {
+        ip: [1, 1, 1, 1],
+        label: "1.1.1.1:853",
+        host: "one.one.one.one",
+        path: "",
+    },
+    DohEndpoint {
+        ip: [9, 9, 9, 9],
+        label: "9.9.9.9:853",
+        host: "dns.quad9.net",
+        path: "",
+    },
+];
+
+pub(super) async fn probe_dot_fallback(
+    timeout: Duration,
+    protector: &SharedProtector,
+) -> Option<WorkingDoh> {
+    let mut set = JoinSet::new();
+    for &ep in DOT_FALLBACK_ENDPOINTS {
+        let prot_c = Arc::clone(protector);
+        set.spawn(async move {
+            let tx_id: u16 = rand::random();
+            let query = build_dns_query(tx_id, "example.com", 1).ok()?;
+            let tls = TlsClientProfile::default();
+            let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::from(ep.ip)), 853);
+            let started = Instant::now();
+            let resp = resolve_dns_dot(addr, ep.host, &query, &tls, timeout, prot_c.as_ref()).await;
+            let (resp_ok, used_desync) = match resp {
+                Ok(r) => (r, false),
+                Err(_) => {
+                    let compat = doh_desync_compat();
+                    let r = resolve_dns_dot_desync(
+                        addr,
+                        ep.host,
+                        &query,
+                        &tls,
+                        &compat,
+                        timeout,
+                        prot_c.as_ref(),
+                    )
+                    .await
+                    .ok()?;
+                    (r, true)
+                }
+            };
+            let (ips, _) = extract_dns_answers(&resp_ok)?;
+            if !ips.iter().any(|ip| !is_private_or_lan_ip(*ip)) {
+                return None;
+            }
+            Some(WorkingDoh {
+                addr,
+                host: ep.host,
+                path: "",
+                label: ep.label,
+                rtt_ms: started.elapsed().as_millis() as u32,
+                use_desync: used_desync,
+            })
+        });
+    }
+    while let Some(joined) = set.join_next().await {
+        if let Ok(Some(hit)) = joined {
+            set.abort_all();
+            return Some(hit);
+        }
+    }
+    None
+}
+
+async fn resolve_via_dot_ips(
+    host: &str,
+    dot_ep: &WorkingDoh,
+    dns_timeout: Duration,
+    protector: &SharedProtector,
+) -> (Vec<IpAddr>, Option<u32>) {
+    let started = Instant::now();
+    let tls = TlsClientProfile::default();
+    let compat = doh_desync_compat();
+    let mut set = JoinSet::new();
+    for qtype in [1u16, 28u16] {
+        let id = rand::random();
+        let expected_host = host.trim_end_matches('.').to_ascii_lowercase();
+        let Ok(query) = build_dns_query(id, host, qtype) else {
+            continue;
+        };
+        let addr = dot_ep.addr;
+        let dot_host = dot_ep.host;
+        let use_desync = dot_ep.use_desync;
+        let tls_c = tls.clone();
+        let compat_c = compat.clone();
+        let prot_c = Arc::clone(protector);
+        set.spawn(async move {
+            let mut ips_out = Vec::with_capacity(4);
+            let res = if use_desync {
+                resolve_dns_dot_desync(
+                    addr,
+                    dot_host,
+                    &query,
+                    &tls_c,
+                    &compat_c,
+                    dns_timeout,
+                    prot_c.as_ref(),
+                )
+                .await
+            } else {
+                resolve_dns_dot(addr, dot_host, &query, &tls_c, dns_timeout, prot_c.as_ref()).await
+            };
+            if let Ok(resp) = res {
+                if crate::dns::parse_dns_question(&resp) != Some((id, expected_host, qtype))
+                    || resp[2] & 0xfa != 0x80
+                    || resp[3] & 15 != 0
+                    || resp[4..6] != [0, 1]
+                {
+                    return ips_out;
+                }
+                if let Some((ips, _)) = extract_dns_answers(&resp) {
+                    for ip in ips.into_iter().take(32) {
+                        if (ip.is_ipv4() == (qtype == 1))
+                            && !is_private_or_lan_ip(ip)
+                            && !ips_out.contains(&ip)
+                        {
+                            ips_out.push(ip);
+                        }
+                    }
+                }
+            }
+            ips_out
+        });
+    }
+    let mut out = Vec::with_capacity(8);
+    let mut first_ms = None;
+    while let Some(res) = set.join_next().await {
+        if let Ok(ips) = res {
+            if !ips.is_empty() && first_ms.is_none() {
+                first_ms = Some(started.elapsed().as_millis() as u32);
+            }
+            for ip in ips {
+                if !out.contains(&ip) {
+                    out.push(ip);
+                }
+            }
+        }
+    }
+    (prioritize_distinct_prefix_ips(out, &[], 6), first_ms)
+}
+
 /// Resolves a domain to up to 6 non-private IPs across distinct prefixes (IPv4 preferred) using
-/// protected DoH strictly (never leaking queries to Android TUN / OS bionic DNS when `doh_list` is empty).
+/// protected DoH or verified DoT (port 853) fallback strictly (never leaking plaintext DNS).
 pub(super) async fn resolve_target_ips(
     host: &str,
     _port: u16,
@@ -310,11 +457,33 @@ pub(super) async fn resolve_target_ips(
     dns_timeout: Duration,
     protector: &SharedProtector,
 ) -> (Vec<IpAddr>, Option<u32>, bool) {
-    if doh_list.is_empty() {
-        return (Vec::new(), None, false);
+    let only_doh: Vec<WorkingDoh> = doh_list
+        .iter()
+        .filter(|d| d.addr.port() != 853)
+        .cloned()
+        .collect();
+    if !only_doh.is_empty() {
+        let (ips, ms) = resolve_via_doh_ips(host, &only_doh, dns_timeout, protector).await;
+        if !ips.is_empty() {
+            return (ips, ms, false);
+        }
     }
-    let (ips, ms) = resolve_via_doh_ips(host, doh_list, dns_timeout, protector).await;
-    (ips, ms, false)
+    if let Some(dot_ep) = doh_list.iter().find(|d| d.addr.port() == 853) {
+        let (ips, ms) = resolve_via_dot_ips(host, dot_ep, dns_timeout, protector).await;
+        if !ips.is_empty() {
+            return (ips, ms, false);
+        }
+    }
+    // Last-resort direct verified DoT probe if caller passed an empty DoH list.
+    if doh_list.is_empty() {
+        if let Some(dot_ep) =
+            probe_dot_fallback(dns_timeout.min(Duration::from_millis(1200)), protector).await
+        {
+            let (ips, ms) = resolve_via_dot_ips(host, &dot_ep, dns_timeout, protector).await;
+            return (ips, ms, false);
+        }
+    }
+    (Vec::new(), None, false)
 }
 
 pub(super) async fn resolve_target_ip(

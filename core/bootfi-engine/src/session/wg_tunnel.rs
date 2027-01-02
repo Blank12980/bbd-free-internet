@@ -197,13 +197,27 @@ impl SessionState {
             &qname,
             qtype,
         );
-        if let Some(mut cached) = self.dns_cache.get(&cache_key, now_ms, qid) {
+        let mut is_bg_refresh = false;
+        let mut refresh_cache_key_guard: Option<DnsCacheKey> = None;
+        if let Some((mut cached, is_stale)) = self.dns_cache.get_with_stale(
+            &cache_key,
+            now_ms,
+            qid,
+            bootfi_transport::DEFAULT_DNS_STALE_TTL_MS,
+        ) {
             if let Some(order) = find_preferred_addresses(&self.profile, &eff_node, &qname) {
                 let _ = bootfi_transport::order_verified_answers(&mut cached, &qname, order);
             }
             self.domain_ip_cache.insert_answers(&qname, &cached, now_ms);
             self.send_udp_reply_to_tun(dns_dst, client_src, &cached);
-            return;
+            if !is_stale || node_as_wg_config(&eff_node.kind).is_some() {
+                return;
+            }
+            if !self.dns_inflight_refresh.lock().insert(cache_key.clone()) {
+                return;
+            }
+            is_bg_refresh = true;
+            refresh_cache_key_guard = Some(cache_key.clone());
         }
         let prefer_v4 = matches!(&eff_node.kind, NodeKind::LocalCompat(c) if c.prefer_ipv4)
             || (matches!(eff_node.kind, NodeKind::Direct)
@@ -305,7 +319,9 @@ impl SessionState {
         let timeout = self.connect_timeout;
         let extra_roots = self.tls_extra_roots_pem.clone();
         let cache = Arc::clone(&self.dns_cache);
+        let inflight_refresh = Arc::clone(&self.dns_inflight_refresh);
         let doh_cache = Arc::clone(&self.doh_cache);
+        let doh_pool = Arc::clone(&self.doh_pool);
         let domain_ip_cache = Arc::clone(&self.domain_ip_cache);
         let dns_status = Arc::clone(&self.dns_status);
         let dns_failed_flows = Arc::clone(&self.dns_failed_flows);
@@ -332,6 +348,21 @@ impl SessionState {
             return;
         }
         self.dns_tasks.spawn(async move {
+            struct RefreshGuard {
+                set: Arc<parking_lot::Mutex<std::collections::HashSet<DnsCacheKey>>>,
+                key: Option<DnsCacheKey>,
+            }
+            impl Drop for RefreshGuard {
+                fn drop(&mut self) {
+                    if let Some(k) = self.key.take() {
+                        self.set.lock().remove(&k);
+                    }
+                }
+            }
+            let _refresh_guard = RefreshGuard {
+                set: inflight_refresh,
+                key: refresh_cache_key_guard,
+            };
             let mut eff_dns_cfg = eff_dns_cfg;
             let is_strict_dns = is_strict_dns_config(&eff_dns_cfg);
             let pre_res = crate::plugin_hooks::run_plugin_dns_resolve(
@@ -376,6 +407,7 @@ impl SessionState {
                             net_gen,
                             policy_ver,
                             doh_cache: doh_cache.as_ref(),
+                            doh_pool: Some(&doh_pool),
                             pool_caches: &pool_caches,
                             plugin_registry: &plugin_registry,
                             live_epoch: &live_epoch,
@@ -434,6 +466,7 @@ impl SessionState {
                             net_gen,
                             policy_ver,
                             doh_cache: doh_cache.as_ref(),
+                            doh_pool: Some(&doh_pool),
                             pool_caches: &pool_caches,
                             plugin_registry: &plugin_registry,
                             live_epoch: &live_epoch,
@@ -479,6 +512,9 @@ impl SessionState {
                     })
                 }
             };
+            if is_bg_refresh {
+                return;
+            }
             if live_epoch.load(Ordering::Acquire) == expected_epoch && failed_outcome {
                 dns_failed_flows.fetch_add(1, Ordering::Relaxed);
             }
@@ -516,6 +552,7 @@ impl SessionState {
         let extra_roots = self.tls_extra_roots_pem.clone();
         let cache = Arc::clone(&self.dns_cache);
         let doh_cache = Arc::clone(&self.doh_cache);
+        let doh_pool = Arc::clone(&self.doh_pool);
         let domain_ip_cache = Arc::clone(&self.domain_ip_cache);
         let dns_status = Arc::clone(&self.dns_status);
         let dns_failed_flows = Arc::clone(&self.dns_failed_flows);
@@ -649,6 +686,7 @@ impl SessionState {
                                         net_gen,
                                         policy_ver,
                                         doh_cache: doh_cache.as_ref(),
+                                        doh_pool: Some(&doh_pool),
                                         pool_caches: &pool_caches,
                                         plugin_registry: &plugin_registry,
                                         live_epoch: &live_epoch,

@@ -1,0 +1,14 @@
+{
+  "name": "bootfi-container-relay",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Zero-dependency authenticated WSS TCP relay container template for Cloud Run, IBM Code Engine, Render, or self-hosted VPS.",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "scripts": {
+    "start": "node server.mjs",
+    "test": "node --test test/server.test.mjs"
+  }
+}

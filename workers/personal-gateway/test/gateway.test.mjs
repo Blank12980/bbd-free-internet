@@ -821,3 +821,132 @@ test("/diag/*, /updates/*, /turn/credentials, /sync/profile, and /v2/priors", as
   assert.equal(priorsJson.priors.media[0].ok_count, 2);
   assert.equal(priorsJson.priors.media[0].avg_rtt_ms, 100);
 });
+
+test("index_service.js clean bundle has zero cloudflare:sockets or proxy imports and strict neutral 404 auth", async () => {
+  const fs = await import("node:fs");
+  const path = await import("node:path");
+  const { fileURLToPath } = await import("node:url");
+  const srcDir = path.dirname(fileURLToPath(new URL("../src/index_service.js", import.meta.url)));
+
+  // Transitively collect all imported local modules starting from index_service.js.
+  const visited = new Set();
+  const queue = ["index_service.js"];
+  while (queue.length > 0) {
+    const cur = queue.shift();
+    if (visited.has(cur)) continue;
+    visited.add(cur);
+    const full = path.join(srcDir, cur);
+    const text = fs.readFileSync(full, "utf8");
+    assert.equal(text.includes("cloudflare:sockets"), false, `${cur} must not reference cloudflare:sockets`);
+    assert.equal(text.includes("relay_vless"), false, `${cur} must not reference relay_vless`);
+    assert.equal(text.includes("net_guard"), false, `${cur} must not import net_guard`);
+    assert.equal(text.includes('"/tunnel"'), false, `${cur} must not expose /tunnel`);
+    const re = /(?:from|import)\s+["']\.\/([^"']+\.js)["']/g;
+    let m;
+    while ((m = re.exec(text)) !== null) {
+      queue.push(m[1]);
+    }
+  }
+  assert.equal(visited.has("relay_vless.js"), false);
+  assert.equal(visited.has("relay_wss.js"), false);
+  assert.equal(visited.has("net_guard.js"), false);
+  assert.equal(visited.has("session_do.js"), false);
+
+  const cleanWorker = (await import("../src/index_service.js")).default;
+  const env = {
+    RELAY_TOKEN: "clean-worker-secret-token-xyz",
+    __fetch: async () => new Response("ok", { status: 200 }),
+  };
+  const tgSub = await deriveSubToken(env.RELAY_TOKEN, "bootfi-tg-v1", 24);
+  const dohSub = await deriveSubToken(env.RELAY_TOKEN, "bootfi-doh-v1", 24);
+
+  // Unauthenticated probes must receive neutral plain-text 404 with zero service banners.
+  for (const p of ["/", "/health", "/capabilities", "/diag/meta", "/diag/20kb", "/v2/priors", "/v2/coverage", "/bootstrap/latest", "/apiws", "/tunnel", "/vless"]) {
+    const r = await cleanWorker.fetch(new Request(`https://edge.example${p}`), env);
+    assert.equal(r.status, 404, `expected neutral 404 on unauth ${p}`);
+    const body = await r.text();
+    assert.equal(body, "Not Found");
+    assert.equal(body.includes("bootfi"), false);
+  }
+
+  // Authenticated /capabilities reports clean profile with raw TCP relays disabled.
+  const capRes = await cleanWorker.fetch(
+    new Request("https://edge.example/capabilities", {
+      headers: { Authorization: `Bearer ${env.RELAY_TOKEN}` },
+    }),
+    env,
+  );
+  assert.equal(capRes.status, 200);
+  const caps = await capRes.json();
+  assert.equal(caps.profile, "cf_service_clean");
+  assert.equal(caps.capabilities.wss_relay, false);
+  assert.equal(caps.capabilities.vless_ws, false);
+  assert.equal(caps.capabilities.telegram_ws, true);
+  assert.equal(caps.capabilities.private_doh, true);
+
+  // Authenticated /diag/20kb returns exact 20,480 bytes.
+  const diagRes = await cleanWorker.fetch(
+    new Request("https://edge.example/diag/20kb", {
+      headers: { Authorization: `Bearer ${env.RELAY_TOKEN}` },
+    }),
+    env,
+  );
+  assert.equal(diagRes.status, 200);
+  assert.equal((await diagRes.arrayBuffer()).byteLength, 20_480);
+
+  // Sub-token /apiws rejects missing secret with 404, accepts valid derived secret.
+  const tgNoSec = await cleanWorker.fetch(
+    new Request("https://edge.example/apiws?dst=kws2.web.telegram.org", {
+      headers: { Upgrade: "websocket" },
+    }),
+    env,
+  );
+  assert.equal(tgNoSec.status, 404);
+  const tgOk = await cleanWorker.fetch(
+    new Request(`https://edge.example/apiws/${tgSub}?dst=kws2.web.telegram.org`, {
+      headers: { Upgrade: "websocket" },
+    }),
+    env,
+  );
+  assert.equal(tgOk.status, 200);
+
+  // Sub-token DoH rejects wrong secret with 404 and routes valid secret cleanly.
+  const badDoh = await cleanWorker.fetch(
+    new Request("https://edge.example/dns-query/wrongsecret", {
+      method: "POST",
+      body: new Uint8Array(12),
+    }),
+    env,
+  );
+  assert.equal(badDoh.status, 404);
+  const dnsQuery = new Uint8Array(12);
+  dnsQuery[0] = 0x12;
+  dnsQuery[1] = 0x34;
+  const goodDoh = await cleanWorker.fetch(
+    new Request(`https://edge.example/dns-query/${dohSub}`, {
+      method: "POST",
+      body: dnsQuery,
+    }),
+    env,
+  );
+  assert.equal(goodDoh.status, 200);
+});
+
+test("index.js with STRICT_AUTH=true hides /health and /diag/* behind neutral 404", async () => {
+  const env = {
+    RELAY_TOKEN: "strict-legacy-secret-123",
+    STRICT_AUTH: "true",
+    TG_REQUIRE_SECRET: "true",
+  };
+  for (const p of ["/health", "/diag/meta", "/diag/20kb", "/v2/priors", "/proxy-pool", "/bootstrap/latest"]) {
+    const r = await worker.fetch(new Request(`https://edge.example${p}`), env);
+    assert.equal(r.status, 404, `expected 404 on ${p} with STRICT_AUTH`);
+  }
+  const okHealth = await worker.fetch(
+    new Request("https://edge.example/health", {
+      headers: { Authorization: `Bearer ${env.RELAY_TOKEN}` },
+    }),
+    env,
+  );
+  assert.equal(okHealth.status, 200);
+});

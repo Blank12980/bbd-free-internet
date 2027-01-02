@@ -3,7 +3,7 @@ use bootfi_model::{BlockRootCause, DomainProbeSpec};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-pub(super) const L7_PROBE_CAP_BYTES: usize = 20_480;
+pub(super) const L7_PROBE_CAP_BYTES: usize = 65_536;
 
 pub(super) const DEFAULT_GEO_MARKERS: &[&str] = &[
     "unsupported_country",
@@ -50,6 +50,8 @@ pub struct L7ProbeOutcome {
     pub ok: bool,
     pub http_status: Option<u16>,
     pub body_kb: u32,
+    pub ttfb_ms: Option<u32>,
+    pub throughput_kbps: Option<u32>,
     pub stalled_16k: bool,
     pub http_dpi_redirect: bool,
     pub root_cause: BlockRootCause,
@@ -69,6 +71,8 @@ pub fn classify_l7_http_response(
             ok: false,
             http_status: None,
             body_kb: 0,
+            ttfb_ms: None,
+            throughput_kbps: None,
             stalled_16k: false,
             http_dpi_redirect: false,
             root_cause: BlockRootCause::Inconclusive,
@@ -111,6 +115,8 @@ pub fn classify_l7_http_response(
             ok: false,
             http_status: status,
             body_kb,
+            ttfb_ms: None,
+            throughput_kbps: None,
             stalled_16k: false,
             http_dpi_redirect: false,
             root_cause: BlockRootCause::ServiceWafChallenge,
@@ -136,6 +142,8 @@ pub fn classify_l7_http_response(
             ok: false,
             http_status: status,
             body_kb,
+            ttfb_ms: None,
+            throughput_kbps: None,
             stalled_16k: false,
             http_dpi_redirect: false,
             root_cause: if status == Some(429) {
@@ -196,6 +204,8 @@ pub fn classify_l7_http_response(
             ok: false,
             http_status: status,
             body_kb,
+            ttfb_ms: None,
+            throughput_kbps: None,
             stalled_16k: false,
             http_dpi_redirect: false,
             root_cause: BlockRootCause::ServiceGeoBlocked,
@@ -218,6 +228,8 @@ pub fn classify_l7_http_response(
             ok: false,
             http_status: status,
             body_kb,
+            ttfb_ms: None,
+            throughput_kbps: None,
             stalled_16k: false,
             http_dpi_redirect: true,
             root_cause: BlockRootCause::PathDpiTls,
@@ -235,6 +247,8 @@ pub fn classify_l7_http_response(
             ok: false,
             http_status: status,
             body_kb,
+            ttfb_ms: None,
+            throughput_kbps: None,
             stalled_16k: false,
             http_dpi_redirect: false,
             root_cause: if matches!(status, Some(400..=499)) {
@@ -254,6 +268,8 @@ pub fn classify_l7_http_response(
         ok: complete,
         http_status: status,
         body_kb,
+        ttfb_ms: None,
+        throughput_kbps: None,
         stalled_16k,
         http_dpi_redirect: false,
         root_cause: if complete {
@@ -322,6 +338,8 @@ where
                 ok: false,
                 http_status: None,
                 body_kb: 0,
+                ttfb_ms: None,
+                throughput_kbps: None,
                 stalled_16k: false,
                 http_dpi_redirect: false,
                 root_cause: BlockRootCause::Inconclusive,
@@ -334,6 +352,8 @@ where
                 ok: false,
                 http_status: None,
                 body_kb: 0,
+                ttfb_ms: None,
+                throughput_kbps: None,
                 stalled_16k: false,
                 http_dpi_redirect: false,
                 root_cause: BlockRootCause::Inconclusive,
@@ -342,9 +362,11 @@ where
         }
     }
 
-    let mut raw = Vec::with_capacity(L7_PROBE_CAP_BYTES.min(24_576));
+    let req_sent_at = tokio::time::Instant::now();
+    let mut first_byte_at: Option<tokio::time::Instant> = None;
+    let mut raw = Vec::with_capacity(L7_PROBE_CAP_BYTES.min(32_768));
     let mut buf = [0u8; 4096];
-    let deadline = tokio::time::Instant::now() + timeout;
+    let deadline = req_sent_at + timeout;
     let mut eof = false;
 
     loop {
@@ -374,6 +396,8 @@ where
                     ok: false,
                     http_status: None,
                     body_kb: 0,
+                    ttfb_ms: None,
+                    throughput_kbps: None,
                     stalled_16k: false,
                     http_dpi_redirect: false,
                     root_cause: BlockRootCause::Inconclusive,
@@ -387,7 +411,12 @@ where
                 eof = true;
                 break;
             }
-            Ok(Ok(n)) => raw.extend_from_slice(&buf[..n]),
+            Ok(Ok(n)) => {
+                if first_byte_at.is_none() {
+                    first_byte_at = Some(tokio::time::Instant::now());
+                }
+                raw.extend_from_slice(&buf[..n]);
+            }
             Ok(Err(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
                 eof = true;
                 break;
@@ -399,6 +428,8 @@ where
                         ok: false,
                         http_status: None,
                         body_kb: 0,
+                        ttfb_ms: None,
+                        throughput_kbps: None,
                         stalled_16k: false,
                         http_dpi_redirect: false,
                         root_cause: BlockRootCause::Inconclusive,
@@ -416,6 +447,8 @@ where
                         ok: false,
                         http_status: None,
                         body_kb: 0,
+                        ttfb_ms: None,
+                        throughput_kbps: None,
                         stalled_16k: false,
                         http_dpi_redirect: false,
                         root_cause: BlockRootCause::Inconclusive,
@@ -427,5 +460,38 @@ where
         }
     }
 
-    classify_l7_http_response(&raw, host, spec, eof)
+    let read_done_at = tokio::time::Instant::now();
+    let ttfb_ms = first_byte_at.map(|ts| {
+        ts.saturating_duration_since(req_sent_at)
+            .as_millis()
+            .min(u128::from(u32::MAX)) as u32
+    });
+    let body_bytes = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .map_or(0usize, |p| raw.len().saturating_sub(p + 4));
+    let body_read_ms = first_byte_at
+        .map(|ts| read_done_at.saturating_duration_since(ts).as_millis() as u64)
+        .unwrap_or(0);
+    let throughput_kbps = if body_bytes >= 8_192 && body_read_ms > 0 {
+        let kbps = (body_bytes as u64).saturating_mul(8) / body_read_ms;
+        Some(kbps.min(u64::from(u32::MAX)) as u32)
+    } else {
+        None
+    };
+
+    let mut outcome = classify_l7_http_response(&raw, host, spec, eof);
+    outcome.ttfb_ms = ttfb_ms;
+    outcome.throughput_kbps = throughput_kbps;
+    if outcome.ok && spec.check_body_20kb && throughput_kbps.is_some_and(|k| k < 80) {
+        outcome.ok = false;
+        outcome.stalled_16k = true;
+        outcome.root_cause = BlockRootCause::PathDpi16kThrottle;
+        outcome.detail = format!(
+            "Severely throttled body ({} kbps, TTFB {} ms)",
+            throughput_kbps.unwrap_or(0),
+            ttfb_ms.unwrap_or(0)
+        );
+    }
+    outcome
 }

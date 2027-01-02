@@ -264,7 +264,7 @@ internal fun OnboardingAutoTuneStep(
     if (!cal.inProgress && cal.partialPendingLabels.isNotEmpty()) {
         QuietAlertStrip(
             title = stringResource(R.string.onb_partial_title),
-            body = stringResource(
+            body = stringResource(R.string.onb_partial_ok_note) + " " + stringResource(
                 R.string.onb_partial_body_fmt,
                 cal.partialPendingLabels.joinToString(", "),
             ),
@@ -301,5 +301,16 @@ internal fun OnboardingAutoTuneStep(
                 }
             }
         }
+    }
+
+    val context = androidx.compose.ui.platform.LocalContext.current
+    if (!isIgnoringBatteryOptimizationsSafe(context)) {
+        QuietAlertStrip(
+            title = stringResource(R.string.home_battery_banner_title),
+            body = stringResource(R.string.home_battery_banner_body),
+            tone = SemanticTone.WARNING,
+            actionLabel = stringResource(R.string.home_battery_banner_action),
+            onAction = { openBatteryOptimizationSettings(context) },
+        )
     }
 }

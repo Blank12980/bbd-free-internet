@@ -120,6 +120,8 @@ pub(super) struct DirectTlsL7Result {
     pub(super) retry_after: Option<String>,
     pub(super) direct_tls_ok: bool,
     pub(super) tls_rtt_ms: Option<u32>,
+    pub(super) ttfb_ms: Option<u32>,
+    pub(super) throughput_kbps: Option<u32>,
     pub(super) http_status: Option<u16>,
     pub(super) http_dpi_redirect: bool,
     pub(super) body_probe_kb: Option<u32>,
@@ -143,6 +145,8 @@ pub(super) async fn probe_direct_tls_and_l7(
 
     let mut direct_tls_ok = false;
     let mut tls_rtt_ms = None;
+    let mut ttfb_ms = None;
+    let mut throughput_kbps = None;
     let mut http_status = None;
     let mut http_dpi_redirect = false;
     let mut body_probe_kb = None;
@@ -162,6 +166,8 @@ pub(super) async fn probe_direct_tls_and_l7(
                         .await;
                 http_status = l7.http_status;
                 retry_after = l7.retry_after;
+                ttfb_ms = l7.ttfb_ms;
+                throughput_kbps = l7.throughput_kbps;
                 http_dpi_redirect = l7.http_dpi_redirect;
                 body_probe_kb = Some(l7.body_kb);
                 if !l7.ok {
@@ -199,6 +205,8 @@ pub(super) async fn probe_direct_tls_and_l7(
         retry_after,
         direct_tls_ok,
         tls_rtt_ms,
+        ttfb_ms,
+        throughput_kbps,
         http_status,
         http_dpi_redirect,
         body_probe_kb,

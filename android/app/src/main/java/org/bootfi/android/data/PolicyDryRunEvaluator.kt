@@ -127,6 +127,8 @@ data class CanonicalTunSignature(
     val strictKillSwitch: Boolean,
     val excludedLanCidrs: List<String>,
     val excludedEcoPackages: List<String> = emptyList(),
+    val excludeBankingApps: Boolean = false,
+    val customBankPackages: List<String> = emptyList(),
 )
 
 object TunSignatureHash {
@@ -162,6 +164,14 @@ object TunSignatureHash {
         } else {
             emptyList()
         }
+        val bankingEnabled = profile.powerSettings.excludeBankingApps &&
+            profile.scope !is ScopeConfig.AllowList &&
+            profile.killSwitch != KillSwitchMode.STRICT
+        val customBanks = if (bankingEnabled) {
+            profile.powerSettings.customBankPackages.sorted()
+        } else {
+            emptyList()
+        }
         return CanonicalTunSignature(
             scopeMode = scopeMode,
             scopePackages = pkgs,
@@ -171,6 +181,8 @@ object TunSignatureHash {
             strictKillSwitch = profile.killSwitch == KillSwitchMode.STRICT,
             excludedLanCidrs = lanCidrs,
             excludedEcoPackages = ecoPkgs,
+            excludeBankingApps = bankingEnabled,
+            customBankPackages = customBanks,
         )
     }
 
@@ -191,6 +203,9 @@ object TunSignatureHash {
             add(sig.excludedLanCidrs.joinToString(","))
             if (sig.excludedEcoPackages.isNotEmpty()) {
                 add("eco:" + sig.excludedEcoPackages.joinToString(","))
+            }
+            if (sig.excludeBankingApps) {
+                add("bank:1:" + sig.customBankPackages.joinToString(","))
             }
         }.joinToString("|")
         var h = 0x811c9dc5u

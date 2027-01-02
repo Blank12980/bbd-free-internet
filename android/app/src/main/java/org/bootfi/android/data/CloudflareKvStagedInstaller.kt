@@ -216,6 +216,7 @@ export default {
         modules: Map<String, ByteArray>,
         proxyIpFallback: String?,
         tryWithMigration: Boolean,
+        enableTrafficRelay: Boolean = false,
         transport: PersonalWorkerHttpTransport,
         delayMs: (Long) -> Unit,
         isCancelled: () -> Boolean,
@@ -301,6 +302,7 @@ export default {
                 kvNamespaceId = kvNamespaceId,
                 proxyIpFallback = proxyIpFallback,
                 includeInitialSqliteMigration = tryWithMigration,
+                enableTrafficRelay = enableTrafficRelay,
             )
             val invokeBody = buildJsonObject {
                 put("accountId", accountId)

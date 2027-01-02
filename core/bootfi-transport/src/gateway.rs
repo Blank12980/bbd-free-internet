@@ -178,6 +178,8 @@ pub(crate) async fn probe<S: AsyncRead + AsyncWrite + Unpin>(
         root_cause,
         detail,
         body_kb: 0,
+        ttfb_ms: None,
+        throughput_kbps: None,
         stalled_16k: false,
         http_dpi_redirect: false,
     }

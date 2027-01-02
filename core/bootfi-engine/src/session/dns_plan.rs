@@ -289,18 +289,36 @@ pub(super) async fn try_single_doh_endpoint(
     local_compat: &LocalCompatProfile,
     timeout: Duration,
     protector: &dyn bootfi_transport::SocketProtector,
+    doh_pool: Option<&bootfi_transport::DohConnectionPool>,
 ) -> (Result<Vec<u8>, TransportError>, bool) {
-    match resolve_dns_doh(
-        target.addr,
-        target.host,
-        target.path,
-        query,
-        tls,
-        timeout,
-        protector,
-    )
-    .await
-    {
+    let primary_res = match doh_pool {
+        Some(pool) => {
+            pool.resolve_doh(
+                target.addr,
+                target.host,
+                target.path,
+                query,
+                tls,
+                None,
+                timeout,
+                protector,
+            )
+            .await
+        }
+        None => {
+            resolve_dns_doh(
+                target.addr,
+                target.host,
+                target.path,
+                query,
+                tls,
+                timeout,
+                protector,
+            )
+            .await
+        }
+    };
+    match primary_res {
         Ok(resp) => (Ok(resp), false),
         Err(err @ TransportError::TlsCert(_)) => (Err(err), false),
         Err(err) => {
@@ -310,20 +328,37 @@ pub(super) async fn try_single_doh_endpoint(
             );
             if !is_conn_refused {
                 let desync_timeout = timeout.min(Duration::from_millis(1000));
-                match resolve_dns_doh_desync(
-                    bootfi_transport::DohDesyncQuery {
-                        server: target.addr,
-                        host_header: target.host,
-                        path: target.path,
-                        query,
-                        tls_profile: tls,
-                        compat: local_compat,
-                        timeout: desync_timeout,
-                    },
-                    protector,
-                )
-                .await
-                {
+                let desync_res = match doh_pool {
+                    Some(pool) => {
+                        pool.resolve_doh(
+                            target.addr,
+                            target.host,
+                            target.path,
+                            query,
+                            tls,
+                            Some(local_compat),
+                            desync_timeout,
+                            protector,
+                        )
+                        .await
+                    }
+                    None => {
+                        resolve_dns_doh_desync(
+                            bootfi_transport::DohDesyncQuery {
+                                server: target.addr,
+                                host_header: target.host,
+                                path: target.path,
+                                query,
+                                tls_profile: tls,
+                                compat: local_compat,
+                                timeout: desync_timeout,
+                            },
+                            protector,
+                        )
+                        .await
+                    }
+                };
+                match desync_res {
                     Ok(resp) => (Ok(resp), true),
                     Err(e2) => (Err(e2), true),
                 }
@@ -360,6 +395,7 @@ pub(super) struct NodeDnsResolveArgs<'a> {
     pub(super) net_gen: NetworkGeneration,
     pub(super) policy_ver: PolicyVersion,
     pub(super) doh_cache: &'a DohWinnerCache,
+    pub(super) doh_pool: Option<&'a Arc<bootfi_transport::DohConnectionPool>>,
     pub(super) pool_caches:
         &'a Arc<Mutex<HashMap<NodeId, Arc<bootfi_transport::ProxyIpPoolCache>>>>,
     pub(super) plugin_registry: &'a Arc<bootfi_plugin_host::PluginRegistry>,

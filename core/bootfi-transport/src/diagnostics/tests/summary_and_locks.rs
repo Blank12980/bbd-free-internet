@@ -39,6 +39,8 @@ fn summary_preserves_blocked_youtube_sibling_and_promotes_per_host_wave2_mode() 
                 ServiceCheckStatus::OkDirect | ServiceCheckStatus::OkWithDesync
             )
             .then_some(55),
+            ttfb_ms: None,
+            throughput_kbps: None,
             retry_after: None,
             http_status: None,
             http_dpi_redirect: false,
@@ -102,6 +104,8 @@ fn summary_preserves_blocked_youtube_sibling_and_promotes_per_host_wave2_mode() 
                 strategy: "raw_split".to_string(),
                 ok: true,
                 tls_rtt_ms: Some(40),
+                ttfb_ms: None,
+                throughput_kbps: None,
                 body_ok: None,
                 error: None,
             }],
@@ -117,6 +121,8 @@ fn summary_preserves_blocked_youtube_sibling_and_promotes_per_host_wave2_mode() 
                     strategy: "raw_split".to_string(),
                     ok: false,
                     tls_rtt_ms: None,
+                    ttfb_ms: None,
+                    throughput_kbps: None,
                     body_ok: None,
                     error: Some("reset".to_string()),
                 },
@@ -124,6 +130,8 @@ fn summary_preserves_blocked_youtube_sibling_and_promotes_per_host_wave2_mode() 
                     strategy: "fake_ttl_tlsrec".to_string(),
                     ok: true,
                     tls_rtt_ms: Some(60),
+                    ttfb_ms: None,
+                    throughput_kbps: None,
                     body_ok: None,
                     error: None,
                 },
@@ -190,6 +198,8 @@ fn summary_preserves_blocked_youtube_sibling_and_promotes_per_host_wave2_mode() 
             strategy: "raw_oob".to_string(),
             ok: true,
             tls_rtt_ms: Some(120),
+            ttfb_ms: None,
+            throughput_kbps: None,
             body_ok: None,
             error: None,
         }],
@@ -215,6 +225,8 @@ fn penalty_and_oob_ranking_avoid_failing_oob_without_sacrificing_sole_oob_winner
             strategy: "raw_oob".to_string(),
             ok: true,
             tls_rtt_ms: Some(150),
+            ttfb_ms: None,
+            throughput_kbps: None,
             body_ok: Some(true),
             error: None,
         },
@@ -222,6 +234,8 @@ fn penalty_and_oob_ranking_avoid_failing_oob_without_sacrificing_sole_oob_winner
             strategy: "split1_disorder_sni".to_string(),
             ok: true,
             tls_rtt_ms: Some(190),
+            ttfb_ms: None,
+            throughput_kbps: None,
             body_ok: Some(true),
             error: None,
         },
@@ -239,6 +253,8 @@ fn penalty_and_oob_ranking_avoid_failing_oob_without_sacrificing_sole_oob_winner
             strategy: "raw_oob".to_string(),
             ok: true,
             tls_rtt_ms: Some(90),
+            ttfb_ms: None,
+            throughput_kbps: None,
             body_ok: Some(true),
             error: None,
         },
@@ -246,6 +262,8 @@ fn penalty_and_oob_ranking_avoid_failing_oob_without_sacrificing_sole_oob_winner
             strategy: "split1_disorder_sni".to_string(),
             ok: true,
             tls_rtt_ms: Some(450),
+            ttfb_ms: None,
+            throughput_kbps: None,
             body_ok: Some(true),
             error: None,
         },
@@ -260,6 +278,8 @@ fn penalty_and_oob_ranking_avoid_failing_oob_without_sacrificing_sole_oob_winner
         strategy: "raw_oob".to_string(),
         ok: true,
         tls_rtt_ms: Some(180),
+        ttfb_ms: None,
+        throughput_kbps: None,
         body_ok: Some(true),
         error: None,
     }];
@@ -319,6 +339,8 @@ fn three_layer_lock_picker_summary_preserves_all_layers_and_whitelist_verdict() 
         tcp_rtt_ms: Some(40),
         tls_ok: Some(true),
         tls_rtt_ms: Some(180),
+        ttfb_ms: None,
+        throughput_kbps: None,
         retry_after: None,
         http_status: Some(401),
         http_dpi_redirect: false,
@@ -397,6 +419,8 @@ fn three_layer_lock_picker_summary_preserves_all_layers_and_whitelist_verdict() 
         tcp_rtt_ms: None,
         tls_ok: Some(false),
         tls_rtt_ms: None,
+        ttfb_ms: None,
+        throughput_kbps: None,
         retry_after: None,
         http_status: None,
         http_dpi_redirect: false,
@@ -454,6 +478,8 @@ fn order_wave2_prioritizes_unfailed_strategy_families() {
             ok: false,
             body_ok: Some(false),
             tls_rtt_ms: None,
+            ttfb_ms: None,
+            throughput_kbps: None,
             error: Some("reset".to_string()),
         },
         StrategyProbeResult {
@@ -461,6 +487,8 @@ fn order_wave2_prioritizes_unfailed_strategy_families() {
             ok: false,
             body_ok: Some(false),
             tls_rtt_ms: None,
+            ttfb_ms: None,
+            throughput_kbps: None,
             error: Some("reset".to_string()),
         },
     ];
@@ -485,4 +513,117 @@ fn order_wave2_prioritizes_unfailed_strategy_families() {
         "expected MicroRecord before failed Oob"
     );
     assert!(oob_pos < pen_pos, "expected penalized strategy last");
+}
+
+#[test]
+fn ttfb_and_throughput_rank_above_raw_tls_rtt_and_partial_report_preserves_targets() {
+    let fast_tls_slow_ttfb = StrategyProbeResult {
+        strategy: "mss_split".to_string(),
+        ok: true,
+        tls_rtt_ms: Some(45),
+        ttfb_ms: Some(1600),
+        throughput_kbps: Some(180),
+        body_ok: Some(true),
+        error: None,
+    };
+    let balanced_fast_ttfb = StrategyProbeResult {
+        strategy: "raw_split".to_string(),
+        ok: true,
+        tls_rtt_ms: Some(120),
+        ttfb_ms: Some(210),
+        throughput_kbps: Some(1400),
+        body_ok: Some(true),
+        error: None,
+    };
+    let score_slow = effective_probe_rank_score_ms(&fast_tls_slow_ttfb, false);
+    let score_fast = effective_probe_rank_score_ms(&balanced_fast_ttfb, false);
+    assert!(
+        score_fast < score_slow,
+        "expected fast TTFB/throughput ({score_fast}) to beat slow TTFB ({score_slow})"
+    );
+    assert_eq!(
+        pick_best_from_results(&[fast_tls_slow_ttfb, balanced_fast_ttfb]).as_deref(),
+        Some("raw_split")
+    );
+
+    let severe_stall = StrategyProbeResult {
+        strategy: "raw_split".to_string(),
+        ok: true,
+        tls_rtt_ms: Some(60),
+        ttfb_ms: Some(2700),
+        throughput_kbps: Some(90),
+        body_ok: Some(true),
+        error: None,
+    };
+    let modest_clean = StrategyProbeResult {
+        strategy: "raw_multisplit".to_string(),
+        ok: true,
+        tls_rtt_ms: Some(180),
+        ttfb_ms: Some(350),
+        throughput_kbps: Some(900),
+        body_ok: Some(true),
+        error: None,
+    };
+    assert_eq!(
+        pick_best_from_results(&[severe_stall, modest_clean]).as_deref(),
+        Some("raw_multisplit")
+    );
+
+    // DiagPartialState upsert + build_partial_diagnostics_report preserves completed targets.
+    let mut state = DiagPartialState {
+        base_internet_ok: true,
+        whitelist_active: false,
+        working_doh_labels: vec!["Cloudflare".to_string()],
+        targets: Vec::new(),
+    };
+    let target = ServiceTargetReport {
+        id: "yt_video".to_string(),
+        category: "youtube".to_string(),
+        label: "YouTube Video".to_string(),
+        host: "redirector.googlevideo.com".to_string(),
+        port: 443,
+        status: ServiceCheckStatus::OkWithDesync,
+        resolved_ip: Some("142.250.74.14".to_string()),
+        dns_ms: Some(12),
+        dns_hijacked: false,
+        tcp_ok: true,
+        tcp_rtt_ms: Some(20),
+        tls_ok: Some(true),
+        tls_rtt_ms: Some(70),
+        ttfb_ms: Some(190),
+        throughput_kbps: Some(1200),
+        retry_after: None,
+        http_status: Some(204),
+        http_dpi_redirect: false,
+        body_probe_kb: Some(64),
+        quic_ok: None,
+        quic_rtt_ms: None,
+        quic_probes: Vec::new(),
+        best_desync: Some("raw_split".to_string()),
+        strategies: Vec::new(),
+        detail: None,
+        profile_id: Some("pack_base".to_string()),
+        service_id: Some("youtube".to_string()),
+        root_cause: BlockRootCause::PathDpiTls,
+        winning_method: None,
+        smart_dns_id: None,
+        backup_smart_dns_id: None,
+        proxy_node_id: None,
+        lock_diagnosis: None,
+    };
+    state.upsert_target(target.clone());
+    let mut updated = target;
+    updated.ttfb_ms = Some(140);
+    state.upsert_target(updated);
+    assert_eq!(state.targets.len(), 1);
+    assert_eq!(state.targets[0].ttfb_ms, Some(140));
+
+    let req = bootfi_model::AvailabilityDiagRequest::default();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let shared = Arc::new(parking_lot::Mutex::new(state));
+    let report = build_partial_diagnostics_report(&req, Instant::now(), &cancel, &shared);
+    assert!(report.ok);
+    assert!(report.partial);
+    assert_eq!(report.targets.len(), 1);
+    assert_eq!(report.error.as_deref(), Some("diagnostics_timeout_partial"));
 }

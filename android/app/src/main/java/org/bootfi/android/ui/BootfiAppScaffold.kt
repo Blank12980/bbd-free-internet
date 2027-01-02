@@ -497,6 +497,8 @@ internal fun BootfiAppScaffold(
                                     state = state,
                                     hasVpnConsent = state.hasVpnConsent,
                                     onToggleVpn = startOrToggleVpn,
+                                    onPauseVpn = { vm.pauseVpnForBank() },
+                                    onResumeVpn = vm::resumeVpnFromPause,
                                     onConfirmLockdownStop = vm::confirmLockdownStop,
                                     onOpenRecovery = vm::openRecoveryScreen,
                                     onProbeAllNodes = vm::probeAllNodes,
@@ -577,6 +579,7 @@ internal fun BootfiAppScaffold(
                                     onSetLanPolicy = vm::setLanPolicy,
                                     onSetStartOnBoot = vm::setStartOnBoot,
                                     onSetMandatoryTunnelDefault = vm::setMandatoryTunnelDefault,
+                                    onUpdatePowerSettings = vm::setPowerSettings,
                                     onNavigateConnections = { shell.currentTab = BootfiTab.CONNECTIONS },
                                     onOpenManualApps = { shell.showManualAppsScreen = true },
                                     onOpenPrivacyCenter = {

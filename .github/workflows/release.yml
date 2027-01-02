@@ -41,6 +41,7 @@ jobs:
         run: |
           node --test workers/telemetry-ingest/test/*.test.mjs
           node --test workers/personal-gateway/test/*.test.mjs
+          node --test workers/container-relay/test/*.test.mjs
 
       - uses: dtolnay/rust-toolchain@stable
         with:

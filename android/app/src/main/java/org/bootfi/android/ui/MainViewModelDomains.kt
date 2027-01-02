@@ -325,13 +325,13 @@ internal fun MainViewModel.runNetworkCalibrationImpl(mode: AvailabilityDiagMode,
             }
         }
         var nativeErr: String? = null
-        val raw = runCatching {
+        var raw = runCatching {
             calibrationDiagnostics.run(req, secretsJson, callbacks) { calibrationSeq.get() == seq }
         }.getOrElse { err ->
             nativeErr = err.message ?: err.javaClass.simpleName
             null
         }
-        val parsed = raw?.let { rawStr ->
+        var parsed = raw?.let { rawStr ->
             runCatching { BootfiJson.decodeFromString<AvailabilityDiagReportDto>(rawStr) }
                 .getOrElse { err ->
                     nativeErr = "Decode error: ${err.message ?: err.javaClass.simpleName}"
@@ -339,24 +339,55 @@ internal fun MainViewModel.runNetworkCalibrationImpl(mode: AvailabilityDiagMode,
                 }
         }
         if (seq != calibrationSeq.get()) return@launch
+        var currentNetwork = detectPhysicalNetworkNow()
+        val linkChanged = phys.kind != currentNetwork.kind || phys.networkKey != currentNetwork.networkKey
+        val transientFailure = linkChanged || (parsed == null) || (!parsed.ok && parsed.error != "cancelled")
+        if (transientFailure && overrideProfile != null && seq == calibrationSeq.get()) {
+            // Give a flapping mobile/Wi-Fi transition one automatic settle + retry during onboarding.
+            kotlinx.coroutines.delay(1_500L)
+            if (seq != calibrationSeq.get()) return@launch
+            val retryPhys = detectPhysicalNetworkNow()
+            if (retryPhys.kind != PhysicalNetworkKind.NONE) {
+                currentNetwork = retryPhys
+                nativeErr = null
+                raw = runCatching {
+                    calibrationDiagnostics.run(req, secretsJson, callbacks) { calibrationSeq.get() == seq }
+                }.getOrElse { err ->
+                    nativeErr = err.message ?: err.javaClass.simpleName
+                    null
+                }
+                parsed = raw?.let { rawStr ->
+                    runCatching { BootfiJson.decodeFromString<AvailabilityDiagReportDto>(rawStr) }
+                        .getOrElse { err ->
+                            nativeErr = "Decode error: ${err.message ?: err.javaClass.simpleName}"
+                            null
+                        }
+                }
+                if (seq != calibrationSeq.get()) return@launch
+            }
+        }
         val nowMs = System.currentTimeMillis()
-        val currentNetwork = detectPhysicalNetworkNow()
-        if (phys.kind != currentNetwork.kind || phys.networkKey != currentNetwork.networkKey ||
-            (overrideProfile == null && profileSnap != DomainProfileDefaults.enforceExternalNodeGate(_profile.value))
+        currentNetwork = detectPhysicalNetworkNow()
+        val usablePartialOnLinkChange = parsed != null && parsed.ok && parsed.targets.isNotEmpty()
+        if (!usablePartialOnLinkChange && (phys.kind != currentNetwork.kind || phys.networkKey != currentNetwork.networkKey ||
+                (overrideProfile == null && profileSnap != DomainProfileDefaults.enforceExternalNodeGate(_profile.value)))
         ) {
             _calibration.value = _calibration.value.copy(inProgress = false, errorMessage = appStr(R.string.tune_wait_link))
             withContext(Dispatchers.Main) { onFinished?.invoke(false) }
             return@launch
         }
-        if (parsed != null && parsed.ok) {
+        if (parsed != null && (parsed.ok || parsed.targets.isNotEmpty())) {
             _availabilityDiagReport.value = parsed
             val learned = AutoTuneResult.from(parsed, mode).learn(profileSnap, null, nowMs)?.copy(
                 tuningContext = AutonomousStrategyPlanner.tuningContext(profileSnap, consentsSnap.consentRevision),
             )
-            val netKey = phys.networkKey?.takeIf { it.isNotBlank() }
-                ?: NetworkStrategyKey.fromNetworkState(phys.transport, phys.dnsServers)
+            val netKey = currentNetwork.networkKey?.takeIf { it.isNotBlank() }
+                ?: phys.networkKey?.takeIf { it.isNotBlank() }
+                ?: NetworkStrategyKey.fromNetworkState(currentNetwork.transport, currentNetwork.dnsServers)
             val remember = consentsSnap.rememberNetworkStrategies
-            if (!netKey.isNullOrBlank() && learned != null && mode == AvailabilityDiagMode.FULL && overrideProfile == null) {
+            val shouldPersist = !netKey.isNullOrBlank() && learned != null &&
+                (mode == AvailabilityDiagMode.FULL || overrideProfile != null)
+            if (shouldPersist && netKey != null && learned != null) {
                 val updatedConsents = profileRepo.updatePrivacyConsents {
                     it.copy(lastActiveProbeMs = nowMs)
                 }
@@ -378,7 +409,7 @@ internal fun MainViewModel.runNetworkCalibrationImpl(mode: AvailabilityDiagMode,
                         serviceStatuses = learned.serviceStatuses,
                         resolvedServiceStrategies = learned.resolvedServiceStrategies,
                         workingSmartDns = emptyList(),
-                        confidence = NetworkConfidence.CONTINUOUS_LINK,
+                        confidence = if (parsed.partial) NetworkConfidence.SIMILAR_HYPOTHESIS else NetworkConfidence.CONTINUOUS_LINK,
                     ),
                     rememberPersistent = remember,
                     nowMs = nowMs,

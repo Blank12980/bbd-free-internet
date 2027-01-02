@@ -1,4 +1,4 @@
-use bootfi_model::{FlowKey, NodeId};
+use bootfi_model::{FlowKey, NodeId, QualityProfile};
 use smoltcp::iface::{Config, Interface, SocketHandle, SocketSet};
 use smoltcp::phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken};
 use smoltcp::socket::tcp::{Socket as TcpSocket, SocketBuffer, State as TcpState};
@@ -11,10 +11,15 @@ use std::net::Ipv4Addr;
 use tokio::sync::mpsc;
 
 const PER_FLOW_BUF_BYTES: usize = 65_536;
+const VIDEO_FLOW_BUF_BYTES: usize = 262_144;
 const FLOW_CHANNEL_CAPACITY: usize = 4;
+const VIDEO_FLOW_CHANNEL_CAPACITY: usize = 16;
 const FLOW_CHUNK_MAX_BYTES: usize = 16_384;
 const PER_FLOW_TOTAL_ALLOC_BYTES: usize = (PER_FLOW_BUF_BYTES * 2)
     + (FLOW_CHANNEL_CAPACITY * FLOW_CHUNK_MAX_BYTES * 2)
+    + FLOW_CHUNK_MAX_BYTES;
+const VIDEO_FLOW_TOTAL_ALLOC_BYTES: usize = (VIDEO_FLOW_BUF_BYTES * 2)
+    + (VIDEO_FLOW_CHANNEL_CAPACITY * FLOW_CHUNK_MAX_BYTES * 2)
     + FLOW_CHUNK_MAX_BYTES;
 
 pub struct MemRxToken(Vec<u8>);
@@ -101,6 +106,7 @@ pub struct TcpFlowBridge {
 struct FlowEntry {
     handle: SocketHandle,
     node_id: NodeId,
+    alloc_bytes: usize,
     to_upstream: mpsc::Sender<Vec<u8>>,
     from_upstream: mpsc::Receiver<Vec<u8>>,
     pending_to_client: Vec<u8>,
@@ -183,9 +189,8 @@ impl TcpUserspaceStack {
                 let sock = self.sockets.get_mut::<TcpSocket>(entry.handle);
                 sock.abort();
                 self.sockets.remove(entry.handle);
-                self.allocated_queue_bytes = self
-                    .allocated_queue_bytes
-                    .saturating_sub(PER_FLOW_TOTAL_ALLOC_BYTES);
+                self.allocated_queue_bytes =
+                    self.allocated_queue_bytes.saturating_sub(entry.alloc_bytes);
             }
             return true;
         }
@@ -218,10 +223,42 @@ impl TcpUserspaceStack {
         timeout_secs: u64,
         keepalive_secs: Option<u64>,
     ) -> Option<FlowStreamPair> {
+        self.open_flow_with_quality(
+            key,
+            node_id,
+            timeout_secs,
+            keepalive_secs,
+            QualityProfile::Default,
+        )
+    }
+
+    /// Registers a new TCP stream flow with buffer sizing adapted to `quality`
+    /// (`Video`/`Files` use 256 KiB rx/tx + 16-slot channels for high-BDP streams).
+    pub fn open_flow_with_quality(
+        &mut self,
+        key: FlowKey,
+        node_id: NodeId,
+        timeout_secs: u64,
+        keepalive_secs: Option<u64>,
+        quality: QualityProfile,
+    ) -> Option<FlowStreamPair> {
         if self.flows.contains_key(&key) {
             return None;
         }
-        let per_flow_alloc = PER_FLOW_TOTAL_ALLOC_BYTES;
+        let is_high_bdp = matches!(quality, QualityProfile::Video | QualityProfile::Files);
+        let (buf_bytes, chan_cap, per_flow_alloc) = if is_high_bdp {
+            (
+                VIDEO_FLOW_BUF_BYTES,
+                VIDEO_FLOW_CHANNEL_CAPACITY,
+                VIDEO_FLOW_TOTAL_ALLOC_BYTES,
+            )
+        } else {
+            (
+                PER_FLOW_BUF_BYTES,
+                FLOW_CHANNEL_CAPACITY,
+                PER_FLOW_TOTAL_ALLOC_BYTES,
+            )
+        };
         if self.flows.len() >= self.max_flows
             || self.allocated_queue_bytes + per_flow_alloc > self.max_total_queue_bytes
         {
@@ -233,8 +270,8 @@ impl TcpUserspaceStack {
             return None;
         }
 
-        let rx_buf = SocketBuffer::new(vec![0u8; PER_FLOW_BUF_BYTES]);
-        let tx_buf = SocketBuffer::new(vec![0u8; PER_FLOW_BUF_BYTES]);
+        let rx_buf = SocketBuffer::new(vec![0u8; buf_bytes]);
+        let tx_buf = SocketBuffer::new(vec![0u8; buf_bytes]);
         let mut sock = TcpSocket::new(rx_buf, tx_buf);
         sock.set_ack_delay(None);
         sock.set_timeout(Some(smoltcp::time::Duration::from_secs(
@@ -251,8 +288,8 @@ impl TcpUserspaceStack {
         }
 
         let handle = self.sockets.add(sock);
-        let (to_up_tx, to_up_rx) = mpsc::channel(FLOW_CHANNEL_CAPACITY);
-        let (from_up_tx, from_up_rx) = mpsc::channel(FLOW_CHANNEL_CAPACITY);
+        let (to_up_tx, to_up_rx) = mpsc::channel(chan_cap);
+        let (from_up_tx, from_up_rx) = mpsc::channel(chan_cap);
         self.allocated_queue_bytes += per_flow_alloc;
 
         self.flows.insert(
@@ -260,6 +297,7 @@ impl TcpUserspaceStack {
             FlowEntry {
                 handle,
                 node_id,
+                alloc_bytes: per_flow_alloc,
                 to_upstream: to_up_tx,
                 from_upstream: from_up_rx,
                 pending_to_client: Vec::new(),
@@ -286,9 +324,8 @@ impl TcpUserspaceStack {
             if let Some(entry) = self.flows.remove(key) {
                 self.sockets.get_mut::<TcpSocket>(entry.handle).abort();
                 self.sockets.remove(entry.handle);
-                self.allocated_queue_bytes = self
-                    .allocated_queue_bytes
-                    .saturating_sub(PER_FLOW_TOTAL_ALLOC_BYTES);
+                self.allocated_queue_bytes =
+                    self.allocated_queue_bytes.saturating_sub(entry.alloc_bytes);
             }
         }
         accepted
@@ -307,9 +344,8 @@ impl TcpUserspaceStack {
             if let Some(entry) = self.flows.remove(&key) {
                 self.sockets.get_mut::<TcpSocket>(entry.handle).abort();
                 self.sockets.remove(entry.handle);
-                self.allocated_queue_bytes = self
-                    .allocated_queue_bytes
-                    .saturating_sub(PER_FLOW_TOTAL_ALLOC_BYTES);
+                self.allocated_queue_bytes =
+                    self.allocated_queue_bytes.saturating_sub(entry.alloc_bytes);
             }
         }
     }
@@ -365,9 +401,8 @@ impl TcpUserspaceStack {
                 let sock = self.sockets.get_mut::<TcpSocket>(entry.handle);
                 sock.abort();
                 aborted_handles.push(entry.handle);
-                self.allocated_queue_bytes = self
-                    .allocated_queue_bytes
-                    .saturating_sub(PER_FLOW_TOTAL_ALLOC_BYTES);
+                self.allocated_queue_bytes =
+                    self.allocated_queue_bytes.saturating_sub(entry.alloc_bytes);
             }
         }
         // Poll smoltcp BEFORE removing handles so RST frames are transmitted into device.tx_queue.
@@ -462,9 +497,8 @@ impl TcpUserspaceStack {
         for key in to_remove {
             if let Some(entry) = self.flows.remove(&key) {
                 self.sockets.remove(entry.handle);
-                self.allocated_queue_bytes = self
-                    .allocated_queue_bytes
-                    .saturating_sub(PER_FLOW_TOTAL_ALLOC_BYTES);
+                self.allocated_queue_bytes =
+                    self.allocated_queue_bytes.saturating_sub(entry.alloc_bytes);
             }
         }
     }

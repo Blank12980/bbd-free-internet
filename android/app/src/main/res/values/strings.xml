@@ -1321,4 +1321,43 @@
     <string name="cf_auto_wiz_card_sub">Authorize via a prefilled scoped token — BootFI creates KV, deploys all 10 modules + DO, sets RELAY_TOKEN, and verifies edge automatically.</string>
     <string name="cf_auto_wiz_card_btn">Start Auto-Deploy</string>
     <string name="cf_auto_footer_update_btn">Update Worker code via API</string>
+
+    <!-- Stability, Banking Bypass, TTFB & Clean Cloudflare Mode -->
+    <string name="action_pause_5m">Pause 5m</string>
+    <string name="action_pause_bank_5m">Pause for bank (5m)</string>
+    <string name="action_resume">Resume</string>
+    <string name="status_paused">Paused</string>
+    <string name="notif_paused_bank">Paused for banking app · Tap Resume</string>
+    <string name="notif_paused_5m">Paused (5 min) · Tap Resume</string>
+    <string name="notif_public_paused">BootFI paused</string>
+    <string name="home_battery_banner_title">Prevent 6-hour shutdowns</string>
+    <string name="home_battery_banner_body">Android battery optimization can stop background VPN after several hours. Set BootFI to Unrestricted.</string>
+    <string name="home_battery_banner_action">Fix</string>
+    <string name="power_last_exit_kicker">Last Service Exit</string>
+    <string name="power_last_exit_unknown">No unexpected exits recorded</string>
+    <string name="bank_card_kicker">Banking Apps</string>
+    <string name="bank_exclude_title">Exclude banking apps from VPN</string>
+    <string name="bank_exclude_sub_fmt">Bypasses TUN for %1$d detected banking/gov apps so they do not complain about VPN</string>
+    <string name="bank_autopause_title">Auto-pause VPN when a bank opens</string>
+    <string name="bank_autopause_sub">Temporarily hides tun0 for strict banks checking all network interfaces. Resumes 4s after leaving.</string>
+    <string name="bank_autopause_perm_hint">Enable Usage Access or Accessibility so BootFI can detect the active banking app.</string>
+    <string name="bank_add_custom_btn">Add bank clone package</string>
+    <string name="bank_add_custom_title">Add banking app package</string>
+    <string name="bank_add_custom_hint">e.g. com.example.sbol</string>
+    <string name="bank_custom_count_fmt">Custom packages: %1$d</string>
+    <string name="bank_open_usage_settings">Usage Access</string>
+    <string name="bank_open_a11y_settings">Accessibility</string>
+    <string name="preset_services_allowlist_name">Only Selected Services (Banks outside VPN)</string>
+    <string name="preset_services_allowlist_desc">Routes only YouTube, messengers, and browsers through BootFI. Banking apps and clones never see VPN.</string>
+    <string name="service_slow_ttfb_fmt">Slow · TTFB %1$d ms</string>
+    <string name="service_ttfb_metric_fmt">TTFB %1$d ms</string>
+    <string name="service_throughput_metric_fmt">%1$d kbps</string>
+    <string name="cf_clean_mode_title">Cloudflare Safe Mode (Recommended)</string>
+    <string name="cf_clean_mode_sub">Deploys zero-socket Service Worker (DoH, Telegram WS, E2EE Sync, Diag Beacon, TURN) with strict auth and random neutral name. No cloudflare:sockets or VLESS proxy code.</string>
+    <string name="cf_abuse_warn_title">Why generic TCP/VLESS proxy is disabled on workers.dev</string>
+    <string name="cf_abuse_warn_body">Cloudflare Trust &amp; Safety automatically flags cloudflare:sockets and VLESS proxy scripts on *.workers.dev. For full traffic tunneling, use a Custom Domain or deploy workers/container-relay on Cloud Run, IBM Code Engine, Render, or a VPS.</string>
+    <string name="cf_enable_relay_risk_toggle">Enable full TCP/VLESS relay (custom domain / own risk)</string>
+    <string name="cf_enable_relay_ack_checkbox">I understand *.workers.dev may receive automated abuse reports for TCP/VLESS proxies</string>
+    <string name="cf_script_name_neutral_hint">Auto-generated neutral name (e.g. edge-sync-a7c3f1)</string>
+    <string name="onb_partial_ok_note">Basic settings saved — AutoTune will refine in the background after connecting.</string>
 </resources>

@@ -25,12 +25,13 @@ import java.security.SecureRandom
 
 data class CloudflareProvisionRequest(
     val apiToken: String,
-    val scriptName: String = CloudflareApiProvisioner.DEFAULT_SCRIPT_NAME,
+    val scriptName: String = CloudflareApiProvisioner.generateNeutralScriptName(),
     val relayToken: String,
     val proxyIpFallback: String? = null,
     val createKvForSync: Boolean = true,
     val accountId: String? = null,
     val desiredSubdomain: String? = null,
+    val enableTrafficRelay: Boolean = false,
     val modules: Map<String, ByteArray>,
 )
 
@@ -75,7 +76,13 @@ class CloudflareApiProvisioner(
             }
             ok
         }
-        if (req.modules.isEmpty() || !req.modules.containsKey("index.js")) {
+        val requiredMain = if (req.enableTrafficRelay) "index.js" else "index_service.js"
+        val effectiveModules = if (req.enableTrafficRelay) {
+            req.modules
+        } else {
+            req.modules.filterKeys { it in SAFE_SERVICE_MODULE_FILES }
+        }
+        if (effectiveModules.isEmpty() || !effectiveModules.containsKey(requiredMain)) {
             val ru = "Встроенные модули personal-gateway не найдены в приложении."
             val en = "Bundled personal-gateway modules are missing from the app."
             onStageUpdate(ProvisionStageState(CloudflareProvisionStage.UPLOAD_WORKER, ProvisionStepStatus.FAILED, en))
@@ -270,7 +277,15 @@ class CloudflareApiProvisioner(
         var tryWithMigration = !scriptExists
         var usedKvStagedBypass = false
 
-        var uploadRes = uploadScriptMultipart(scriptUrl, token, req.modules, kvNamespaceId, validProxyIp, tryWithMigration)
+        var uploadRes = uploadScriptMultipart(
+            scriptUrl = scriptUrl,
+            apiToken = token,
+            modules = effectiveModules,
+            kvNamespaceId = kvNamespaceId,
+            proxyIp = validProxyIp,
+            includeMigration = tryWithMigration,
+            enableTrafficRelay = req.enableTrafficRelay,
+        )
         if (uploadRes.response == null && !kvNamespaceId.isNullOrBlank() && !subdomain.isNullOrBlank() && !isCancelled()) {
             val staged = CloudflareKvStagedInstaller.uploadViaKvStagedInstaller(
                 accountId = accountId,
@@ -278,9 +293,10 @@ class CloudflareApiProvisioner(
                 subdomain = subdomain,
                 kvNamespaceId = kvNamespaceId,
                 apiToken = token,
-                modules = req.modules,
+                modules = effectiveModules,
                 proxyIpFallback = validProxyIp,
                 tryWithMigration = tryWithMigration,
+                enableTrafficRelay = req.enableTrafficRelay,
                 transport = transport,
                 delayMs = delayMs,
                 isCancelled = isCancelled,
@@ -313,7 +329,15 @@ class CloudflareApiProvisioner(
                 )
             if (shouldRetryWithoutMig || shouldRetryWithMig) {
                 tryWithMigration = shouldRetryWithMig
-                val retryRes = uploadScriptMultipart(scriptUrl, token, req.modules, kvNamespaceId, validProxyIp, tryWithMigration)
+                val retryRes = uploadScriptMultipart(
+                    scriptUrl = scriptUrl,
+                    apiToken = token,
+                    modules = effectiveModules,
+                    kvNamespaceId = kvNamespaceId,
+                    proxyIp = validProxyIp,
+                    includeMigration = tryWithMigration,
+                    enableTrafficRelay = req.enableTrafficRelay,
+                )
                 uploadResp = retryRes.response
                 if (uploadResp == null) {
                     val err = translateCloudflareError(CloudflareProvisionStage.UPLOAD_WORKER, null, null, "network_error", retryRes.networkError)
@@ -455,12 +479,14 @@ class CloudflareApiProvisioner(
         kvNamespaceId: String?,
         proxyIp: String?,
         includeMigration: Boolean,
+        enableTrafficRelay: Boolean,
     ): CfRequestResult {
         val (contentType, body) = buildWorkerUploadMultipart(
             modules = modules,
             kvNamespaceId = kvNamespaceId,
             proxyIpFallback = proxyIp,
             includeInitialSqliteMigration = includeMigration,
+            enableTrafficRelay = enableTrafficRelay,
         )
         return safeCfRequest("PUT", scriptUrl, apiToken, contentType, body, 30_000)
     }
@@ -528,18 +554,40 @@ class CloudflareApiProvisioner(
         const val DEPLOY_TO_CLOUDFLARE_URL =
             "https://deploy.workers.cloudflare.com/?url=https://github.com/Blank12980/bbd-free-internet/tree/main/workers/personal-gateway"
 
+        val SAFE_SERVICE_MODULE_FILES: List<String> = listOf(
+            "auth.js",
+            "diag_updates_turn.js",
+            "doh.js",
+            "http_utils.js",
+            "index_service.js",
+            "relay_tg_ws.js",
+            "telemetry_do.js",
+            "telemetry_priors.js",
+        )
+
         val BUNDLED_MODULE_FILES: List<String> = listOf(
             "auth.js",
             "diag_updates_turn.js",
             "doh.js",
+            "http_utils.js",
             "index.js",
+            "index_service.js",
             "net_guard.js",
+            "relay_tg_ws.js",
             "relay_vless.js",
             "relay_wss.js",
             "relay_xhttp.js",
             "session_do.js",
+            "telemetry_do.js",
             "telemetry_priors.js",
         )
+
+        fun generateNeutralScriptName(rng: SecureRandom = SecureRandom()): String {
+            val bytes = ByteArray(3)
+            rng.nextBytes(bytes)
+            val hex = bytes.joinToString("") { "%02x".format(it) }
+            return "edge-sync-$hex"
+        }
 
         private val SCRIPT_NAME_REGEX = Regex("^[a-z0-9][a-z0-9-]{0,62}$")
         private val SUBDOMAIN_REGEX = Regex("^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$")
@@ -582,8 +630,9 @@ class CloudflareApiProvisioner(
             kvNamespaceId: String? = null,
             proxyIpFallback: String? = null,
             includeInitialSqliteMigration: Boolean = true,
+            enableTrafficRelay: Boolean = false,
         ): String = buildJsonObject {
-            put("main_module", "index.js")
+            put("main_module", if (enableTrafficRelay) "index.js" else "index_service.js")
             put("compatibility_date", WORKER_COMPATIBILITY_DATE)
             putJsonObject("observability") {
                 put("enabled", true)
@@ -607,12 +656,17 @@ class CloudflareApiProvisioner(
                             },
                         )
                     }
-                    add(plainTextBinding("ALLOWED_PORTS", "80,443,5222,8443"))
                     add(plainTextBinding("GITHUB_REPO", "Blank12980/bbd-free-internet"))
                     add(plainTextBinding("DOH_UPSTREAM", "https://1.1.1.1/dns-query"))
                     add(plainTextBinding("DOH_FALLBACK", "https://dns.quad9.net/dns-query"))
-                    add(plainTextBinding("TG_REQUIRE_SECRET", "false"))
-                    add(plainTextBinding("DEFAULT_PROXYIP", proxyIpFallback?.trim().orEmpty()))
+                    add(plainTextBinding("STRICT_AUTH", "true"))
+                    add(plainTextBinding("TG_REQUIRE_SECRET", "true"))
+                    if (enableTrafficRelay) {
+                        add(plainTextBinding("ALLOWED_PORTS", "80,443,5222,8443"))
+                        add(plainTextBinding("DEFAULT_PROXYIP", proxyIpFallback?.trim().orEmpty()))
+                    } else {
+                        add(plainTextBinding("SERVICE_PROFILE", "clean"))
+                    }
                 },
             )
             if (includeInitialSqliteMigration) {
@@ -628,12 +682,14 @@ class CloudflareApiProvisioner(
             kvNamespaceId: String? = null,
             proxyIpFallback: String? = null,
             includeInitialSqliteMigration: Boolean = true,
+            enableTrafficRelay: Boolean = false,
             boundary: String = "----BootfiCfBoundary${randomHex(8)}",
         ): Pair<String, ByteArray> {
             val metadata = buildWorkerMetadataJson(
                 kvNamespaceId = kvNamespaceId,
                 proxyIpFallback = proxyIpFallback,
                 includeInitialSqliteMigration = includeInitialSqliteMigration,
+                enableTrafficRelay = enableTrafficRelay,
             )
 
             val out = ByteArrayOutputStream()

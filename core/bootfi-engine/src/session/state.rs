@@ -11,11 +11,11 @@ use bootfi_model::{
 };
 use bootfi_policy::{Clock, IngressStormSampler, RouteEngine};
 use bootfi_transport::{
-    build_dns_error_response, DesyncStrategyCache, IsolatedDnsCache, SharedProtector,
-    TelegramWsFailCache,
+    build_dns_error_response, DesyncStrategyCache, DnsCacheKey, DohConnectionPool,
+    IsolatedDnsCache, SharedProtector, TelegramWsFailCache,
 };
 use parking_lot::Mutex;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -54,7 +54,9 @@ pub(super) struct SessionState {
     pub(super) udp_nat: HashMap<FlowKey, UdpNatEntry>,
     pub(super) next_udp_nat_id: u64,
     pub(super) dns_cache: Arc<IsolatedDnsCache>,
+    pub(super) dns_inflight_refresh: Arc<Mutex<HashSet<DnsCacheKey>>>,
     pub(super) doh_cache: Arc<DohWinnerCache>,
+    pub(super) doh_pool: Arc<DohConnectionPool>,
     pub(super) domain_ip_cache: Arc<DomainIpCache>,
     pub(super) dns_status: Arc<Mutex<Option<DnsRuntimeStatus>>>,
     pub(super) desync_cache: Arc<DesyncStrategyCache>,

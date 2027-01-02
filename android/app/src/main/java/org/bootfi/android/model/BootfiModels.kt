@@ -73,6 +73,9 @@ data class PowerSettings(
     @SerialName("pause_probes_on_screen_off") val pauseProbesOnScreenOff: Boolean = true,
     @SerialName("adaptive_sleep_enabled") val adaptiveSleepEnabled: Boolean = true,
     @SerialName("exclude_eco_apps_from_vpn") val excludeEcoAppsFromVpn: Boolean = false,
+    @SerialName("exclude_banking_apps") val excludeBankingApps: Boolean = true,
+    @SerialName("auto_pause_on_bank_apps") val autoPauseOnBankApps: Boolean = false,
+    @SerialName("custom_bank_packages") val customBankPackages: Set<String> = emptySet(),
     @SerialName("app_policies") val appPolicies: Map<String, AppPowerPolicy> = emptyMap(),
 )
 

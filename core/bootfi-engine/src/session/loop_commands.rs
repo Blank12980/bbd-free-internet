@@ -122,7 +122,9 @@ pub(super) async fn handle_session_cmd(
                 Ordering::Relaxed,
             );
             state.dns_cache.clear();
+            state.dns_inflight_refresh.lock().clear();
             state.doh_cache.clear();
+            state.doh_pool.clear();
             if !tuning_only {
                 state.domain_ip_cache.clear();
                 state.desync_cache.clear();
@@ -362,7 +364,9 @@ pub(super) async fn handle_session_cmd(
             state.dns_tasks.abort_all();
             *state.dns_status.lock() = None;
             state.dns_cache.clear();
+            state.dns_inflight_refresh.lock().clear();
             state.doh_cache.clear();
+            state.doh_pool.clear();
             state.domain_ip_cache.clear();
             state.desync_cache.clear();
             state.policy_hook_cache.clear();

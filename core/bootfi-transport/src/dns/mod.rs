@@ -1,9 +1,11 @@
 pub(crate) mod bindings;
 mod cache;
+mod pool;
 mod resolvers;
 mod wire;
 
-pub use cache::{DnsCacheKey, IsolatedDnsCache};
+pub use cache::{DnsCacheKey, IsolatedDnsCache, DEFAULT_DNS_STALE_TTL_MS};
+pub use pool::{exchange_keepalive_doh_over_stream, DohConnectionPool, DohPoolKey};
 pub use resolvers::{
     decode_http_chunked_body, resolve_dns_doh, resolve_dns_doh_desync, resolve_dns_doh_over_stream,
     resolve_dns_doh_with_desync_fallback, resolve_dns_dot, resolve_dns_dot_desync,

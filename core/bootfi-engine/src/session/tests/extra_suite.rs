@@ -434,6 +434,7 @@ async fn connect_external_and_resolve_dns_cover_all_node_kinds_on_loopback() {
                 net_gen: 1,
                 policy_ver: 1,
                 doh_cache: &doh_cache,
+                doh_pool: None,
                 pool_caches: &pool_caches,
                 plugin_registry: &reg,
                 live_epoch: &epoch,

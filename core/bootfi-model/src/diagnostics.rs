@@ -69,6 +69,10 @@ pub struct StrategyProbeResult {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tls_rtt_ms: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttfb_ms: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub throughput_kbps: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub body_ok: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
@@ -109,6 +113,10 @@ pub struct ServiceTargetReport {
     pub tls_ok: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tls_rtt_ms: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttfb_ms: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub throughput_kbps: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub http_status: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -231,6 +239,8 @@ pub struct AvailabilityDiagReport {
     pub summary: AvailabilityDiagSummary,
     #[serde(default)]
     pub targets: Vec<ServiceTargetReport>,
+    #[serde(default)]
+    pub partial: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
@@ -280,6 +290,8 @@ mod tests {
                 tcp_rtt_ms: Some(28),
                 tls_ok: Some(false),
                 tls_rtt_ms: None,
+                ttfb_ms: Some(140),
+                throughput_kbps: Some(420),
                 retry_after: None,
                 http_status: Some(301),
                 http_dpi_redirect: false,
@@ -292,6 +304,8 @@ mod tests {
                     strategy: "split".to_string(),
                     ok: true,
                     tls_rtt_ms: Some(112),
+                    ttfb_ms: Some(140),
+                    throughput_kbps: Some(420),
                     body_ok: Some(true),
                     error: None,
                 }],
@@ -315,6 +329,7 @@ mod tests {
                     unlocked: true,
                 }),
             }],
+            partial: false,
             error: None,
         };
 

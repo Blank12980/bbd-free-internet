@@ -1,5 +1,5 @@
 import { deriveSubToken, verifyBearerToken, verifySecretAgainstCandidates } from "./auth.js";
-import { readBoundedBytes, safeJsonResponse } from "./net_guard.js";
+import { readBoundedBytes, safeJsonResponse } from "./http_utils.js";
 
 const MAX_DNS_QUERY_BYTES = 4096;
 

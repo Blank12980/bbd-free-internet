@@ -3,6 +3,9 @@ package org.bootfi.android.service
 import android.accessibilityservice.AccessibilityService
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import org.bootfi.android.data.BootfiSharedStores
 
 /**
@@ -16,7 +19,13 @@ class BootfiSiteAccessibilityService : AccessibilityService() {
 
     override fun onServiceConnected() {
         super.onServiceConnected()
+        serviceConnected = true
         syncConsentFromPrefs()
+    }
+
+    override fun onDestroy() {
+        serviceConnected = false
+        super.onDestroy()
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
@@ -26,8 +35,11 @@ class BootfiSiteAccessibilityService : AccessibilityService() {
             syncConsentFromPrefs()
             lastConsentSyncMs = now
         }
-        if (!trackingEnabled) return
         val pkg = event.packageName?.toString() ?: return
+        if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED && pkg.isNotBlank()) {
+            _foregroundPackageFlow.value = pkg
+        }
+        if (!trackingEnabled) return
         val urlBarIds = BROWSER_URL_BAR_IDS[pkg] ?: return
         val root = rootInActiveWindow ?: return
         try {
@@ -69,6 +81,12 @@ class BootfiSiteAccessibilityService : AccessibilityService() {
     companion object {
         @Volatile
         var trackingEnabled: Boolean = false
+
+        @Volatile
+        var serviceConnected: Boolean = false
+
+        private val _foregroundPackageFlow = MutableStateFlow<String?>(null)
+        val foregroundPackageFlow: StateFlow<String?> = _foregroundPackageFlow.asStateFlow()
 
         private const val CONSENT_SYNC_INTERVAL_MS = 10_000L
 

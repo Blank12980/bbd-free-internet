@@ -31,6 +31,7 @@ data class BuiltinPresetSpec(
 object BootfiDefaultPresets {
     const val PRESET_SERVICES_ID = "preset_services_default"
     const val PRESET_BROWSERS_ID = "preset_services_browsers"
+    const val PRESET_ALLOWLIST_ID = "preset_services_allowlist"
     const val PRESET_ALL_QUIC_ID = "preset_all_quic_v2"
 
     val YOUTUBE_PACKAGES = listOf(
@@ -299,6 +300,27 @@ object BootfiDefaultPresets {
         smartDnsCatalog = DomainProfileDefaults.defaultSmartDnsCatalog(),
     )
 
+    fun servicesAllowListProfile(installedPackages: Set<String>? = null): ProfileConfig {
+        val candidates = (YOUTUBE_PACKAGES + TELEGRAM_PACKAGES + DISCORD_PACKAGES + WHATSAPP_PACKAGES + BROWSER_PACKAGES)
+            .toSet()
+        val chosen = if (installedPackages != null) {
+            candidates.intersect(installedPackages)
+        } else {
+            candidates
+        }
+        val scope = if (chosen.isNotEmpty()) {
+            ScopeConfig.AllowList(chosen)
+        } else {
+            ScopeConfig.DenyList(BankingAppsCatalog.KNOWN_BANKING_PACKAGES)
+        }
+        return defaultServicesProfile().copy(
+            profileId = PRESET_ALLOWLIST_ID,
+            name = "Только сервисы (банки вне VPN)",
+            scope = scope,
+            appRules = baseServiceAppRules(includeBrowsers = true),
+        )
+    }
+
     fun allPresets(): List<BuiltinPresetSpec> = listOf(
         BuiltinPresetSpec(
             id = PRESET_SERVICES_ID,
@@ -307,6 +329,14 @@ object BootfiDefaultPresets {
             summaryRu = "SNI Split / Авто-desync + шлюз Telegram WS (149.154.167.220) + голос UDP + Quad9 DoH (банки напрямую)",
             summaryEn = "SNI Split / Auto-desync + Telegram WS gateway (149.154.167.220) + voice UDP + Quad9 DoH (other apps Direct)",
             profile = defaultServicesProfile(),
+        ),
+        BuiltinPresetSpec(
+            id = PRESET_ALLOWLIST_ID,
+            titleRu = "Только сервисы (банки вне VPN)",
+            titleEn = "Only Selected Services (Banks outside VPN)",
+            summaryRu = "AllowList: через VPN идут только YouTube, мессенджеры и браузеры. Банки и их клоны вообще не видят VPN.",
+            summaryEn = "AllowList: only YouTube, messengers, and browsers enter VPN. Banking apps and clones stay completely outside.",
+            profile = servicesAllowListProfile(),
         ),
         BuiltinPresetSpec(
             id = PRESET_BROWSERS_ID,

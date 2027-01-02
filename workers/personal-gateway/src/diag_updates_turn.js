@@ -6,7 +6,7 @@ import {
   parseHostPort,
   readBoundedBytes,
   safeJsonResponse,
-} from "./net_guard.js";
+} from "./http_utils.js";
 
 const GITHUB_REPO_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 const SAFE_TAG_RE = /^[A-Za-z0-9_.-]{1,64}$/;

@@ -11,37 +11,59 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use tokio::runtime::Runtime;
 
+type ActiveDiagRun = (u64, Arc<AtomicBool>);
+
 pub(super) static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
 pub(super) static REGISTRY: OnceLock<Mutex<HashMap<SessionId, Arc<RunningSession>>>> =
     OnceLock::new();
-pub(super) static ACTIVE_DIAG_CANCEL: OnceLock<Mutex<Option<Arc<AtomicBool>>>> = OnceLock::new();
+pub(super) static ACTIVE_DIAG_RUN: OnceLock<Mutex<Option<ActiveDiagRun>>> = OnceLock::new();
+pub(super) static NEXT_DIAG_RUN_ID: AtomicU64 = AtomicU64::new(1);
+pub(super) static DIAG_RUNTIME: OnceLock<Result<Runtime, String>> = OnceLock::new();
 
 pub(super) fn registry() -> &'static Mutex<HashMap<SessionId, Arc<RunningSession>>> {
     REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-pub(super) fn diag_cancel_slot() -> &'static Mutex<Option<Arc<AtomicBool>>> {
-    ACTIVE_DIAG_CANCEL.get_or_init(|| Mutex::new(None))
+pub(super) fn diag_runtime() -> Result<&'static Runtime, String> {
+    let res = DIAG_RUNTIME.get_or_init(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .thread_name("bootfi-diag")
+            .enable_all()
+            .build()
+            .map_err(|e| format!("Diagnostics runtime init failed: {e}"))
+    });
+    match res {
+        Ok(rt) => Ok(rt),
+        Err(msg) => Err(msg.clone()),
+    }
 }
 
-pub(super) fn pending_diag_cancel() -> &'static Mutex<Option<std::time::Instant>> {
-    static SLOT: std::sync::OnceLock<Mutex<Option<std::time::Instant>>> =
-        std::sync::OnceLock::new();
-    SLOT.get_or_init(|| Mutex::new(None))
+pub(super) fn active_diag_run_slot() -> &'static Mutex<Option<(u64, Arc<AtomicBool>)>> {
+    ACTIVE_DIAG_RUN.get_or_init(|| Mutex::new(None))
 }
 
-pub(super) fn clear_diag_cancel_if_same(flag: &Arc<AtomicBool>) {
-    let mut slot = diag_cancel_slot().lock();
-    if slot.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, flag)) {
+pub(super) fn register_diag_run(flag: Arc<AtomicBool>) -> u64 {
+    let run_id = NEXT_DIAG_RUN_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut slot = active_diag_run_slot().lock();
+    if let Some((_, prev)) = slot.replace((run_id, flag)) {
+        prev.store(true, std::sync::atomic::Ordering::Release);
+    }
+    run_id
+}
+
+pub(super) fn clear_diag_run_if_same(run_id: u64) {
+    let mut slot = active_diag_run_slot().lock();
+    if slot.as_ref().is_some_and(|(cur_id, _)| *cur_id == run_id) {
         *slot = None;
     }
 }
 
-pub(super) struct DiagCancelGuard(pub(crate) Arc<AtomicBool>);
+pub(super) struct DiagCancelGuard(pub(crate) u64);
 
 impl Drop for DiagCancelGuard {
     fn drop(&mut self) {
-        clear_diag_cancel_if_same(&self.0);
+        clear_diag_run_if_same(self.0);
     }
 }
 

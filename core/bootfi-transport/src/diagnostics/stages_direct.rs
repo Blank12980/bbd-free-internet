@@ -20,7 +20,7 @@ use super::summary::*;
 use super::targets::*;
 use super::telegram_probe::*;
 use super::wave::*;
-use super::{failed_diagnostics, penalty_scope, stop_route_search, target_mode};
+use super::{penalty_scope, stop_route_search, target_mode};
 
 pub(super) async fn run_stage2_direct(
     ctx: &DiagRunCtx<'_>,
@@ -74,39 +74,101 @@ pub(super) async fn run_stage2_direct(
         std::iter::repeat_with(|| None).take(specs.len()).collect();
     let mut direct_done = 0usize;
     while let Some(res) = direct_set.join_next().await {
-        if let Ok((idx, spec, outcome)) = res {
-            direct_done += 1;
-            let pct = 16 + ((direct_done * 18) / total_targets) as u8;
-            let st_label = if outcome.report.status == ServiceCheckStatus::OkDirect {
-                "ok_direct"
-            } else if outcome.report.status == ServiceCheckStatus::ServiceUnavailable {
-                "service_unavailable"
-            } else if outcome.needs_desync {
-                "probing"
-            } else {
-                "blocked"
-            };
-            emit_target_progress(
-                progress,
-                "direct",
-                pct,
-                started,
-                &spec,
-                st_label,
-                &outcome.report,
-            );
-            outcomes[idx] = Some((spec, outcome));
-        } else {
-            return Err(Box::new(failed_diagnostics(
-                req.mode,
-                started,
-                cancel,
-                "incomplete_diagnostics",
-            )));
+        match res {
+            Ok((idx, spec, outcome)) => {
+                direct_done += 1;
+                let pct = 16 + ((direct_done * 18) / total_targets) as u8;
+                let st_label = if outcome.report.status == ServiceCheckStatus::OkDirect {
+                    "ok_direct"
+                } else if outcome.report.status == ServiceCheckStatus::ServiceUnavailable {
+                    "service_unavailable"
+                } else if outcome.needs_desync {
+                    "probing"
+                } else {
+                    "blocked"
+                };
+                emit_target_progress(
+                    progress,
+                    "direct",
+                    pct,
+                    started,
+                    &spec,
+                    st_label,
+                    &outcome.report,
+                );
+                ctx.partial_state
+                    .lock()
+                    .upsert_target(outcome.report.clone());
+                outcomes[idx] = Some((spec, outcome));
+            }
+            Err(join_err) => {
+                direct_done += 1;
+                tracing::warn!(error = %join_err, "diagnostic target task failed; isolating as inconclusive");
+            }
         }
         if cancel.load(Ordering::Relaxed) {
             direct_set.abort_all();
             break;
+        }
+    }
+    // Fill any unpopulated slot (e.g. from an isolated task panic/JoinError) as inconclusive.
+    for (idx, slot) in outcomes.iter_mut().enumerate() {
+        if slot.is_none() && !cancel.load(Ordering::Relaxed) {
+            let spec = specs[idx].clone();
+            let inc_report = ServiceTargetReport {
+                id: spec.id.clone(),
+                category: spec.category.clone(),
+                label: spec.label.clone(),
+                host: spec.host.clone(),
+                port: spec.port,
+                status: ServiceCheckStatus::ServiceUnavailable,
+                resolved_ip: None,
+                dns_ms: None,
+                dns_hijacked: false,
+                tcp_ok: false,
+                tcp_rtt_ms: None,
+                tls_ok: None,
+                tls_rtt_ms: None,
+                ttfb_ms: None,
+                throughput_kbps: None,
+                http_status: None,
+                retry_after: None,
+                http_dpi_redirect: false,
+                body_probe_kb: None,
+                quic_ok: None,
+                quic_probes: Vec::new(),
+                quic_rtt_ms: None,
+                best_desync: None,
+                strategies: Vec::new(),
+                detail: Some("target_probe_inconclusive".to_string()),
+                profile_id: spec.profile_id.clone(),
+                service_id: spec.service_id.clone(),
+                root_cause: BlockRootCause::Inconclusive,
+                winning_method: None,
+                smart_dns_id: None,
+                backup_smart_dns_id: None,
+                proxy_node_id: None,
+                lock_diagnosis: None,
+            };
+            ctx.partial_state.lock().upsert_target(inc_report.clone());
+            *slot = Some((
+                spec,
+                DirectStageOutcome {
+                    report: inc_report,
+                    resolved_ip: None,
+                    alt_ips: Vec::new(),
+                    ws_endpoints: Vec::new(),
+                    port_override: None,
+                    edge_ip_override: None,
+                    used_cf_edge: false,
+                    outer_desync: None,
+                    combo_desync: None,
+                    ws_request_path: None,
+                    ws_target_hdr: None,
+                    needs_desync: false,
+                    needs_geo_ip_bypass: false,
+                },
+            ));
         }
     }
 
@@ -730,6 +792,7 @@ pub(super) async fn run_stage2_direct(
             elapsed_ms: started.elapsed().as_millis() as u32,
             summary,
             targets,
+            partial: false,
             error: if was_cancelled {
                 Some("cancelled".to_string())
             } else {

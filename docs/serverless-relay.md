@@ -2,8 +2,11 @@
 
 `NodeKind::WssRelay` (`wss://` relay node) forwards TCP traffic from BootFI over an encrypted WebSocket-over-TLS (`WSS`) connection to a personal serverless endpoint. This helps when DPI blocks direct TLS/QUIC or when an origin service rejects your mobile/home ISP IP due to geo-blocking (`ORIGIN_GEO_OR_WAF`).
 
+> [!WARNING]
+> **Cloudflare Trust & Safety (`*.workers.dev` abuse flags):** automated Cloudflare scanners flag `cloudflare:sockets` and VLESS proxy scripts on `*.workers.dev`. BootFI's default 1-click auto-deploy now uploads the **zero-socket clean Service Worker** (`workers/personal-gateway/src/index_service.js`) with `STRICT_AUTH=true`, `TG_REQUIRE_SECRET=true`, neutral `404 Not Found` on unauthenticated paths, and a randomized neutral script name (`edge-sync-<6hex>`). For full WSS TCP tunneling, use a **Custom Domain** or deploy [`workers/container-relay/`](../workers/container-relay/README.md) on **Google Cloud Run**, **IBM Cloud Code Engine**, **Render**, or a self-hosted VPS (zero dependencies, Docker-ready).
+
 > [!TIP]
-> For a **deploy-once universal personal Cloudflare Worker** that combines WSS Relay, XHTTP (`stream-one` + Durable Object `packet-up`), XDRIVE, VLESS-over-WS, Telegram WS (`/apiws/<secret>`), Private DoH, Telemetry v2 + ASN Priors, APK Update Mirror, Diag Beacon, Realtime TURN, and E2EE Profile Sync in a single Worker, use [`workers/personal-gateway/`](../workers/personal-gateway/README.md).
+> For a **deploy-once universal personal Cloudflare Worker** that combines safe HTTP/Fetch roles (Telegram WS `/apiws/<secret>`, Private DoH, Telemetry v2 + ASN Priors, APK Update Mirror, Diag Beacon, Realtime TURN, and E2EE Profile Sync) — and optionally legacy TCP/VLESS relay on custom domains — use [`workers/personal-gateway/`](../workers/personal-gateway/README.md).
 
 ## Protocol Contract
 

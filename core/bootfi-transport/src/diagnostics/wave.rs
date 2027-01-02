@@ -47,12 +47,20 @@ pub(super) fn apply_winning_measurement(
     best: &str,
     endpoints: HashMap<String, (IpAddr, String)>,
 ) {
-    report.tls_rtt_ms = report
+    let best_probe = report
         .strategies
         .iter()
         .filter(|s| s.ok && s.strategy == best)
-        .filter_map(|s| s.tls_rtt_ms)
-        .min();
+        .min_by_key(|s| effective_probe_rank_score_ms(s, false));
+    report.tls_rtt_ms = best_probe.and_then(|s| s.tls_rtt_ms);
+    if let Some(p) = best_probe {
+        if p.ttfb_ms.is_some() {
+            report.ttfb_ms = p.ttfb_ms;
+        }
+        if p.throughput_kbps.is_some() {
+            report.throughput_kbps = p.throughput_kbps;
+        }
+    }
     if report.tls_ok.is_some() && report.tls_rtt_ms.is_some() {
         report.tls_ok = Some(true);
     }
@@ -115,6 +123,8 @@ pub(super) async fn run_target_strategy_wave(
     let target_port = port_override.unwrap_or(spec.port);
 
     let slots = Arc::new(Semaphore::new(4));
+    let mut per_host_slots: HashMap<String, Arc<Semaphore>> = HashMap::new();
+    let mut per_host_index: HashMap<String, u64> = HashMap::new();
     for &strat in wave {
         if !compat.tls_record_split && crate::local_compat::strategy_uses_tls_record_split(strat) {
             continue;
@@ -122,6 +132,21 @@ pub(super) async fn run_target_strategy_wave(
         for (ep_ip, ep_host) in &endpoints {
             let ip_copy = *ep_ip;
             let host_copy = ep_host.clone();
+            let host_key = host_copy.to_ascii_lowercase();
+            // Cap concurrent handshakes to the exact same SNI at 2 and stagger by 180ms so stateful
+            // DPI does not trigger rapid-handshake bans mid-diagnostics.
+            let host_sem = Arc::clone(
+                per_host_slots
+                    .entry(host_key.clone())
+                    .or_insert_with(|| Arc::new(Semaphore::new(2))),
+            );
+            let stagger_idx = {
+                let c = per_host_index.entry(host_key).or_insert(0);
+                let cur = *c;
+                *c += 1;
+                cur
+            };
+            let stagger_delay = Duration::from_millis(stagger_idx.saturating_mul(180));
             let compat_copy = compat.clone();
             let sem_copy = Arc::clone(&sem);
             let prot_copy = Arc::clone(&protector);
@@ -132,6 +157,10 @@ pub(super) async fn run_target_strategy_wave(
             let ws_hdr_c = ws_target_hdr.clone();
             let local_slots = Arc::clone(&slots);
             set.spawn(async move {
+                if !stagger_delay.is_zero() {
+                    tokio::time::sleep(stagger_delay).await;
+                }
+                let _host_slot = host_sem.acquire().await;
                 let _slot = local_slots.acquire().await;
                 let res = probe_single_strategy(
                     StrategyProbeReq {
@@ -226,12 +255,12 @@ pub(super) async fn run_target_strategy_wave(
                     continue;
                 }
                 if item.ok {
-                    let existing_ok_rtt = results
+                    let existing_score = results
                         .iter()
                         .find(|r| r.strategy == item.strategy && r.ok)
-                        .and_then(|r| r.tls_rtt_ms);
-                    let is_faster = existing_ok_rtt
-                        .is_none_or(|prev| item.tls_rtt_ms.unwrap_or(u32::MAX) < prev)
+                        .map(|r| effective_probe_rank_score_ms(r, false));
+                    let new_score = effective_probe_rank_score_ms(&item, false);
+                    let is_faster = existing_score.is_none_or(|prev| new_score < prev)
                         || !winners.contains_key(&item.strategy);
                     if is_faster {
                         winners.insert(item.strategy.clone(), (ep_ip, ep_host));

@@ -81,6 +81,8 @@ pub(super) async fn probe_single_strategy(
                     strategy: sname,
                     ok: false,
                     tls_rtt_ms: None,
+                    ttfb_ms: None,
+                    throughput_kbps: None,
                     body_ok: None,
                     error: Some(e.to_string()),
                 },
@@ -105,12 +107,16 @@ pub(super) async fn probe_single_strategy(
             let mut retry_after = None;
             let mut l7_ok = true;
             let mut err_msg = None;
+            let mut ttfb_ms = None;
+            let mut throughput_kbps = None;
 
             if let Some(ref l7) = l7_spec {
                 let l7_out =
                     probe_tls_http_l7(&mut tls, &host, l7, Duration::from_millis(2200)).await;
                 http_status = l7_out.http_status;
                 retry_after = l7_out.retry_after;
+                ttfb_ms = l7_out.ttfb_ms;
+                throughput_kbps = l7_out.throughput_kbps;
                 if l7.check_body_20kb {
                     body_ok = Some(
                         !l7_out.stalled_16k
@@ -166,6 +172,8 @@ pub(super) async fn probe_single_strategy(
                     strategy: sname,
                     ok: full_ok,
                     tls_rtt_ms: Some(tls_ms),
+                    ttfb_ms,
+                    throughput_kbps,
                     body_ok,
                     error: if full_ok { None } else { err_msg },
                 },
@@ -180,6 +188,8 @@ pub(super) async fn probe_single_strategy(
                 strategy: sname,
                 ok: false,
                 tls_rtt_ms: None,
+                ttfb_ms: None,
+                throughput_kbps: None,
                 body_ok: None,
                 error: Some(e.to_string()),
             },
@@ -354,6 +364,31 @@ pub(crate) fn effective_rank_score_ms(name: &str, rtt_ms: u32, penalized: bool) 
     u64::from(rtt_ms) + oob_bias + pen
 }
 
+/// Ranks a successful probe balancing low HTTP TTFB, TLS RTT, and sustained body throughput.
+pub(crate) fn effective_probe_rank_score_ms(probe: &StrategyProbeResult, penalized: bool) -> u64 {
+    let rtt = probe.tls_rtt_ms.unwrap_or(5000);
+    let ttfb = probe.ttfb_ms.unwrap_or(rtt);
+    let oob_bias = if is_oob_strategy(&probe.strategy) {
+        120
+    } else {
+        0
+    };
+    let ttfb_penalty = if ttfb > 2500 {
+        2500
+    } else if ttfb > 1200 {
+        1000
+    } else {
+        0
+    };
+    let bw_penalty = match probe.throughput_kbps {
+        Some(kbps) if kbps < 100 => 3000,
+        Some(kbps) if kbps < 250 => 1500,
+        _ => 0,
+    };
+    let pen = if penalized { 5000 } else { 0 };
+    u64::from(ttfb) + u64::from(rtt / 2) + oob_bias + ttfb_penalty + bw_penalty + pen
+}
+
 pub(super) fn pick_best_from_results_with_penalty(
     results: &[StrategyProbeResult],
     penalized: &BTreeMap<String, Vec<String>>,
@@ -366,7 +401,7 @@ pub(super) fn pick_best_from_results_with_penalty(
             let is_pen = is_strategy_penalized(penalized, category, &r.strategy);
             (
                 is_pen,
-                effective_rank_score_ms(&r.strategy, r.tls_rtt_ms.unwrap_or(5000), is_pen),
+                effective_probe_rank_score_ms(r, is_pen),
                 strategy_order_rank(&r.strategy),
             )
         })
